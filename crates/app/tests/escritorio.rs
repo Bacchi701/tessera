@@ -80,6 +80,35 @@ fn recorrido_completo() {
     t.ask("workspace 1");
     until("ventanas de vuelta", || visible(a) && visible(b) && visible(f) && settled(&t, a) && settled(&t, b));
 
+    // El escritorio vacío sube los widgets; al volver a una ventana quedan detrás.
+    let widget = t.ask("query state")["surfaces"][1]["window"].as_i64().unwrap() as isize;
+    until("widget detrás de las ventanas", || below(widget, a) && below(widget, b));
+
+    // Arrastrar una ventana sobre otra las intercambia.
+    let (ra, rb) = (t.tile(a).unwrap(), t.tile(b).unwrap());
+    drag((ra.x + ra.w / 2, ra.y + 15), rb.center());
+    until("intercambio al arrastrar", || t.tile(a) == Some(rb) && settled(&t, a) && settled(&t, b));
+    drag((rb.x + rb.w / 2, rb.y + 15), ra.center());
+    until("intercambio de vuelta", || t.tile(a) == Some(ra) && settled(&t, a) && settled(&t, b));
+
+    // Arrastrar el borde de la principal cambia el reparto. `a` tiene el foco.
+    t.ask("layout master");
+    until("principal", || settled(&t, a) && settled(&t, b));
+    if t.tile(a).unwrap().x > 10 {
+        t.ask("swap main");
+        until("a es la principal", || t.tile(a).unwrap().x == 10 && settled(&t, a));
+    }
+    let main = t.tile(a).unwrap();
+    // Abajo, donde la ventana flotante no tapa el borde.
+    let edge = (main.right() + 2, main.bottom() - 40);
+    drag(edge, (edge.0 - 100, edge.1));
+    until("reparto al cambiar el tamaño", || {
+        t.tile(a).is_some_and(|r| (r.w - (main.w - 100)).abs() < 12) && settled(&t, a) && settled(&t, b)
+    });
+    t.ask("balance");
+    t.ask("layout dwindle");
+    until("reparto uniforme", || settled(&t, a) && settled(&t, b));
+
     // El canal de control no lanza programas.
     assert!(t.try_ask("exec cmd.exe").unwrap()["error"].is_string());
 
@@ -157,8 +186,53 @@ fn recorrido_completo() {
     assert!(!visible(a));
     tessera_app::recovery::rescue_from_disk();
     until("a rescatada", || visible(a));
+
+    // `tesserac restore` cierra el programa y devuelve ventanas y ajustes.
+    let t = Tessera::start(&format!("{CONFIG}\n[system]\nclock_seconds = {other}\n"));
+    until("a gestionada otra vez", || settled(&t, a));
+    until("ajuste aplicado otra vez", || seconds() == Some((other == "true") as u32));
+    t.ask("workspace 3");
+    until("a oculta antes de restaurar", || !visible(a));
+    let done = std::process::Command::new(env!("CARGO_BIN_EXE_tesserac")).arg("restore").status().unwrap();
+    assert!(done.success());
+    until("a devuelta por restore", || visible(a));
+    assert_eq!(seconds(), old_seconds);
+    assert!(t.try_ask("query state").is_err(), "restore debe cerrar Tessera");
     close(a);
     close(f);
+}
+
+/// Si `h` está por debajo de `other` en el orden de apilado.
+fn below(h: isize, other: isize) -> bool {
+    let mut w = hwnd(other);
+    while let Ok(next) = unsafe { GetWindow(w, GW_HWNDNEXT) } {
+        if win::id(next) == h {
+            return true;
+        }
+        w = next;
+    }
+    false
+}
+
+/// Arrastre real con el ratón, paso a paso para que Windows lo reconozca.
+fn drag(from: (i32, i32), to: (i32, i32)) {
+    let button = |flags| {
+        let i = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, ..Default::default() } },
+        };
+        assert_eq!(unsafe { SendInput(&[i], size_of::<INPUT>() as i32) }, 1);
+        std::thread::sleep(Duration::from_millis(80));
+    };
+    let _ = unsafe { SetCursorPos(from.0, from.1) };
+    std::thread::sleep(Duration::from_millis(80));
+    button(MOUSEEVENTF_LEFTDOWN);
+    for i in 1..=10 {
+        let at = |a: i32, b: i32| a + (b - a) * i / 10;
+        let _ = unsafe { SetCursorPos(at(from.0, to.0), at(from.1, to.1)) };
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    button(MOUSEEVENTF_LEFTUP);
 }
 
 fn press(keys: &[VIRTUAL_KEY]) {

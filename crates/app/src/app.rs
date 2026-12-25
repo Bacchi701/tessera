@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tessera_core::command::{Command, Media};
 use tessera_core::config::{self, Corners, Edge, Layer, Screens, Settings};
@@ -179,6 +180,7 @@ struct App {
     placed: Vec<Placed>,
     tray: Tray,
     animator: Option<Sender<Msg>>,
+    animator_thread: Option<std::thread::JoinHandle<()>>,
     activity: Activity,
     /// Ventana que ocupa toda la pantalla ahora mismo.
     fullscreen: Option<isize>,
@@ -201,7 +203,10 @@ struct App {
     retile_tries: u8,
     bars_on: bool,
     widgets_on: bool,
-    program_runs: Vec<Option<Instant>>,
+    /// Los widgets de escritorio están por encima de él y no al fondo.
+    raised: bool,
+    /// Última ejecución de cada programa y testigo de que sigue en marcha.
+    program_runs: Vec<Option<(Instant, Weak<()>)>>,
     program_out: Channel,
     taskbar_created: u32,
     started: Instant,
@@ -247,6 +252,7 @@ impl App {
             )
             .map_err(err)?;
             let renderer = Renderer::new().map_err(|e| format!("No se pudo iniciar Direct2D: {}", e.message()))?;
+            let (animator, animator_thread) = animator::spawn(id(main));
             let dir = wide(&paths::config_dir().display().to_string());
             let changes = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
             Ok(App {
@@ -258,7 +264,8 @@ impl App {
                 renderer,
                 placed: vec![],
                 tray: Tray::new(main, settings.borders.active),
-                animator: Some(animator::spawn(id(main))),
+                animator: Some(animator),
+                animator_thread: Some(animator_thread),
                 activity: Activity { battery_saver: sample::battery_saver(), ..Default::default() },
                 fullscreen: None,
                 hooks: vec![],
@@ -275,6 +282,7 @@ impl App {
                 retile_tries: 0,
                 bars_on: true,
                 widgets_on: true,
+                raised: false,
                 program_runs: vec![None; settings.programs.len()],
                 program_out: channel(),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
@@ -332,8 +340,12 @@ impl App {
 
     fn stop(&mut self) {
         log::line("cierre");
-        // Se cierra el canal y se da tiempo a que las animaciones terminen.
+        // Se espera al animador: si aún tuviera ventanas por ocultar, lo haría
+        // después de haberlas recuperado.
         self.animator = None;
+        if let Some(t) = self.animator_thread.take() {
+            let _ = t.join();
+        }
         self.unregister_keys();
         for h in self.hooks.drain(..).chain(self.foreground_hook.take()) {
             let _ = unsafe { UnhookWinEvent(h) };
@@ -692,6 +704,8 @@ impl App {
         }
         if win::is_desktop(w) {
             self.raise_widgets(w);
+        } else if self.raised && !win::is_shell(w) {
+            self.lower_widgets();
         }
         self.data.snap.title = if win::is_shell(w) { String::new() } else { win::title(w) };
         self.check_fullscreen();
@@ -703,7 +717,8 @@ impl App {
     }
 
     /// Al mostrar el escritorio, los widgets quedarían tapados por él.
-    fn raise_widgets(&self, desktop: HWND) {
+    fn raise_widgets(&mut self, desktop: HWND) {
+        self.raised = true;
         let after = unsafe { GetWindow(desktop, GW_HWNDPREV) }.unwrap_or(HWND_TOP);
         for p in &self.placed {
             if let What::Widget(i) = p.what
@@ -711,6 +726,18 @@ impl App {
                 && p.surface.hwnd != after
             {
                 p.surface.stack(after);
+            }
+        }
+    }
+
+    /// Al volver a una ventana, los widgets no deben quedar por encima de ella.
+    fn lower_widgets(&mut self) {
+        self.raised = false;
+        for p in &self.placed {
+            if let What::Widget(i) = p.what
+                && self.settings.widgets[i].layer == Layer::Desktop
+            {
+                p.surface.stack(HWND_BOTTOM);
             }
         }
     }
@@ -1054,10 +1081,15 @@ impl App {
         self.sampler.read(&self.settings.sources, &mut self.data.snap);
         self.data.record(&self.settings.graphs);
         for (p, last) in self.settings.programs.iter().zip(&mut self.program_runs) {
-            if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(p.interval_s as u64)) {
-                *last = Some(Instant::now());
+            // Un programa atascado no se vuelve a lanzar, para no acumular copias.
+            let due = last.as_ref().is_none_or(|(t, running)| {
+                t.elapsed() >= Duration::from_secs(p.interval_s as u64) && running.strong_count() == 0
+            });
+            if due {
+                let running = Arc::new(());
+                *last = Some((Instant::now(), Arc::downgrade(&running)));
                 let (name, tx, main) = (p.name.clone(), self.program_out.0.clone(), id(self.main));
-                programs::collect(p, move |value| {
+                programs::collect(p, running, move |value| {
                     let _ = tx.send((name, value));
                     let _ = unsafe { PostMessageW(Some(win::hwnd(main)), WM_PROGRAM, WPARAM(0), LPARAM(0)) };
                 });

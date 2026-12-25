@@ -4,6 +4,7 @@
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tessera_core::config::Program;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -35,17 +36,21 @@ pub fn open(target: &str) -> Result<(), String> {
     if r.0 as isize > 32 { Ok(()) } else { Err(format!("no se pudo abrir {target}")) }
 }
 
-/// Ejecuta en segundo plano y entrega la primera línea de la salida.
-pub fn collect(p: &Program, done: impl FnOnce(String) + Send + 'static) {
+/// Ejecuta en segundo plano y entrega la primera línea de la salida. `running`
+/// se suelta cuando no queda ningún hilo esperando al programa.
+pub fn collect(p: &Program, running: Arc<()>, done: impl FnOnce(String) + Send + 'static) {
     let argv = p.command.clone();
-    let body = move || done(output(&argv).unwrap_or_default());
+    let body = move || done(output(&argv, running).unwrap_or_default());
     let _ = std::thread::Builder::new().name("fuente".into()).stack_size(128 * 1024).spawn(body);
 }
 
-fn output(argv: &[String]) -> Option<String> {
+fn output(argv: &[String], running: Arc<()>) -> Option<String> {
     let mut child = command(argv).creation_flags(CREATE_NO_WINDOW).stdout(Stdio::piped()).spawn().ok()?;
     let out = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
+        // Si el programa dejó un proceso hijo con la salida abierta, este hilo
+        // sigue bloqueado aunque el programa ya se haya cerrado.
+        let _running = running;
         let mut buf = Vec::new();
         let _ = out.take(MAX_OUTPUT).read_to_end(&mut buf);
         buf

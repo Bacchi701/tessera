@@ -1,6 +1,8 @@
 # Sin dependencia del runtime de Visual C++ y con las mitigaciones del sistema.
+# DEPENDENTLOADFLAG: las DLL solo se cargan de System32, nunca de la carpeta del
+# ejecutable, que suele ser Descargas.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard=yes", "-C", "link-arg=/CETCOMPAT"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard=yes", "-C", "link-arg=/CETCOMPAT", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]
 
 [target.aarch64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard=yes"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard=yes", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]

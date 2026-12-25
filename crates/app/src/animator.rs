@@ -5,6 +5,7 @@ use crate::win;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tessera_core::anim::{Easing, Slide};
 use tessera_core::geom::Rect;
@@ -40,14 +41,14 @@ pub struct Stats {
 pub static STATS: Stats =
     Stats { frames: AtomicU64::new(0), last_interval_us: AtomicU32::new(0), animations: AtomicU64::new(0) };
 
-pub fn spawn(notify: isize) -> Sender<Msg> {
+pub fn spawn(notify: isize) -> (Sender<Msg>, JoinHandle<()>) {
     let (tx, rx) = channel();
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("animador".into())
         .stack_size(256 * 1024)
         .spawn(move || run(rx, notify))
         .expect("no se pudo crear el hilo de animación");
-    tx
+    (tx, thread)
 }
 
 type WaitClock = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;

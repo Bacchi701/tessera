@@ -98,11 +98,10 @@ pub fn unfade(h: HWND) {
 /// Deshace los cambios sobre ventanas y barra de tareas. Los ajustes de Windows
 /// se conservan porque son una preferencia, no un estado temporal.
 pub fn rescue() {
-    let _ = update(|s| {
-        undo(s);
-        let tweaks = std::mem::take(&mut s.tweaks);
-        *s = State { tweaks, ..Default::default() };
-    });
+    // Fuera del cerrojo: cambiar ventanas ajenas puede hacer que Windows entregue
+    // mensajes a este hilo, y uno de ellos vuelve a llamar aquí al cerrar sesión.
+    undo(&get(State::clone));
+    let _ = update(|s| *s = State { tweaks: std::mem::take(&mut s.tweaks), ..Default::default() });
 }
 
 /// Igual, pero releyendo el disco: para otro proceso o tras un cierre forzado.
