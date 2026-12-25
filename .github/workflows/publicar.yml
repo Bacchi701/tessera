@@ -1,29 +1,47 @@
 name: Publicar
 
+# Al llegar a main una versión nueva de Cargo.toml, se compila y se publica.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
 
 permissions:
   contents: write
+
+concurrency:
+  group: publicar
 
 jobs:
   publicar:
     runs-on: windows-2025
     timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo build --locked --release
+      - name: Buscar la versión
+        id: version
+        shell: pwsh
+        run: |
+          $v = 'v' + [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([0-9A-Za-z.-]+)"').Groups[1].Value
+          if ($v -eq 'v') { throw 'Cargo.toml no tiene versión' }
+          $ya = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name'
+          if ($LASTEXITCODE) { throw 'No se pudieron consultar las versiones' }
+          "etiqueta=$v" >> $env:GITHUB_OUTPUT
+          "nueva=$(if ($ya -contains $v) { 'no' } else { 'si' })" >> $env:GITHUB_OUTPUT
+      - name: Compilar
+        if: steps.version.outputs.nueva == 'si'
+        run: cargo build --locked --release
       - name: Empaquetar y publicar
+        if: steps.version.outputs.nueva == 'si'
         shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
-          ETIQUETA: ${{ github.ref_name }}
+          ETIQUETA: ${{ steps.version.outputs.etiqueta }}
         run: |
           $zip = "tessera-$env:ETIQUETA-x64.zip"
           Compress-Archive target/release/tessera.exe, target/release/tesserac.exe, README.md $zip
           (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  $zip" | Set-Content SHA256SUMS.txt
           $prueba = if ($env:ETIQUETA -match '-') { @('--prerelease') } else { @() }
-          gh release create $env:ETIQUETA $zip SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes @prueba
+          gh release create $env:ETIQUETA $zip SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --generate-notes @prueba
