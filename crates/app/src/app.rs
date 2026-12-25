@@ -115,6 +115,9 @@ pub fn run() -> i32 {
         std::panic::set_hook(Box::new(|info| {
             recovery::rescue_emergency();
             log::line(&format!("fallo interno: {info}"));
+            // Con un hilo menos el programa quedaría a medias; mejor cerrarse con
+            // todo devuelto a su sitio.
+            std::process::exit(101);
         }));
         unsafe extern "system" fn crashed(
             _: *const windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,

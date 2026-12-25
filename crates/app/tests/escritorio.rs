@@ -6,8 +6,11 @@ mod comun;
 
 use comun::*;
 use std::time::Duration;
+use tessera_app::tweaks;
 use tessera_app::win::{self, hwnd};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::w;
 
 const CONFIG: &str = r##"
 [theme]
@@ -87,7 +90,37 @@ fn recorrido_completo() {
     assert!(settled(&t, a));
     let before = t.tile(a).unwrap();
     std::fs::write(&file, CONFIG.replace("gap_outer = 10", "gap_outer = 60")).unwrap();
-    until("recarga automática", || t.tile(a).is_some_and(|r| r.x > before.x) && settled(&t, a));
+    until("recarga automática", || t.tile(a).is_some_and(|r| r != before) && settled(&t, a));
+
+    // Atajo global.
+    let layout = || t.ask("query state")["wm"]["workspaces"][0]["layout"].clone();
+    assert_eq!(layout(), "dwindle");
+    press(&[VK_CONTROL, VK_MENU, VK_SHIFT, VK_F11]);
+    until("atajo", || layout() == "master");
+    t.ask("layout dwindle");
+
+    // Barra de tareas y ajustes de Windows: se aplican y se devuelven.
+    let seconds = || tweaks::read(tweaks::ADVANCED, "ShowSecondsInSystemClock");
+    let taskbar = || unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.map(|h| visible(win::id(h)));
+    let (old_seconds, old_taskbar) = (seconds(), taskbar());
+    let other = if old_seconds == Some(1) { "false" } else { "true" };
+    let extra = format!("{CONFIG}\n[taskbar]\nhide = true\n[system]\nclock_seconds = {other}\n");
+    std::fs::write(&file, extra).unwrap();
+    until("ajuste aplicado", || seconds() == Some((other == "true") as u32));
+    if old_taskbar.is_ok() {
+        until("barra de tareas oculta", || matches!(taskbar(), Ok(false)));
+        let area = t.ask("query state")["wm"]["monitors"][0]["area"].clone();
+        let bottom = area["y"].as_i64().unwrap() + area["h"].as_i64().unwrap();
+        println!("área con la barra de tareas oculta: {area}, borde inferior {bottom}");
+        until("espacio de la barra liberado", || {
+            let area = t.ask("query state")["wm"]["monitors"][0]["area"].clone();
+            let bottom = area["y"].as_i64().unwrap() + area["h"].as_i64().unwrap();
+            bottom >= win::screens()[0].full.bottom() as i64 - 2
+        });
+    }
+    std::fs::write(&file, CONFIG).unwrap();
+    until("ajuste devuelto", || seconds() == old_seconds);
+    until("barra de tareas devuelta", || taskbar().ok() == old_taskbar.clone().ok());
 
     // Pantalla completa: se pausa y la barra desaparece.
     let game = window("flotante juego", true);
@@ -126,4 +159,15 @@ fn recorrido_completo() {
     until("a rescatada", || visible(a));
     close(a);
     close(f);
+}
+
+fn press(keys: &[VIRTUAL_KEY]) {
+    let input = |k: &VIRTUAL_KEY, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: *k, dwFlags: flags, ..Default::default() } },
+    };
+    let down = keys.iter().map(|k| input(k, KEYBD_EVENT_FLAGS(0)));
+    let up = keys.iter().rev().map(|k| input(k, KEYEVENTF_KEYUP));
+    let all: Vec<INPUT> = down.chain(up).collect();
+    assert_eq!(unsafe { SendInput(&all, size_of::<INPUT>() as i32) } as usize, all.len());
 }

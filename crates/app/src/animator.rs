@@ -146,7 +146,7 @@ const QUIET: SET_WINDOW_POS_FLAGS =
     SET_WINDOW_POS_FLAGS(SWP_NOZORDER.0 | SWP_NOACTIVATE.0 | SWP_NOOWNERZORDER.0 | SWP_ASYNCWINDOWPOS.0);
 
 fn shift(h: isize, x: i32, y: i32) -> bool {
-    unsafe { SetWindowPos(win::hwnd(h), None, x, y, 0, 0, QUIET | SWP_NOSIZE | SWP_NOREDRAW) }.is_ok()
+    unsafe { SetWindowPos(win::hwnd(h), None, x, y, 0, 0, QUIET | SWP_NOSIZE) }.is_ok()
 }
 
 fn accept(msg: Msg, slides: &mut HashMap<isize, Slide>, now: f64, notify: isize) {

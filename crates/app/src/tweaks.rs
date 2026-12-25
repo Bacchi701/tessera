@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 const THEMES: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
-const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+pub const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 const WALLPAPER: &str = "wallpaper";
 
 const VALUES: [(&str, &str); 7] = [
@@ -35,7 +35,7 @@ fn desired(s: &System, name: &str) -> Option<u32> {
     }
 }
 
-fn read(key: &str, name: &str) -> Option<u32> {
+pub fn read(key: &str, name: &str) -> Option<u32> {
     let (mut v, mut n) = (0u32, 4u32);
     let r = unsafe {
         RegGetValueW(

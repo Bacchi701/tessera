@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tessera_app::win::{self, hwnd, id};
 use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -95,6 +96,7 @@ pub fn window(title: &str, popup: bool) -> isize {
             lpfnWndProc: Some(proc),
             hInstance: win::instance(),
             lpszClassName: w!("PruebaTessera"),
+            hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
             ..Default::default()
         });
         let style = if popup { WS_POPUP } else { WS_OVERLAPPEDWINDOW };
