@@ -252,6 +252,15 @@ pub fn classify(h: HWND) -> Kind {
     }
 }
 
+/// Tamaño de una ventana, con sus bordes invisibles, cuando no está minimizada. Al
+/// recuperarla, Windows avisa antes de devolvérselo, así que no vale con medirla.
+pub fn normal_size(h: HWND) -> (i32, i32) {
+    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    let _ = unsafe { GetWindowPlacement(h, &mut p) };
+    let r = from_rect(p.rcNormalPosition);
+    (r.w, r.h)
+}
+
 /// Tamaño mínimo que declara una ventana, sin contar los bordes invisibles. Es la
 /// misma pregunta que le hace Windows cuando se arrastra su borde.
 pub fn min_size(h: HWND, shadow: [i32; 4]) -> (i32, i32) {

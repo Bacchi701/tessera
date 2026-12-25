@@ -737,7 +737,14 @@ impl App {
             }
             EVENT_SYSTEM_MOVESIZEEND => self.on_drag_end(h),
             EVENT_OBJECT_LOCATIONCHANGE if self.dragging == Some(h) => self.on_drag(h),
-            EVENT_OBJECT_LOCATIONCHANGE if h == self.foreground => self.timer(T_FULLSCREEN, 120),
+            EVENT_OBJECT_LOCATIONCHANGE if h == self.foreground => {
+                self.timer(T_FULLSCREEN, 120);
+                // Muchos programas recuperan su último sitio o cambian de tamaño
+                // cuando ya llevan un momento abiertos.
+                if self.dragging.is_none() && self.wm.is_managed(h) {
+                    self.timer(T_VERIFY, 350);
+                }
+            }
             EVENT_OBJECT_NAMECHANGE if h == self.foreground && self.settings.sources.contains(&Source::Title) => {
                 self.data.snap.title = win::title(win::hwnd(h));
                 self.paint();
@@ -803,8 +810,12 @@ impl App {
         if !float {
             let shadow = win::shadow(w).unwrap_or_default();
             let fixed = kind == Kind::Fixed;
-            let min =
-                if fixed { win::visible_rect(w).map_or((0, 0), |r| (r.w, r.h)) } else { win::min_size(w, shadow) };
+            let min = if fixed {
+                let (w, h) = win::normal_size(w);
+                ((w - shadow[0] - shadow[2]).max(0), (h - shadow[1] - shadow[3]).max(0))
+            } else {
+                win::min_size(w, shadow)
+            };
             self.wm.set_limit(h, Limit { min, fixed });
         }
         self.fresh.insert(h);
@@ -1105,7 +1116,13 @@ impl App {
                 let (cx, cy) = r.center();
                 let monitor = self.screens.iter().find(|s| s.full.contains(cx, cy)).map_or(0, |s| s.id);
                 let [l, t, rr, b] = self.shadow(h, monitor);
-                moves.push((h, Rect::new(r.x - l, r.y - t, r.w + l + rr, r.h + t + b)));
+                let mut outer = Rect::new(r.x - l, r.y - t, r.w + l + rr, r.h + t + b);
+                let limit = self.wm.limit(h);
+                if limit.fixed && limit.min == (r.w, r.h) {
+                    // Su tamaño lo decide el programa: solo se mueve.
+                    (outer.w, outer.h) = win::normal_size(w);
+                }
+                moves.push((h, outer));
                 goals.push((h, r));
             }
         }

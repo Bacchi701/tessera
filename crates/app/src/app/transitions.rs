@@ -181,19 +181,18 @@ impl App {
             }
             again = true;
             let limit = self.wm.limit(h);
-            if *tries >= 2 && (have.w > want.w + 2 || have.h > want.h + 2) {
+            let differ = |r: (i32, i32)| off(have.w, r.0) || off(have.h, r.1);
+            if limit.fixed && differ(limit.min) && differ((want.w, want.h)) {
+                learned |= self.wm.set_limit(h, Limit { min: (have.w, have.h), ..limit });
+            } else if *tries >= 2 && (have.w > want.w + 2 || have.h > want.h + 2) {
                 let min = |have: i32, want: i32, known: i32| if have > want + 2 { have } else { known };
                 let min = (min(have.w, want.w, limit.min.0), min(have.h, want.h, limit.min.1));
                 learned |= self.wm.set_limit(h, Limit { min, ..limit });
             }
         }
-        if learned {
-            self.arrange(true);
-        } else if again {
-            self.shadows.clear();
-            self.arrange(false);
-        }
         if again {
+            self.shadows.clear();
+            self.arrange(learned);
             self.timer(T_VERIFY, 300);
         }
     }

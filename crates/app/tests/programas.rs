@@ -9,6 +9,7 @@ use std::process::Command;
 use std::time::Duration;
 use tessera_app::win::{self, hwnd, id};
 use tessera_core::config::DEFAULT;
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 const PROGRAMS: &[(&str, &[&str])] = &[
     ("notepad.exe", &[]),
@@ -54,6 +55,26 @@ fn programas_reales() {
         // Cada uno, junto a una ventana normal.
         std::thread::sleep(Duration::from_millis(2500));
         let w = hwnd(h);
+        // Muchos vuelven a su último sitio después de abrirse, y todos se pueden
+        // minimizar y recuperar: el hueco tiene que seguir siendo el suyo.
+        if t.tile(h).is_some() {
+            unsafe {
+                let _ = SetForegroundWindow(w);
+                std::thread::sleep(Duration::from_millis(400));
+                let _ = SetWindowPos(w, None, 60, 90, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                std::thread::sleep(Duration::from_millis(1200));
+                let _ = ShowWindowAsync(w, SW_MINIMIZE);
+                std::thread::sleep(Duration::from_millis(700));
+                let _ = ShowWindowAsync(w, SW_RESTORE);
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+            let (want, have) = (t.tile(h), win::visible_rect(w));
+            if let (Some(a), Some(b)) = (want, have)
+                && [(a.x, b.x), (a.y, b.y), (a.w, b.w), (a.h, b.h)].iter().any(|(a, b)| (a - b).abs() > 2)
+            {
+                bad.push(format!("{exe} fuera de su hueco: {a:?} {b:?}"));
+            }
+        }
         let (st, ex) = win::style(w);
         let real = win::visible_rect(w);
         let tile = t.tile(h);
