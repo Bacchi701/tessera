@@ -610,10 +610,10 @@ impl Settings {
             n.sources(&mut sources, &mut graphs);
         });
         for s in &sources {
-            if let Source::Custom(n) = s {
-                if !raw.source.iter().any(|p| p.name == *n) {
-                    return Err(format!("se usa {{custom:{n}}} pero no hay ningún [[source]] con ese nombre"));
-                }
+            if let Source::Custom(n) = s
+                && !raw.source.iter().any(|p| p.name == *n)
+            {
+                return Err(format!("se usa {{custom:{n}}} pero no hay ningún [[source]] con ese nombre"));
             }
         }
         let mut programs = raw.source;

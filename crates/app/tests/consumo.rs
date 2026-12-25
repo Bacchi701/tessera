@@ -1,0 +1,56 @@
+//! Mide el programa con la configuración de serie y falla si incumple las metas
+//! de consumo. Solo tiene sentido con `--release`.
+#![cfg(all(windows, not(debug_assertions)))]
+
+mod comun;
+
+use comun::*;
+use std::time::Duration;
+use tessera_core::config::DEFAULT;
+
+const RAM_MB: f64 = 80.0;
+const CPU_PERCENT: f64 = 0.5;
+
+#[test]
+fn cumple_las_metas() {
+    // Con el widget de ejemplo encendido, que es más exigente que la base.
+    let t = Tessera::start(&DEFAULT.replace("enabled = false\nanchor", "enabled = true\nanchor"));
+    let (a, b) = (window("a", false), window("b", false));
+    until("mosaico", || settled(&t, a) && settled(&t, b));
+    std::thread::sleep(Duration::from_secs(3));
+
+    let n = |v: &serde_json::Value, k: &str| v[k].as_f64().unwrap();
+    let before = t.ask("query stats");
+    let secs = 40.0;
+    std::thread::sleep(Duration::from_secs_f64(secs));
+    let idle = t.ask("query stats");
+    let cpu = (n(&idle, "cpu_ms") - n(&before, "cpu_ms")) / (secs * 10.0);
+    let wakeups = (n(&idle, "wakeups") - n(&before, "wakeups")) / secs;
+    assert_eq!(idle["frames"], before["frames"], "el animador debe dormir en reposo");
+
+    for _ in 0..10 {
+        t.ask("swap main");
+        t.ask("focus next");
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    let after = t.ask("query stats");
+    let frames = n(&after, "frames") - n(&idle, "frames");
+    let private = n(&after, "private_working_set_mb").max(n(&after, "private_mb"));
+
+    println!("CPU en reposo: {cpu:.3} % de un núcleo; {wakeups:.2} despertares/s");
+    println!("RAM: {private} MB privados, {} MB de conjunto de trabajo", after["working_set_mb"]);
+    println!("Animación: {frames} cuadros; último intervalo {} us", after["last_frame_us"]);
+    println!("{after}");
+    if let Some(p) = std::env::var_os("TESSERA_CAPTURA") {
+        let script = "Add-Type -A System.Windows.Forms,System.Drawing;$b=[Windows.Forms.SystemInformation]::VirtualScreen;\
+            $i=New-Object Drawing.Bitmap $b.Width,$b.Height;\
+            [Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location,[Drawing.Point]::Empty,$b.Size);$i.Save($env:TESSERA_CAPTURA)";
+        let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", script]).status();
+        println!("captura: {}", p.display());
+    }
+    assert!(private < RAM_MB, "{private} MB");
+    assert!(cpu < CPU_PERCENT, "{cpu} %");
+    assert!(frames > 0.0);
+    close(a);
+    close(b);
+}

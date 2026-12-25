@@ -67,7 +67,8 @@ mod tests {
 
     #[test]
     fn duracion_cero_no_divide_por_cero() {
-        let s = Slide { from: (0, 0), to: Rect::new(9, 9, 1, 1), start_ms: 0.0, duration_ms: 0.0, easing: Easing::Linear };
+        let s =
+            Slide { from: (0, 0), to: Rect::new(9, 9, 1, 1), start_ms: 0.0, duration_ms: 0.0, easing: Easing::Linear };
         assert_eq!(s.at(0.0), ((9, 9), true));
     }
 }

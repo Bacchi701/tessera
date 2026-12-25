@@ -65,12 +65,31 @@ pub enum Align {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
-    Text { text: Template, font: Font, align: Align },
+    Text {
+        text: Template,
+        font: Font,
+        align: Align,
+    },
     /// Barra horizontal de progreso.
-    Gauge { value: Source, max: f32, track: Color },
-    Ring { value: Source, max: f32, track: Color, thickness: f32 },
-    Graph { value: Source, max: f32 },
-    Workspaces { font: Font, accent: Color },
+    Gauge {
+        value: Source,
+        max: f32,
+        track: Color,
+    },
+    Ring {
+        value: Source,
+        max: f32,
+        track: Color,
+        thickness: f32,
+    },
+    Graph {
+        value: Source,
+        max: f32,
+    },
+    Workspaces {
+        font: Font,
+        accent: Color,
+    },
     Row(Vec<Node>),
     Column(Vec<Node>),
     Spacer,
@@ -91,11 +110,30 @@ pub struct Node {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
-    Rect { rect: RectF, radius: f32, color: Color },
-    Text { rect: RectF, text: String, font: Font, color: Color, align: Align },
-    Ring { rect: RectF, thickness: f32, fraction: f32, color: Color },
+    Rect {
+        rect: RectF,
+        radius: f32,
+        color: Color,
+    },
+    Text {
+        rect: RectF,
+        text: String,
+        font: Font,
+        color: Color,
+        align: Align,
+    },
+    Ring {
+        rect: RectF,
+        thickness: f32,
+        fraction: f32,
+        color: Color,
+    },
     /// Puntos ya en coordenadas de la superficie, con relleno hasta `base`.
-    Graph { points: Vec<(f32, f32)>, base: f32, color: Color },
+    Graph {
+        points: Vec<(f32, f32)>,
+        base: f32,
+        color: Color,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -238,7 +276,9 @@ impl Node {
                 let points = h
                     .iter()
                     .enumerate()
-                    .map(|(i, v)| (x0 + step * i as f32, inner.y + inner.h * (1.0 - (v / top.max(1e-6)).clamp(0.0, 1.0))))
+                    .map(|(i, v)| {
+                        (x0 + step * i as f32, inner.y + inner.h * (1.0 - (v / top.max(1e-6)).clamp(0.0, 1.0)))
+                    })
                     .collect();
                 out.ops.push(Op::Graph { points, base: inner.y + inner.h, color: self.color });
             }
@@ -259,10 +299,19 @@ impl Node {
                     x += w;
                 }
             }
-            Kind::Row(c) => place(c, self.gap, inner.w, d, m, out, |s| s, |at, size, natural| {
-                let h = natural.1.min(inner.h);
-                RectF::new(inner.x + at, inner.y + (inner.h - h) / 2.0, size, h)
-            }),
+            Kind::Row(c) => place(
+                c,
+                self.gap,
+                inner.w,
+                d,
+                m,
+                out,
+                |s| s,
+                |at, size, natural| {
+                    let h = natural.1.min(inner.h);
+                    RectF::new(inner.x + at, inner.y + (inner.h - h) / 2.0, size, h)
+                },
+            ),
             Kind::Column(c) => place(c, self.gap, inner.h, d, m, out, swap, |at, size, _| {
                 RectF::new(inner.x, inner.y + at, inner.w, size)
             }),

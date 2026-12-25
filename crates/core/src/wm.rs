@@ -264,6 +264,78 @@ impl Wm {
         plan
     }
 
+    /// Posición que le toca a una ventana en mosaico visible.
+    pub fn tile_of(&self, id: WinId) -> Option<Rect> {
+        self.monitors.iter().flat_map(|m| self.tiles(m)).find(|t| t.0 == id).map(|t| t.1)
+    }
+
+    pub fn tile_at(&self, x: i32, y: i32) -> Option<WinId> {
+        self.monitors.iter().flat_map(|m| self.tiles(m)).find(|t| t.1.contains(x, y)).map(|t| t.0)
+    }
+
+    /// Intercambia dos ventanas en mosaico, aunque estén en monitores distintos.
+    pub fn swap(&mut self, a: WinId, b: WinId) {
+        for w in self.workspaces.iter_mut().flat_map(|ws| ws.tiled.iter_mut().chain(ws.focused.iter_mut())) {
+            if *w == a {
+                *w = b;
+            } else if *w == b {
+                *w = a;
+            }
+        }
+    }
+
+    /// El usuario cambió el tamaño con el ratón: ajusta el corte correspondiente
+    /// al borde que movió.
+    pub fn resized(&mut self, id: WinId, new: Rect) {
+        let Some(m) = self.monitors.iter().find(|m| self.ws(m.active).tiled.contains(&id)).copied() else { return };
+        let tiles = self.tiles(&m);
+        let n = tiles.len();
+        let Some(i) = tiles.iter().position(|t| t.0 == id).filter(|_| n > 1) else { return };
+        let old = tiles[i].1;
+        let layout = self.ws(m.active).layout;
+        let end = tiles.iter().map(|t| (t.1.right(), t.1.bottom())).fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+        let gap = (self.tuning.gap_inner as f32 * m.scale).round() as i32;
+        // En dwindle el corte j reparte lo que va desde la ventana j hasta el
+        // final del área; es vertical si la siguiente queda a su derecha.
+        let vertical = |j: usize| tiles[j + 1].1.x > tiles[j].1.x;
+        let mut changes: Vec<(usize, f32)> = vec![];
+        let mut set = |j: usize, edge: i32, start: i32, stop: i32| {
+            changes.push((j, (edge - start) as f32 / (stop - start - gap).max(1) as f32));
+        };
+        match layout {
+            Layout::Dwindle => {
+                if i < n - 1 {
+                    if vertical(i) && new.right() != old.right() {
+                        set(i, new.right(), old.x, end.0);
+                    } else if !vertical(i) && new.bottom() != old.bottom() {
+                        set(i, new.bottom(), old.y, end.1);
+                    }
+                }
+                if new.x != old.x
+                    && let Some(j) = (0..i).rev().find(|j| vertical(*j))
+                {
+                    set(j, new.x - gap, tiles[j].1.x, end.0);
+                }
+                if new.y != old.y
+                    && let Some(j) = (0..i).rev().find(|j| !vertical(*j))
+                {
+                    set(j, new.y - gap, tiles[j].1.y, end.1);
+                }
+            }
+            Layout::Master if i == 0 && new.right() != old.right() => set(0, new.right(), old.x, end.0),
+            Layout::Master if i > 0 && new.x != old.x => set(0, new.x - gap, tiles[0].1.x, end.0),
+            _ => {}
+        }
+        let main = self.tuning.main_ratio;
+        let ws = self.ws_mut(m.active);
+        for (j, r) in changes {
+            while ws.ratios.len() <= j {
+                ws.ratios.push(if ws.ratios.is_empty() { main } else { 0.5 });
+            }
+            ws.ratios[j] = r.clamp(MIN_RATIO, MAX_RATIO);
+        }
+    }
+
     fn directional(&self, dir: Dir) -> Option<WinId> {
         let cur = self.focused()?;
         let all: Vec<_> = self.monitors.iter().flat_map(|m| self.tiles(m)).collect();
@@ -415,14 +487,10 @@ mod tests {
     use super::*;
 
     fn wm(monitors: usize) -> Wm {
-        let mut wm = Wm::new(Tuning {
-            gap_inner: 8,
-            gap_outer: 8,
-            layout: Layout::Dwindle,
-            main_ratio: 0.5,
-            tiling: true,
-        });
-        let ms: Vec<_> = (0..monitors).map(|i| (i as isize + 100, Rect::new(i as i32 * 1920, 0, 1920, 1080), 1.0)).collect();
+        let mut wm =
+            Wm::new(Tuning { gap_inner: 8, gap_outer: 8, layout: Layout::Dwindle, main_ratio: 0.5, tiling: true });
+        let ms: Vec<_> =
+            (0..monitors).map(|i| (i as isize + 100, Rect::new(i as i32 * 1920, 0, 1920, 1080), 1.0)).collect();
         wm.set_monitors(&ms);
         wm
     }
@@ -488,6 +556,45 @@ mod tests {
         assert_eq!(w.plan().place[1].1.w, before);
     }
 
+    #[test]
+    fn arrastrar_un_borde_deja_la_ventana_como_se_solto() {
+        for layout in [Layout::Dwindle, Layout::Master] {
+            let mut w = wm(1);
+            for id in 1..=3 {
+                w.add(id, None, false, None);
+            }
+            w.run(&Command::SetLayout(layout));
+            let mut r = w.tile_of(1).unwrap();
+            r.w += 200;
+            w.resized(1, r);
+            assert!((w.tile_of(1).unwrap().w - r.w).abs() <= 1, "{layout:?}");
+            let mut r = w.tile_of(3).unwrap();
+            r.x -= 90;
+            r.w += 90;
+            w.resized(3, r);
+            assert!((w.tile_of(3).unwrap().x - r.x).abs() <= 1, "{layout:?}");
+        }
+        let mut w = wm(1);
+        for id in 1..=3 {
+            w.add(id, None, false, None);
+        }
+        let mut r = w.tile_of(2).unwrap();
+        r.h += 60;
+        w.resized(2, r);
+        assert!((w.tile_of(2).unwrap().h - r.h).abs() <= 1);
+    }
+
+    #[test]
+    fn soltar_sobre_otra_ventana_las_intercambia() {
+        let mut w = wm(2);
+        w.add(1, Some(100), false, None);
+        w.add(2, Some(101), false, None);
+        assert_eq!(w.tile_at(2500, 500), Some(2));
+        w.swap(1, 2);
+        assert_eq!((w.workspace_of(1), w.workspace_of(2)), (Some(2), Some(1)));
+        assert_eq!(w.ws(1).focused, Some(2));
+    }
+
     /// Secuencias aleatorias: cada ventana está siempre en un solo sitio y el
     /// foco apunta a algo que existe.
     #[test]
@@ -515,7 +622,8 @@ mod tests {
                 }
                 3 => {
                     let n = rnd(4) as i32;
-                    let ms: Vec<_> = (0..n).map(|i| (100 + i as isize, Rect::new(i * 800, 0, 800, 600), 1.25)).collect();
+                    let ms: Vec<_> =
+                        (0..n).map(|i| (100 + i as isize, Rect::new(i * 800, 0, 800, 600), 1.25)).collect();
                     w.set_monitors(&ms);
                 }
                 4 => drop(w.run(&Command::Focus(dir))),

@@ -42,15 +42,9 @@ impl Rect {
         let first = ((usable as f32 * ratio).round() as i32).clamp(1.min(usable), (usable - 1).max(1));
         let second = (usable - first).max(1);
         if vertical_cut {
-            (
-                Rect::new(self.x, self.y, first, self.h),
-                Rect::new(self.x + first + gap, self.y, second, self.h),
-            )
+            (Rect::new(self.x, self.y, first, self.h), Rect::new(self.x + first + gap, self.y, second, self.h))
         } else {
-            (
-                Rect::new(self.x, self.y, self.w, first),
-                Rect::new(self.x, self.y + first + gap, self.w, second),
-            )
+            (Rect::new(self.x, self.y, self.w, first), Rect::new(self.x, self.y + first + gap, self.w, second))
         }
     }
 }

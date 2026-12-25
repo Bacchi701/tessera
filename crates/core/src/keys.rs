@@ -40,10 +40,10 @@ pub fn parse(text: &str) -> Result<Chord, String> {
 
 fn key_code(k: &str) -> Option<u32> {
     let mut chars = k.chars();
-    if let (Some(c), None) = (chars.next(), chars.next()) {
-        if c.is_ascii_alphanumeric() {
-            return Some(c.to_ascii_uppercase() as u32);
-        }
+    if let (Some(c), None) = (chars.next(), chars.next())
+        && c.is_ascii_alphanumeric()
+    {
+        return Some(c.to_ascii_uppercase() as u32);
     }
     if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()) {
         return (1..=24).contains(&n).then_some(0x6F + n);

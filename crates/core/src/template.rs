@@ -151,7 +151,14 @@ impl Source {
     /// Interpreta el campo `value` de medidores y gráficos.
     pub fn numeric(name: &str) -> Result<Source, String> {
         match source(name)? {
-            s @ (Source::Cpu | Source::Ram | Source::Disk(_) | Source::Battery | Source::Volume | Source::Custom(_) | Source::NetDown | Source::NetUp) => Ok(s),
+            s @ (Source::Cpu
+            | Source::Ram
+            | Source::Disk(_)
+            | Source::Battery
+            | Source::Volume
+            | Source::Custom(_)
+            | Source::NetDown
+            | Source::NetUp) => Ok(s),
             _ => Err(format!("«{name}» no es un valor numérico")),
         }
     }
@@ -221,11 +228,31 @@ const DAYS: [[&str; 7]; 2] = [
 ];
 const MONTHS: [[&str; 12]; 2] = [
     [
-        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
         "December",
     ],
     [
-        "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre",
+        "enero",
+        "febrero",
+        "marzo",
+        "abril",
+        "mayo",
+        "junio",
+        "julio",
+        "agosto",
+        "septiembre",
+        "octubre",
+        "noviembre",
         "diciembre",
     ],
 ];

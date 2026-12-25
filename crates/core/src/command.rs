@@ -171,7 +171,9 @@ mod tests {
 
     #[test]
     fn comandos_invalidos() {
-        for s in ["", "workspace 0", "workspace 10", "resize NaN", "resize 900", "focus", "exec", "exec \"a", "layout x"] {
+        for s in
+            ["", "workspace 0", "workspace 10", "resize NaN", "resize 900", "focus", "exec", "exec \"a", "layout x"]
+        {
             assert!(Command::parse(s).is_err(), "{s}");
         }
     }

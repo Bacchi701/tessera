@@ -1,0 +1,268 @@
+//! Envoltorios pequeños sobre Win32 y clasificación de ventanas.
+
+use tessera_core::geom::Rect;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR};
+
+pub fn hwnd(id: isize) -> HWND {
+    HWND(id as *mut _)
+}
+
+pub fn id(h: HWND) -> isize {
+    h.0 as isize
+}
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+pub fn from_rect(r: RECT) -> Rect {
+    Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+
+pub fn to_rect(r: Rect) -> RECT {
+    RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }
+}
+
+pub fn instance() -> HINSTANCE {
+    unsafe { GetModuleHandleW(None) }.map(|m| HINSTANCE(m.0)).unwrap_or_default()
+}
+
+/// Busca una función que puede faltar en versiones antiguas de Windows.
+///
+/// # Safety
+/// `T` debe ser un puntero a función con la firma exacta de la exportada.
+pub unsafe fn optional<T: Copy>(module: PCWSTR, name: PCSTR) -> Option<T> {
+    const { assert!(size_of::<T>() == size_of::<usize>()) };
+    let module = unsafe {
+        windows::Win32::System::LibraryLoader::LoadLibraryExW(
+            module,
+            None,
+            windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }
+    .ok()?;
+    let f = unsafe { GetProcAddress(module, name) }?;
+    Some(unsafe { std::mem::transmute_copy(&f) })
+}
+
+pub fn class(h: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+pub fn title(h: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+pub fn pid(h: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    pid
+}
+
+pub fn exe(h: HWND) -> String {
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid(h)) else { return String::new() };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(p);
+        if !ok {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize]).rsplit('\\').next().unwrap_or_default().to_string()
+    }
+}
+
+pub fn style(h: HWND) -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
+    unsafe {
+        (
+            WINDOW_STYLE(GetWindowLongPtrW(h, GWL_STYLE) as u32),
+            WINDOW_EX_STYLE(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32),
+        )
+    }
+}
+
+fn dwm<T: Default>(h: HWND, attr: DWMWINDOWATTRIBUTE) -> Option<T> {
+    let mut v = T::default();
+    unsafe { DwmGetWindowAttribute(h, attr, &mut v as *mut T as *mut _, size_of::<T>() as u32) }.ok().map(|_| v)
+}
+
+pub fn set_dwm(h: HWND, attr: DWMWINDOWATTRIBUTE, value: u32) {
+    // Falla sin consecuencias si la ventana es de un proceso elevado.
+    let _ = unsafe { DwmSetWindowAttribute(h, attr, &value as *const u32 as *const _, 4) };
+}
+
+pub fn is_cloaked(h: HWND) -> bool {
+    dwm::<u32>(h, DWMWA_CLOAKED).is_some_and(|c| c != 0)
+}
+
+pub fn window_rect(h: HWND) -> Option<Rect> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(h, &mut r) }.ok().map(|_| from_rect(r))
+}
+
+/// Bordes invisibles que Windows añade alrededor del marco visible:
+/// izquierda, arriba, derecha, abajo.
+pub fn shadow(h: HWND) -> Option<[i32; 4]> {
+    let outer = window_rect(h)?;
+    let vis = from_rect(dwm::<RECT>(h, DWMWA_EXTENDED_FRAME_BOUNDS)?);
+    let m = [vis.x - outer.x, vis.y - outer.y, outer.right() - vis.right(), outer.bottom() - vis.bottom()];
+    // Durante una animación de Windows los valores no tienen sentido.
+    m.iter().all(|v| (0..=40).contains(v)).then_some(m)
+}
+
+pub fn visible_rect(h: HWND) -> Option<Rect> {
+    dwm::<RECT>(h, DWMWA_EXTENDED_FRAME_BOUNDS).map(from_rect).or_else(|| window_rect(h))
+}
+
+const SHELL_CLASSES: &[&str] = &[
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow",
+    "XamlExplorerHostIslandWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "ForegroundStaging",
+    "MultitaskingViewFrame",
+    "TaskListThumbnailWnd",
+    "NotifyIconOverflowWindow",
+];
+
+pub fn is_desktop(h: HWND) -> bool {
+    matches!(class(h).as_str(), "Progman" | "WorkerW")
+}
+
+pub fn is_shell(h: HWND) -> bool {
+    SHELL_CLASSES.contains(&class(h).as_str())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Kind {
+    Tile,
+    Float,
+    /// Podría ser gestionable en cuanto tenga título.
+    Untitled,
+    Skip,
+}
+
+pub fn classify(h: HWND) -> Kind {
+    unsafe {
+        if !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return Kind::Skip;
+        }
+        let (st, ex) = style(h);
+        if GetAncestor(h, GA_ROOT) != h || st.contains(WS_CHILD) || pid(h) == GetCurrentProcessId() {
+            return Kind::Skip;
+        }
+        let app = ex.contains(WS_EX_APPWINDOW);
+        if (ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_NOACTIVATE)) && !app {
+            return Kind::Skip;
+        }
+        if is_shell(h) || is_cloaked(h) {
+            return Kind::Skip;
+        }
+        if window_rect(h).is_none_or(|r| r.w < 2 || r.h < 2) {
+            return Kind::Skip;
+        }
+        if GetWindowTextLengthW(h) == 0 {
+            return Kind::Untitled;
+        }
+        let owned = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+        let resizable = st.contains(WS_THICKFRAME);
+        if owned || !resizable || ex.contains(WS_EX_DLGMODALFRAME) || ex.contains(WS_EX_TOPMOST) {
+            Kind::Float
+        } else {
+            Kind::Tile
+        }
+    }
+}
+
+pub fn top_level() -> Vec<HWND> {
+    unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
+        unsafe { (*(out.0 as *mut Vec<HWND>)).push(h) };
+        TRUE
+    }
+    let mut out: Vec<HWND> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize)) };
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Screen {
+    pub id: isize,
+    pub full: Rect,
+    pub work: Rect,
+    pub primary: bool,
+    pub scale: f32,
+}
+
+pub fn screens() -> Vec<Screen> {
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
+        unsafe {
+            if let Some(s) = screen(m) {
+                (*(out.0 as *mut Vec<Screen>)).push(s);
+            }
+        }
+        TRUE
+    }
+    let mut out: Vec<Screen> = Vec::new();
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut _ as isize)) };
+    out.sort_by_key(|s| (s.full.x, s.full.y));
+    out
+}
+
+fn screen(m: HMONITOR) -> Option<Screen> {
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let (mut dx, mut dy) = (96, 96);
+    unsafe {
+        if !GetMonitorInfoW(m, &mut mi).as_bool() {
+            return None;
+        }
+        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+    }
+    Some(Screen {
+        id: m.0 as isize,
+        full: from_rect(mi.rcMonitor),
+        work: from_rect(mi.rcWork),
+        primary: mi.dwFlags & MONITORINFOF_PRIMARY != 0,
+        scale: dx as f32 / 96.0,
+    })
+}
+
+pub fn monitor_of(h: HWND) -> isize {
+    unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) }.0 as isize
+}
+
+/// Una ventana que ocupa el monitor entero sin ser una maximizada normal: juego,
+/// vídeo o presentación.
+pub fn is_fullscreen(h: HWND) -> bool {
+    unsafe {
+        if h.is_invalid() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || is_shell(h) || is_cloaked(h) {
+            return false;
+        }
+        if pid(h) == GetCurrentProcessId() {
+            return false;
+        }
+        let (st, ex) = style(h);
+        if ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_TRANSPARENT) {
+            return false;
+        }
+        if IsZoomed(h).as_bool() && st.contains(WS_CAPTION) {
+            return false;
+        }
+        let Some(s) = screen(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)) else { return false };
+        window_rect(h).is_some_and(|r| r.covers(&s.full))
+    }
+}

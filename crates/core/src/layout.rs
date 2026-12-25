@@ -17,14 +17,8 @@ pub enum Layout {
 }
 
 impl Layout {
-    pub const ALL: [Layout; 6] = [
-        Layout::Dwindle,
-        Layout::Master,
-        Layout::Columns,
-        Layout::Rows,
-        Layout::Grid,
-        Layout::Monocle,
-    ];
+    pub const ALL: [Layout; 6] =
+        [Layout::Dwindle, Layout::Master, Layout::Columns, Layout::Rows, Layout::Grid, Layout::Monocle];
     pub fn name(self) -> &'static str {
         match self {
             Layout::Dwindle => "dwindle",

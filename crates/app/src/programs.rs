@@ -1,0 +1,65 @@
+//! Programas externos: comandos de atajos y datos definidos en `[[source]]`.
+//! Siempre se lanzan directamente, sin `cmd` ni PowerShell de por medio.
+
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tessera_core::config::Program;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{PCWSTR, w};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_OUTPUT: u64 = 4096;
+
+fn command(argv: &[String]) -> Command {
+    let mut c = Command::new(&argv[0]);
+    c.args(&argv[1..]).stdin(Stdio::null()).stderr(Stdio::null());
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        c.current_dir(home);
+    }
+    c
+}
+
+pub fn launch(argv: &[String]) -> Result<(), String> {
+    command(argv).stdout(Stdio::null()).spawn().map(drop).map_err(|e| format!("no se pudo abrir {}: {e}", argv[0]))
+}
+
+/// Abre con la aplicación asociada, como un doble clic.
+pub fn open(target: &str) -> Result<(), String> {
+    let t = crate::win::wide(target);
+    let r =
+        unsafe { ShellExecuteW(None, w!("open"), PCWSTR(t.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    if r.0 as isize > 32 { Ok(()) } else { Err(format!("no se pudo abrir {target}")) }
+}
+
+/// Ejecuta en segundo plano y entrega la primera línea de la salida.
+pub fn collect(p: &Program, done: impl FnOnce(String) + Send + 'static) {
+    let argv = p.command.clone();
+    let body = move || done(output(&argv).unwrap_or_default());
+    let _ = std::thread::Builder::new().name("fuente".into()).stack_size(128 * 1024).spawn(body);
+}
+
+fn output(argv: &[String]) -> Option<String> {
+    let mut child = command(argv).creation_flags(CREATE_NO_WINDOW).stdout(Stdio::piped()).spawn().ok()?;
+    let out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.take(MAX_OUTPUT).read_to_end(&mut buf);
+        buf
+    });
+    let start = Instant::now();
+    while !reader.is_finished() && start.elapsed() < TIMEOUT {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Terminó, se pasó de tiempo o escribió de más: en todos los casos se cierra.
+    let _ = child.kill();
+    let _ = child.wait();
+    if !reader.is_finished() {
+        return None;
+    }
+    let buf = reader.join().ok()?;
+    String::from_utf8_lossy(&buf).lines().next().map(|l| l.trim().chars().take(200).collect())
+}
