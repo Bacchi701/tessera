@@ -7,7 +7,7 @@ language = "es"
 [theme]
 font = "Segoe UI Variable Text"
 font_size = 13
-colors = { fondo = "#11131AE6", panel = "#1A1D27CC", texto = "#E6E8EF", tenue = "#8A90A3", acento = "#7AA2F7", verde = "#9ECE6A", rojo = "#F7768E" }
+colors = { fondo = "#11131AF2", panel = "#1A1D27CC", texto = "#E6E8EF", tenue = "#8A90A3", acento = "#7AA2F7", verde = "#9ECE6A", rojo = "#F7768E" }
 
 [tiling]
 enabled = true
@@ -36,8 +36,17 @@ inactive = 0.94
 pause_fullscreen = true
 sample_ms = 2000
 
+# La barra de Windows se oculta mientras Tessera esté abierto y vuelve al salir.
+# El botón de la flecha la muestra un momento, con los iconos de notificación.
 [taskbar]
-hide = false            # true oculta la barra de Windows mientras Tessera esté abierto
+hide = true
+
+[keyboard]
+win = true              # la tecla Windows, sola, abre el inicio de Tessera
+alt_tab = true          # Alt+Tab con vistas en vivo de todos los escritorios
+
+[launcher]
+web = "https://www.google.com/search?q={}"
 
 # Ajustes de Windows. Sin valor, no se tocan. Se guarda el valor anterior y
 # `tesserac restore` lo devuelve.
@@ -51,22 +60,28 @@ hide = false            # true oculta la barra de Windows mientras Tessera esté
 # wallpaper = 'C:\Users\yo\Pictures\fondo.jpg'
 
 [[bar]]
-position = "top"        # top, bottom
+position = "bottom"     # top, bottom
 monitor = "all"         # all, primary
-height = 34
+height = 48
+margin = 8
+radius = 14
+islands = true          # cada zona con su fondo; false: uno de lado a lado
 background = "$fondo"
-padding = 10
-gap = 14
+padding = 8
+gap = 8
 left = [
+  { type = "icon", icon = "start", size = 18, color = "$acento", width = 38, on_click = "toggle launcher" },
   { type = "workspaces", color = "$tenue", accent = "$acento" },
-  { type = "text", text = "{layout}", color = "$tenue", on_click = "layout next" },
 ]
-center = [{ type = "text", text = "{title}" }]
+center = [{ type = "apps", size = 26, color = "$tenue", accent = "$acento" }]
 right = [
-  { type = "text", text = "CPU {cpu}%", color = "$tenue" },
-  { type = "text", text = "RAM {ram}%", color = "$tenue" },
-  { type = "text", text = "Vol {volume}", color = "$tenue", on_click = "volume mute" },
-  { type = "text", text = "{time:%a %e %b  %H:%M}", weight = 600 },
+  { type = "icon", icon = "up", size = 12, color = "$tenue", width = 28, on_click = "toggle taskbar" },
+  { type = "row", gap = 8, padding = 4, on_click = "toggle controls", children = [
+    { type = "icon", icon = "volume", size = 14, color = "$tenue" },
+    { type = "text", text = "{volume}", color = "$tenue" },
+    { type = "text", text = "{time:%a %e %b}", color = "$tenue" },
+    { type = "text", text = "{time:%H:%M}", weight = 600 },
+  ] },
 ]
 
 [[widget]]
@@ -127,6 +142,8 @@ children = [
 "alt+shift+q" = "close"
 "alt+shift+r" = "reload"
 "alt+shift+p" = "toggle pause"
+"alt+shift+c" = "toggle controls"
+"alt+shift+d" = "toggle launcher"
 
 [[rule]]
 class = "OperationStatusWindow" # copiar y mover archivos

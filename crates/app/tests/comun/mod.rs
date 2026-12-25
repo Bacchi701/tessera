@@ -15,12 +15,21 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
 pub struct Tessera {
-    pub child: Child,
+    pub child: Option<Child>,
+    pub pid: u32,
     pub dir: PathBuf,
 }
 
 impl Tessera {
     pub fn start(config: &str) -> Self {
+        Self::launch(config, false)
+    }
+    /// Con los permisos de un programa corriente, aunque la prueba sea de
+    /// administrador: así Windows le impide tocar las ventanas de la prueba.
+    pub fn start_limited(config: &str) -> Self {
+        Self::launch(config, true)
+    }
+    fn launch(config: &str, limited: bool) -> Self {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
@@ -33,8 +42,10 @@ impl Tessera {
             std::env::set_var("TESSERA_CONFIG_DIR", &dir);
             std::env::set_var("TESSERA_STATE_DIR", &dir);
         }
-        let child = Command::new(env!("CARGO_BIN_EXE_tessera")).spawn().unwrap();
-        let t = Self { child, dir };
+        let exe = env!("CARGO_BIN_EXE_tessera");
+        let child = (!limited).then(|| Command::new(exe).spawn().unwrap());
+        let pid = child.as_ref().map_or_else(|| spawn_limited(exe), Child::id);
+        let t = Self { child, pid, dir };
         until("arranque", || t.try_ask("query state").is_ok());
         t
     }
@@ -67,17 +78,47 @@ impl Drop for Tessera {
         }
         let _ = self.try_ask("quit");
         std::thread::sleep(Duration::from_millis(500));
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(c) = &mut self.child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
         eprintln!("--- registro\n{}", self.log());
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn spawn_limited(exe: &str) -> u32 {
+    use windows::Win32::Security::*;
+    use windows::Win32::System::Threading::*;
+    use windows::core::{PWSTR, w};
+    unsafe {
+        let (mut own, mut token) = (HANDLE::default(), HANDLE::default());
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own).unwrap();
+        DuplicateTokenEx(own, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut token).unwrap();
+        let mut sid = PSID::default();
+        windows::Win32::Security::Authorization::ConvertStringSidToSidW(w!("S-1-16-8192"), &mut sid).unwrap();
+        let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: 0x20 } };
+        let size = size_of_val(&label) as u32 + GetLengthSid(sid);
+        SetTokenInformation(token, TokenIntegrityLevel, &label as *const _ as _, size).unwrap();
+        let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+        let mut pi = PROCESS_INFORMATION::default();
+        let mut line = win::wide(&format!("\"{exe}\""));
+        let line = Some(PWSTR(line.as_mut_ptr()));
+        let flags = PROCESS_CREATION_FLAGS(0);
+        CreateProcessAsUserW(Some(token), None, line, None, None, false, flags, None, None, &si, &mut pi).unwrap();
+        pi.dwProcessId
     }
 }
 
 pub fn until(what: &str, mut f: impl FnMut() -> bool) {
     let start = Instant::now();
     while !f() {
-        assert!(start.elapsed() < Duration::from_secs(10), "no se cumplió: {what}");
+        if start.elapsed() > Duration::from_secs(10) {
+            let h = unsafe { GetForegroundWindow() };
+            println!("al frente: {} {} «{}»", id(h), win::class(h), win::title(h));
+            capture("fallo");
+            panic!("no se cumplió: {what}");
+        }
         std::thread::sleep(Duration::from_millis(30));
     }
 }

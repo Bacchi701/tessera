@@ -1,7 +1,8 @@
 //! Capa de Windows de Tessera. Traduce las decisiones de `tessera-core` a Win32.
 //!
 //! Reglas de la casa:
-//! - Nada se inyecta en otros procesos ni se instalan ganchos de teclado.
+//! - Nada se inyecta en otros procesos.
+//! - El único gancho de teclado es el de [`input`], que se puede desactivar.
 //! - El hilo principal solo despierta por eventos o por temporizadores.
 //! - Los procedimientos de ventana solo encolan; el trabajo se hace en
 //!   [`app::run`], así que no hay reentradas.
@@ -11,8 +12,14 @@ pub mod animator;
 pub mod app;
 pub mod audio;
 pub mod autostart;
+pub mod guard;
+pub mod helper;
+pub mod icons;
+pub mod index;
+pub mod input;
 pub mod ipc;
 pub mod log;
+pub mod music;
 pub mod paths;
 pub mod programs;
 pub mod recovery;

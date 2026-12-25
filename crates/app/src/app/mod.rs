@@ -1,15 +1,19 @@
 //! Hilo principal: recibe eventos, actualiza el modelo y aplica el resultado.
 
+mod apps;
+mod panel;
 mod transitions;
 
 use crate::animator::{self, Batch, Msg, STATS};
+use crate::index::Index;
+use crate::input::{self, Keys};
 use crate::recovery::{self, Mark};
 use crate::sample::{self, Sampler};
 use crate::stage::Stage;
 use crate::surface::{self, Renderer, Surface};
 use crate::tray::{self, Tray};
 use crate::win::{self, Kind, Screen, id, wide};
-use crate::{autostart, ipc, log, paths, programs, tweaks};
+use crate::{autostart, guard, helper, ipc, log, paths, programs, tweaks};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -17,13 +21,13 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use tessera_core::command::{Command, Media};
+use tessera_core::command::{Command, Media, Panel, Power};
 use tessera_core::config::{self, Corners, Edge, Layer, Screens, Settings};
 use tessera_core::geom::Rect;
 use tessera_core::policy::Activity;
 use tessera_core::rules;
 use tessera_core::template::Source;
-use tessera_core::ui::{self, Color, Data, Op, RectF, Scene, WsInfo};
+use tessera_core::ui::{self, Color, Data, Island, Op, RectF, Scene, WsInfo};
 use tessera_core::wm::{Limit, Outcome, Wm};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -35,6 +39,7 @@ use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::SystemServices::{GUID_CONSOLE_DISPLAY_STATE, GUID_POWER_SAVING_STATUS};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -47,8 +52,12 @@ pub const WM_IPC: u32 = WM_APP + 2;
 pub const WM_DENIED: u32 = WM_APP + 3;
 const WM_APPBAR: u32 = WM_APP + 4;
 const WM_PROGRAM: u32 = WM_APP + 5;
+const WM_INDEX: u32 = WM_APP + 6;
+const WM_MUSIC: u32 = WM_APP + 7;
+pub const WM_KEYS: u32 = WM_APP + 8;
+const WM_ELEVATED: u32 = WM_APP + 9;
 
-const CLASS_MAIN: PCWSTR = w!("TesseraMain");
+pub(crate) const CLASS_MAIN: PCWSTR = w!("TesseraMain");
 
 const T_CLOCK: usize = 1;
 const T_SAMPLE: usize = 2;
@@ -59,6 +68,10 @@ const T_SCREENS: usize = 6;
 const T_TASKBAR: usize = 7;
 const T_STAGE: usize = 8;
 const T_VERIFY: usize = 9;
+const T_APPS: usize = 10;
+const T_PANEL: usize = 11;
+const T_SWITCH: usize = 12;
+const T_HELPER: usize = 13;
 
 enum Event {
     Message(HWND, u32, usize, isize),
@@ -80,7 +93,7 @@ fn push(e: Event) {
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE if win::style(h).1.contains(WS_EX_NOACTIVATE) => return LRESULT(MA_NOACTIVATE as isize),
         WM_ENDSESSION if wp.0 != 0 => {
             // Windows termina el proceso al volver de aquí.
             recovery::rescue();
@@ -94,7 +107,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             return LRESULT(1);
         }
-        WM_CLOSE => return LRESULT(0),
+        WM_CLOSE => {
+            push(Event::Message(h, msg, 0, 0));
+            return LRESULT(0);
+        }
         _ => {}
     }
     push(Event::Message(h, msg, wp.0, lp.0));
@@ -199,6 +215,11 @@ struct App {
     /// Ventanas recién añadidas: se colocan aunque sigan maximizadas.
     fresh: HashSet<isize>,
     denied: HashSet<isize>,
+    /// Ventanas de administrador a la espera del ayudante.
+    elevated: HashSet<isize>,
+    helper_tries: u8,
+    /// Ya se explicó cómo activar el ayudante.
+    hinted: bool,
     /// Opacidad fija pedida por una regla.
     opacity: HashMap<isize, f32>,
     /// Ventanas por revisar y cuántas veces se ha intentado.
@@ -221,10 +242,26 @@ struct App {
     widgets_on: bool,
     /// Los widgets de escritorio están por encima de él y no al fondo.
     raised: bool,
+    /// Superficie propia sobre la que está el puntero.
+    pointer_in: Option<isize>,
     /// Última ejecución de cada programa y testigo de que sigue en marcha.
     program_runs: Vec<Option<(Instant, Weak<()>)>>,
     program_out: Channel,
     taskbar_created: u32,
+    /// Programas instalados, sin sus iconos.
+    index: Index,
+    indexing: bool,
+    pins: Option<Vec<String>>,
+    apps: Vec<apps::Entry>,
+    owners: HashMap<isize, apps::Owner>,
+    /// Ventanas por uso, la última primero.
+    recent: Vec<isize>,
+    panel: Option<panel::Open>,
+    panel_closed: Option<(Panel, Instant)>,
+    clock: Option<animator::Clock>,
+    keys: Option<Keys>,
+    /// La barra de Windows está a la vista a petición del usuario.
+    peeking: bool,
     started: Instant,
     paints: u64,
     wakeups: u64,
@@ -292,6 +329,9 @@ impl App {
                 shadows: HashMap::new(),
                 fresh: HashSet::new(),
                 denied: HashSet::new(),
+                elevated: HashSet::new(),
+                helper_tries: 0,
+                hinted: false,
                 opacity: HashMap::new(),
                 pending: HashMap::new(),
                 retile_soon: false,
@@ -305,9 +345,21 @@ impl App {
                 bars_on: true,
                 widgets_on: true,
                 raised: false,
+                pointer_in: None,
                 program_runs: vec![None; settings.programs.len()],
                 program_out: channel(),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+                index: Index::default(),
+                indexing: false,
+                pins: None,
+                apps: vec![],
+                owners: HashMap::new(),
+                recent: vec![],
+                panel: None,
+                panel_closed: None,
+                clock: None,
+                keys: None,
+                peeking: false,
                 started: Instant::now(),
                 paints: 0,
                 wakeups: 0,
@@ -358,10 +410,19 @@ impl App {
         }
         self.on_foreground();
         self.arrange(false);
+        self.load_index();
+        self.update_index();
+        self.paint();
+        self.watch_keys();
+        if let Err(e) = guard::start() {
+            log::line(&format!("sin proceso guardián: {e}"));
+        }
     }
 
     fn stop(&mut self) {
         log::line("cierre");
+        self.keys = None;
+        self.panel = None;
         self.stages.clear();
         // Se espera al animador: si aún tuviera ventanas por ocultar, lo haría
         // después de haberlas recuperado.
@@ -383,7 +444,14 @@ impl App {
             unsafe {
                 let handles: Vec<HANDLE> = self.watch.into_iter().collect();
                 let some = (!handles.is_empty()).then_some(handles.as_slice());
-                let r = MsgWaitForMultipleObjectsEx(some, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                let moving = self.panel_moving();
+                if moving {
+                    // Mientras aparece o desaparece un panel se va cuadro a cuadro.
+                    self.clock.get_or_insert_with(animator::Clock::new).tick();
+                    self.step_panel();
+                }
+                let wait = if moving { 0 } else { INFINITE };
+                let r = MsgWaitForMultipleObjectsEx(some, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 self.wakeups += 1;
                 if r == WAIT_FAILED {
                     // El manejador dejó de ser válido; se sigue sin vigilar.
@@ -429,14 +497,46 @@ impl App {
                 self.activity_changed();
             }
             Event::Message(h, msg, wp, lp) if h == self.main => self.on_main(msg, wp, lp),
-            Event::Message(h, WM_LBUTTONUP, _, lp) => {
-                let (x, y) = (lp as i16 as f32, (lp >> 16) as i16 as f32);
-                let hit = self.placed.iter().find(|p| p.surface.hwnd == h).and_then(|p| {
-                    let s = p.surface.scale;
-                    p.surface.scene.hit(x / s, y / s).cloned()
-                });
-                if let Some(cmd) = hit {
-                    self.run_command(&cmd);
+            Event::Message(h, msg @ (WM_MOUSEMOVE | WM_MOUSELEAVE), wp, lp) => {
+                let at = (msg == WM_MOUSEMOVE).then_some((lp as i16 as i32, (lp >> 16) as i16 as i32));
+                self.on_pointer(h, at);
+                if self.panel.as_ref().is_some_and(|p| p.surface.hwnd == h) {
+                    self.on_panel(msg, wp, lp);
+                }
+            }
+            Event::Message(h, msg, wp, lp) if self.panel.as_ref().is_some_and(|p| p.surface.hwnd == h) => {
+                self.on_panel(msg, wp, lp);
+            }
+            Event::Message(h, msg @ (WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP), _, lp) => {
+                let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+                let from = self.placed.iter().find(|p| p.surface.hwnd == h);
+                match (msg, from.and_then(|p| p.surface.hit(x, y)).map(|h| h.command.clone())) {
+                    (WM_LBUTTONUP, Some(cmd)) => self.run_command(&cmd),
+                    (WM_MBUTTONUP, Some(Command::App(i))) => self.new_window(i),
+                    (WM_RBUTTONUP, Some(Command::App(i))) => self.app_menu(i),
+                    _ => {}
+                }
+            }
+            Event::Message(h, WM_MOUSEWHEEL, wp, lp) => {
+                let mut p = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
+                let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut p) };
+                let from = self.placed.iter().find(|p| p.surface.hwnd == h);
+                let on = from.and_then(|s| s.surface.hit(p.x, p.y)).map(|h| h.command.clone());
+                let up = (wp >> 16) as i16 > 0;
+                // Sobre los escritorios, la rueda pasa de uno a otro; en el resto, volumen.
+                match on {
+                    Some(Command::Workspace(_)) => {
+                        let used: Vec<u8> = self.data.workspaces.iter().map(|w| w.index).collect();
+                        let at = used.iter().position(|w| *w == self.wm.active()).unwrap_or(0);
+                        let to = if up { at.checked_sub(1) } else { Some(at + 1) };
+                        if let Some(to) = to.and_then(|i| used.get(i)).copied() {
+                            self.run_command(&Command::Workspace(to));
+                        }
+                    }
+                    Some(Command::Panel(Panel::Controls)) => {
+                        self.run_command(&Command::Volume(if up { 2 } else { -2 }));
+                    }
+                    _ => {}
                 }
             }
             Event::Message(_, WM_APPBAR, wp, _) => match wp as u32 {
@@ -463,19 +563,48 @@ impl App {
                 }
                 self.paint();
             }
-            WM_DENIED => {
-                let h = wp as isize;
-                self.denied.insert(h);
-                if self.wm.remove(h) {
-                    self.arrange(true);
+            WM_INDEX => self.index_ready(),
+            WM_KEYS => self.on_keys(wp),
+            WM_MUSIC if lp != 0 => {
+                // SAFETY: lo crea y lo cede `toggle_panel`.
+                let found = unsafe { Box::from_raw(lp as *mut Option<(String, String)>) };
+                self.set_playing(*found);
+            }
+            WM_ELEVATED => {
+                let text = match (wp != 0, helper::installed()) {
+                    (false, _) => "No se hizo ningún cambio.",
+                    (true, true) => "Listo: los programas de administrador también se colocan en el mosaico.",
+                    (true, false) => "Ayudante retirado.",
+                };
+                self.tray.notify("Programas de administrador", text);
+                // Las que se dejaron por imposibles merecen otra oportunidad.
+                self.helper_tries = 0;
+                self.denied.clear();
+                for h in win::top_level().into_iter().rev() {
+                    self.try_add(id(h));
                 }
+                self.arrange(true);
+            }
+            WM_DENIED => {
+                self.elevated.insert(wp as isize);
+                self.ask_helper();
             }
             WM_TRAY if matches!(lp as u32, WM_RBUTTONUP | WM_LBUTTONUP) => {
-                match self.tray.menu(self.activity.paused, autostart::enabled()) {
+                match self.tray.menu(self.activity.paused, autostart::enabled(), helper::installed()) {
                     tray::EDIT => self.report(programs::open(&paths::config().display().to_string())),
                     tray::RELOAD => self.reload(true),
                     tray::PAUSE => self.run_command(&Command::TogglePause),
                     tray::AUTOSTART => self.report(autostart::set(!autostart::enabled())),
+                    tray::HELPER => {
+                        let what = if helper::installed() { helper::REMOVE } else { helper::INSTALL };
+                        let main = id(self.main);
+                        // La confirmación de Windows espera al usuario; Tessera, no.
+                        std::thread::spawn(move || {
+                            let ok = helper::elevate(what);
+                            let to = Some(win::hwnd(main));
+                            let _ = unsafe { PostMessageW(to, WM_ELEVATED, WPARAM(ok as usize), LPARAM(0)) };
+                        });
+                    }
                     tray::QUIT => self.quit = true,
                     _ => {}
                 }
@@ -534,10 +663,25 @@ impl App {
             }
             T_TASKBAR => {
                 self.stop_timer(T_TASKBAR);
-                if self.settings.taskbar.hide {
+                if self.settings.taskbar.hide && !self.peeking {
                     recovery::keep_taskbar_hidden();
                 }
             }
+            T_APPS => {
+                self.stop_timer(T_APPS);
+                self.refresh_apps();
+                self.paint();
+            }
+            T_PANEL => {
+                self.timer(T_PANEL, 1000);
+                self.sample_dials();
+                self.refresh_panel();
+            }
+            T_HELPER => {
+                self.stop_timer(T_HELPER);
+                self.ask_helper();
+            }
+            T_SWITCH => self.show_switcher(),
             T_STAGE => self.end_transition(),
             T_VERIFY => {
                 self.stop_timer(T_VERIFY);
@@ -554,6 +698,9 @@ impl App {
     // ---------------------------------------------------------------- ventanas
 
     fn on_window(&mut self, event: u32, h: isize) {
+        if !matches!(event, EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_NAMECHANGE) {
+            self.app_window_changed(h);
+        }
         match event {
             EVENT_SYSTEM_FOREGROUND => self.on_foreground(),
             EVENT_OBJECT_DESTROY => {
@@ -573,6 +720,7 @@ impl App {
                 } else if self.hidden.contains(&h) {
                     self.check_later(h, 0);
                 } else if self.settings.taskbar.hide
+                    && !self.peeking
                     && matches!(win::class(win::hwnd(h)).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
                 {
                     self.timer(T_TASKBAR, 100);
@@ -680,7 +828,46 @@ impl App {
         true
     }
 
+    /// Hay ventanas de administrador sin colocar: arranca el ayudante y espera a
+    /// que esté listo, o las deja a su aire si no está instalado.
+    fn ask_helper(&mut self) {
+        if self.elevated.is_empty() {
+            return;
+        }
+        if helper::alive().is_some() {
+            self.elevated.clear();
+            self.helper_tries = 0;
+            return self.arrange(false);
+        }
+        let installed = helper::installed();
+        if installed && self.helper_tries < 12 {
+            if self.helper_tries == 0
+                && let Err(e) = helper::start()
+            {
+                log::line(&format!("ayudante de administrador: {e}"));
+            }
+            self.helper_tries += 1;
+            return self.timer(T_HELPER, 250);
+        }
+        let mut removed = false;
+        for h in std::mem::take(&mut self.elevated) {
+            self.denied.insert(h);
+            removed |= self.wm.remove(h);
+        }
+        if removed {
+            self.arrange(true);
+        }
+        if !installed && !std::mem::replace(&mut self.hinted, true) {
+            self.tray.notify(
+                "Programa de administrador",
+                "Windows no deja moverlo. Para incluirlo en el mosaico, pulsa el icono de Tessera y activa «Colocar también los programas de administrador».",
+            );
+        }
+    }
+
     fn forget(&mut self, h: isize) -> bool {
+        self.elevated.remove(&h);
+        helper::forget(h);
         self.shadows.remove(&h);
         self.fresh.remove(&h);
         self.denied.remove(&h);
@@ -749,7 +936,14 @@ impl App {
             return;
         }
         let h = id(w);
+        self.leave_panel();
+        if self.peeking && !win::is_shell(w) {
+            self.end_peek();
+        }
         if h != self.foreground {
+            self.recent.retain(|r| *r != h);
+            self.recent.insert(0, h);
+            self.recent.truncate(64);
             let previous = std::mem::replace(&mut self.foreground, h);
             if let Some(old) = self.foreground_hook.take() {
                 let _ = unsafe { UnhookWinEvent(old) };
@@ -841,6 +1035,7 @@ impl App {
 
     fn activity_changed(&mut self) {
         self.update_visibility();
+        self.watch_keys();
         if self.activity.sampling() {
             self.sampler.forget();
             self.sample();
@@ -1105,8 +1300,9 @@ impl App {
             for i in 0..self.settings.bars.len() {
                 if self.bars_on
                     && on(&s, self.settings.bars[i].screens)
-                    && let Ok(surface) = Surface::new(s.id, s.scale, true)
+                    && let Ok(mut surface) = Surface::new(s.id, s.scale, true)
                 {
+                    surface.hover = self.settings.look.hover();
                     let (bar, appbar) = reserve(&surface, &s, &self.settings.bars[i]);
                     self.placed.push(Placed { what: What::Bar(i), surface, bar, appbar });
                 }
@@ -1115,8 +1311,9 @@ impl App {
                 let w = &self.settings.widgets[i];
                 if self.widgets_on
                     && on(&s, w.screens)
-                    && let Ok(surface) = Surface::new(s.id, s.scale, w.layer == Layer::Top)
+                    && let Ok(mut surface) = Surface::new(s.id, s.scale, w.layer == Layer::Top)
                 {
+                    surface.hover = self.settings.look.hover();
                     if w.layer == Layer::Desktop {
                         surface.stack(HWND_BOTTOM);
                     }
@@ -1134,7 +1331,9 @@ impl App {
     fn update_visibility(&mut self) {
         let covered = self.fullscreen.map(|h| win::monitor_of(win::hwnd(h)));
         for p in &mut self.placed {
-            p.surface.show(Some(p.surface.monitor) != covered);
+            // La barra de Windows sale en el borde de abajo.
+            let below = matches!(p.what, What::Bar(i) if self.settings.bars[i].edge == Edge::Bottom);
+            p.surface.show(Some(p.surface.monitor) != covered && !(below && self.peeking));
         }
     }
 
@@ -1189,6 +1388,7 @@ impl App {
         snap.spanish = self.settings.spanish;
         snap.workspace = self.wm.active();
         snap.layout = self.wm.ws(self.wm.active()).layout.name();
+        self.data.apps = self.app_infos();
         for p in &mut self.placed {
             let monitor = self.wm.monitors.iter().find(|m| m.id == p.surface.monitor);
             self.data.workspaces = self
@@ -1209,10 +1409,16 @@ impl App {
                         Edge::Bottom => Rect::new(r.x, r.y, r.w, r.h - m),
                     };
                     let all = RectF::new(0.0, 0.0, r.w as f32 / scale, r.h as f32 / scale);
-                    let inner = RectF::new(b.padding, 0.0, all.w - 2.0 * b.padding, all.h);
-                    let mut s = ui::bar(&b.zones, inner, &self.data, &self.renderer);
-                    s.ops.insert(0, Op::Rect { rect: all, radius: b.radius, color: b.background });
-                    (r, s)
+                    if b.islands {
+                        let island = Island { color: b.background, radius: b.radius, padding: b.padding };
+                        (r, ui::bar(&b.zones, all, Some(island), &self.data, &self.renderer))
+                    } else {
+                        let inner = RectF::new(b.padding, 0.0, all.w - 2.0 * b.padding, all.h);
+                        let mut s = ui::bar(&b.zones, inner, None, &self.data, &self.renderer);
+                        s.ops.insert(0, Op::Rect { rect: all, radius: b.radius, color: b.background });
+                        s.hits.iter_mut().for_each(|h| h.at += 1);
+                        (r, s)
+                    }
                 }
                 What::Widget(i) => {
                     let w = &self.settings.widgets[i];
@@ -1284,11 +1490,20 @@ impl App {
                 self.sampler.audio.toggle_mute();
                 self.refresh_volume();
             }
-            Command::Media(m) => press(match m {
+            Command::Media(m) => input::tap(match m {
                 Media::PlayPause => VK_MEDIA_PLAY_PAUSE,
                 Media::Next => VK_MEDIA_NEXT_TRACK,
                 Media::Previous => VK_MEDIA_PREV_TRACK,
             }),
+            Command::Panel(p) => self.toggle_panel(*p),
+            Command::PeekTaskbar => self.peek_taskbar(),
+            Command::DarkMode => {
+                let on = !tweaks::is_dark();
+                self.report(tweaks::set_dark(on));
+            }
+            Command::Power(p) => self.power(*p),
+            Command::App(i) => self.click_app(*i),
+            Command::Pick(_) | Command::VolumeSlider => {}
             _ => {
                 let Outcome { relayout, focus } = self.wm.run(cmd);
                 // Primero el foco: al ocultar la ventana activa, Windows elegiría
@@ -1308,6 +1523,77 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Resalta lo que hay bajo el puntero.
+    fn on_pointer(&mut self, h: HWND, at: Option<(i32, i32)>) {
+        if at.is_some() && self.pointer_in != Some(id(h)) {
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                ..Default::default()
+            };
+            let _ = unsafe { TrackMouseEvent(&mut t) };
+        }
+        self.pointer_in = at.map(|_| id(h));
+        let surface = match &mut self.panel {
+            Some(p) if p.surface.hwnd == h => Some(&mut p.surface),
+            _ => self.placed.iter_mut().map(|p| &mut p.surface).find(|s| s.hwnd == h),
+        };
+        if let Some(s) = surface
+            && let Ok(true) = s.point(&self.renderer, at)
+        {
+            self.paints += 1;
+        }
+    }
+
+    /// Pone o quita la vigilancia de las teclas especiales. En un juego no hay
+    /// ninguna, para no añadir ni un microsegundo a sus pulsaciones.
+    fn watch_keys(&mut self) {
+        let k = &self.settings.keyboard;
+        let wanted = (k.win || k.alt_tab) && self.fullscreen.is_none() && !self.activity.locked;
+        if !wanted {
+            self.keys = None;
+        } else if self.keys.is_none() {
+            self.keys = Keys::new(id(self.main), k.win, k.alt_tab);
+            if self.keys.is_none() {
+                log::line("no se pudieron vigilar la tecla Windows y Alt+Tab");
+            }
+        }
+    }
+
+    fn peek_taskbar(&mut self) {
+        if !self.settings.taskbar.hide {
+            return;
+        }
+        if self.peeking {
+            return self.end_peek();
+        }
+        self.peeking = true;
+        self.update_visibility();
+        recovery::peek_taskbar();
+    }
+
+    fn end_peek(&mut self) {
+        self.peeking = false;
+        recovery::keep_taskbar_hidden();
+        self.update_visibility();
+    }
+
+    fn power(&mut self, what: Power) {
+        let r = match what {
+            Power::Lock => unsafe { windows::Win32::System::Shutdown::LockWorkStation() }.map_err(|e| e.message()),
+            Power::Sleep => {
+                // La llamada no vuelve hasta que el equipo despierta.
+                std::thread::spawn(|| unsafe { SetSuspendState(0, 0, 0) });
+                Ok(())
+            }
+            Power::ShutDown => programs::system_tool("shutdown.exe", &["/s", "/hybrid", "/t", "0"]),
+            Power::Restart => programs::system_tool("shutdown.exe", &["/r", "/t", "0"]),
+            Power::SignOut => programs::system_tool("shutdown.exe", &["/l"]),
+        };
+        self.report(r);
     }
 
     fn refresh_volume(&mut self) {
@@ -1381,6 +1667,9 @@ impl App {
             recovery::restore_taskbar()
         }
         self.restyle();
+        self.keys = None;
+        self.watch_keys();
+        self.refresh_apps();
         self.refresh_screens(true);
         log::line("configuración aplicada");
     }
@@ -1436,37 +1725,32 @@ impl App {
             .iter()
             .map(|p| json!({"window": id(p.surface.hwnd), "visible": p.surface.visible, "appbar": p.appbar}))
             .collect();
+        let apps: Vec<_> =
+            self.apps.iter().map(|a| json!({"name": a.name, "key": a.key, "windows": a.windows})).collect();
         json!({
             "wm": self.wm,
             "tiles": tiles,
             "hidden": self.hidden,
             "surfaces": surfaces,
+            "apps": apps,
+            "installed": self.index.apps.len(),
+            "panel": self.panel.as_ref().map(|p| id(p.surface.hwnd)),
             "foreground": self.foreground,
             "config_error": self.config_error,
         })
     }
 
     fn stats(&self) -> serde_json::Value {
-        let mut m = PROCESS_MEMORY_COUNTERS_EX2::default();
+        let (private_set, working_set, private) = memory();
         let mut times: [FILETIME; 4] = Default::default();
-        unsafe {
-            let me = GetCurrentProcess();
-            let size = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
-            if GetProcessMemoryInfo(me, &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size).is_err() {
-                // Windows anteriores a 11 22H2 no informan del conjunto privado.
-                let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-                let _ = GetProcessMemoryInfo(me, &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size);
-            }
-            let [a, b, c, d] = &mut times;
-            let _ = GetProcessTimes(me, a, b, c, d);
-        }
+        let [a, b, c, d] = &mut times;
+        let _ = unsafe { GetProcessTimes(GetCurrentProcess(), a, b, c, d) };
         let ms = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0;
-        let mb = |b: usize| (b as f64 / 1_048_576.0 * 10.0).round() / 10.0;
         json!({
             "uptime_s": self.started.elapsed().as_secs(),
-            "working_set_mb": mb(m.WorkingSetSize),
-            "private_working_set_mb": mb(m.PrivateWorkingSetSize),
-            "private_mb": mb(m.PrivateUsage),
+            "working_set_mb": working_set,
+            "private_working_set_mb": private_set,
+            "private_mb": private,
             "cpu_ms": ms(times[2]) + ms(times[3]),
             "wakeups": self.wakeups,
             "paints": self.paints,
@@ -1514,14 +1798,22 @@ fn reserve(s: &Surface, screen: &Screen, b: &config::Bar) -> (Rect, bool) {
     (win::from_rect(d.rc), true)
 }
 
-fn a_ms(a: &config::Animations) -> u32 {
-    if a.enabled { a.duration_ms } else { 0 }
+/// Conjunto privado, conjunto de trabajo y memoria privada propios, en MB.
+fn memory() -> (f32, f32, f32) {
+    let mut m = PROCESS_MEMORY_COUNTERS_EX2::default();
+    unsafe {
+        let me = GetCurrentProcess();
+        let size = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+        if GetProcessMemoryInfo(me, &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size).is_err() {
+            // Windows anteriores a 11 22H2 no informan del conjunto privado.
+            let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            let _ = GetProcessMemoryInfo(me, &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size);
+        }
+    }
+    let mb = |b: usize| (b as f32 / 1_048_576.0 * 10.0).round() / 10.0;
+    (mb(m.PrivateWorkingSetSize), mb(m.WorkingSetSize), mb(m.PrivateUsage))
 }
 
-fn press(key: VIRTUAL_KEY) {
-    let input = |flags| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() } },
-    };
-    unsafe { SendInput(&[input(KEYBD_EVENT_FLAGS(0)), input(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32) };
+fn a_ms(a: &config::Animations) -> u32 {
+    if a.enabled { a.duration_ms } else { 0 }
 }

@@ -28,6 +28,28 @@ pub fn launch(argv: &[String]) -> Result<(), String> {
     command(argv).stdout(Stdio::null()).spawn().map(drop).map_err(|e| format!("no se pudo abrir {}: {e}", argv[0]))
 }
 
+/// Herramienta de Windows, por su ruta completa y sin que asome una consola.
+pub fn system_tool(name: &str, args: &[&str]) -> Result<(), String> {
+    system(name, args).spawn().map(drop).map_err(|e| format!("no se pudo ejecutar {name}: {e}"))
+}
+
+/// Igual, pero espera a que termine y comprueba que salió bien.
+pub fn system_wait(name: &str, args: &[&str]) -> Result<(), String> {
+    match system(name, args).status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("{name} terminó con {s}")),
+        Err(e) => Err(format!("no se pudo ejecutar {name}: {e}")),
+    }
+}
+
+fn system(name: &str, args: &[&str]) -> Command {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let path = std::path::Path::new(&root).join("System32").join(name);
+    let mut c = Command::new(path);
+    c.args(args).creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
 /// Abre con la aplicación asociada, como un doble clic.
 pub fn open(target: &str) -> Result<(), String> {
     let t = crate::win::wide(target);

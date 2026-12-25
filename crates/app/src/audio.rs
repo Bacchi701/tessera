@@ -45,6 +45,16 @@ impl Audio {
         }
     }
 
+    /// De 0 a 1. Ajustar el volumen también quita el silencio.
+    pub fn set(&mut self, to: f32) {
+        if let Some(c) = self.control() {
+            unsafe {
+                let _ = c.SetMasterVolumeLevelScalar(to.clamp(0.0, 1.0), std::ptr::null());
+                let _ = c.SetMute(false, std::ptr::null());
+            }
+        }
+    }
+
     pub fn toggle_mute(&mut self) {
         if let Some(c) = self.control() {
             unsafe {

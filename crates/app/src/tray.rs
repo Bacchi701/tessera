@@ -12,6 +12,7 @@ pub const EDIT: usize = 2;
 pub const PAUSE: usize = 3;
 pub const AUTOSTART: usize = 4;
 pub const QUIT: usize = 5;
+pub const HELPER: usize = 6;
 
 pub struct Tray {
     owner: HWND,
@@ -53,7 +54,7 @@ impl Tray {
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
     }
 
-    pub fn menu(&self, paused: bool, autostart: bool) -> usize {
+    pub fn menu(&self, paused: bool, autostart: bool, helper: bool) -> usize {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return 0 };
             let item = |id: usize, text: &str, checked: bool| {
@@ -64,6 +65,7 @@ impl Tray {
             item(RELOAD, "Recargar", false);
             item(PAUSE, "Pausar mosaico", paused);
             item(AUTOSTART, "Iniciar con Windows", autostart);
+            item(HELPER, "Colocar también los programas de administrador", helper);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             item(QUIT, "Salir", false);
             let mut p = POINT::default();
@@ -74,6 +76,24 @@ impl Tray {
             let _ = DestroyMenu(menu);
             r.0 as usize
         }
+    }
+}
+
+/// Menú junto al puntero. Devuelve 0 si se cierra sin elegir.
+pub fn popup(owner: HWND, items: &[(usize, &str)]) -> usize {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return 0 };
+        for (id, text) in items {
+            // El signo & marcaría una tecla en lugar de verse.
+            let text = win::wide(&text.replace('&', "&&"));
+            let _ = AppendMenuW(menu, MF_STRING, *id, PCWSTR(text.as_ptr()));
+        }
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = SetForegroundWindow(owner);
+        let r = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN, p.x, p.y, None, owner, None);
+        let _ = DestroyMenu(menu);
+        r.0 as usize
     }
 }
 

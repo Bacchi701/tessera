@@ -1,4 +1,4 @@
-//! Ventanas propias: barra y widgets. Se dibujan con Direct2D por CPU sobre un
+//! Ventanas propias: barra, widgets y paneles. Se dibujan con Direct2D por CPU sobre un
 //! mapa de bits y se entregan a DWM una sola vez por cambio. No se crea un
 //! dispositivo de GPU, que por sí solo ocuparía decenas de MB, y en reposo el
 //! coste es cero.
@@ -25,6 +25,13 @@ pub struct Renderer {
     dwrite: IDWriteFactory,
     target: ID2D1DCRenderTarget,
     formats: RefCell<HashMap<(String, u32, u16), IDWriteTextFormat>>,
+    images: RefCell<HashMap<u64, ID2D1Bitmap>>,
+}
+
+/// Imagen cuadrada en BGRA con el color multiplicado por la opacidad.
+pub struct Pixels {
+    pub side: u32,
+    pub data: Vec<u8>,
 }
 
 impl Renderer {
@@ -33,7 +40,7 @@ impl Renderer {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let target = Self::target(&d2d)?;
-            Ok(Self { d2d, dwrite, target, formats: RefCell::default() })
+            Ok(Self { d2d, dwrite, target, formats: RefCell::default(), images: RefCell::default() })
         }
     }
 
@@ -57,6 +64,33 @@ impl Renderer {
     /// Descarta lo que dependa de una configuración anterior.
     pub fn clear_cache(&self) {
         self.formats.borrow_mut().clear();
+    }
+
+    pub fn has_image(&self, id: u64) -> bool {
+        self.images.borrow().contains_key(&id)
+    }
+
+    pub fn add_image(&self, id: u64, p: &Pixels) {
+        if p.side == 0 || p.data.len() != (p.side * p.side * 4) as usize {
+            return;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U { width: p.side, height: p.side };
+        let made = unsafe { self.target.CreateBitmap(size, Some(p.data.as_ptr() as _), p.side * 4, &props) };
+        if let Ok(b) = made {
+            self.images.borrow_mut().insert(id, b);
+        }
+    }
+
+    pub fn keep_images(&self, keep: impl Fn(u64) -> bool) {
+        self.images.borrow_mut().retain(|id, _| keep(*id));
     }
 
     fn format(&self, f: &Font) -> Result<IDWriteTextFormat> {
@@ -156,6 +190,12 @@ impl Renderer {
                 s.EndFigure(D2D1_FIGURE_END_OPEN);
                 s.Close()?;
                 t.DrawGeometry(&g, &brush(color)?, *thickness, None);
+            }
+            Op::Image { rect, image } => {
+                if let Some(b) = self.images.borrow().get(image) {
+                    let mode = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+                    t.DrawBitmap(b, Some(&rectf(*rect)), 1.0, mode, None);
+                }
             }
             Op::Graph { points, base, color } => {
                 let (Some(first), Some(last)) = (points.first(), points.last()) else { return Ok(()) };
@@ -257,16 +297,33 @@ pub struct Surface {
     pub scale: f32,
     pub visible: bool,
     pub scene: Scene,
-    rect: Rect,
+    pub rect: Rect,
+    /// Color con el que se marca lo que hay bajo el puntero.
+    pub hover: Color,
+    /// Opacidad y desplazamiento vertical, para aparecer y desaparecer.
+    pub alpha: u8,
+    pub offset: i32,
+    /// Dónde está el puntero y sobre qué elemento.
+    pointer: Option<(f32, f32)>,
+    lit: Option<usize>,
     canvas: Option<Canvas>,
 }
 
 impl Surface {
     pub fn new(monitor: isize, scale: f32, top: bool) -> Result<Self> {
         let top = if top { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
+        Self::create(monitor, scale, WS_EX_NOACTIVATE | top)
+    }
+
+    /// Panel que recibe el teclado.
+    pub fn panel(monitor: isize, scale: f32) -> Result<Self> {
+        Self::create(monitor, scale, WS_EX_TOPMOST)
+    }
+
+    fn create(monitor: isize, scale: f32, ex: WINDOW_EX_STYLE) -> Result<Self> {
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | top,
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | ex,
                 CLASS,
                 w!("Tessera"),
                 WS_POPUP,
@@ -280,7 +337,20 @@ impl Surface {
                 None,
             )?
         };
-        Ok(Self { hwnd, monitor, scale, visible: false, scene: Scene::default(), rect: Rect::default(), canvas: None })
+        Ok(Self {
+            hwnd,
+            monitor,
+            scale,
+            visible: false,
+            scene: Scene::default(),
+            rect: Rect::default(),
+            hover: Color::default(),
+            alpha: 255,
+            offset: 0,
+            pointer: None,
+            lit: None,
+            canvas: None,
+        })
     }
 
     /// Pinta solo si cambió algo. Devuelve si hubo trabajo.
@@ -288,40 +358,79 @@ impl Surface {
         if self.canvas.is_some() && rect == self.rect && scene == self.scene {
             return Ok(false);
         }
-        let size = (rect.w.clamp(1, 16384), rect.h.clamp(1, 16384));
+        self.rect = rect;
+        self.scene = scene;
+        self.lit = self.under_pointer();
+        self.render(r).map(|_| true)
+    }
+
+    fn under_pointer(&self) -> Option<usize> {
+        let (x, y) = self.pointer?;
+        self.scene.hits.iter().rposition(|h| h.rect.contains(x, y))
+    }
+
+    /// Sigue al puntero, en píxeles de la ventana. `None` cuando sale.
+    pub fn point(&mut self, r: &Renderer, at: Option<(i32, i32)>) -> Result<bool> {
+        self.pointer = at.map(|(x, y)| (x as f32 / self.scale, y as f32 / self.scale));
+        let lit = self.under_pointer();
+        if lit == self.lit || self.canvas.is_none() {
+            return Ok(false);
+        }
+        self.lit = lit;
+        self.render(r).map(|_| true)
+    }
+
+    pub fn hit(&self, x: i32, y: i32) -> Option<&tessera_core::ui::Hit> {
+        self.scene.hit(x as f32 / self.scale, y as f32 / self.scale)
+    }
+
+    fn render(&mut self, r: &Renderer) -> Result<()> {
+        let size = (self.rect.w.clamp(1, 16384), self.rect.h.clamp(1, 16384));
         if self.canvas.as_ref().is_none_or(|c| c.size != size) {
             self.canvas = None;
             self.canvas = Some(Canvas::new(size.0, size.1)?);
         }
         let dc = self.canvas.as_ref().map(|c| c.dc).unwrap_or_default();
+        let area = RECT { left: 0, top: 0, right: size.0, bottom: size.1 };
+        let drawn = unsafe {
+            r.target.BindDC(dc, &area).and_then(|_| match (self.lit, self.pointer) {
+                (Some(_), Some((x, y))) => {
+                    let mut lit = self.scene.clone();
+                    lit.highlight(x, y, self.hover);
+                    r.draw(&lit, self.scale)
+                }
+                _ => r.draw(&self.scene, self.scale),
+            })
+        };
+        if let Err(e) = drawn {
+            self.canvas = None;
+            return Err(e);
+        }
+        self.update()
+    }
+
+    /// Entrega lo dibujado con la opacidad y el sitio actuales.
+    pub fn update(&self) -> Result<()> {
+        let Some(c) = &self.canvas else { return Ok(()) };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: self.alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            ..Default::default()
+        };
         unsafe {
-            let area = RECT { left: 0, top: 0, right: size.0, bottom: size.1 };
-            r.target.BindDC(dc, &area)?;
-            if let Err(e) = r.draw(&scene, self.scale) {
-                self.canvas = None;
-                return Err(e);
-            }
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-                ..Default::default()
-            };
             UpdateLayeredWindow(
                 self.hwnd,
                 None,
-                Some(&POINT { x: rect.x, y: rect.y }),
-                Some(&SIZE { cx: size.0, cy: size.1 }),
-                Some(dc),
+                Some(&POINT { x: self.rect.x, y: self.rect.y + self.offset }),
+                Some(&SIZE { cx: c.size.0, cy: c.size.1 }),
+                Some(c.dc),
                 Some(&POINT::default()),
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            )?;
+            )
         }
-        self.rect = rect;
-        self.scene = scene;
-        Ok(true)
     }
 
     pub fn show(&mut self, on: bool) {

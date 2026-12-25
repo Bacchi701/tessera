@@ -35,6 +35,33 @@ pub enum Command {
     Exec(Vec<String>),
     /// Abre un archivo, carpeta o dirección con la aplicación asociada.
     Open(String),
+    /// Abre o cierra un panel.
+    Panel(Panel),
+    /// Deja a la vista la barra de Windows hasta que se use otra ventana.
+    PeekTaskbar,
+    Power(Power),
+    DarkMode,
+    /// Programa de la barra, por posición.
+    App(usize),
+    /// Elemento del panel abierto, por posición. Solo lo generan los clics.
+    Pick(usize),
+    /// Control deslizante del volumen. Solo lo generan los clics.
+    VolumeSlider,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Panel {
+    Launcher,
+    Controls,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power {
+    Lock,
+    Sleep,
+    Restart,
+    ShutDown,
+    SignOut,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +75,7 @@ impl Command {
     /// Lanzar programas solo se permite desde la configuración del usuario, no
     /// desde el canal de control.
     pub fn allowed_over_ipc(&self) -> bool {
-        !matches!(self, Command::Exec(_) | Command::Open(_))
+        !matches!(self, Command::Exec(_) | Command::Open(_) | Command::Power(_) | Command::App(_) | Command::Pick(_))
     }
 
     pub fn parse(text: &str) -> Result<Command, String> {
@@ -88,6 +115,16 @@ impl Command {
             ["media", "play"] => Command::Media(Media::PlayPause),
             ["media", "next"] => Command::Media(Media::Next),
             ["media", "prev"] => Command::Media(Media::Previous),
+            ["toggle", "launcher"] => Command::Panel(Panel::Launcher),
+            ["toggle", "controls"] => Command::Panel(Panel::Controls),
+            ["toggle", "taskbar"] => Command::PeekTaskbar,
+            ["toggle", "dark"] => Command::DarkMode,
+            ["power", "lock"] => Command::Power(Power::Lock),
+            ["power", "sleep"] => Command::Power(Power::Sleep),
+            ["power", "restart"] => Command::Power(Power::Restart),
+            ["power", "shutdown"] => Command::Power(Power::ShutDown),
+            ["power", "signout"] => Command::Power(Power::SignOut),
+            ["app", n] => Command::App(n.parse::<usize>().ok().filter(|n| (1..=99).contains(n)).ok_or_else(bad)? - 1),
             ["quit"] => Command::Quit,
             ["exec", rest @ ..] if !rest.is_empty() => Command::Exec(rest.iter().map(|s| s.to_string()).collect()),
             ["open", target] => Command::Open(target.to_string()),
@@ -180,6 +217,8 @@ mod tests {
 
     #[test]
     fn el_canal_de_control_no_lanza_programas() {
+        assert!(!Command::parse("power shutdown").unwrap().allowed_over_ipc());
+        assert!(!Command::parse("app 1").unwrap().allowed_over_ipc());
         assert!(!Command::parse("exec cmd").unwrap().allowed_over_ipc());
         assert!(!Command::parse("open https://example.com").unwrap().allowed_over_ipc());
         assert!(Command::parse("focus left").unwrap().allowed_over_ipc());

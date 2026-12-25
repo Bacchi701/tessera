@@ -70,17 +70,70 @@ pub fn pid(h: HWND) -> u32 {
     pid
 }
 
-pub fn exe(h: HWND) -> String {
+/// Ruta completa del ejecutable de una ventana.
+pub fn exe_path(h: HWND) -> String {
     unsafe {
         let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid(h)) else { return String::new() };
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
         let _ = CloseHandle(p);
-        if !ok {
-            return String::new();
+        if ok { String::from_utf16_lossy(&buf[..len as usize]) } else { String::new() }
+    }
+}
+
+pub fn exe(h: HWND) -> String {
+    exe_path(h).rsplit('\\').next().unwrap_or_default().to_string()
+}
+
+/// Identificador con el que Windows agrupa la ventana en su barra, si lo declara.
+pub fn app_id(h: HWND) -> String {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToString;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    let mut buf = [0u16; 512];
+    let read = unsafe {
+        SHGetPropertyStoreForWindow::<IPropertyStore>(h)
+            .and_then(|s| s.GetValue(&PKEY_AppUserModel_ID))
+            .and_then(|v| PropVariantToString(&v, &mut buf))
+    };
+    if read.is_ok() {
+        let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+        if n > 0 {
+            return String::from_utf16_lossy(&buf[..n]);
         }
-        String::from_utf16_lossy(&buf[..len as usize]).rsplit('\\').next().unwrap_or_default().to_string()
+    }
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid(h)) else { return String::new() };
+        let mut n = buf.len() as u32;
+        let r = windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId(
+            p,
+            &mut n,
+            Some(PWSTR(buf.as_mut_ptr())),
+        );
+        let _ = CloseHandle(p);
+        if r == ERROR_SUCCESS {
+            String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)])
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// Le corresponde un botón en la barra. `hidden` si la ocultó Tessera.
+pub fn in_taskbar(h: HWND, hidden: bool) -> bool {
+    unsafe {
+        if !IsWindow(Some(h)).as_bool() || !(hidden || IsWindowVisible(h).as_bool()) {
+            return false;
+        }
+        let (st, ex) = style(h);
+        if st.contains(WS_CHILD) || pid(h) == GetCurrentProcessId() || GetWindowTextLengthW(h) == 0 {
+            return false;
+        }
+        let app = ex.contains(WS_EX_APPWINDOW);
+        let owned = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+        let quiet = ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_NOACTIVATE) || owned;
+        (app || !quiet) && !is_shell(h) && !is_cloaked(h)
     }
 }
 

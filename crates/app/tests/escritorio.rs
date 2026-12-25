@@ -175,17 +175,15 @@ fn recorrido_completo() {
     t.ask("quit");
     until("a recuperada al salir", || visible(a));
 
-    // Cierre forzado: el siguiente arranque la recupera.
+    // Cierre forzado: el proceso guardián la recupera.
     drop(t);
-    let mut t = Tessera::start(CONFIG);
+    let t = Tessera::start(CONFIG);
     until("a gestionada", || settled(&t, a));
     t.ask("workspace 3");
     until("a oculta otra vez", || !visible(a));
-    t.child.kill().unwrap();
-    t.child.wait().unwrap();
-    assert!(!visible(a));
-    tessera_app::recovery::rescue_from_disk();
+    let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &t.pid.to_string()]).status();
     until("a rescatada", || visible(a));
+    drop(t);
 
     // `tesserac restore` cierra el programa y devuelve ventanas y ajustes.
     let t = Tessera::start(&format!("{CONFIG}\n[system]\nclock_seconds = {other}\n"));

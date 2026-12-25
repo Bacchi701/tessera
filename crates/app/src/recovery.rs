@@ -33,6 +33,13 @@ pub struct State {
     pub tweaks: BTreeMap<String, Option<String>>,
 }
 
+impl State {
+    /// Queda algo a medias, sin contar los ajustes de Windows.
+    pub fn pending(&self) -> bool {
+        self.taskbar.is_some() || [&self.hidden, &self.faded, &self.styled].iter().any(|l| !l.is_empty())
+    }
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn file() -> std::path::PathBuf {
@@ -73,7 +80,7 @@ fn alive(m: &Mark) -> Option<HWND> {
 
 fn undo(s: &State) {
     for h in s.hidden.iter().filter_map(alive) {
-        let _ = unsafe { ShowWindowAsync(h, SW_SHOWNA) };
+        crate::helper::show(win::id(h), SW_SHOWNA);
     }
     for h in s.faded.iter().filter_map(alive) {
         unfade(h);
@@ -162,6 +169,17 @@ pub fn keep_taskbar_hidden() {
         if unsafe { IsWindowVisible(h) }.as_bool() {
             let _ = unsafe { ShowWindow(h, SW_HIDE) };
         }
+    }
+}
+
+/// La deja a la vista un momento, sin que vuelva a reservar espacio.
+pub fn peek_taskbar() {
+    for h in taskbars() {
+        let _ = unsafe { ShowWindow(h, SW_SHOWNA) };
+    }
+    if let Some(h) = taskbars().first() {
+        // En modo automático solo sale del todo mientras tiene el foco.
+        let _ = unsafe { SetForegroundWindow(*h) };
     }
 }
 

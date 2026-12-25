@@ -65,6 +65,12 @@ pub struct Time {
     pub second: u16,
 }
 
+impl Time {
+    pub fn format(&self, f: &str, spanish: bool) -> String {
+        strftime(f, self, spanish)
+    }
+}
+
 impl Template {
     pub fn parse(s: &str) -> Result<Template, String> {
         let mut parts = Vec::new();
@@ -98,6 +104,10 @@ impl Template {
             parts.push(Part::Lit(lit));
         }
         Ok(Template(parts))
+    }
+
+    pub fn literal(c: char) -> Template {
+        Template(vec![Part::Lit(c.into())])
     }
 
     pub fn sources(&self, out: &mut BTreeSet<Source>) {

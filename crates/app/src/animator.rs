@@ -1,7 +1,7 @@
 //! Hilo que mueve ventanas al ritmo del compositor. Sin animaciones pendientes
 //! está dormido en un canal y no consume nada.
 
-use crate::win;
+use crate::{helper, win};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -56,13 +56,14 @@ type BoostClock = unsafe extern "system" fn(BOOL) -> HRESULT;
 
 /// Espera al siguiente cuadro del compositor. En Windows 11 sigue la frecuencia
 /// real del monitor, también con refresco variable.
-struct Clock {
+pub struct Clock {
     wait: Option<WaitClock>,
     boost: Option<BoostClock>,
 }
 
 impl Clock {
-    fn new() -> Self {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
         // SAFETY: las firmas coinciden con dcomp.h.
         unsafe {
             Self {
@@ -71,12 +72,12 @@ impl Clock {
             }
         }
     }
-    fn boost(&self, on: bool) {
+    pub fn boost(&self, on: bool) {
         if let Some(f) = self.boost {
             let _ = unsafe { f(on.into()) };
         }
     }
-    fn tick(&self) {
+    pub fn tick(&self) {
         let start = Instant::now();
         let ok = match self.wait {
             // Sin manejadores, WAIT_OBJECT_0 indica que llegó el cuadro.
@@ -172,8 +173,8 @@ fn accept(msg: Msg, slides: &mut HashMap<isize, Slide>, now: f64, notify: isize)
         let placed = unsafe { SetWindowPos(win::hwnd(h), None, x, y, to.w, to.h, QUIET) };
         if let Err(e) = placed {
             slides.remove(&h);
-            // Ventana de un programa elevado: Windows no permite moverla.
-            if e.code() == E_ACCESSDENIED {
+            // Ventana de un programa elevado: Windows solo deja moverla al ayudante.
+            if e.code() == E_ACCESSDENIED && !helper::place(h, to) {
                 let _ = unsafe {
                     PostMessageW(Some(win::hwnd(notify)), crate::app::WM_DENIED, WPARAM(h as usize), LPARAM(0))
                 };
@@ -189,10 +190,10 @@ fn accept(msg: Msg, slides: &mut HashMap<isize, Slide>, now: f64, notify: isize)
         }
     }
     for h in batch.show {
-        let _ = unsafe { ShowWindowAsync(win::hwnd(h), SW_SHOWNA) };
+        helper::show(h, SW_SHOWNA);
     }
     for h in batch.hide {
         slides.remove(&h);
-        let _ = unsafe { ShowWindowAsync(win::hwnd(h), SW_HIDE) };
+        helper::show(h, SW_HIDE);
     }
 }

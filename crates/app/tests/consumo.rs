@@ -36,12 +36,15 @@ fn cumple_las_metas() {
         std::thread::sleep(Duration::from_millis(400));
     }
     let after = t.ask("query stats");
-    let frames = n(&after, "frames") - n(&idle, "frames");
+    let moves = n(&after, "animations") - n(&idle, "animations");
     let private = n(&after, "private_working_set_mb").max(n(&after, "private_mb"));
 
     println!("CPU en reposo: {cpu:.3} % de un núcleo; {wakeups:.2} despertares/s");
     println!("RAM: {private} MB privados, {} MB de conjunto de trabajo", after["working_set_mb"]);
-    println!("Animación: {frames} cuadros; último intervalo {} us", after["last_frame_us"]);
+    println!("Transiciones: {moves}");
+    let script = "Get-Process tessera | % { '{0} {1:n1} MB privados, {2:n1} MB de trabajo, {3} ms de CPU' -f \
+        $_.Id,($_.PrivateMemorySize64/1MB),($_.WorkingSet64/1MB),$_.TotalProcessorTime.TotalMilliseconds }";
+    let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", script]).status();
     println!("{after}");
     if let Some(p) = std::env::var_os("TESSERA_CAPTURA") {
         // Además del archivo, una versión reducida en el registro de la CI.
@@ -57,7 +60,7 @@ fn cumple_las_metas() {
     }
     assert!(private < RAM_MB, "{private} MB");
     assert!(cpu < CPU_PERCENT, "{cpu} %");
-    assert!(frames > 0.0);
+    assert!(moves > 0.0);
     close(a);
     close(b);
 }

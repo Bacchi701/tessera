@@ -73,6 +73,20 @@ fn write(key: &str, name: &str, v: Option<u32>) -> Result<(), String> {
     }
 }
 
+pub fn is_dark() -> bool {
+    read(THEMES, "AppsUseLightTheme") == Some(0)
+}
+
+/// Cambio pedido con un clic. Como en la Configuración de Windows, es definitivo:
+/// no se anota para deshacerlo.
+pub fn set_dark(on: bool) -> Result<(), String> {
+    for name in ["AppsUseLightTheme", "SystemUsesLightTheme"] {
+        write(THEMES, name, Some(!on as u32))?;
+    }
+    broadcast();
+    Ok(())
+}
+
 /// Aplica lo pedido y devuelve a su valor original lo que ya no se pide.
 pub fn apply(s: &System) -> Result<(), String> {
     // Dos recargas seguidas no deben mezclarse.

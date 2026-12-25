@@ -5,6 +5,7 @@ use crate::anim::Easing;
 use crate::command::{Command, WORKSPACES};
 use crate::keys::{self, Chord};
 use crate::layout::Layout;
+use crate::panels::{self, Look};
 use crate::rules::Rule;
 use crate::template::{Source, Template};
 use crate::ui::{Align, Color, Font, Kind, Node};
@@ -30,6 +31,8 @@ struct Raw {
     opacity: Opacity,
     performance: Performance,
     taskbar: Taskbar,
+    launcher: Launcher,
+    keyboard: Keyboard,
     system: System,
     bar: Vec<RawBar>,
     widget: Vec<RawWidget>,
@@ -152,6 +155,28 @@ pub struct Taskbar {
     pub hide: bool,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Launcher {
+    /// Buscador para lo que no es un programa; `{}` es el texto.
+    pub web: String,
+}
+impl Default for Launcher {
+    fn default() -> Self {
+        Self { web: "https://www.google.com/search?q={}".into() }
+    }
+}
+
+/// Teclas que Windows no deja registrar como atajo.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Keyboard {
+    /// La tecla Windows, sola, abre el inicio de Tessera.
+    pub win: bool,
+    /// Alt+Tab muestra las ventanas de todos los escritorios.
+    pub alt_tab: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TaskbarAlign {
@@ -210,6 +235,8 @@ struct RawBar {
     radius: f32,
     padding: f32,
     gap: f32,
+    /// Cada zona lleva su propio fondo en vez de uno de lado a lado.
+    islands: bool,
     background: String,
     left: Vec<RawNode>,
     center: Vec<RawNode>,
@@ -225,6 +252,7 @@ impl Default for RawBar {
             radius: 0.0,
             padding: 10.0,
             gap: 12.0,
+            islands: false,
             background: "#11131AE6".into(),
             left: vec![],
             center: vec![],
@@ -322,6 +350,8 @@ enum RawKind {
     Ring,
     Graph,
     Workspaces,
+    Icon,
+    Apps,
     Row,
     Column,
     Spacer,
@@ -333,6 +363,7 @@ struct RawNode {
     #[serde(rename = "type")]
     kind: RawKind,
     text: Option<String>,
+    icon: Option<String>,
     value: Option<String>,
     max: Option<f32>,
     font: Option<String>,
@@ -364,6 +395,7 @@ pub struct Bar {
     pub margin: f32,
     pub radius: f32,
     pub padding: f32,
+    pub islands: bool,
     pub background: Color,
     pub zones: [Node; 3],
 }
@@ -389,6 +421,11 @@ pub struct Settings {
     pub opacity: Opacity,
     pub performance: Performance,
     pub taskbar: Taskbar,
+    pub launcher: Launcher,
+    pub keyboard: Keyboard,
+    pub look: Look,
+    /// Hay que saber qué programas están abiertos.
+    pub apps: bool,
     pub system: System,
     pub bars: Vec<Bar>,
     pub widgets: Vec<Widget>,
@@ -403,6 +440,7 @@ pub struct Settings {
 struct Ctx<'a> {
     theme: &'a Theme,
     nodes: usize,
+    apps: bool,
 }
 
 type Res<T> = Result<T, String>;
@@ -458,6 +496,17 @@ impl Ctx<'_> {
             }
             RawKind::Graph => Kind::Graph { value: value()?, max },
             RawKind::Workspaces => Kind::Workspaces { font, accent },
+            RawKind::Icon => {
+                let name = n.icon.as_deref().ok_or("falta «icon»")?;
+                let glyph = panels::symbol(name).ok_or_else(|| format!("icono desconocido «{name}»"))?;
+                let size = within("size", n.size.unwrap_or(self.theme.font_size + 3.0), 4.0, 400.0)?;
+                let font = Font { family: panels::SYMBOLS.into(), size, weight: 400 };
+                Kind::Text { text: Template::literal(glyph), font, align: Align::Center }
+            }
+            RawKind::Apps => {
+                self.apps = true;
+                Kind::Apps { size: within("size", n.size.unwrap_or(26.0), 12.0, 96.0)?, accent }
+            }
             RawKind::Row => Kind::Row(self.list(&n.children, depth + 1)?),
             RawKind::Column => Kind::Column(self.list(&n.children, depth + 1)?),
             RawKind::Spacer => Kind::Spacer,
@@ -481,6 +530,28 @@ impl Ctx<'_> {
 
     fn text_color(&self) -> Color {
         self.color("$texto").or_else(|_| self.color("$text")).unwrap_or(Color { r: 230, g: 232, b: 239, a: 255 })
+    }
+
+    /// Aspecto de los paneles. Los nombres son los del tema de serie, y si el
+    /// usuario los quitó se usan estos.
+    fn look(&self, radius: f32) -> Look {
+        let c = |names: [&str; 2], or: &str| {
+            let found = names.iter().find_map(|n| self.color(n).ok()).or_else(|| Color::parse(or));
+            found.unwrap_or_default()
+        };
+        // Los paneles se leen encima de cualquier cosa: su fondo es opaco.
+        let background = c(["$fondo", "$background"], "#11131A");
+        Look {
+            background: Color { a: 255, ..background },
+            card: c(["$tarjeta", "$card"], "#FFFFFF0F"),
+            text: self.text_color(),
+            dim: c(["$tenue", "$dim"], "#8A90A3"),
+            accent: c(["$acento", "$accent"], "#7AA2F7"),
+            danger: c(["$rojo", "$red"], "#F7768E"),
+            font: self.theme.font.clone(),
+            size: self.theme.font_size,
+            radius,
+        }
     }
 
     fn container(&self, kind: Kind, gap: f32) -> Node {
@@ -511,6 +582,7 @@ impl Ctx<'_> {
             margin: within("margin", b.margin, 0.0, 200.0)?,
             radius: within("radius", b.radius, 0.0, 100.0)?,
             padding: within("padding", b.padding, 0.0, 500.0)?,
+            islands: b.islands,
             background: self.color(&b.background)?,
             zones,
         })
@@ -540,7 +612,7 @@ impl Ctx<'_> {
 impl Settings {
     pub fn parse(text: &str) -> Res<Settings> {
         let raw: Raw = toml::from_str(text).map_err(|e| e.to_string())?;
-        let mut ctx = Ctx { theme: &raw.theme, nodes: 0 };
+        let mut ctx = Ctx { theme: &raw.theme, nodes: 0, apps: false };
         within("theme.font_size", raw.theme.font_size, 4.0, 400.0)?;
         within("tiling.main_ratio", raw.tiling.main_ratio, 0.1, 0.9)?;
         within("tiling.gap_inner", raw.tiling.gap_inner as f32, 0.0, 200.0)?;
@@ -574,6 +646,12 @@ impl Settings {
             .into_iter()
             .filter_map(|(on, w)| on.then_some(w))
             .collect::<Vec<_>>();
+
+        if !raw.launcher.web.starts_with("https://") || !raw.launcher.web.contains("{}") {
+            return Err("launcher.web debe empezar por https:// y contener {}".into());
+        }
+        let look = ctx.look(16.0);
+        let apps = ctx.apps;
 
         let mut keys = Vec::new();
         let mut seen = BTreeMap::new();
@@ -633,6 +711,10 @@ impl Settings {
             opacity: raw.opacity,
             performance: raw.performance,
             taskbar: raw.taskbar,
+            launcher: raw.launcher,
+            keyboard: raw.keyboard,
+            look,
+            apps,
             system: raw.system,
             bars,
             widgets,
@@ -656,6 +738,7 @@ mod tests {
         assert!(s.widgets.is_empty(), "el widget de ejemplo viene apagado");
         assert!(!s.sources.iter().any(Source::ticks_every_second), "de serie no debe despertar cada segundo");
         assert!(s.keys.len() > 30);
+        assert!(s.apps && s.keyboard.win && s.keyboard.alt_tab && s.taskbar.hide);
     }
 
     #[test]
@@ -676,6 +759,8 @@ mod tests {
             ("[[rule]]\nfloat = true", "rule 1"),
             ("[animations]\nduration_ms = 99999", "duration_ms"),
             ("[theme]\nfont_size = nan", "font_size"),
+            ("[[bar]]\nleft = [{type='icon', icon='nada'}]", "«nada»"),
+            ("[launcher]\nweb = 'file:///c:/{}'", "launcher.web"),
         ] {
             let e = Settings::parse(text).unwrap_err();
             assert!(e.contains(expect), "{text} -> {e}");
