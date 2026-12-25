@@ -3,7 +3,8 @@
 El archivo está en `%APPDATA%\Tessera\tessera.toml`. Se crea la primera vez y se
 vuelve a leer cada vez que lo guardas. Si tiene un error, Tessera avisa, indica
 dónde está y conserva la configuración anterior. `tesserac check` lo valida sin
-aplicarlo.
+aplicarlo. Si nunca lo cambiaste, una versión nueva lo renueva y guarda el anterior
+al lado, con su número de versión.
 
 ## Secciones
 
@@ -17,6 +18,8 @@ aplicarlo.
 | `[opacity]` | `enabled`, `inactive` (0.2 a 1) |
 | `[performance]` | `pause_fullscreen`, `sample_ms`: cada cuánto se leen CPU, RAM, etc. |
 | `[taskbar]` | `hide`: oculta la barra de Windows mientras Tessera esté abierto |
+| `[keyboard]` | `win`: la tecla Windows abre el inicio; `alt_tab`: Alt+Tab de Tessera |
+| `[launcher]` | `web`: dirección del buscador, con `{}` donde va el texto |
 | `[system]` | `dark_mode`, `transparency`, `taskbar_align`, `show_extensions`, `show_hidden_files`, `clock_seconds`, `wallpaper` |
 
 Lo que no pongas en `[system]` no se toca. Si quitas una opción que habías puesto,
@@ -24,7 +27,7 @@ vuelve el valor que tenía Windows antes.
 
 Disposiciones: `dwindle`, `master`, `columns`, `rows`, `grid`, `monocle`.
 
-Curvas: `linear`, `out-cubic`, `out-expo`, `in-out-cubic`.
+Curvas: `spring` (de serie; conserva la velocidad si cambia el destino), `linear`, `out-cubic`, `out-expo`, `in-out-cubic`.
 
 ## Atajos
 
@@ -41,7 +44,7 @@ teclas de función. Windows reserva muchas combinaciones con `win`.
 
 ## Comandos
 
-Valen en atajos, en `on_click` y, salvo `exec` y `open`, en `tesserac`.
+Valen en atajos, en `on_click` y, salvo `exec`, `open`, `power` y `app`, en `tesserac`.
 
 | Comando | Efecto |
 | --- | --- |
@@ -52,6 +55,11 @@ Valen en atajos, en `on_click` y, salvo `exec` y `open`, en `tesserac`.
 | `send 1`…`9`, `send monitor next\|prev` | Envía la ventana |
 | `layout <nombre>\|next` | Cambia la disposición |
 | `toggle float\|monocle\|pause\|bar\|widgets` | Alterna |
+| `toggle launcher\|controls` | Abre o cierra el inicio o los ajustes rápidos |
+| `toggle taskbar` | Muestra un momento la barra de Windows |
+| `toggle dark` | Modo claro u oscuro de Windows |
+| `app 1`…`99` | Programa de la barra, por posición |
+| `power lock\|sleep\|restart\|shutdown\|signout` | Equipo |
 | `resize <-50 a 50>`, `balance`, `swap main` | Ajusta el reparto |
 | `close`, `retile`, `reload`, `quit` | |
 | `volume <-100 a 100>`, `volume mute` | Volumen |
@@ -75,7 +83,8 @@ Si coinciden varias reglas, manda la última.
 ## Barra
 
 `[[bar]]` admite `position`, `monitor`, `height`, `margin`, `radius`, `padding`,
-`gap`, `background` y las listas `left`, `center` y `right`. Puedes poner varias.
+`gap`, `background` y las listas `left`, `center` y `right`. Puedes poner varias. Con
+`islands = true` cada lista lleva su propio fondo y entre ellas se ve el escritorio.
 
 ## Widgets
 
@@ -93,6 +102,8 @@ Elementos:
 | `ring` | `value`, `max`, `track`, `thickness` |
 | `graph` | `value`, `max` |
 | `workspaces` | `accent` |
+| `icon` | `icon`, `size`: `start` `search` `settings` `controls` `volume` `power` `lock` `up` `down` `play` `music` `network` `wifi` `folder` `bell` `calendar` `window` `web` `moon` `dark` `layout` `taskbar` |
+| `apps` | `size`, `accent`: programas anclados y abiertos |
 | `row`, `column` | `children`, `gap` |
 | `spacer` | Empuja lo que sigue hacia el otro extremo |
 

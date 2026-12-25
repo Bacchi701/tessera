@@ -235,7 +235,10 @@ pub fn classify(h: HWND) -> Kind {
             return Kind::Untitled;
         }
         let owned = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
-        if owned || ex.contains(WS_EX_DLGMODALFRAME) || ex.contains(WS_EX_TOPMOST) {
+        // Algunos programas usan un diálogo como ventana principal; se reconocen
+        // porque se pueden minimizar.
+        let dialog = ex.contains(WS_EX_DLGMODALFRAME) && !st.contains(WS_MINIMIZEBOX);
+        if owned || dialog || ex.contains(WS_EX_TOPMOST) {
             Kind::Float
         } else if st.contains(WS_THICKFRAME) {
             Kind::Tile

@@ -39,6 +39,17 @@ fn write(text: &str) {
     }
 }
 
+fn click(x: i32, y: i32) {
+    let _ = unsafe { SetCursorPos(x, y) };
+    wait(60);
+    for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
+        let mi = MOUSEINPUT { dwFlags: flags, ..Default::default() };
+        let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
+        unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+        wait(40);
+    }
+}
+
 fn front() -> isize {
     id(unsafe { GetForegroundWindow() })
 }
@@ -78,6 +89,39 @@ fn escritorio_completo() {
     tap(VK_ESCAPE);
     until("inicio cerrado", || panel().is_none());
     until("el teclado vuelve", || front() == b);
+
+    // Buscar un programa y abrirlo con Intro.
+    tap(VK_LWIN);
+    until("inicio otra vez", || panel().is_some_and(|p| p == front()));
+    write("character map");
+    wait(200);
+    tap(VK_RETURN);
+    let map = || unsafe { FindWindowW(None, windows::core::w!("Character Map")) }.map(id).unwrap_or(0);
+    until("programa abierto", || map() != 0 && front() == map());
+    let c = map();
+    // Un clic en su botón lo minimiza y otro lo recupera.
+    let button = || {
+        let s = t.ask("query state");
+        let apps = s["apps"].as_array().unwrap().clone();
+        let i = apps.iter().position(|a| a["windows"].as_array().unwrap().contains(&c.into()))?;
+        let bar = win::screens()[0].full;
+        Some((bar.w / 2 - apps.len() as i32 * 21 + 42 * i as i32 + 21, bar.h - 32))
+    };
+    until("con su botón", || button().is_some());
+    wait(500);
+    let (x, y) = button().unwrap();
+    click(x, y);
+    until("minimizado", || unsafe { IsIconic(hwnd(c)) }.as_bool());
+    wait(400);
+    click(x, y);
+    until("recuperado", || front() == c && !unsafe { IsIconic(hwnd(c)) }.as_bool());
+    wait(500);
+    capture("programa");
+    close(c);
+    until("cerrado", || map() == 0);
+    until("queda la anterior", || front() == b || front() == a);
+    let _ = unsafe { SetForegroundWindow(hwnd(b)) };
+    wait(600);
 
     t.ask("toggle controls");
     until("controles", || panel().is_some());

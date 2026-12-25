@@ -257,7 +257,6 @@ struct App {
     /// Ventanas por uso, la última primero.
     recent: Vec<isize>,
     panel: Option<panel::Open>,
-    panel_closed: Option<(Panel, Instant)>,
     clock: Option<animator::Clock>,
     keys: Option<Keys>,
     /// La barra de Windows está a la vista a petición del usuario.
@@ -356,7 +355,6 @@ impl App {
                 owners: HashMap::new(),
                 recent: vec![],
                 panel: None,
-                panel_closed: None,
                 clock: None,
                 keys: None,
                 peeking: false,

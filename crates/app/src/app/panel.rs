@@ -174,11 +174,6 @@ impl App {
         if same {
             return self.close_panel(true);
         }
-        // El clic que cerró el panel por perder el foco es el mismo que lo pide.
-        if self.panel_closed.is_some_and(|(p, at)| p == which && at.elapsed() < Duration::from_millis(250)) {
-            self.panel_closed = None;
-            return;
-        }
         self.panel = None;
         let view = match which {
             Panel::Launcher => {
@@ -232,11 +227,6 @@ impl App {
         p.settled = false;
         p.since = Instant::now();
         let (to, had) = (p.back, unsafe { GetForegroundWindow() } == p.surface.hwnd);
-        self.panel_closed = match p.view {
-            View::Launcher(_) => Some((Panel::Launcher, Instant::now())),
-            View::Controls(_) => Some((Panel::Controls, Instant::now())),
-            View::Switcher(_) => None,
-        };
         if back && had {
             self.focus((to != 0).then_some(to));
         }

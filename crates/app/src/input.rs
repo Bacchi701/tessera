@@ -114,6 +114,12 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WIN_USED.store(true, Relaxed);
         return next();
     }
+    let alt = k.flags.contains(LLKHF_ALTDOWN);
+    if SWITCHING.load(Relaxed) && down && !alt {
+        // Alt se soltó sin que llegara el aviso, por ejemplo con Ctrl+Alt+Supr.
+        SWITCHING.store(false, Relaxed);
+        tell(CANCEL);
+    }
     if SWITCHING.load(Relaxed) {
         if !down && matches!(key, VK_LMENU | VK_RMENU | VK_MENU) {
             SWITCHING.store(false, Relaxed);
@@ -136,7 +142,6 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             return LRESULT(1);
         }
     }
-    let alt = k.flags.contains(LLKHF_ALTDOWN);
     let ctrl = || unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
     if key == VK_TAB && down && alt && ALT_TAB.load(Relaxed) && !ctrl() {
         if !SWITCHING.swap(true, Relaxed) {
