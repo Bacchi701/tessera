@@ -18,8 +18,8 @@ main_ratio = 0.5
 
 [animations]
 enabled = true
-duration_ms = 160
-easing = "out-expo"     # linear, out-cubic, out-expo, in-out-cubic
+duration_ms = 320
+easing = "spring"       # spring, linear, out-cubic, out-expo, in-out-cubic
 
 [borders]
 enabled = true
@@ -127,10 +127,6 @@ children = [
 "alt+shift+q" = "close"
 "alt+shift+r" = "reload"
 "alt+shift+p" = "toggle pause"
-
-[[rule]]
-exe = "Taskmgr.exe"
-float = true
 
 [[rule]]
 class = "OperationStatusWindow" # copiar y mover archivos

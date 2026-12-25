@@ -17,6 +17,7 @@ pub mod paths;
 pub mod programs;
 pub mod recovery;
 pub mod sample;
+pub mod stage;
 pub mod surface;
 pub mod tray;
 pub mod tweaks;

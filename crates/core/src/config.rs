@@ -86,7 +86,7 @@ pub struct Animations {
 }
 impl Default for Animations {
     fn default() -> Self {
-        Self { enabled: true, duration_ms: 160, easing: Easing::OutExpo }
+        Self { enabled: true, duration_ms: 320, easing: Easing::Spring }
     }
 }
 

@@ -12,7 +12,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::PCWSTR;
 
 pub struct Tessera {
     pub child: Child,
@@ -61,7 +61,7 @@ impl Drop for Tessera {
     fn drop(&mut self) {
         if std::thread::panicking() {
             eprintln!("--- estado\n{:#?}", self.try_ask("query state"));
-            for h in win::top_level().into_iter().filter(|h| win::class(*h) == "PruebaTessera") {
+            for h in win::top_level().into_iter().filter(|h| win::class(*h).starts_with("PruebaTessera")) {
                 eprintln!("{} visible {:?} total {:?}", id(h), win::visible_rect(h), win::window_rect(h));
             }
         }
@@ -83,28 +83,60 @@ pub fn until(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    unsafe { DefWindowProcW(h, m, w, l) }
+    unsafe {
+        let data = GetWindowLongPtrW(h, GWLP_USERDATA);
+        let (min_w, min_h, secret) = ((data & 0xFFFF) as i32, (data >> 16 & 0xFFFF) as i32, data >> 32 != 0);
+        match m {
+            WM_GETMINMAXINFO if min_w > 0 && !secret => {
+                (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: min_w, y: min_h };
+                return LRESULT(0);
+            }
+            // Un programa que impone su mínimo sin declararlo.
+            WM_WINDOWPOSCHANGING if min_w > 0 && secret => {
+                let p = &mut *(l.0 as *mut WINDOWPOS);
+                (p.cx, p.cy) = (p.cx.max(min_w), p.cy.max(min_h));
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(h, m, w, l)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub style: WINDOW_STYLE,
+    pub color: u32,
+    /// Tamaño mínimo que impone, y si lo oculta cuando Windows pregunta.
+    pub min: (i32, i32),
+    pub secret: bool,
+}
+
+pub const NORMAL: Shape = Shape { style: WS_OVERLAPPEDWINDOW, color: 0xFFFFFF, min: (0, 0), secret: false };
+
+pub fn window(title: &str, popup: bool) -> isize {
+    open(title, Shape { style: if popup { WS_POPUP } else { WS_OVERLAPPEDWINDOW }, ..NORMAL })
 }
 
 /// Ventana de prueba en su propio hilo, como si fuera otro programa.
-pub fn window(title: &str, popup: bool) -> isize {
+pub fn open(title: &str, shape: Shape) -> isize {
     let (tx, rx) = channel();
     let title = win::wide(title);
     std::thread::spawn(move || unsafe {
+        let class = win::wide(&format!("PruebaTessera{:06x}", shape.color));
         RegisterClassExW(&WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(proc),
             hInstance: win::instance(),
-            lpszClassName: w!("PruebaTessera"),
-            hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            hbrBackground: CreateSolidBrush(COLORREF(shape.color)),
             ..Default::default()
         });
-        let style = if popup { WS_POPUP } else { WS_OVERLAPPEDWINDOW };
         let h = CreateWindowExW(
             WS_EX_APPWINDOW,
-            w!("PruebaTessera"),
+            PCWSTR(class.as_ptr()),
             PCWSTR(title.as_ptr()),
-            style | WS_VISIBLE,
+            shape.style,
             100,
             100,
             500,
@@ -115,6 +147,9 @@ pub fn window(title: &str, popup: bool) -> isize {
             None,
         )
         .unwrap();
+        let data = shape.min.0 as isize | (shape.min.1 as isize) << 16 | (shape.secret as isize) << 32;
+        SetWindowLongPtrW(h, GWLP_USERDATA, data);
+        let _ = ShowWindow(h, SW_SHOW);
         let _ = SetForegroundWindow(h);
         tx.send(id(h)).unwrap();
         let mut m = MSG::default();
@@ -137,4 +172,53 @@ pub fn settled(t: &Tessera, h: isize) -> bool {
     let (Some(want), Some(have)) = (t.tile(h), win::visible_rect(hwnd(h))) else { return false };
     let near = |a: i32, b: i32| (a - b).abs() <= 1;
     near(want.x, have.x) && near(want.y, have.y) && near(want.w, have.w) && near(want.h, have.h)
+}
+
+/// Deja en el registro una captura de pantalla reducida, para poder verla desde
+/// la integración continua. Se toma al instante; la conversión viene después.
+pub fn capture(name: &str) {
+    let file = std::env::temp_dir().join(format!("tessera-{name}.bmp"));
+    std::fs::write(&file, screen_bmp()).unwrap();
+    let script = r#"Add-Type -A System.Drawing
+        $i=[Drawing.Image]::FromFile($env:BMP); $m=New-Object IO.MemoryStream
+        $i.Save($m,[Drawing.Imaging.ImageFormat]::Jpeg); 'JPG:'+$env:NOMBRE+':'+[Convert]::ToBase64String($m.ToArray())"#;
+    let args = ["-NoProfile", "-Command", script];
+    let _ = Command::new("powershell").args(args).env("BMP", &file).env("NOMBRE", name).status();
+}
+
+fn screen_bmp() -> Vec<u8> {
+    unsafe {
+        let r = win::screens()[0].full;
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, r.w, r.h);
+        let old = SelectObject(dc, bmp.into());
+        BitBlt(dc, 0, 0, r.w, r.h, Some(screen), r.x, r.y, SRCCOPY).unwrap();
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: r.w,
+                biHeight: r.h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut px = vec![0u8; (r.w * r.h * 4) as usize];
+        SelectObject(dc, old);
+        GetDIBits(dc, bmp, 0, r.h as u32, Some(px.as_mut_ptr() as _), &mut info, DIB_RGB_COLORS);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        let mut out = Vec::with_capacity(px.len() + 54);
+        out.extend(b"BM");
+        out.extend((px.len() as u32 + 54).to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(54u32.to_le_bytes());
+        out.extend(std::slice::from_raw_parts(&info.bmiHeader as *const _ as *const u8, 40));
+        out.extend(px);
+        out
+    }
 }

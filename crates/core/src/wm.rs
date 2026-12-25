@@ -3,8 +3,9 @@
 
 use crate::command::{Command, WORKSPACES};
 use crate::geom::{Dir, Rect, neighbor};
-use crate::layout::{Layout, MAX_RATIO, MIN_RATIO, arrange};
+use crate::layout::{Layout, MAX_RATIO, MIN_RATIO, Min, arrange};
 use serde::Serialize;
+use std::collections::HashMap;
 
 pub type WinId = isize;
 
@@ -86,6 +87,16 @@ pub struct Wm {
     pub monitors: Vec<Monitor>,
     pub workspaces: Vec<Workspace>,
     pub focused_monitor: usize,
+    #[serde(skip)]
+    limits: HashMap<WinId, Limit>,
+}
+
+/// Lo que una ventana admite de tamaño.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limit {
+    pub min: Min,
+    /// No se puede redimensionar: se centra en su hueco.
+    pub fixed: bool,
 }
 
 impl Wm {
@@ -101,7 +112,7 @@ impl Wm {
                 home: None,
             })
             .collect();
-        Self { tuning, monitors: vec![], workspaces, focused_monitor: 0 }
+        Self { tuning, monitors: vec![], workspaces, focused_monitor: 0, limits: HashMap::new() }
     }
 
     /// Aplica una configuración nueva sin perder el orden de las ventanas.
@@ -186,7 +197,17 @@ impl Wm {
         ws.focused = Some(id);
     }
 
+    pub fn limit(&self, id: WinId) -> Limit {
+        self.limits.get(&id).copied().unwrap_or_default()
+    }
+
+    /// Anota lo que admite una ventana. Devuelve si cambió algo.
+    pub fn set_limit(&mut self, id: WinId, limit: Limit) -> bool {
+        self.limits.insert(id, limit) != Some(limit)
+    }
+
     pub fn remove(&mut self, id: WinId) -> bool {
+        self.limits.remove(&id);
         match self.workspace_of(id) {
             Some(w) => {
                 self.ws_mut(w).remove(id);
@@ -240,13 +261,27 @@ impl Wm {
         self.add(id, None, float, Some(to));
     }
 
-    fn tiles(&self, m: &Monitor) -> Vec<(WinId, Rect)> {
+    /// Huecos del reparto, uno por ventana en mosaico.
+    fn cells(&self, m: &Monitor) -> Vec<(WinId, Rect)> {
         let ws = self.ws(m.active);
         let px = |v: i32| (v as f32 * m.scale).round() as i32;
         let area = m.area.inset(px(self.tuning.gap_outer));
-        let rects =
-            arrange(ws.layout, area, ws.tiled.len(), &ws.ratios, self.tuning.main_ratio, px(self.tuning.gap_inner));
+        let mins: Vec<Min> = ws.tiled.iter().map(|w| self.limit(*w).min).collect();
+        let rects = arrange(ws.layout, area, &mins, &ws.ratios, self.tuning.main_ratio, px(self.tuning.gap_inner));
         ws.tiled.iter().copied().zip(rects).collect()
+    }
+
+    /// Sitio exacto de cada ventana dentro de su hueco.
+    fn tiles(&self, m: &Monitor) -> Vec<(WinId, Rect)> {
+        let mut out = self.cells(m);
+        for (id, r) in &mut out {
+            let l = self.limit(*id);
+            if l.fixed {
+                let (w, h) = (l.min.0.min(r.w), l.min.1.min(r.h));
+                *r = Rect::new(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h);
+            }
+        }
+        out
     }
 
     pub fn plan(&self) -> Plan {
@@ -288,10 +323,12 @@ impl Wm {
     /// al borde que movió.
     pub fn resized(&mut self, id: WinId, new: Rect) {
         let Some(m) = self.monitors.iter().find(|m| self.ws(m.active).tiled.contains(&id)).copied() else { return };
-        let tiles = self.tiles(&m);
+        let mut tiles = self.cells(&m);
+        let Some(old) = tiles.iter().find(|t| t.0 == id).map(|t| t.1) else { return };
+        // Las que comparten hueco cuentan como una.
+        tiles.dedup_by_key(|t| t.1);
         let n = tiles.len();
-        let Some(i) = tiles.iter().position(|t| t.0 == id).filter(|_| n > 1) else { return };
-        let old = tiles[i].1;
+        let Some(i) = tiles.iter().position(|t| t.1 == old).filter(|_| n > 1) else { return };
         let layout = self.ws(m.active).layout;
         let end = tiles.iter().map(|t| (t.1.right(), t.1.bottom())).fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
         let gap = (self.tuning.gap_inner as f32 * m.scale).round() as i32;
@@ -582,6 +619,23 @@ mod tests {
         r.h += 60;
         w.resized(2, r);
         assert!((w.tile_of(2).unwrap().h - r.h).abs() <= 1);
+    }
+
+    #[test]
+    fn respeta_el_tamano_minimo_y_centra_las_fijas() {
+        let mut w = wm(1);
+        w.add(1, None, false, None);
+        w.add(2, None, false, None);
+        assert!(w.set_limit(2, Limit { min: (1010, 600), fixed: false }));
+        assert!(!w.set_limit(2, Limit { min: (1010, 600), fixed: false }));
+        assert_eq!(w.tile_of(2).unwrap().w, 1010);
+        w.set_limit(2, Limit { min: (400, 300), fixed: true });
+        let (cell, tile) = (w.cells(&w.monitors[0])[1].1, w.tile_of(2).unwrap());
+        assert_eq!((tile.w, tile.h, tile.center()), (400, 300, cell.center()));
+        w.run(&Command::Send(3));
+        assert!(w.limit(2).fixed, "cambiar de escritorio no lo olvida");
+        w.remove(2);
+        assert_eq!(w.limit(2), Limit::default());
     }
 
     #[test]

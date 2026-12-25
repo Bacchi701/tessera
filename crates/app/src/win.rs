@@ -151,6 +151,8 @@ pub fn is_shell(h: HWND) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Kind {
     Tile,
+    /// Ventana principal de tamaño invariable: ocupa un hueco, centrada en él.
+    Fixed,
     Float,
     /// Podría ser gestionable en cuanto tenga título.
     Untitled,
@@ -180,15 +182,35 @@ pub fn classify(h: HWND) -> Kind {
             return Kind::Untitled;
         }
         let owned = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
-        let resizable = st.contains(WS_THICKFRAME);
-        if owned || !resizable || ex.contains(WS_EX_DLGMODALFRAME) || ex.contains(WS_EX_TOPMOST) {
+        if owned || ex.contains(WS_EX_DLGMODALFRAME) || ex.contains(WS_EX_TOPMOST) {
             Kind::Float
-        } else {
+        } else if st.contains(WS_THICKFRAME) {
             Kind::Tile
+        } else if st.contains(WS_MINIMIZEBOX) {
+            // Los diálogos y las pantallas de carga no se pueden minimizar; las
+            // ventanas principales, sí.
+            Kind::Fixed
+        } else {
+            Kind::Float
         }
     }
 }
 
+/// Tamaño mínimo que declara una ventana, sin contar los bordes invisibles. Es la
+/// misma pregunta que le hace Windows cuando se arrastra su borde.
+pub fn min_size(h: HWND, shadow: [i32; 4]) -> (i32, i32) {
+    let mut m = MINMAXINFO::default();
+    let lp = LPARAM(&mut m as *mut _ as isize);
+    let ok = unsafe { SendMessageTimeoutW(h, WM_GETMINMAXINFO, WPARAM(0), lp, SMTO_ABORTIFHUNG, 100, None) };
+    if ok.0 == 0 {
+        return (0, 0);
+    }
+    let [l, t, r, b] = shadow;
+    let of = |v: i32, edges: i32| (v - edges).clamp(0, 16384);
+    (of(m.ptMinTrackSize.x, l + r), of(m.ptMinTrackSize.y, t + b))
+}
+
+/// De arriba abajo en el orden de apilado.
 pub fn top_level() -> Vec<HWND> {
     unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
         unsafe { (*(out.0 as *mut Vec<HWND>)).push(h) };
