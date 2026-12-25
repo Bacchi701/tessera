@@ -99,6 +99,9 @@ pub struct Limit {
     pub fixed: bool,
 }
 
+/// Por debajo de esto una ventana no sirve de nada, aunque el programa lo admita.
+const USABLE: Min = (200, 120);
+
 impl Wm {
     pub fn new(tuning: Tuning) -> Self {
         let workspaces = (1..=WORKSPACES)
@@ -266,7 +269,11 @@ impl Wm {
         let ws = self.ws(m.active);
         let px = |v: i32| (v as f32 * m.scale).round() as i32;
         let area = m.area.inset(px(self.tuning.gap_outer));
-        let mins: Vec<Min> = ws.tiled.iter().map(|w| self.limit(*w).min).collect();
+        let least = |w: &WinId| {
+            let l = self.limit(*w);
+            if l.fixed { l.min } else { (l.min.0.max(px(USABLE.0)), l.min.1.max(px(USABLE.1))) }
+        };
+        let mins: Vec<Min> = ws.tiled.iter().map(least).collect();
         let rects = arrange(ws.layout, area, &mins, &ws.ratios, self.tuning.main_ratio, px(self.tuning.gap_inner));
         ws.tiled.iter().copied().zip(rects).collect()
     }
@@ -636,6 +643,18 @@ mod tests {
         assert!(w.limit(2).fixed, "cambiar de escritorio no lo olvida");
         w.remove(2);
         assert_eq!(w.limit(2), Limit::default());
+    }
+
+    #[test]
+    fn una_ventana_fija_no_deja_a_la_vecina_en_una_tira() {
+        let mut w =
+            Wm::new(Tuning { gap_inner: 8, gap_outer: 8, layout: Layout::Dwindle, main_ratio: 0.5, tiling: true });
+        w.set_monitors(&[(1, Rect::new(0, 0, 1024, 712), 1.0)]);
+        (1..=4).for_each(|id| w.add(id, None, false, None));
+        w.set_limit(4, Limit { min: (477, 430), fixed: true });
+        for (id, r) in w.plan().place {
+            assert!(r.w >= USABLE.0 && r.h >= USABLE.1, "{id}: {r:?}");
+        }
     }
 
     #[test]

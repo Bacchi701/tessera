@@ -117,6 +117,9 @@ fn escritorio_completo() {
     until("recuperado", || front() == c && !unsafe { IsIconic(hwnd(c)) }.as_bool());
     wait(500);
     capture("programa");
+    let (r, o) = (win::visible_rect(hwnd(c)).unwrap(), win::visible_rect(hwnd(b)).unwrap());
+    let apart = r.x + 2 >= o.right() || o.x + 2 >= r.right() || r.y + 2 >= o.bottom() || o.y + 2 >= r.bottom();
+    assert!(apart || t.tile(b) == t.tile(c), "encimadas: {r:?} {o:?}");
     close(c);
     until("cerrado", || map() == 0);
     until("queda la anterior", || front() == b || front() == a);

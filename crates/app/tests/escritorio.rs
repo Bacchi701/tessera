@@ -154,7 +154,13 @@ fn recorrido_completo() {
     // Pantalla completa: se pausa y la barra desaparece.
     let game = window("flotante juego", true);
     let full = win::screens()[0].full;
-    unsafe { SetWindowPos(hwnd(game), Some(HWND_TOP), full.x, full.y, full.w, full.h, SWP_SHOWWINDOW).unwrap() };
+    // Al volver la barra de tareas, Windows recoloca las ventanas con el sitio que
+    // tenían un momento antes, y puede deshacer el cambio recién hecho.
+    until("a pantalla completa", || {
+        let _ = unsafe { SetWindowPos(hwnd(game), Some(HWND_TOP), full.x, full.y, full.w, full.h, SWP_SHOWWINDOW) };
+        std::thread::sleep(Duration::from_millis(300));
+        win::window_rect(hwnd(game)) == Some(full)
+    });
     let _ = unsafe { SetForegroundWindow(hwnd(game)) };
     until("pausa en pantalla completa", || t.ask("query stats")["activity"]["fullscreen"] == true);
     let s = t.ask("query state");
