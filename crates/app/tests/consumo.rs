@@ -14,7 +14,9 @@ const CPU_PERCENT: f64 = 0.5;
 #[test]
 fn cumple_las_metas() {
     // Con el widget de ejemplo encendido, que es más exigente que la base.
-    let t = Tessera::start(&DEFAULT.replace("enabled = false\nanchor", "enabled = true\nlayer = \"top\"\nanchor"));
+    let on = DEFAULT.replace("enabled = false\nanchor", "enabled = true\nlayer = \"top\"\nanchor");
+    assert_ne!(on, DEFAULT);
+    let t = Tessera::start(&on);
     let (a, b) = (window("a", false), window("b", false));
     until("mosaico", || settled(&t, a) && settled(&t, b));
     std::thread::sleep(Duration::from_secs(3));

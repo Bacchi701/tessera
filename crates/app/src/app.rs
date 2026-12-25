@@ -52,6 +52,7 @@ const T_CHECK: usize = 3;
 const T_FULLSCREEN: usize = 4;
 const T_RELOAD: usize = 5;
 const T_SCREENS: usize = 6;
+const T_TASKBAR: usize = 7;
 
 enum Event {
     Message(HWND, u32, usize, isize),
@@ -319,7 +320,7 @@ impl App {
         self.apply_system();
         self.register_keys();
         if self.settings.taskbar.hide {
-            recovery::hide_taskbar();
+            self.hide_taskbar();
         }
         self.refresh_screens(true);
         for h in win::top_level().into_iter().rev() {
@@ -457,7 +458,7 @@ impl App {
                 // El Explorador se reinició.
                 self.tray.add();
                 if self.settings.taskbar.hide {
-                    recovery::hide_taskbar();
+                    self.hide_taskbar();
                 }
                 self.refresh_screens(true);
                 self.arrange(false);
@@ -496,6 +497,12 @@ impl App {
                 self.stop_timer(T_RELOAD);
                 self.reload(false);
             }
+            T_TASKBAR => {
+                self.stop_timer(T_TASKBAR);
+                if self.settings.taskbar.hide {
+                    recovery::keep_taskbar_hidden();
+                }
+            }
             T_SCREENS => {
                 self.stop_timer(T_SCREENS);
                 self.refresh_screens(false);
@@ -525,6 +532,10 @@ impl App {
                     self.arrange(true);
                 } else if self.hidden.contains(&h) {
                     self.check_later(h, 0);
+                } else if self.settings.taskbar.hide
+                    && matches!(win::class(win::hwnd(h)).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+                {
+                    self.timer(T_TASKBAR, 100);
                 }
             }
             EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_SYSTEM_MINIMIZESTART => {
@@ -921,6 +932,11 @@ impl App {
 
     // --------------------------------------------------------- barra y widgets
 
+    fn hide_taskbar(&self) {
+        recovery::hide_taskbar();
+        self.timer(T_TASKBAR, 500);
+    }
+
     fn refresh_screens(&mut self, force: bool) {
         let found = win::screens();
         if found.is_empty() {
@@ -1244,7 +1260,7 @@ impl App {
         self.register_keys();
         self.apply_system();
         if self.settings.taskbar.hide {
-            recovery::hide_taskbar()
+            self.hide_taskbar()
         } else {
             recovery::restore_taskbar()
         }

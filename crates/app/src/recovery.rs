@@ -145,8 +145,7 @@ fn appbar_state(msg: u32, state: u32) -> u32 {
 }
 
 pub fn hide_taskbar() {
-    let bars = taskbars();
-    if bars.is_empty() {
+    if taskbars().is_empty() {
         return;
     }
     let current = appbar_state(ABM_GETSTATE, 0);
@@ -155,8 +154,15 @@ pub fn hide_taskbar() {
     }
     // En modo automático deja de reservar espacio en la pantalla.
     appbar_state(ABM_SETSTATE, ABS_AUTOHIDE);
-    for h in bars {
-        let _ = unsafe { ShowWindow(h, SW_HIDE) };
+    keep_taskbar_hidden();
+}
+
+/// El Explorador vuelve a mostrarla al cambiar su modo o el área de trabajo.
+pub fn keep_taskbar_hidden() {
+    for h in taskbars() {
+        if unsafe { IsWindowVisible(h) }.as_bool() {
+            let _ = unsafe { ShowWindow(h, SW_HIDE) };
+        }
     }
 }
 
