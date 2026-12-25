@@ -1,0 +1,137 @@
+//! La barra se mueve cuando algo cambia y no gasta nada cuando no.
+#![cfg(windows)]
+
+mod comun;
+
+use comun::*;
+use std::time::{Duration, Instant};
+use tessera_app::win;
+use tessera_core::config::DEFAULT;
+use tessera_core::geom::Rect;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Claridad de un punto de la pantalla.
+fn light(x: i32, y: i32) -> u32 {
+    let c = unsafe {
+        let dc = GetDC(None);
+        let c = GetPixel(dc, x, y).0;
+        ReleaseDC(None, dc);
+        c
+    };
+    (c & 0xFF) + (c >> 8 & 0xFF) + (c >> 16 & 0xFF)
+}
+
+/// Los valores por los que pasa algo durante un rato, sin repetir los seguidos.
+fn follow<T: PartialEq>(ms: u64, read: impl Fn() -> T) -> Vec<T> {
+    let (mut all, start) = (vec![], Instant::now());
+    while start.elapsed() < Duration::from_millis(ms) {
+        let v = read();
+        if all.last() != Some(&v) {
+            all.push(v);
+        }
+        wait(4);
+    }
+    all
+}
+
+#[test]
+fn la_barra_se_anima_y_descansa() {
+    let away = || drop(unsafe { SetCursorPos(400, 300) });
+    away();
+    let t = Tessera::start(DEFAULT);
+    let state = || t.ask("query state");
+    let count = |what: &str| t.ask("query stats")[what].as_u64().unwrap();
+    let still = || until("quieto", || state()["moving"] == false);
+    let button = |does: &str| -> Option<Rect> {
+        let s = state();
+        s["buttons"].as_array().unwrap().iter().find(|b| b["does"] == does).map(|b| rect(&b["rect"]))
+    };
+    until("lista de programas", || state()["installed"].as_u64().unwrap() > 5);
+    let a = window("primera", false);
+    until("mosaico", || settled(&t, a));
+    until("con su botón", || button("App(0)").is_some());
+    wait(800);
+    still();
+
+    // Al pasar el ratón se enciende poco a poco, y al salir se apaga igual.
+    let r = button("App(0)").unwrap();
+    let (x, y) = (r.x + r.w / 2, r.y + 3);
+    let base = light(x, y);
+    let before = count("paints");
+    let _ = unsafe { SetCursorPos(x, y + 10) };
+    let on = follow(500, || light(x, y));
+    println!("encender {on:?} con {} dibujos", count("paints") - before);
+    assert!(on.len() >= 4 && on.is_sorted() && on[on.len() - 1] > base, "{base} {on:?}");
+    still();
+    capture("ratón");
+    away();
+    let off = follow(700, || light(x, y));
+    println!("apagar {off:?}");
+    assert!(off.len() >= 4 && off.iter().rev().is_sorted() && off[off.len() - 1] == base, "{base} {off:?}");
+    still();
+
+    // Un programa nuevo se hace sitio entre los demás en vez de aparecer de golpe.
+    let place = |does: &'static str| move || button(does).map(|r| r.x);
+    let before = count("paints");
+    let class = Shape { color: 0x2080E0, ..NORMAL };
+    let b = open("segunda", class);
+    let moves = follow(1500, place("App(0)"));
+    println!("abrir: {moves:?} con {} dibujos", count("paints") - before);
+    // Las dos ventanas son del mismo programa: su botón no se mueve, pero se marca.
+    assert!(count("paints") > before);
+    still();
+    let _ = std::process::Command::new("charmap.exe").spawn();
+    let moves = follow(3000, place("App(0)"));
+    println!("abrir otro programa: {moves:?}");
+    assert!(moves.len() >= 5, "se aparta poco a poco: {moves:?}");
+    still();
+    capture("abierto");
+    let map = win::top_level().into_iter().find(|h| win::title(*h) == "Character Map").map(win::id).unwrap();
+    close(map);
+    let back = follow(2000, place("App(0)"));
+    println!("cerrar: {back:?}");
+    assert!(back.len() >= 5 && back.last() == moves.first(), "{back:?}");
+    still();
+
+    // La marca del escritorio va de uno a otro.
+    t.ask("send 2");
+    until("dos escritorios", || button("Workspace(2)").is_some());
+    wait(600);
+    still();
+    let before = count("paints");
+    t.ask("workspace 2");
+    wait(40);
+    capture("escritorio");
+    wait(700);
+    still();
+    let frames = count("paints") - before;
+    println!("cambiar de escritorio: {frames} dibujos");
+    assert!(frames >= 5, "{frames}");
+
+    // Quieta, ni dibuja ni despierta más que por el reloj.
+    wait(1500);
+    let (paints, wakes) = (count("paints"), count("wakeups"));
+    wait(4000);
+    let (paints, wakes) = (count("paints") - paints, count("wakeups") - wakes);
+    println!("en reposo: {paints} dibujos y {wakes} despertares en 4 s");
+    // Cada pregunta de la prueba también lo despierta.
+    assert!(paints <= 1 && wakes <= 10, "{paints} {wakes}");
+
+    // Con las animaciones apagadas, todo cambia de una vez.
+    let still_config = DEFAULT.replacen("[animations]\nenabled = true", "[animations]\nenabled = false", 1);
+    assert_ne!(still_config, DEFAULT);
+    std::fs::write(t.dir.join("tessera.toml"), still_config).unwrap();
+    wait(1500);
+    still();
+    let r = button("App(0)").unwrap();
+    let (x, y) = (r.x + r.w / 2, r.y + 3);
+    let before = count("paints");
+    let _ = unsafe { SetCursorPos(x, y + 10) };
+    let on = follow(400, || light(x, y));
+    println!("sin animaciones: {on:?} con {} dibujos", count("paints") - before);
+    assert!(on.len() <= 2 && count("paints") - before <= 2, "{on:?}");
+    away();
+    close(a);
+    close(b);
+}

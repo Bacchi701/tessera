@@ -10,7 +10,6 @@ use tessera_app::tweaks;
 use tessera_app::win::{self, hwnd};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
 
 const CONFIG: &str = r##"
 [theme]
@@ -130,14 +129,14 @@ fn recorrido_completo() {
 
     // Barra de tareas y ajustes de Windows: se aplican y se devuelven.
     let seconds = || tweaks::read(tweaks::ADVANCED, "ShowSecondsInSystemClock");
-    let taskbar = || unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.map(|h| visible(win::id(h)));
+    let taskbar = || win::taskbar().map(|h| visible(win::id(h)));
     let (old_seconds, old_taskbar) = (seconds(), taskbar());
     let other = if old_seconds == Some(1) { "false" } else { "true" };
     let extra = format!("{CONFIG}\n[taskbar]\nhide = true\n[system]\nclock_seconds = {other}\n");
     std::fs::write(&file, extra).unwrap();
     until("ajuste aplicado", || seconds() == Some((other == "true") as u32));
-    if old_taskbar.is_ok() {
-        until("barra de tareas oculta", || matches!(taskbar(), Ok(false)));
+    if old_taskbar.is_some() {
+        until("barra de tareas oculta", || taskbar() == Some(false));
         let area = t.ask("query state")["wm"]["monitors"][0]["area"].clone();
         let bottom = area["y"].as_i64().unwrap() + area["h"].as_i64().unwrap();
         println!("área con la barra de tareas oculta: {area}, borde inferior {bottom}");
@@ -149,7 +148,7 @@ fn recorrido_completo() {
     }
     std::fs::write(&file, CONFIG).unwrap();
     until("ajuste devuelto", || seconds() == old_seconds);
-    until("barra de tareas devuelta", || taskbar().ok() == old_taskbar.clone().ok());
+    until("barra de tareas devuelta", || taskbar() == old_taskbar);
 
     // Pantalla completa: se pausa y la barra desaparece.
     let game = window("flotante juego", true);

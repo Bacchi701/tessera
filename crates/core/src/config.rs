@@ -149,10 +149,18 @@ impl Default for Performance {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Taskbar {
     pub hide: bool,
+    /// Recibir los iconos de notificación de los programas para enseñarlos en un
+    /// panel propio.
+    pub icons: bool,
+}
+impl Default for Taskbar {
+    fn default() -> Self {
+        Self { hide: false, icons: true }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -738,7 +746,7 @@ mod tests {
         assert!(s.widgets.is_empty(), "el widget de ejemplo viene apagado");
         assert!(!s.sources.iter().any(Source::ticks_every_second), "de serie no debe despertar cada segundo");
         assert!(s.keys.len() > 30);
-        assert!(s.apps && s.keyboard.win && s.keyboard.alt_tab && s.taskbar.hide);
+        assert!(s.apps && s.keyboard.win && s.keyboard.alt_tab && s.taskbar.hide && s.taskbar.icons);
     }
 
     #[test]

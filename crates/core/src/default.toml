@@ -37,9 +37,9 @@ pause_fullscreen = true
 sample_ms = 2000
 
 # La barra de Windows se oculta mientras Tessera esté abierto y vuelve al salir.
-# El botón de la flecha la muestra un momento, con los iconos de notificación.
 [taskbar]
 hide = true
+icons = true            # la flecha enseña los iconos de notificación en un panel propio
 
 [keyboard]
 win = true              # la tecla Windows, sola, abre el inicio de Tessera
@@ -75,7 +75,7 @@ left = [
 ]
 center = [{ type = "apps", size = 26, color = "$tenue", accent = "$acento" }]
 right = [
-  { type = "icon", icon = "up", size = 12, color = "$tenue", width = 28, on_click = "toggle taskbar" },
+  { type = "icon", icon = "up", size = 12, color = "$tenue", width = 28, on_click = "toggle tray" },
   { type = "row", gap = 8, padding = 4, on_click = "toggle controls", children = [
     { type = "icon", icon = "volume", size = 14, color = "$tenue" },
     { type = "text", text = "{volume}", color = "$tenue" },

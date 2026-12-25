@@ -11,6 +11,7 @@ use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
@@ -59,9 +60,7 @@ impl Tessera {
     }
     pub fn tile(&self, h: isize) -> Option<Rect> {
         let s = self.ask("query state");
-        let t = s["tiles"].as_array()?.iter().find(|t| t["window"] == h)?.clone();
-        let n = |k: &str| t["rect"][k].as_i64().unwrap() as i32;
-        Some(Rect::new(n("x"), n("y"), n("w"), n("h")))
+        Some(rect(&s["tiles"].as_array()?.iter().find(|t| t["window"] == h)?["rect"]))
     }
     pub fn log(&self) -> String {
         std::fs::read_to_string(self.dir.join("tessera.log")).unwrap_or_default()
@@ -207,6 +206,59 @@ pub fn close(h: isize) {
 
 pub fn visible(h: isize) -> bool {
     unsafe { IsWindowVisible(hwnd(h)) }.as_bool()
+}
+
+pub fn wait(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+pub fn key(k: VIRTUAL_KEY, down: bool) {
+    let flags = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
+    let ki = KEYBDINPUT { wVk: k, dwFlags: flags, ..Default::default() };
+    let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
+    unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+    wait(30);
+}
+
+pub fn tap(k: VIRTUAL_KEY) {
+    key(k, true);
+    key(k, false);
+}
+
+pub fn write(text: &str) {
+    for c in text.encode_utf16() {
+        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            let ki = KEYBDINPUT { wScan: c, dwFlags: flags, ..Default::default() };
+            let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
+            unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+        }
+        wait(20);
+    }
+}
+
+pub fn click(x: i32, y: i32) {
+    click_with([MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP], x, y);
+}
+
+pub fn click_with(button: [MOUSE_EVENT_FLAGS; 2], x: i32, y: i32) {
+    let _ = unsafe { SetCursorPos(x, y) };
+    wait(60);
+    for flags in button {
+        let mi = MOUSEINPUT { dwFlags: flags, ..Default::default() };
+        let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
+        unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+        wait(40);
+    }
+}
+
+pub fn front() -> isize {
+    id(unsafe { GetForegroundWindow() })
+}
+
+/// Un rectángulo tal como viene en el estado.
+pub fn rect(v: &Value) -> Rect {
+    let n = |k: &str| v[k].as_i64().unwrap() as i32;
+    Rect::new(n("x"), n("y"), n("w"), n("h"))
 }
 
 pub fn settled(t: &Tessera, h: isize) -> bool {

@@ -1,7 +1,8 @@
-//! Paneles: inicio, centro de control y cambio de ventana. Cada uno recibe lo
-//! que hay que enseñar y devuelve un dibujo y su tamaño, en puntos.
+//! Paneles: centro de control, iconos de notificación y cambio de ventana. Cada uno
+//! recibe lo que hay que enseñar y devuelve un dibujo y su tamaño, en puntos. El de
+//! inicio está en [`crate::start`].
 
-use crate::command::{Command, Media, Panel, Power};
+use crate::command::{Command, Media};
 use crate::template::Time;
 use crate::ui::{Align, Color, Font, Measure, Op, RectF, Scene};
 
@@ -59,21 +60,21 @@ pub fn symbol(name: &str) -> Option<char> {
     })
 }
 
-fn glyph(name: &str) -> String {
+pub(crate) fn glyph(name: &str) -> String {
     symbol(name).map(String::from).unwrap_or_default()
 }
 
 impl Look {
-    fn font(&self, size: f32, weight: u16) -> Font {
+    pub(crate) fn font(&self, size: f32, weight: u16) -> Font {
         Font { family: self.font.clone(), size, weight }
     }
-    fn symbols(&self, size: f32) -> Font {
+    pub(crate) fn symbols(&self, size: f32) -> Font {
         Font { family: SYMBOLS.into(), size, weight: 400 }
     }
     pub fn hover(&self) -> Color {
         self.text.faded(0.09)
     }
-    fn frame(&self, w: f32, h: f32) -> Scene {
+    pub(crate) fn frame(&self, w: f32, h: f32) -> Scene {
         let mut s = Scene::default();
         let all = RectF::new(0.0, 0.0, w, h);
         s.rect(all, self.radius, self.text.faded(0.12));
@@ -82,152 +83,7 @@ impl Look {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Item {
-    pub title: String,
-    pub detail: String,
-    pub image: Option<u64>,
-    /// Símbolo de [`symbol`] si no hay imagen.
-    pub glyph: &'static str,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Launcher {
-    pub query: String,
-    /// Solo la parte visible; los índices de los clics empiezan en `first`.
-    pub items: Vec<Item>,
-    pub first: usize,
-    pub total: usize,
-    pub selected: usize,
-    /// Cuadrícula de programas en lugar de lista de resultados.
-    pub grid: bool,
-    pub spanish: bool,
-    /// Segundo clic pendiente para apagar o reiniciar.
-    pub confirm: Option<Power>,
-    pub loading: bool,
-}
-
-pub const COLUMNS: usize = 6;
-pub const GRID_ROWS: usize = 4;
-pub const LIST_ROWS: usize = 8;
-
-const WIDTH: f32 = 660.0;
 const SIDE: f32 = 18.0;
-const FIELD: f32 = 46.0;
-const BODY: f32 = 408.0;
-const FOOT: f32 = 52.0;
-
-pub fn launcher(v: &Launcher, k: &Look, m: &dyn Measure) -> ((f32, f32), Scene) {
-    let height = SIDE + FIELD + 14.0 + BODY + FOOT;
-    let mut s = k.frame(WIDTH, height);
-    let tr = |es: &'static str, en: &'static str| if v.spanish { es } else { en };
-    let inner = WIDTH - 2.0 * SIDE;
-
-    // Campo de búsqueda.
-    let field = RectF::new(SIDE, SIDE, inner, FIELD);
-    s.rect(field, 10.0, k.card);
-    let icon = RectF::new(field.x + 4.0, field.y, 40.0, FIELD);
-    s.text(icon, glyph("search"), &k.symbols(16.0), k.dim, Align::Center);
-    let font = k.font(16.0, 400);
-    let at = RectF::new(field.x + 48.0, field.y, inner - 64.0, FIELD);
-    if v.query.is_empty() {
-        let hint = tr("Busca un programa, una cuenta o en la web", "Search apps, sums or the web");
-        s.text(at, hint, &font, k.dim, Align::Left);
-        s.rect(RectF::new(at.x - 3.0, at.y + 13.0, 1.5, FIELD - 26.0), 0.0, k.accent);
-    } else {
-        // Se ve siempre el final, que es donde se escribe.
-        let mut shown = v.query.as_str();
-        while m.text(shown, &font).0 > at.w {
-            let mut c = shown.chars();
-            c.next();
-            shown = c.as_str();
-        }
-        s.text(at, shown, &font, k.text, Align::Left);
-        let x = (at.x + m.text(shown, &font).0).min(at.x + at.w);
-        s.rect(RectF::new(x, at.y + 13.0, 1.5, FIELD - 26.0), 0.0, k.accent);
-    }
-
-    let top = SIDE + FIELD + 14.0;
-    if v.items.is_empty() {
-        let text = if v.loading {
-            tr("Leyendo tus programas…", "Reading your apps…")
-        } else {
-            tr("Sin resultados", "No results")
-        };
-        s.text(RectF::new(SIDE, top, inner, 60.0), text, &k.font(14.0, 400), k.dim, Align::Center);
-    } else if v.grid {
-        let (cw, ch) = (inner / COLUMNS as f32, BODY / GRID_ROWS as f32);
-        for (i, item) in v.items.iter().enumerate() {
-            let cell = RectF::new(SIDE + cw * (i % COLUMNS) as f32, top + ch * (i / COLUMNS) as f32, cw, ch).inset(3.0);
-            s.click(cell, 10.0, Command::Pick(v.first + i));
-            if v.first + i == v.selected {
-                s.rect(cell, 10.0, k.accent.faded(0.22));
-            }
-            let box_ = RectF::new(cell.x + (cell.w - 36.0) / 2.0, cell.y + 14.0, 36.0, 36.0);
-            picture(&mut s, item, box_, k);
-            let label = RectF::new(cell.x + 6.0, cell.y + 58.0, cell.w - 12.0, 22.0);
-            s.text(label, item.title.clone(), &k.font(12.0, 400), k.text, Align::Center);
-        }
-    } else {
-        let ch = BODY / LIST_ROWS as f32;
-        for (i, item) in v.items.iter().enumerate() {
-            let row = RectF::new(SIDE, top + ch * i as f32, inner, ch - 4.0);
-            s.click(row, 10.0, Command::Pick(v.first + i));
-            if v.first + i == v.selected {
-                s.rect(row, 10.0, k.accent.faded(0.22));
-            }
-            picture(&mut s, item, RectF::new(row.x + 12.0, row.y + (row.h - 28.0) / 2.0, 28.0, 28.0), k);
-            let dw = (m.text(&item.detail, &k.font(12.0, 400)).0 + 4.0).min(inner * 0.4);
-            let title = RectF::new(row.x + 54.0, row.y, inner - 54.0 - dw - 28.0, row.h);
-            s.text(title, item.title.clone(), &k.font(14.0, 500), k.text, Align::Left);
-            let detail = RectF::new(row.x + row.w - dw - 14.0, row.y, dw, row.h);
-            s.text(detail, item.detail.clone(), &k.font(12.0, 400), k.dim, Align::Right);
-        }
-    }
-    if v.total > v.items.len() && !v.items.is_empty() {
-        let long = (BODY * v.items.len() as f32 / v.total as f32).max(30.0);
-        let room = (v.total - v.items.len()).max(1) as f32;
-        let y = top + (BODY - long) * (v.first as f32 / room).min(1.0);
-        s.rect(RectF::new(WIDTH - 9.0, y, 3.0, long), 1.5, k.text.faded(0.25));
-    }
-
-    // Pie: apagado. Lo que cierra programas pide un segundo clic.
-    let y = height - FOOT;
-    s.rect(RectF::new(SIDE, y, inner, 1.0), 0.0, k.text.faded(0.08));
-    let mut x = WIDTH - SIDE;
-    let buttons = [
-        (Power::ShutDown, "power", tr("Apagar", "Shut down")),
-        (Power::Restart, "restart", tr("Reiniciar", "Restart")),
-        (Power::Sleep, "sleep", tr("Suspender", "Sleep")),
-        (Power::Lock, "lock", tr("Bloquear", "Lock")),
-    ];
-    for (what, icon, label) in buttons {
-        let asked = v.confirm == Some(what);
-        let ask = if v.spanish { format!("¿{label}?") } else { format!("{label}?") };
-        let font = k.font(12.5, 600);
-        let w = if asked { m.text(&ask, &font).0 + 26.0 } else { 38.0 };
-        x -= w;
-        let b = RectF::new(x, y + 8.0, w - 4.0, 34.0);
-        s.click(b, 8.0, Command::Power(what));
-        if asked {
-            s.rect(b, 8.0, k.danger.faded(0.25));
-            s.text(b, ask, &font, k.danger, Align::Center);
-        } else {
-            s.text(b, glyph(icon), &k.symbols(15.0), k.text, Align::Center);
-        }
-    }
-    let b = RectF::new(SIDE, y + 8.0, 34.0, 34.0);
-    s.click(b, 8.0, Command::Open("ms-settings:".into()));
-    s.text(b, glyph("settings"), &k.symbols(15.0), k.text, Align::Center);
-    ((WIDTH, height), s)
-}
-
-fn picture(s: &mut Scene, item: &Item, rect: RectF, k: &Look) {
-    match item.image {
-        Some(image) => s.ops.push(Op::Image { rect, image }),
-        None => s.text(rect, glyph(item.glyph), &k.symbols(rect.h * 0.7), k.accent, Align::Center),
-    }
-}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Controls {
@@ -239,7 +95,8 @@ pub struct Controls {
     pub tiling: bool,
     /// Qué suena, si algún programa lo cuenta.
     pub playing: Option<(String, String)>,
-    pub cpu: f32,
+    /// Falta hasta que pasa el tiempo de la primera medida.
+    pub cpu: Option<f32>,
     pub ram: f32,
     pub own_mb: f32,
 }
@@ -305,13 +162,15 @@ pub fn controls(v: &Controls, k: &Look, m: &dyn Measure) -> ((f32, f32), Scene) 
     y += card + 12.0;
 
     // Equipo.
-    let meters = [("CPU", v.cpu), ("RAM", v.ram)];
+    let meters = [("CPU", v.cpu), ("RAM", Some(v.ram))];
     for (i, (name, value)) in meters.into_iter().enumerate() {
         let b = RectF::new(SIDE + i as f32 * (bw + gap), y, bw, 46.0);
         s.rect(b, 10.0, k.card);
         s.text(RectF::new(b.x + 12.0, b.y + 5.0, 60.0, 20.0), name, &k.font(12.0, 500), k.dim, Align::Left);
         let at = RectF::new(b.x + 12.0, b.y + 5.0, b.w - 24.0, 20.0);
-        s.text(at, format!("{value:.0}%"), &k.font(12.0, 600), k.text, Align::Right);
+        let text = value.map_or("–".into(), |v| format!("{v:.0}%"));
+        let value = value.unwrap_or(0.0);
+        s.text(at, text, &k.font(12.0, 600), k.text, Align::Right);
         let bar = RectF::new(b.x + 12.0, b.y + 32.0, b.w - 24.0, 4.0);
         s.rect(bar, 2.0, k.text.faded(0.14));
         s.rect(RectF::new(bar.x, bar.y, (bar.w * value / 100.0).round().clamp(0.0, bar.w), 4.0), 2.0, k.accent);
@@ -427,7 +286,7 @@ pub fn switcher(cards: &[Card], selected: usize, max: (f32, f32), k: &Look) -> (
             }
             let icon = RectF::new(cell.x + pad, cell.y + pad, 20.0, 20.0);
             if let Some(image) = c.image {
-                s.ops.push(Op::Image { rect: icon, image });
+                s.ops.push(Op::Image { rect: icon, image, alpha: 1.0 });
             }
             let label = RectF::new(icon.x + 28.0, icon.y - 1.0, tw - 28.0, 22.0);
             s.text(label, c.title.clone(), &k.font(12.5, 500), k.text, Align::Left);
@@ -437,7 +296,7 @@ pub fn switcher(cards: &[Card], selected: usize, max: (f32, f32), k: &Look) -> (
                 if let Some(image) = c.image {
                     let side = 48.0f32.min(th * 0.5);
                     let rect = RectF::new(at.x + (tw - side) / 2.0, at.y + (th - side) / 2.0, side, side);
-                    s.ops.push(Op::Image { rect, image });
+                    s.ops.push(Op::Image { rect, image, alpha: 1.0 });
                 }
             }
             places[i] = at;
@@ -445,6 +304,61 @@ pub fn switcher(cards: &[Card], selected: usize, max: (f32, f32), k: &Look) -> (
         }
     }
     ((w, h), s, places)
+}
+
+/// Iconos de notificación de los programas abiertos.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tray {
+    /// Cada dibujo y lo que mide de lado.
+    pub icons: Vec<(u64, f32)>,
+    /// El elegido con el teclado.
+    pub selected: Option<usize>,
+    /// Lo que dice de sí mismo el que está bajo el puntero.
+    pub text: String,
+    pub spanish: bool,
+}
+
+/// Con más no cabrían en una pantalla pequeña.
+pub const MAX_ICONS: usize = 96;
+
+/// Cuántos iconos van en cada fila.
+pub fn tray_columns(icons: usize) -> usize {
+    if icons > 30 { 8 } else { 5 }
+}
+
+pub fn tray(v: &Tray, k: &Look) -> ((f32, f32), Scene) {
+    const CELL: f32 = 44.0;
+    const PAD: f32 = 10.0;
+    const FOOT: f32 = 42.0;
+    let columns = tray_columns(v.icons.len());
+    let rows = v.icons.len().div_ceil(columns).max(1);
+    let (w, h) = (2.0 * PAD + CELL * columns as f32, 2.0 * PAD + CELL * rows as f32 + FOOT);
+    let mut s = k.frame(w, h);
+    let tr = |es: &'static str, en: &'static str| if v.spanish { es } else { en };
+    if v.icons.is_empty() {
+        let all = RectF::new(PAD, PAD, w - 2.0 * PAD, CELL);
+        s.text(all, tr("Ningún programa tiene iconos", "No icons yet"), &k.font(12.5, 400), k.dim, Align::Center);
+    }
+    for (i, (image, side)) in v.icons.iter().enumerate() {
+        let at = RectF::new(PAD + CELL * (i % columns) as f32, PAD + CELL * (i / columns) as f32, CELL, CELL);
+        let cell = at.inset(2.0);
+        s.click(cell, 8.0, Command::Pick(i));
+        if v.selected == Some(i) {
+            s.rect(cell, 8.0, k.accent.faded(0.22));
+        }
+        // En un punto entero, para que no salga borroso.
+        let gap = ((CELL - side) / 2.0).round();
+        s.ops.push(Op::Image { rect: RectF::new(at.x + gap, at.y + gap, *side, *side), image: *image, alpha: 1.0 });
+    }
+    let y = h - FOOT;
+    s.rect(RectF::new(PAD, y, w - 2.0 * PAD, 1.0), 0.0, k.text.faded(0.08));
+    let b = RectF::new(w - PAD - 32.0, y + 6.0, 32.0, 30.0);
+    s.click(b, 8.0, Command::PeekTaskbar);
+    s.text(b, glyph("taskbar"), &k.symbols(14.0), k.dim, Align::Center);
+    let text = if v.text.is_empty() { tr("Iconos de notificación", "Notification icons") } else { v.text.as_str() };
+    let color = if v.text.is_empty() { k.dim } else { k.text };
+    s.text(RectF::new(PAD + 6.0, y + 1.0, b.x - PAD - 12.0, FOOT - 2.0), text, &k.font(12.0, 400), color, Align::Left);
+    ((w, h), s)
 }
 
 /// Órdenes que cierran el panel al pulsarlas.
@@ -456,21 +370,23 @@ pub fn closes(c: &Command) -> bool {
             | Command::Media(_)
             | Command::DarkMode
             | Command::TogglePause
-            | Command::Panel(Panel::Launcher | Panel::Controls)
+            | Command::Panel(_)
+            | Command::Fold(_)
+            | Command::Scrollbar
     )
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    struct Mono;
+    pub struct Mono;
     impl Measure for Mono {
         fn text(&self, t: &str, f: &Font) -> (f32, f32) {
             (t.chars().count() as f32 * f.size * 0.5, f.size)
         }
     }
-    fn look() -> Look {
+    pub fn look() -> Look {
         let c = Color { r: 1, g: 2, b: 3, a: 255 };
         Look {
             background: c,
@@ -484,38 +400,18 @@ mod tests {
             radius: 14.0,
         }
     }
-    fn inside(size: (f32, f32), s: &Scene) {
-        let ok = |r: &RectF| r.x >= -0.1 && r.y >= -0.1 && r.x + r.w <= size.0 + 0.1 && r.y + r.h <= size.1 + 0.1;
-        assert!(s.hits.iter().all(|h| ok(&h.rect)), "{:?}", s.hits);
+    /// Nada se sale del panel. Una lista puede ser más alta que él, no más ancha.
+    pub fn inside(size: (f32, f32), s: &Scene) {
+        let mut high = size.1;
+        let ok = |r: &RectF, high: f32| r.x >= -0.1 && r.y >= -0.1 && r.right() <= size.0 + 0.1 && r.bottom() <= high;
+        assert!(s.hits.iter().all(|h| h.seen().is_none_or(|r| ok(&r, high))), "{:?}", s.hits);
         for o in &s.ops {
-            if let Op::Rect { rect, .. } | Op::Text { rect, .. } | Op::Image { rect, .. } = o {
-                assert!(ok(rect), "{o:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn el_inicio_no_se_sale_del_panel() {
-        let item = Item {
-            title: "Programa con un nombre larguísimo".into(),
-            detail: "Aplicación".into(),
-            ..Default::default()
-        };
-        for (grid, n) in [(true, COLUMNS * GRID_ROWS), (false, LIST_ROWS), (true, 0)] {
-            for query in [String::new(), "x".repeat(500)] {
-                let v = Launcher {
-                    items: vec![item.clone(); n],
-                    total: 200,
-                    first: 6,
-                    grid,
-                    query,
-                    confirm: Some(Power::ShutDown),
-                    spanish: true,
-                    ..Default::default()
-                };
-                let (size, s) = launcher(&v, &look(), &Mono);
-                inside(size, &s);
-                assert_eq!(s.hits.iter().filter(|h| matches!(h.command, Command::Pick(_))).count(), n);
+            match o {
+                Op::Scroll(l) => high = if l.is_some() { f32::MAX } else { size.1 },
+                Op::Rect { rect, .. } | Op::Text { rect, .. } | Op::Image { rect, .. } => {
+                    assert!(ok(rect, high), "{o:?}")
+                }
+                _ => {}
             }
         }
     }
@@ -532,13 +428,32 @@ mod tests {
                     time,
                     volume,
                     playing: playing.clone(),
-                    cpu: 100.0,
+                    cpu: Some(100.0),
                     spanish: true,
                     ..Default::default()
                 };
                 let (size, s) = controls(&v, &look(), &Mono);
                 inside(size, &s);
             }
+        }
+    }
+
+    #[test]
+    fn los_iconos_de_notificacion_caben_y_se_pulsan() {
+        for n in [0, 1, 5, 6, 30, 31, MAX_ICONS] {
+            let v = Tray {
+                icons: vec![(1, 16.0); n],
+                selected: Some(0),
+                text: "Un programa que cuenta muchas cosas de sí mismo".into(),
+                spanish: true,
+            };
+            let (size, s) = tray(&v, &look());
+            inside(size, &s);
+            assert!(size.1 < 620.0, "{n}: {size:?}");
+            let picks = s.hits.iter().filter(|h| matches!(h.command, Command::Pick(_)));
+            assert_eq!(picks.count(), n);
+            // La barra de Windows sigue a mano, pero solo si se pide.
+            assert!(s.hits.iter().any(|h| h.command == Command::PeekTaskbar));
         }
     }
 

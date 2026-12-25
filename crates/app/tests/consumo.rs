@@ -8,7 +8,10 @@ use comun::*;
 use std::time::Duration;
 use tessera_core::config::DEFAULT;
 
-const RAM_MB: f64 = 80.0;
+/// Muy por debajo de los 80 MB que son la meta, para notar pronto si algo engorda.
+const RAM_MB: f64 = 16.0;
+/// Lo que puede quedar de más, en MB, tras usar los paneles y cerrarlos.
+const LEFT_MB: f64 = 2.0;
 const CPU_PERCENT: f64 = 0.5;
 
 #[test]
@@ -39,6 +42,21 @@ fn cumple_las_metas() {
     let moves = n(&after, "animations") - n(&idle, "animations");
     let private = n(&after, "private_working_set_mb").max(n(&after, "private_mb"));
 
+    // Lo que cargan los paneles se va con ellos.
+    let own = |v: &serde_json::Value| n(v, "private_working_set_mb");
+    let mut most = 0f64;
+    for i in 0..9 {
+        let panel = ["toggle launcher", "toggle controls", "toggle tray"][i % 3];
+        t.ask(panel);
+        std::thread::sleep(Duration::from_millis(900));
+        most = most.max(own(&t.ask("query stats")));
+        t.ask(panel);
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let rest = own(&t.ask("query stats"));
+    println!("Paneles: de {} MB a {most} abiertos y {rest} al cerrarlos", own(&after));
+
     println!("CPU en reposo: {cpu:.3} % de un núcleo; {wakeups:.2} despertares/s");
     println!("RAM: {private} MB privados, {} MB de conjunto de trabajo", after["working_set_mb"]);
     println!("Transiciones: {moves}");
@@ -59,6 +77,7 @@ fn cumple_las_metas() {
         println!("captura: {}", p.display());
     }
     assert!(private < RAM_MB, "{private} MB");
+    assert!(rest < own(&after) + LEFT_MB, "{rest} MB tras cerrar los paneles");
     assert!(cpu < CPU_PERCENT, "{cpu} %");
     assert!(moves > 0.0);
     close(a);

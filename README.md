@@ -29,11 +29,17 @@ Tessera sustituye a la barra de tareas:
   escritorio.
 - **Centro:** programas anclados y abiertos. Clic para abrir, traer al frente o
   minimizar; botón central para otra ventana; botón derecho para anclar o cerrar.
-- **Derecha:** la flecha muestra un momento la barra de Windows, con sus iconos de
-  notificación. El reloj abre volumen, música, modo oscuro y calendario.
+- **Derecha:** la flecha abre los iconos de notificación, con sus clics y sus menús de
+  siempre. El reloj abre volumen, música, modo oscuro y calendario.
 
-En el inicio basta con escribir: encuentra programas, páginas de Configuración,
-hace cuentas y, si no hay nada, busca en la web.
+El inicio tiene arriba lo que fijas y lo que más usas, y debajo todos los programas por
+grupos: juegos (también los de Steam), internet, oficina, programación… Las
+herramientas de Windows van aparte, plegadas al final. Un clic en un título pliega o
+despliega su grupo. Con el botón derecho sobre un programa lo fijas, lo anclas a la
+barra o lo llevas a otro grupo.
+
+También basta con escribir: encuentra programas, páginas de Configuración, hace cuentas
+y, si no hay nada, busca en la web.
 
 1. Descarga el zip de [Releases](https://github.com/Bacchi701/tessera/releases), extráelo
    en una carpeta fija y abre `tessera.exe`. Aparece un icono junto al reloj. El
@@ -63,7 +69,8 @@ el tamaño con el ratón; las demás se van acomodando mientras tanto.
 `tesserac restore` cierra Tessera, muestra las ventanas ocultas, devuelve la barra
 de tareas y los ajustes de Windows a sus valores originales y quita el inicio
 automático. Si Tessera se cierra de forma inesperada, un pequeño proceso guardián
-devuelve las ventanas y la barra por sí solo.
+devuelve las ventanas y la barra por sí solo. Es el otro «Tessera» que aparece en el
+Administrador de tareas y ocupa menos de 1 MB.
 
 ## Documentación
 
@@ -72,9 +79,11 @@ devuelve las ventanas y la barra por sí solo.
 
 ## Créditos
 
-Las transiciones de ventanas siguen la técnica de
-[smooth](https://github.com/fursonek/smooth), en concreto de sus componentes con
-licencia MIT/Apache-2.0.
+- Las transiciones de ventanas siguen la técnica de
+  [smooth](https://github.com/fursonek/smooth), en concreto de sus componentes con
+  licencia MIT/Apache-2.0.
+- Recibir los iconos de notificación y separar las herramientas de Windows se aprendió de
+  [WinRust](https://github.com/HuhDept/WinRust) (MIT, © 2026 Lemxy).
 
 ## Compilar
 

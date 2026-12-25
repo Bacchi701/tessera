@@ -1,0 +1,130 @@
+# A qué grupo va cada programa conocido. Una clave acierta con palabras enteras del
+# nombre, del ejecutable o del paquete, sin mayúsculas ni tildes. Gana la clave más
+# larga, así que «visual studio code» puede ir a un sitio y «code» a otro.
+
+[games]
+steam, epic games launcher, epicgameslauncher, battle net, riot client, riotclientservices, league of legends
+valorant, minecraft, minecraft launcher, minecraftlauncher, roblox, roblox player, robloxplayerbeta, fortnite
+ubisoft connect, upc, uplay, ea app, eadesktop, ealauncher, origin, gog galaxy, galaxyclient, itch, playnite
+heroic, heroic games launcher, rockstar games launcher, amazon games, geforce now, xbox, gamingapp
+xboxgamingoverlay, xboxapp, game bar, gamebar, faceit, curseforge, overwolf, prism launcher, prismlauncher
+modrinth, modrinth app, lunar client, lunarclient, badlion client, vortex, mod organizer, genshin impact, hoyoplay
+wargaming, world of tanks, war thunder, osu, retroarch, pcsx2, rpcs3, ryujinx, yuzu, cemu, citra, duckstation
+ppsspp, dolphin emulator, mame, scummvm, dosbox, ps remote play, remoteplay, moonlight, solitaire
+microsoftsolitairecollection, minesweeper, candy crush, buscaminas, solitario, bluestacks, ldplayer, noxplayer
+memu, steamvr, oculus, meta quest link, gamepass, game launcher, games launcher
+
+[internet]
+chrome, google chrome, chromium, firefox, mozilla firefox, brave, bravesoftware, microsoft edge, msedge, opera
+opera gx, operagx, vivaldi, tor browser, librewolf, waterfox, zen browser, floorp, duckduckgo, pale moon, discord
+discord ptb, discord canary, vesktop, whatsapp, whatsappdesktop, telegram, telegram desktop, telegramdesktop
+signal, slack, microsoft teams, teams, msteams, ms teams, zoom, zoom workplace, skype, skypeapp, outlook
+outlook classic, outlookforwindows, olk, thunderbird, windowscommunicationsapps, proton mail, mailbird, spark mail
+em client, messenger, facebook, instagram, threads, tiktok, twitter, reddit, linkedin, viber, line desktop, wechat
+element, guilded, teamspeak, teamspeak 3 client, teamspeak client, mumble, yourphone, phone link
+enlace movil, qbittorrent, utorrent, bittorrent, transmission, deluge, jdownloader, jdownloader 2
+internet download manager, free download manager, filezilla, cyberduck, anydesk, teamviewer, rustdesk, parsec
+chrome remote desktop, tailscale, wireguard, openvpn, openvpn gui, openvpn connect, nordvpn, protonvpn, proton vpn
+surfshark, expressvpn, mullvad vpn, cloudflare warp, radmin vpn, hamachi, logmein hamachi, zerotier, webex
+google meet, gmail, bitchat, internet explorer
+
+[media]
+spotify, spotifymusic, vlc, vlc media player, videolan, media player, zunemusic, zunevideo, reproductor multimedia
+windows media player, windows media player legacy, wmplayer, peliculas y tv, movies tv, itunes, apple music
+applemusicwin, apple tv, appletvwin, icloud, foobar2000, winamp, aimp, musicbee, mpc hc, mpc hc64, mpc be, mpv
+smplayer, potplayer, kmplayer, kodi, plex, plexamp, jellyfin, jellyfin media player, emby, stremio, netflix
+prime video, amazonvideo, disney, disney+, hbo max, crunchyroll, twitch, youtube, youtube music, tidal, deezer
+soundcloud, amazon music, audible, fotos, photos, windows photos, camara, camera, windowscamera, sound recorder
+windowssoundrecorder, grabadora de sonidos, grabadora de voz, irfanview, irfanview 64, faststone image viewer
+imageglass, xnview, xnview mp, nomacs, picasa, obs, obs studio, obs64, streamlabs, streamlabs desktop, bandicam
+fraps, medal, outplayed, nvidia share, audacity, handbrake, makemkv, mkvtoolnix, mp3tag, voicemeeter
+equalizer apo, dolby access, dolbyaccess, dts sound unbound, shazam, elgato, stream deck, camera hub, snap camera
+droidcam, manycam, iriun webcam
+
+[design]
+photoshop, adobe photoshop, illustrator, adobe illustrator, indesign, lightroom, lightroom classic, after effects
+adobe after effects, premiere, premiere pro, adobe premiere, media encoder, adobe media encoder, audition, animate
+adobe creative cloud, creative cloud, adobe express, bridge, gimp, krita, inkscape, blender, paint, mspaint
+paint 3d, mspaint3d, paint net, paintdotnet, figma, canva, affinity, affinity designer, affinity photo
+affinity publisher, coreldraw, corel photo paint, sketchup, autocad, autodesk, fusion 360, autodesk fusion
+solidworks, freecad, openscad, tinkercad, cura, ultimaker cura, prusaslicer, bambu studio, orcaslicer, creality
+davinci resolve, resolve, capcut, clipchamp, filmora, vegas pro, kdenlive, shotcut, openshot, movavi, camtasia
+fl studio, fl64, ableton, ableton live, reaper, cubase, studio one, lmms, bandlab, cakewalk, musescore, guitar pro
+maya, 3ds max, cinema 4d, zbrush, substance, aseprite, clip studio paint, clipstudiopaint, medibang, paint tool sai
+darktable, rawtherapee, capture one, 3d viewer, microsoft3dviewer, 3d builder, pixlr, sketchbook, lunacy
+microsoft designer
+
+[office]
+word, winword, excel, powerpoint, powerpnt, onenote, publisher, mspub, msaccess, visio, office, microsoft 365
+microsoftofficehub, microsoft 365 copilot, libreoffice, libreoffice writer, libreoffice calc, libreoffice impress
+libreoffice draw, libreoffice base, libreoffice math, openoffice, wps office, onlyoffice, softmaker, acrobat
+adobe acrobat, acrobat reader, acrord32, foxit, foxit pdf reader, foxit pdf editor, sumatrapdf, pdf24, pdfgear
+pdf xchange editor, nitro pdf, notion, notion calendar, obsidian, evernote, joplin, logseq, standard notes, anki
+zotero, mendeley, calibre, e book viewer, edit e book, kindle, sticky notes, microsoftstickynotes, notas rapidas
+todos, microsoft to do, calendar, calendario, trello, asana, todoist, clickup, monday, claude, chatgpt, copilot
+perplexity, gemini, google drive, googledrivefs, onedrive, dropbox, box, mega, megasync, nextcloud, google docs
+google sheets, google slides, documentos, hojas de calculo, presentaciones, grammarly, deepl, duolingo, geogebra
+powerautomatedesktop, power automate, power bi, power bi desktop, microsoft project, miro, xmind, drawio, draw io
+whiteboard, microsoftwhiteboard, wordpad, wunderlist, simplenote, journal, microsoftjournal
+
+[code]
+visual studio, devenv, visual studio installer, blend, visual studio code, vscode, code, code insiders, vscodium
+cursor, windsurf, antigravity, zed, sublime text, sublime merge, notepad++, atom, vim, gvim, neovim, neovide, emacs
+helix, lapce, kiro, trae, claude code, codex, android studio, intellij, intellij idea, pycharm, webstorm, phpstorm
+rider, clion, goland, rubymine, datagrip, rustrover, dataspell, jetbrains, jetbrains toolbox, eclipse, netbeans
+code blocks, codeblocks, dev c++, geany, arduino, arduino ide, platformio, unity, unity hub, unreal engine, godot
+godot engine, gamemaker, rpg maker, roblox studio, robloxstudiobeta, git, git bash, git gui, git cmd, github
+github desktop, githubdesktop, gitkraken, sourcetree, tortoisegit, tortoisesvn, fork, docker, docker desktop, podman
+rancher desktop, wsl, windows subsystem for linux, ubuntu, debian, kali linux, opensuse, fedora, alpine wsl
+postman, insomnia, bruno, node, node js, nodejs, nvm, yarn, deno, bun, python, idle, python manager, pythonmanager
+anaconda, anaconda navigator, anaconda prompt, miniconda, jupyter, jupyter notebook, spyder, rstudio, rgui, matlab
+octave, gnu octave, scilab, java, jdk, configure java, about java, visualvm, mysql, mysql workbench, postgresql
+pgadmin, pgadmin 4, dbeaver, heidisql, mongodb, mongodbcompass, mongodb compass, sql server
+sql server management studio, ssms, azure data studio, redis, redis insight, sqlite, db browser, xampp
+xampp control panel, wampserver, laragon, putty, puttygen, pageant, psftp, winscp, mobaxterm, termius, wezterm
+alacritty, tabby, hyper, cmder, conemu, windows kits, windows software development kit, windbg, windbg preview
+application verifier, appverif, windows app cert kit, developer command prompt, developer powershell
+native tools command prompt, cross tools command prompt, tools command prompt, native tools, cross tools, msys2
+mingw, cygwin, cygwin64 terminal, cmake, cmake gui, ollama, lm studio, jan, ghidra, ida, ida free, x64dbg
+wireshark, burp suite, fiddler, charles, dotpeek, dnspy, ilspy, imhex, hxd, powershell 7, pwsh, vmware
+vmware workstation, virtualbox, oracle virtualbox, qemu, vagrant, service fabric, azure, aws, google cloud sdk
+cloud sdk shell, powershell ise 7, dev home, devhome, windows dev home, react native, flutter, xamarin, qt creator
+kicad, ltspice, proteus, multisim, eagle, labview, packet tracer, cisco packet tracer, filezilla server, strawberry perl
+ruby, irb, interactive ruby, start command prompt with ruby, go documentation, rustup, sql developer, winmerge, meld
+beyond compare
+
+[utilities]
+7 zip, 7zfm, 7 zip file manager, winrar, peazip, bandizip, nanazip, winzip, nvidia, nvidia app, nvidia control panel
+nvidiacontrolpanel, geforce experience, nvidia geforce experience, amd software, radeon software, amdrsserv
+ryzen master, msi afterburner, msiafterburner, rivatuner, rivatuner statistics server, rtss, cpu z, cpuz, gpu z
+hwinfo, hwinfo64, hwmonitor, core temp, coretemp, speedfan, fancontrol, fan control, crystaldiskinfo
+crystaldiskmark, occt, furmark, cinebench, prime95, aida64, 3dmark, heaven benchmark, speccy, ccleaner
+revo uninstaller, bulk crap uninstaller, bcuninstaller, geek uninstaller, iobit, driver booster, snappy driver
+display driver uninstaller, malwarebytes, avast, avg, avira, eset, kaspersky, bitdefender, norton, mcafee, panda
+windows security, seguridad de windows, sechealthui, bitwarden, 1password, keepass, keepassxc, lastpass, proton pass
+authy, everything, powertoys, autohotkey, sharex, lightshot, greenshot, snipping tool, screensketch, recortes
+herramienta recortes, snagit, rufus, balenaetcher, ventoy, windirstat, wiztree, treesize, teracopy, freefilesync
+syncthing, macrium, acronis, easeus, minitool, aomei, recuva, wallpaper engine, lively, lively wallpaper
+rainmeter, rainmeter skininstaller, windhawk, glazewm, komorebi, yasb, translucenttb, startallback, explorerpatcher
+start11, fences, eartrumpet, f lux, flux, twinkle tray, twinkletray, monitorian, logitech, logitech g hub, lghub
+logi options, logi options+, logi tune, razer, razer synapse, razer cortex, icue, corsair icue, steelseries
+steelseries gg, armoury crate, armourycrate, asus, myasus, msi center, dragon center, gigabyte, aorus, rgb fusion
+nzxt, nzxt cam, openrgb, signalrgb, wooting, wootility, hyperx, ngenuity, redragon, realtek, realtek audio console
+realtekaudiocontrol, nahimic, intel, intel graphics, intel driver support assistant, hp smart, hp, epson, canon
+brother, lenovo, lenovo vantage, dell, supportassist, alienware, samsung, galaxy buds, samsung magician, crucial
+western digital, wd, seagate, kingston, calculadora, calculator, windowscalculator, bloc de notas, notepad
+windowsnotepad, reloj, clock, windowsalarms, microsoft store, windowsstore, terminal, windows terminal
+windowsterminal, tiempo, weather, bingweather, msn weather, noticias, bingnews, mapas, maps, windowsmaps
+configuracion, settings, immersivecontrolpanel, explorador de archivos, file explorer, microsoft windows explorer
+tessera, process explorer, process hacker, system informer, autoruns, processlasso, process lasso, unigetui
+winget, chocolatey, scoop, explorer, raspberry pi imager, imaging, scan, escaner, windowsscan, print 3d, impresora
+
+[windows]
+voice access, acceso por voz, click to do, windows backup, windowsbackup, copias de seguridad de windows
+gethelp, get help, obtener ayuda, getstarted, tips, sugerencias, windowsfeedbackhub, feedback hub
+centro de opiniones, quickassist, quick assist, asistencia rapida, live captions, subtitulos en directo, narrator
+narrador, magnifier, lupa, on screen keyboard, teclado en pantalla, remote desktop connection
+conexion a escritorio remoto, steps recorder, character map, mapa de caracteres, windows fax and scan
+fax y escaner de windows, windows sandbox, espacio aislado de windows, math input panel, cortana, mixed reality
+mixedreality portal, people, contactos, wallet, onedrive setup, microsoft windows controlpanel, control panel
+panel de control, controlpanel, task manager, administrador de tareas, run, ejecutar, rundialog

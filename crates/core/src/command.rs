@@ -1,3 +1,4 @@
+use crate::catalog::Group;
 use crate::geom::Dir;
 use crate::layout::Layout;
 
@@ -45,14 +46,20 @@ pub enum Command {
     App(usize),
     /// Elemento del panel abierto, por posición. Solo lo generan los clics.
     Pick(usize),
+    /// Pliega o despliega un grupo del inicio. Solo lo generan los clics.
+    Fold(Group),
     /// Control deslizante del volumen. Solo lo generan los clics.
     VolumeSlider,
+    /// Margen por el que se arrastra una lista. Solo lo generan los clics.
+    Scrollbar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     Launcher,
     Controls,
+    /// Iconos de notificación de los programas.
+    Tray,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +124,7 @@ impl Command {
             ["media", "prev"] => Command::Media(Media::Previous),
             ["toggle", "launcher"] => Command::Panel(Panel::Launcher),
             ["toggle", "controls"] => Command::Panel(Panel::Controls),
+            ["toggle", "tray"] => Command::Panel(Panel::Tray),
             ["toggle", "taskbar"] => Command::PeekTaskbar,
             ["toggle", "dark"] => Command::DarkMode,
             ["power", "lock"] => Command::Power(Power::Lock),

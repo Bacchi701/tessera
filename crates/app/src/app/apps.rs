@@ -3,14 +3,19 @@
 
 use super::{App, T_APPS, WM_INDEX};
 use crate::index::{self, Index};
+use crate::surface::Pixels;
+use crate::tray::{self, Entry::Item};
 use crate::win::{self, id};
-use crate::{helper, icons, log, paths, programs, tray};
+use crate::{helper, icons, log, paths, programs};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use tessera_core::ui::AppInfo;
+use std::path::Path;
+use tessera_core::live::AppInfo;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const PINS: &str = "anclados.json";
+/// Lo que distingue una ruta de un identificador.
+const PATH: &str = r":\";
 
 pub(super) struct Entry {
     /// Identificador de Windows o ruta del ejecutable, en minúsculas.
@@ -46,8 +51,7 @@ impl App {
     pub(super) fn load_index(&mut self) {
         let old = std::mem::replace(&mut self.index, Index::load().unwrap_or_default());
         if self.pins.is_none() {
-            let saved = std::fs::read(paths::state_dir().join(PINS)).ok();
-            self.pins = saved.and_then(|b| serde_json::from_slice(&b).ok());
+            self.pins = paths::load(PINS);
         }
         if self.pins.is_none() && !self.index.apps.is_empty() {
             self.pins = Some(self.index.pins.clone());
@@ -59,30 +63,34 @@ impl App {
         self.refresh_apps();
     }
 
+    /// Vuelve a leer los programas instalados si ha cambiado algo.
     pub(super) fn update_index(&mut self) {
-        let side = self.icon_side();
-        if self.indexing || !self.index.stale(side) {
+        if self.indexing {
             return;
         }
-        let main = id(self.main);
-        let done = move || {
-            let _ = unsafe { PostMessageW(Some(win::hwnd(main)), WM_INDEX, WPARAM(0), LPARAM(0)) };
+        let (side, main) = (self.icon_side(), id(self.main));
+        let done = move |new: bool| {
+            let to = Some(win::hwnd(main));
+            let _ = unsafe { PostMessageW(to, WM_INDEX, WPARAM(new as usize), LPARAM(0)) };
         };
-        match index::refresh(side, done) {
+        match index::refresh(side, !self.index.fits(side), done) {
             Ok(()) => self.indexing = true,
             Err(e) => log::line(&format!("lista de programas: {e}")),
         }
     }
 
-    pub(super) fn index_ready(&mut self) {
+    pub(super) fn index_ready(&mut self, new: bool) {
         self.indexing = false;
+        if !new {
+            return;
+        }
         self.load_index();
         let used: Vec<u64> = self.apps.iter().map(|a| a.image).collect();
         // Los iconos pueden haber cambiado con una actualización.
         self.renderer.keep_images(|i| !used.contains(&i));
         self.load_images();
         self.paint();
-        self.refresh_panel();
+        self.fill_home(true);
     }
 
     /// Interesa a la barra: hay que revisar la lista dentro de un momento.
@@ -127,19 +135,21 @@ impl App {
         self.owners.retain(|h, _| shown.contains(h));
 
         let entry = |index: &Index, key: String| {
-            let known = index.by_id(&key).map(|i| &index.apps[i]);
-            Entry {
-                name: known.map_or_else(String::new, |a| a.name.clone()),
-                launch: known.map_or_else(String::new, |a| format!(r"shell:AppsFolder\{}", a.id)),
-                image: image_id(&key),
-                windows: vec![],
-                key,
-            }
+            // Lo que no está en la lista se abre por su ruta, si es eso lo que se sabe.
+            let (name, launch) = match index.by_id(&key).map(|i| &index.apps[i]) {
+                Some(a) => (a.name.clone(), programs::address(&a.id)),
+                None if key.contains(PATH) => {
+                    let stem = Path::new(&key).file_stem().unwrap_or_default();
+                    (stem.to_string_lossy().to_string(), key.clone())
+                }
+                None => Default::default(),
+            };
+            Entry { name, launch, image: image_id(&key), windows: vec![], key }
         };
         let mut list: Vec<Entry> = vec![];
         for p in self.pins.iter().flatten() {
             let key = p.to_lowercase();
-            if (self.index.by_id(&key).is_some() || key.contains(':')) && !list.iter().any(|e| e.key == key) {
+            if (self.index.by_id(&key).is_some() || key.contains(PATH)) && !list.iter().any(|e| e.key == key) {
                 list.push(entry(&self.index, key));
             }
         }
@@ -175,17 +185,24 @@ impl App {
         self.load_images();
     }
 
+    /// Icono de un programa: el de la lista de instalados o el de su ventana.
+    pub(super) fn picture(&self, a: &Entry) -> Pixels {
+        let known = self.index.by_id(&a.key).and_then(|i| self.index.icon(i));
+        let window = a.windows.first().copied();
+        let path = window.and_then(|h| self.owners.get(&h)).map_or("", |o| o.path.as_str());
+        known.unwrap_or_else(|| icons::or_blank(window.unwrap_or(0), path, self.icon_side()))
+    }
+
     fn load_images(&mut self) {
-        let side = self.icon_side();
         for a in &self.apps {
-            if self.renderer.has_image(a.image) {
-                continue;
+            if !self.renderer.has_image(a.image) {
+                self.renderer.add_image(a.image, &self.picture(a));
             }
-            let known = self.index.by_id(&a.key).and_then(|i| self.index.icon(i));
-            let path = a.windows.first().and_then(|h| self.owners.get(h)).map_or("", |o| o.path.as_str());
-            let made = known.unwrap_or_else(|| icons::or_blank(a.windows.first().copied().unwrap_or(0), path, side));
-            self.renderer.add_image(a.image, &made);
         }
+        // El icono de lo que se cerró hace falta hasta que termina de irse.
+        let (apps, placed) = (&self.apps, &self.placed);
+        let used = |i: u64| apps.iter().any(|a| a.image == i) || placed.iter().any(|p| p.live.shows(i));
+        self.renderer.keep_images(used);
     }
 
     pub(super) fn app_infos(&self) -> Vec<AppInfo> {
@@ -242,27 +259,13 @@ impl App {
         let is_pinned = self.pins.iter().flatten().any(|p| p.eq_ignore_ascii_case(&key));
         let pin = if is_pinned { "Desanclar de la barra" } else { "Anclar a la barra" };
         let close = if open.len() > 1 { "Cerrar todas las ventanas" } else { "Cerrar la ventana" };
-        let mut items = vec![(1, name.as_str()), (2, pin)];
+        let mut entries = vec![Item(1, name.as_str()), Item(2, pin)];
         if !open.is_empty() {
-            items.push((3, close));
+            entries.push(Item(3, close));
         }
-        match tray::popup(self.main, &items) {
+        match tray::popup(self.main, &entries, None) {
             1 => self.new_window(i),
-            2 => {
-                let mut pins = self.pins.clone().unwrap_or_default();
-                if is_pinned {
-                    pins.retain(|p| !p.eq_ignore_ascii_case(&key));
-                } else {
-                    pins.push(key);
-                }
-                let saved = serde_json::to_vec(&pins)
-                    .map_err(std::io::Error::from)
-                    .and_then(|b| paths::write_atomic(&paths::state_dir().join(PINS), &b));
-                self.report(saved.map_err(|e| format!("no se pudo guardar lo anclado: {e}")));
-                self.pins = Some(pins);
-                self.refresh_apps();
-                self.paint();
-            }
+            2 => self.toggle_pin(&key),
             3 => {
                 for h in open {
                     let _ = unsafe { PostMessageW(Some(win::hwnd(h)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -270,5 +273,19 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Ancla un programa en la barra o lo quita de ella.
+    pub(super) fn toggle_pin(&mut self, key: &str) {
+        let mut pins = self.pins.clone().unwrap_or_default();
+        let before = pins.len();
+        pins.retain(|p| !p.eq_ignore_ascii_case(key));
+        if pins.len() == before {
+            pins.push(key.into());
+        }
+        self.report(paths::save(PINS, &pins));
+        self.pins = Some(pins);
+        self.refresh_apps();
+        self.paint();
     }
 }

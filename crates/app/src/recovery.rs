@@ -127,7 +127,7 @@ pub fn rescue_emergency() {
 }
 
 fn taskbars() -> Vec<HWND> {
-    let mut out: Vec<HWND> = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.into_iter().collect();
+    let mut out: Vec<HWND> = win::taskbar().into_iter().collect();
     let mut after = None;
     while let Ok(h) = unsafe { FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) } {
         if h.is_invalid() {

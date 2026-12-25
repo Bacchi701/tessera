@@ -6,15 +6,20 @@
 #![forbid(unsafe_code)]
 
 pub mod anim;
+pub mod catalog;
 pub mod command;
 pub mod config;
+pub mod cpu;
 pub mod geom;
 pub mod keys;
 pub mod layout;
+pub mod live;
+pub mod notify;
 pub mod panels;
 pub mod policy;
 pub mod rules;
 pub mod search;
+pub mod start;
 pub mod template;
 pub mod ui;
 pub mod wm;

@@ -8,7 +8,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR};
+use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR, w};
 
 pub fn hwnd(id: isize) -> HWND {
     HWND(id as *mut _)
@@ -30,8 +30,22 @@ pub fn to_rect(r: Rect) -> RECT {
     RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }
 }
 
+/// Carpeta de Windows, preguntada al sistema y no a las variables de entorno.
+pub fn windows_dir() -> std::path::PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+    String::from_utf16_lossy(&buf[..n.min(buf.len())]).into()
+}
+
 pub fn instance() -> HINSTANCE {
     unsafe { GetModuleHandleW(None) }.map(|m| HINSTANCE(m.0)).unwrap_or_default()
+}
+
+/// Las bibliotecas que se pidan solo por su nombre, también las que pide Windows al abrir
+/// un programa, salen de System32 y nunca de la carpeta del ejecutable.
+pub fn system_libraries_only() {
+    use windows::Win32::System::LibraryLoader::*;
+    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
 }
 
 /// Busca una función que puede faltar en versiones antiguas de Windows.
@@ -192,6 +206,21 @@ const SHELL_CLASSES: &[&str] = &[
     "TaskListThumbnailWnd",
     "NotifyIconOverflowWindow",
 ];
+
+/// La barra principal del Explorador. Otros programas, y también Tessera, tienen una
+/// ventana con su mismo nombre.
+pub fn taskbar() -> Option<HWND> {
+    let shell = pid(unsafe { GetShellWindow() });
+    let mut after = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, after, w!("Shell_TrayWnd"), None) } {
+        let owner = pid(h);
+        if owner == shell || (shell == 0 && owner != std::process::id()) {
+            return Some(h);
+        }
+        after = Some(h);
+    }
+    None
+}
 
 pub fn is_desktop(h: HWND) -> bool {
     matches!(class(h).as_str(), "Progman" | "WorkerW")

@@ -2,16 +2,21 @@
 
 use crate::surface::Pixels;
 use crate::win::{self, wide};
+use std::path::Path;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::PCWSTR;
 
 /// Icono del ejecutable o, si no tiene, el que declara la ventana.
 pub fn of_window(h: HWND, path: &str, side: u32) -> Option<Pixels> {
     of_file(path, side).or_else(|| from_icon(declared(h)?, side))
 }
 
-fn of_file(path: &str, side: u32) -> Option<Pixels> {
+/// El primer icono de un ejecutable.
+pub fn of_file(path: &str, side: u32) -> Option<Pixels> {
     let units = wide(path);
     let mut name = [0u16; 260];
     if path.is_empty() || units.len() > name.len() {
@@ -57,6 +62,23 @@ fn header(side: u32) -> BITMAPINFO {
         },
         ..Default::default()
     }
+}
+
+/// Un icono a su tamaño de verdad, sin agrandarlo: solo se reduce si pasa de `max`.
+pub fn natural(icon: HICON, max: u32) -> Option<Pixels> {
+    let side = unsafe {
+        let mut i = ICONINFO::default();
+        GetIconInfo(icon, &mut i).ok()?;
+        let mut b = BITMAP::default();
+        // Uno de un solo color trae las dos mitades en la misma máscara.
+        let from = if i.hbmColor.is_invalid() { i.hbmMask } else { i.hbmColor };
+        GetObjectW(from.into(), size_of::<BITMAP>() as i32, Some(&mut b as *mut _ as _));
+        let _ = DeleteObject(i.hbmColor.into());
+        let _ = DeleteObject(i.hbmMask.into());
+        b.bmWidth.clamp(1, 256) as u32
+    };
+    let p = from_icon(icon, side)?;
+    Some(if side > max { Pixels { side: max, data: fit(&p.data, side, side, max) } } else { p })
 }
 
 fn from_icon(icon: HICON, side: u32) -> Option<Pixels> {
@@ -118,6 +140,26 @@ pub fn from_bitmap(bmp: HBITMAP, side: u32) -> Option<Pixels> {
         }
     }
     Some(Pixels { side, data: fit(&px, w, h, side) })
+}
+
+/// Una imagen guardada en un archivo, estirada o encogida hasta llenar el cuadro. Hace
+/// falta COM en el hilo.
+pub fn of_picture(path: &Path, side: u32) -> Option<Pixels> {
+    let name = wide(&path.display().to_string());
+    let read = || unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let name = PCWSTR(name.as_ptr());
+        let file = wic.CreateDecoderFromFilename(name, None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let sized = wic.CreateBitmapScaler()?;
+        sized.Initialize(&file.GetFrame(0)?, side, side, WICBitmapInterpolationModeHighQualityCubic)?;
+        let out = wic.CreateFormatConverter()?;
+        let (format, colors) = (&GUID_WICPixelFormat32bppPBGRA, WICBitmapPaletteTypeCustom);
+        out.Initialize(&sized, format, WICBitmapDitherTypeNone, None, 0.0, colors)?;
+        let mut data = vec![0u8; (side * side * 4) as usize];
+        out.CopyPixels(std::ptr::null(), side * 4, &mut data)?;
+        windows::core::Result::Ok(data)
+    };
+    read().ok().map(|data| Pixels { side, data })
 }
 
 /// Reduce promediando y centra lo que sea menor que el hueco.

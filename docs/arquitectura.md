@@ -23,7 +23,8 @@ son el mismo ejecutable con otra orden:
 | --- | --- |
 | Índice de programas e iconos | Un par de segundos cuando cambian los programas instalados |
 | Qué suena | Un instante al abrir los ajustes rápidos |
-| Guardián | Toda la sesión, dormido: menos de 1 MB en uso |
+| Abrir un programa | Un instante. Windows carga para ello decenas de bibliotecas, que así no se quedan en Tessera ni detienen su dibujo |
+| Guardián | Toda la sesión, dormido: menos de 1 MB en uso. No es hijo de Tessera, para que terminar su árbol de procesos no se lo lleve |
 | Ayudante de administrador | Opcional, solo mientras haya ventanas de administrador |
 
 ## Rendimiento
@@ -35,15 +36,38 @@ son el mismo ejecutable con otra orden:
   el compositor de Windows mueve por su cuenta a la frecuencia del monitor. Mover o
   redimensionar las ventanas de verdad en cada cuadro obligaría a cada programa a
   redibujarse. Si el sistema no lo permite, se anima solo la posición.
+- **Barra y paneles.** Solo se repinta y se entrega a Windows la zona que cambia. Una
+  lista que se desplaza mueve lo que ya estaba pintado y pinta la franja que asoma.
+  Cuando no se mueve nada no hay ningún temporizador de animación.
 - **Memoria.** La barra y los widgets se dibujan por CPU y solo cuando cambia el
   resultado. Crear un dispositivo de GPU costaría decenas de MB para pintar unas
-  pocas veces por minuto.
+  pocas veces por minuto. Cada panel carga lo suyo al abrirse y lo suelta entero al
+  cerrarse.
 - **Juegos.** Con una ventana a pantalla completa se detienen temporizadores,
   dibujo y animaciones, y se oculta la barra de ese monitor. También con la sesión
   bloqueada o la pantalla apagada. El ahorro de batería quita las animaciones.
 
 Los límites se comprueban en cada cambio: `crates/app/tests/consumo.rs` falla si el
-programa pasa de 80 MB o del 0,5 % de un núcleo en reposo.
+programa pasa de 16 MB o del 0,5 % de un núcleo en reposo, o si los paneles no devuelven
+lo que ocuparon.
+
+## Inicio
+
+El índice (`index.rs`) lee la lista de programas de Windows, la carpeta del menú Inicio
+de cada uno y los juegos instalados con Steam (`steam.rs`), y `core/catalog.rs` decide
+a qué grupo va cada uno: primero una tabla de programas conocidos (`programas.txt`),
+después si es un juego por su carpeta, si es una herramienta de Windows por la suya, y al
+final por palabras de su nombre. Los más usados salen de lo que Windows ya apunta para su
+propio inicio (UserAssist) y de lo que se abre desde Tessera; lo de hace un mes cuenta la
+mitad. Lo que se fija, se pliega o se cambia de grupo se guarda en `inicio.json`.
+
+## Iconos de notificación
+
+Los programas entregan sus iconos a la ventana de la barra de Windows. Con `icons = true`
+Tessera pone delante una ventana suya con el mismo nombre (`notify.rs`), guarda una copia
+de cada icono y pasa todos los avisos al Explorador. Así la barra de Windows sigue al día
+y no se pierde ninguno al cerrar Tessera, aunque sea de golpe. Los clics se mandan al
+programa dueño de cada icono igual que los manda Windows.
 
 ## Seguridad
 
@@ -58,11 +82,15 @@ programa pasa de 80 MB o del 0,5 % de un núcleo en reposo.
   acepta dos mensajes numéricos: colocar una ventana y mostrarla u ocultarla. Vive en
   Archivos de programa, que un programa normal no puede modificar, y se quita desde el
   mismo menú.
-- **DLL solo del sistema.** El ejecutable no carga bibliotecas de su propia carpeta,
+- **DLL solo del sistema.** El ejecutable no busca bibliotecas en su propia carpeta,
   así que un archivo dejado en Descargas no puede colarse.
 - **Sin red.** No se conecta a internet ni envía datos: buscar en la web abre tu
   navegador. El registro local no guarda títulos de ventanas. Cuántas veces abres cada
-  programa se anota solo en tu equipo, en `usos.json`, para ordenar el inicio.
+  programa se anota solo en tu equipo, en `usos.json`, para ordenar el inicio; lo que
+  apunta Windows se lee al abrirlo y no se guarda.
+- **Archivos de otros.** De Steam solo se leen los suyos, con un tamaño máximo y solo en
+  discos del equipo; de las direcciones que haya en el menú Inicio solo se admiten las de
+  sus juegos.
 - **Registro de Windows.** Solo escribe en una lista cerrada de valores del usuario
   actual y guarda antes el original.
 - **Programas externos.** Solo se lanzan los de tu configuración, sin intérprete de

@@ -4,6 +4,7 @@ use crate::audio::Audio;
 use crate::win::wide;
 use std::collections::BTreeSet;
 use std::time::Instant;
+use tessera_core::cpu::Meter;
 use tessera_core::template::{Snapshot, Source, Time};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::NetworkManagement::IpHelper::*;
@@ -46,7 +47,7 @@ fn ticks(f: FILETIME) -> u64 {
 
 #[derive(Default)]
 pub struct Sampler {
-    cpu: Option<(u64, u64)>,
+    pub cpu: Meter,
     net: Option<(Instant, u64, u64)>,
     pub audio: Audio,
 }
@@ -54,7 +55,7 @@ pub struct Sampler {
 impl Sampler {
     /// Tras una pausa las diferencias acumuladas no representan nada.
     pub fn forget(&mut self) {
-        self.cpu = None;
+        self.cpu.forget();
         self.net = None;
     }
 
@@ -105,11 +106,8 @@ impl Sampler {
         }
         // El tiempo de núcleo ya incluye el inactivo.
         let (idle, total) = (ticks(idle), ticks(kernel) + ticks(user));
-        if let Some((i0, t0)) = self.cpu.replace((idle, total)) {
-            let dt = total.saturating_sub(t0);
-            if dt > 0 {
-                s.cpu = (100.0 - idle.saturating_sub(i0) as f32 * 100.0 / dt as f32).clamp(0.0, 100.0);
-            }
+        if let Some(v) = self.cpu.read(unsafe { GetTickCount64() }, idle, total) {
+            s.cpu = v;
         }
     }
 

@@ -5,54 +5,11 @@
 mod comun;
 
 use comun::*;
-use std::time::Duration;
+use std::time::Instant;
 use tessera_app::win::{self, hwnd, id};
 use tessera_core::config::DEFAULT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-
-fn wait(ms: u64) {
-    std::thread::sleep(Duration::from_millis(ms));
-}
-
-fn key(k: VIRTUAL_KEY, down: bool) {
-    let flags = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
-    let ki = KEYBDINPUT { wVk: k, dwFlags: flags, ..Default::default() };
-    let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
-    unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
-    wait(30);
-}
-
-fn tap(k: VIRTUAL_KEY) {
-    key(k, true);
-    key(k, false);
-}
-
-fn write(text: &str) {
-    for c in text.encode_utf16() {
-        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
-            let ki = KEYBDINPUT { wScan: c, dwFlags: flags, ..Default::default() };
-            let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
-            unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
-        }
-        wait(20);
-    }
-}
-
-fn click(x: i32, y: i32) {
-    let _ = unsafe { SetCursorPos(x, y) };
-    wait(60);
-    for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
-        let mi = MOUSEINPUT { dwFlags: flags, ..Default::default() };
-        let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
-        unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
-        wait(40);
-    }
-}
-
-fn front() -> isize {
-    id(unsafe { GetForegroundWindow() })
-}
 
 #[test]
 fn escritorio_completo() {
@@ -122,14 +79,33 @@ fn escritorio_completo() {
     assert!(apart || t.tile(b) == t.tile(c), "encimadas: {r:?} {o:?}");
     close(c);
     until("cerrado", || map() == 0);
-    until("queda la anterior", || front() == b || front() == a);
-    let _ = unsafe { SetForegroundWindow(hwnd(b)) };
+    until("queda otra", || front() != c);
     wait(600);
+    // El equipo puede tener ventanas propias: estas dos quedan como las últimas usadas.
+    for h in [a, b] {
+        let _ = unsafe { SetForegroundWindow(hwnd(h)) };
+        until("al frente", || front() == h);
+        wait(200);
+    }
 
     t.ask("toggle controls");
     until("controles", || panel().is_some());
     wait(1500);
     capture("controles");
+    // Mover el volumen no toca el procesador que se enseña, que se mide aparte.
+    let cpu = || t.ask("query state")["shows"]["cpu"].clone();
+    let (mut seen, start) = (vec![cpu()], Instant::now());
+    for i in 0..100 {
+        t.ask(if i % 2 == 0 { "volume +1" } else { "volume -1" });
+        let c = cpu();
+        if seen.last() != Some(&c) {
+            seen.push(c);
+        }
+        wait(10);
+    }
+    println!("procesador en {:?} moviendo el volumen: {seen:?}", start.elapsed());
+    assert!(seen[0].is_f64(), "ya hay una medida");
+    assert!(seen.len() as f32 <= 2.5 + start.elapsed().as_secs_f32(), "{seen:?}");
     // Usar otra ventana lo cierra.
     t.ask("toggle controls");
     until("controles cerrados", || panel().is_none());
@@ -154,7 +130,7 @@ fn escritorio_completo() {
     println!("al frente: {} (azul {a}, roja {b})", front());
 
     // La barra de Windows se asoma y se vuelve a ir.
-    let bar = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.map(id).unwrap_or(0);
+    let bar = win::taskbar().map_or(0, id);
     if bar != 0 {
         assert!(!visible(bar), "oculta de serie");
         t.ask("toggle taskbar");
@@ -166,11 +142,11 @@ fn escritorio_completo() {
     }
     println!("final {}", t.ask("query stats"));
 
-    // Cerrado a la fuerza, el guardián lo devuelve todo.
+    // Cerrado a la fuerza, con todo su árbol de procesos, el guardián lo devuelve todo.
     t.ask("workspace 1");
     wait(800);
     println!("visibles: azul {} roja {}", visible(a), visible(b));
-    let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &t.pid.to_string()]).status();
+    let _ = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &t.pid.to_string()]).status();
     until("ventanas recuperadas", || visible(a) && visible(b) && (bar == 0 || visible(bar)));
     let _ = win::exe(hwnd(a));
     close(a);

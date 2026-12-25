@@ -2,6 +2,7 @@
 
 mod apps;
 mod panel;
+mod start;
 mod transitions;
 
 use crate::animator::{self, Batch, Msg, STATS};
@@ -13,7 +14,7 @@ use crate::stage::Stage;
 use crate::surface::{self, Renderer, Surface};
 use crate::tray::{self, Tray};
 use crate::win::{self, Kind, Screen, id, wide};
-use crate::{autostart, guard, helper, ipc, log, paths, programs, tweaks};
+use crate::{autostart, guard, helper, ipc, log, notify, paths, programs, tweaks};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -24,10 +25,11 @@ use std::time::{Duration, Instant};
 use tessera_core::command::{Command, Media, Panel, Power};
 use tessera_core::config::{self, Corners, Edge, Layer, Screens, Settings};
 use tessera_core::geom::Rect;
+use tessera_core::live::{Live, WsInfo};
 use tessera_core::policy::Activity;
 use tessera_core::rules;
 use tessera_core::template::Source;
-use tessera_core::ui::{self, Color, Data, Island, Op, RectF, Scene, WsInfo};
+use tessera_core::ui::{self, Color, Data, Island, Op, RectF, Scene};
 use tessera_core::wm::{Limit, Outcome, Wm};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -56,6 +58,9 @@ const WM_INDEX: u32 = WM_APP + 6;
 const WM_MUSIC: u32 = WM_APP + 7;
 pub const WM_KEYS: u32 = WM_APP + 8;
 const WM_ELEVATED: u32 = WM_APP + 9;
+const WM_VOLUME: u32 = WM_APP + 10;
+/// Cambió un icono de notificación mientras se veían.
+const WM_ICONS: u32 = WM_APP + 11;
 
 pub(crate) const CLASS_MAIN: PCWSTR = w!("TesseraMain");
 
@@ -185,6 +190,8 @@ struct Placed {
     /// Espacio que ocupa la barra, en píxeles.
     bar: Rect,
     appbar: bool,
+    /// Programas y escritorios a medio aparecer, irse o cambiar.
+    live: Live,
 }
 
 struct App {
@@ -248,6 +255,10 @@ struct App {
     program_runs: Vec<Option<(Instant, Weak<()>)>>,
     program_out: Channel,
     taskbar_created: u32,
+    /// Proceso del Explorador, para notar que se reinició.
+    explorer: u32,
+    /// Quien recibe los iconos de notificación.
+    icons: Option<notify::Host>,
     /// Programas instalados, sin sus iconos.
     index: Index,
     indexing: bool,
@@ -258,6 +269,9 @@ struct App {
     recent: Vec<isize>,
     panel: Option<panel::Open>,
     clock: Option<animator::Clock>,
+    /// Lo que cambió desde la última vez que se dibujó.
+    stale: bool,
+    panel_stale: bool,
     keys: Option<Keys>,
     /// La barra de Windows está a la vista a petición del usuario.
     peeking: bool,
@@ -305,6 +319,8 @@ impl App {
             .map_err(err)?;
             let renderer = Renderer::new().map_err(|e| format!("No se pudo iniciar Direct2D: {}", e.message()))?;
             let (animator, animator_thread) = animator::spawn(id(main));
+            let mut sampler = Sampler::default();
+            sampler.audio.listen(main, WM_VOLUME);
             let dir = wide(&paths::config_dir().display().to_string());
             let changes = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
             Ok(App {
@@ -312,7 +328,7 @@ impl App {
                 wm: Wm::new(settings.tuning),
                 screens: vec![],
                 data: Data::default(),
-                sampler: Sampler::default(),
+                sampler,
                 renderer,
                 placed: vec![],
                 tray: Tray::new(main, settings.borders.active),
@@ -348,6 +364,8 @@ impl App {
                 program_runs: vec![None; settings.programs.len()],
                 program_out: channel(),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+                explorer: win::taskbar().map_or(0, win::pid),
+                icons: None,
                 index: Index::default(),
                 indexing: false,
                 pins: None,
@@ -356,6 +374,8 @@ impl App {
                 recent: vec![],
                 panel: None,
                 clock: None,
+                stale: false,
+                panel_stale: false,
                 keys: None,
                 peeking: false,
                 started: Instant::now(),
@@ -411,7 +431,9 @@ impl App {
         self.load_index();
         self.update_index();
         self.paint();
+        self.flush();
         self.watch_keys();
+        self.host_icons();
         if let Err(e) = guard::start() {
             log::line(&format!("sin proceso guardián: {e}"));
         }
@@ -421,6 +443,8 @@ impl App {
         log::line("cierre");
         self.keys = None;
         self.panel = None;
+        // Lo primero, para que lo demás hable directamente con el Explorador.
+        self.icons = None;
         self.stages.clear();
         // Se espera al animador: si aún tuviera ventanas por ocultar, lo haría
         // después de haberlas recuperado.
@@ -438,16 +462,24 @@ impl App {
     }
 
     fn pump(&mut self) {
+        let mut boosted = false;
         while !self.quit {
+            let moving = self.moving();
+            if moving || boosted {
+                let clock = self.clock.get_or_insert_with(animator::Clock::new);
+                if moving != boosted {
+                    clock.boost(moving);
+                    boosted = moving;
+                }
+                if moving {
+                    // Mientras algo se mueve se va cuadro a cuadro.
+                    clock.tick();
+                    self.step();
+                }
+            }
             unsafe {
                 let handles: Vec<HANDLE> = self.watch.into_iter().collect();
                 let some = (!handles.is_empty()).then_some(handles.as_slice());
-                let moving = self.panel_moving();
-                if moving {
-                    // Mientras aparece o desaparece un panel se va cuadro a cuadro.
-                    self.clock.get_or_insert_with(animator::Clock::new).tick();
-                    self.step_panel();
-                }
                 let wait = if moving { 0 } else { INFINITE };
                 let r = MsgWaitForMultipleObjectsEx(some, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 self.wakeups += 1;
@@ -471,6 +503,57 @@ impl App {
             while let Some(e) = EVENTS.with(|q| q.borrow_mut().pop_front()) {
                 self.handle(e);
             }
+            self.flush();
+        }
+    }
+
+    /// Reloj de las animaciones, en segundos.
+    fn now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    /// Lo que dura un cambio en la barra; cero si se apagaron las animaciones.
+    fn pace(&self) -> f32 {
+        let a = &self.settings.animations;
+        if a.enabled && self.activity.animations() { a.duration_ms as f32 / 1000.0 } else { 0.0 }
+    }
+
+    /// Hay algo en marcha: el hilo principal sigue el ritmo del monitor.
+    fn moving(&self) -> bool {
+        self.panel_moving() || self.activity.sampling() && self.placed.iter().any(|p| p.live.busy() || p.surface.busy())
+    }
+
+    /// Un cuadro de todo lo que se esté moviendo.
+    fn step(&mut self) {
+        self.step_panel();
+        if self.activity.sampling() {
+            let now = self.now();
+            for i in 0..self.placed.len() {
+                if self.placed[i].live.busy() {
+                    self.show_placed(i, now);
+                } else if self.placed[i].surface.busy() {
+                    let drawn = self.placed[i].surface.draw(&self.renderer, now);
+                    self.count(drawn);
+                }
+            }
+        }
+    }
+
+    /// Dibuja una vez lo que hayan cambiado todos los avisos que se atendieron.
+    fn flush(&mut self) {
+        if std::mem::take(&mut self.panel_stale) {
+            self.show_panel();
+        }
+        if std::mem::take(&mut self.stale) {
+            self.follow();
+        }
+    }
+
+    fn count(&mut self, drawn: windows::core::Result<bool>) {
+        match drawn {
+            Ok(true) => self.paints += 1,
+            Ok(false) => {}
+            Err(e) => log::line(&format!("dibujo: {}", e.message())),
         }
     }
 
@@ -505,8 +588,10 @@ impl App {
             Event::Message(h, msg, wp, lp) if self.panel.as_ref().is_some_and(|p| p.surface.hwnd == h) => {
                 self.on_panel(msg, wp, lp);
             }
+            Event::Message(h, WM_LBUTTONDOWN, ..) => self.on_press(h, true),
             Event::Message(h, msg @ (WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP), _, lp) => {
                 let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+                self.on_press(h, false);
                 let from = self.placed.iter().find(|p| p.surface.hwnd == h);
                 match (msg, from.and_then(|p| p.surface.hit(x, y)).map(|h| h.command.clone())) {
                     (WM_LBUTTONUP, Some(cmd)) => self.run_command(&cmd),
@@ -524,7 +609,7 @@ impl App {
                 // Sobre los escritorios, la rueda pasa de uno a otro; en el resto, volumen.
                 match on {
                     Some(Command::Workspace(_)) => {
-                        let used: Vec<u8> = self.data.workspaces.iter().map(|w| w.index).collect();
+                        let used: Vec<u8> = self.spaces(0).iter().map(|w| w.index).collect();
                         let at = used.iter().position(|w| *w == self.wm.active()).unwrap_or(0);
                         let to = if up { at.checked_sub(1) } else { Some(at + 1) };
                         if let Some(to) = to.and_then(|i| used.get(i)).copied() {
@@ -561,8 +646,12 @@ impl App {
                 }
                 self.paint();
             }
-            WM_INDEX => self.index_ready(),
+            WM_INDEX => self.index_ready(wp != 0),
             WM_KEYS => self.on_keys(wp),
+            WM_VOLUME => {
+                self.sampler.audio.heard();
+                self.refresh_volume();
+            }
             WM_MUSIC if lp != 0 => {
                 // SAFETY: lo crea y lo cede `toggle_panel`.
                 let found = unsafe { Box::from_raw(lp as *mut Option<(String, String)>) };
@@ -598,9 +687,9 @@ impl App {
                         let main = id(self.main);
                         // La confirmación de Windows espera al usuario; Tessera, no.
                         std::thread::spawn(move || {
-                            let ok = helper::elevate(what);
-                            let to = Some(win::hwnd(main));
-                            let _ = unsafe { PostMessageW(to, WM_ELEVATED, WPARAM(ok as usize), LPARAM(0)) };
+                            let main = win::hwnd(main);
+                            let ok = helper::elevate(what, main);
+                            let _ = unsafe { PostMessageW(Some(main), WM_ELEVATED, WPARAM(ok as usize), LPARAM(0)) };
                         });
                     }
                     tray::QUIT => self.quit = true,
@@ -616,14 +705,19 @@ impl App {
                 }
                 self.activity_changed();
             }
+            WM_ICONS => self.refresh_icons(),
             m if m == self.taskbar_created => {
-                // El Explorador se reinició.
                 self.tray.add();
-                if self.settings.taskbar.hide {
-                    self.hide_taskbar();
+                let explorer = win::taskbar().map_or(0, win::pid);
+                // El aviso también lo da Tessera, para conocer los iconos.
+                if std::mem::replace(&mut self.explorer, explorer) != explorer {
+                    log::line("el Explorador se reinició");
+                    if self.settings.taskbar.hide {
+                        self.hide_taskbar();
+                    }
+                    self.refresh_screens(true);
+                    self.arrange(false);
                 }
-                self.refresh_screens(true);
-                self.arrange(false);
             }
             _ => {}
         }
@@ -673,7 +767,9 @@ impl App {
             T_PANEL => {
                 self.timer(T_PANEL, 1000);
                 self.sample_dials();
-                self.refresh_panel();
+                if !self.sampler.audio.tells() {
+                    self.refresh_volume();
+                }
             }
             T_HELPER => {
                 self.stop_timer(T_HELPER);
@@ -941,11 +1037,14 @@ impl App {
     fn on_foreground(&mut self) {
         let w = unsafe { GetForegroundWindow() };
         // Sin primer plano (transición) o una ventana propia: nada que cambiar.
-        if w.is_invalid() || win::pid(w) == std::process::id() {
+        if w.is_invalid() || win::pid(w) == std::process::id() || win::class(w) == programs::OWNER {
             return;
         }
         let h = id(w);
         self.leave_panel();
+        if let Some(i) = &self.icons {
+            i.keep_first();
+        }
         if self.peeking && !win::is_shell(w) {
             self.end_peek();
         }
@@ -1258,6 +1357,18 @@ impl App {
         self.timer(T_TASKBAR, 500);
     }
 
+    /// Empieza o deja de recibir los iconos de notificación.
+    fn host_icons(&mut self) {
+        if !self.settings.taskbar.icons {
+            self.icons = None;
+        } else if self.icons.is_none() {
+            match notify::Host::start(id(self.main), WM_ICONS) {
+                Ok(h) => self.icons = Some(h),
+                Err(e) => log::line(&format!("iconos de notificación: {e}")),
+            }
+        }
+    }
+
     fn refresh_screens(&mut self, force: bool) {
         let found = win::screens();
         if found.is_empty() {
@@ -1319,7 +1430,10 @@ impl App {
                 {
                     surface.hover = self.settings.look.hover();
                     let (bar, appbar) = reserve(&surface, &s, &self.settings.bars[i]);
-                    self.placed.push(Placed { what: What::Bar(i), surface, bar, appbar });
+                    if s.primary {
+                        notify::place(bar);
+                    }
+                    self.placed.push(Placed { what: What::Bar(i), surface, bar, appbar, live: Live::default() });
                 }
             }
             for i in 0..self.settings.widgets.len() {
@@ -1332,13 +1446,15 @@ impl App {
                     if w.layer == Layer::Desktop {
                         surface.stack(HWND_BOTTOM);
                     }
-                    self.placed.push(Placed { what: What::Widget(i), surface, bar: s.work, appbar: false });
+                    let live = Live::default();
+                    self.placed.push(Placed { what: What::Widget(i), surface, bar: s.work, appbar: false, live });
                 }
             }
         }
         self.data.snap.time = sample::now();
         self.sample();
         self.paint();
+        self.flush();
         self.update_visibility();
         self.schedule();
     }
@@ -1359,7 +1475,10 @@ impl App {
             return;
         }
         self.schedule_clock();
-        if self.settings.sources.iter().any(Source::is_sampled) || !self.settings.programs.is_empty() {
+        // El volumen no hace falta mirarlo si Windows avisa de sus cambios.
+        let told = self.sampler.audio.tells();
+        let polled = |s: &Source| s.is_sampled() && !(told && *s == Source::Volume);
+        if self.settings.sources.iter().any(polled) || !self.settings.programs.is_empty() {
             self.timer(T_SAMPLE, self.settings.performance.sample_ms);
         }
     }
@@ -1395,7 +1514,24 @@ impl App {
         }
     }
 
+    /// La barra y los widgets se ponen al día al acabar con los avisos pendientes.
     fn paint(&mut self) {
+        self.stale = true;
+    }
+
+    /// Escritorios que se ven en la barra de un monitor.
+    fn spaces(&self, monitor: isize) -> Vec<WsInfo> {
+        let monitor = self.wm.monitors.iter().find(|m| m.id == monitor);
+        self.wm
+            .workspaces
+            .iter()
+            .filter(|w| !w.is_empty() || self.wm.monitor_showing(w.index).is_some())
+            .map(|w| WsInfo { index: w.index, active: monitor.is_some_and(|m| m.active == w.index) })
+            .collect()
+    }
+
+    /// Lleva el estado actual a la barra y los widgets, animando lo que cambió.
+    fn follow(&mut self) {
         if !self.activity.sampling() || self.placed.is_empty() {
             return;
         }
@@ -1403,66 +1539,67 @@ impl App {
         snap.spanish = self.settings.spanish;
         snap.workspace = self.wm.active();
         snap.layout = self.wm.ws(self.wm.active()).layout.name();
-        self.data.apps = self.app_infos();
-        for p in &mut self.placed {
-            let monitor = self.wm.monitors.iter().find(|m| m.id == p.surface.monitor);
-            self.data.workspaces = self
-                .wm
-                .workspaces
-                .iter()
-                .filter(|w| !w.is_empty() || self.wm.monitor_showing(w.index).is_some())
-                .map(|w| WsInfo { index: w.index, active: monitor.is_some_and(|m| m.active == w.index) })
-                .collect();
-            let scale = p.surface.scale;
-            let (rect, scene) = match p.what {
-                What::Bar(i) => {
-                    let b = &self.settings.bars[i];
-                    let m = (b.margin * scale).round() as i32;
-                    let r = Rect::new(p.bar.x + m, p.bar.y, p.bar.w - 2 * m, p.bar.h);
-                    let r = match b.edge {
-                        Edge::Top => Rect::new(r.x, r.y + m, r.w, r.h - m),
-                        Edge::Bottom => Rect::new(r.x, r.y, r.w, r.h - m),
-                    };
-                    let all = RectF::new(0.0, 0.0, r.w as f32 / scale, r.h as f32 / scale);
-                    if b.islands {
-                        let island = Island { color: b.background, radius: b.radius, padding: b.padding };
-                        (r, ui::bar(&b.zones, all, Some(island), &self.data, &self.renderer))
-                    } else {
-                        let inner = RectF::new(b.padding, 0.0, all.w - 2.0 * b.padding, all.h);
-                        let mut s = ui::bar(&b.zones, inner, None, &self.data, &self.renderer);
-                        s.ops.insert(0, Op::Rect { rect: all, radius: b.radius, color: b.background });
-                        s.hits.iter_mut().for_each(|h| h.at += 1);
-                        (r, s)
-                    }
-                }
-                What::Widget(i) => {
-                    let w = &self.settings.widgets[i];
-                    let area = self.screens.iter().find(|s| s.id == p.surface.monitor).map_or(p.bar, |s| s.work);
-                    let (cw, ch) = w.root.size(&self.data, &self.renderer);
-                    let px = |v: f32| (v * scale).ceil() as i32;
-                    let (width, height) = (px(cw), px(ch));
-                    let (fx, fy) = w.anchor.factors();
-                    let at = |start: i32, len: i32, size: i32, f: f32, off: f32| {
-                        let dir = if f > 0.9 { -1.0 } else { 1.0 };
-                        start + ((len - size) as f32 * f + off * scale * dir).round() as i32
-                    };
-                    let r = Rect::new(
-                        at(area.x, area.w, width, fx, w.x),
-                        at(area.y, area.h, height, fy, w.y),
-                        width,
-                        height,
-                    );
-                    let mut s = Scene::default();
-                    w.root.draw(RectF::new(0.0, 0.0, cw, ch), &self.data, &self.renderer, &mut s);
+        let (now, pace, apps) = (self.now(), self.pace(), self.app_infos());
+        for i in 0..self.placed.len() {
+            let spaces = self.spaces(self.placed[i].surface.monitor);
+            self.placed[i].live.follow(&apps, &spaces, now, pace);
+            self.placed[i].surface.animated = pace > 0.0;
+            self.show_placed(i, now);
+        }
+    }
+
+    /// Dibuja una barra o un widget tal como está en este instante.
+    fn show_placed(&mut self, i: usize, now: f64) {
+        let p = &mut self.placed[i];
+        p.live.frame(now, &mut self.data);
+        let scale = p.surface.scale;
+        let (rect, scene) = match p.what {
+            What::Bar(i) => {
+                let b = &self.settings.bars[i];
+                let m = (b.margin * scale).round() as i32;
+                let r = Rect::new(p.bar.x + m, p.bar.y, p.bar.w - 2 * m, p.bar.h);
+                let r = match b.edge {
+                    Edge::Top => Rect::new(r.x, r.y + m, r.w, r.h - m),
+                    Edge::Bottom => Rect::new(r.x, r.y, r.w, r.h - m),
+                };
+                let all = RectF::new(0.0, 0.0, r.w as f32 / scale, r.h as f32 / scale);
+                if b.islands {
+                    let island = Island { color: b.background, radius: b.radius, padding: b.padding };
+                    (r, ui::bar(&b.zones, all, Some(island), &self.data, &self.renderer))
+                } else {
+                    let inner = RectF::new(b.padding, 0.0, all.w - 2.0 * b.padding, all.h);
+                    let mut s = ui::bar(&b.zones, inner, None, &self.data, &self.renderer);
+                    s.ops.insert(0, Op::Rect { rect: all, radius: b.radius, color: b.background });
+                    s.hits.iter_mut().for_each(|h| h.at += 1);
                     (r, s)
                 }
-            };
-            match p.surface.present(&self.renderer, rect, scene) {
-                Ok(true) => self.paints += 1,
-                Ok(false) => {}
-                Err(e) => log::line(&format!("dibujo: {}", e.message())),
+            }
+            What::Widget(i) => {
+                let w = &self.settings.widgets[i];
+                let area = self.screens.iter().find(|s| s.id == p.surface.monitor).map_or(p.bar, |s| s.work);
+                let (cw, ch) = w.root.size(&self.data, &self.renderer);
+                let px = |v: f32| (v * scale).ceil() as i32;
+                let (width, height) = (px(cw), px(ch));
+                let (fx, fy) = w.anchor.factors();
+                let at = |start: i32, len: i32, size: i32, f: f32, off: f32| {
+                    let dir = if f > 0.9 { -1.0 } else { 1.0 };
+                    start + ((len - size) as f32 * f + off * scale * dir).round() as i32
+                };
+                let r =
+                    Rect::new(at(area.x, area.w, width, fx, w.x), at(area.y, area.h, height, fy, w.y), width, height);
+                let mut s = Scene::default();
+                w.root.draw(RectF::new(0.0, 0.0, cw, ch), &self.data, &self.renderer, &mut s);
+                (r, s)
+            }
+        };
+        let drawn = p.surface.present(&self.renderer, rect, scene, now);
+        if matches!(p.what, What::Bar(_)) {
+            let main = self.screens.iter().any(|s| s.primary && s.id == p.surface.monitor);
+            if main && let Some(r) = p.surface.place_of(&Command::Panel(Panel::Tray)) {
+                notify::spots(|s| s.arrow = Some(r));
             }
         }
+        self.count(drawn);
     }
 
     // ---------------------------------------------------------------- comandos
@@ -1510,6 +1647,8 @@ impl App {
                 Media::Next => VK_MEDIA_NEXT_TRACK,
                 Media::Previous => VK_MEDIA_PREV_TRACK,
             }),
+            // Sin panel de iconos, los enseña la barra de Windows.
+            Command::Panel(Panel::Tray) if !self.icons.as_ref().is_some_and(notify::Host::ready) => self.peek_taskbar(),
             Command::Panel(p) => self.toggle_panel(*p),
             Command::PeekTaskbar => self.peek_taskbar(),
             Command::DarkMode => {
@@ -1518,7 +1657,7 @@ impl App {
             }
             Command::Power(p) => self.power(*p),
             Command::App(i) => self.click_app(*i),
-            Command::Pick(_) | Command::VolumeSlider => {}
+            Command::Pick(_) | Command::Fold(_) | Command::VolumeSlider | Command::Scrollbar => {}
             _ => {
                 let Outcome { relayout, focus } = self.wm.run(cmd);
                 // Primero el foco: al ocultar la ventana activa, Windows elegiría
@@ -1552,14 +1691,24 @@ impl App {
             let _ = unsafe { TrackMouseEvent(&mut t) };
         }
         self.pointer_in = at.map(|_| id(h));
-        let surface = match &mut self.panel {
+        let now = self.now();
+        if let Some(s) = self.surface(h) {
+            s.point(at, now);
+        }
+    }
+
+    /// Lo que hay bajo el puntero cede mientras se mantiene pulsado.
+    fn on_press(&mut self, h: HWND, down: bool) {
+        let now = self.now();
+        if let Some(s) = self.surface(h) {
+            s.press(down, now);
+        }
+    }
+
+    fn surface(&mut self, h: HWND) -> Option<&mut Surface> {
+        match &mut self.panel {
             Some(p) if p.surface.hwnd == h => Some(&mut p.surface),
             _ => self.placed.iter_mut().map(|p| &mut p.surface).find(|s| s.hwnd == h),
-        };
-        if let Some(s) = surface
-            && let Ok(true) = s.point(&self.renderer, at)
-        {
-            self.paints += 1;
         }
     }
 
@@ -1611,9 +1760,12 @@ impl App {
         self.report(r);
     }
 
+    /// El volumen cambió, desde aquí o desde otro programa.
     fn refresh_volume(&mut self) {
-        if self.settings.sources.contains(&Source::Volume) {
-            self.data.snap.volume = self.sampler.audio.level();
+        let now = self.sampler.audio.level();
+        self.show_volume(now);
+        if self.data.snap.volume != now {
+            self.data.snap.volume = now;
             self.paint();
         }
     }
@@ -1681,6 +1833,7 @@ impl App {
         } else {
             recovery::restore_taskbar()
         }
+        self.host_icons();
         self.restyle();
         self.keys = None;
         self.watch_keys();
@@ -1742,6 +1895,12 @@ impl App {
             .collect();
         let apps: Vec<_> =
             self.apps.iter().map(|a| json!({"name": a.name, "key": a.key, "windows": a.windows})).collect();
+        // Dónde está cada botón, en píxeles de pantalla.
+        let own = self.panel.iter().map(|p| &p.surface).chain(self.placed.iter().map(|p| &p.surface));
+        let buttons: Vec<_> = own
+            .flat_map(|s| s.scene.hits.iter().filter_map(|h| Some((&h.command, s.on_screen(h.seen()?)))))
+            .map(|(c, r)| json!({"does": format!("{c:?}"), "rect": r}))
+            .collect();
         json!({
             "wm": self.wm,
             "tiles": tiles,
@@ -1750,6 +1909,11 @@ impl App {
             "apps": apps,
             "installed": self.index.apps.len(),
             "panel": self.panel.as_ref().map(|p| id(p.surface.hwnd)),
+            "shows": self.describe_panel(),
+            "icons": self.icon_names(),
+            "hosting": self.icons.as_ref().is_some_and(notify::Host::ready),
+            "buttons": buttons,
+            "moving": self.moving(),
             "foreground": self.foreground,
             "config_error": self.config_error,
         })

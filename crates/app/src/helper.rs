@@ -88,13 +88,14 @@ pub fn start() -> Result<(), String> {
 
 /// Pide a Windows ejecutar este mismo programa como administrador para una sola
 /// tarea y espera a que acabe. Quien decide es el usuario en la ventana de
-/// confirmación. Devuelve si salió bien.
-pub fn elevate(what: &str) -> bool {
+/// confirmación, que sale delante porque se pide desde `owner`. Devuelve si salió bien.
+pub fn elevate(what: &str, owner: HWND) -> bool {
     let Ok(me) = std::env::current_exe() else { return false };
     let (me, what) = (wide(&me.display().to_string()), wide(what));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: owner,
         lpVerb: w!("runas"),
         lpFile: PCWSTR(me.as_ptr()),
         lpParameters: PCWSTR(what.as_ptr()),

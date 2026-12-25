@@ -1,0 +1,150 @@
+# Configuración de Tessera. Los cambios se aplican al guardar.
+# Referencia completa: docs/configuracion.md
+
+[general]
+language = "es"
+
+[theme]
+font = "Segoe UI Variable Text"
+font_size = 13
+colors = { fondo = "#11131AF2", panel = "#1A1D27CC", texto = "#E6E8EF", tenue = "#8A90A3", acento = "#7AA2F7", verde = "#9ECE6A", rojo = "#F7768E" }
+
+[tiling]
+enabled = true
+layout = "dwindle"      # dwindle, master, columns, rows, grid, monocle
+gap_inner = 8
+gap_outer = 8
+main_ratio = 0.5
+
+[animations]
+enabled = true
+duration_ms = 320
+easing = "spring"       # spring, linear, out-cubic, out-expo, in-out-cubic
+
+[borders]
+enabled = true
+active = "$acento"
+inactive = "#2A2E3B"
+corners = "default"     # default, round, small, square
+
+# Desactivado de serie: la transparencia obliga a Windows a mezclar cada ventana.
+[opacity]
+enabled = false
+inactive = 0.94
+
+[performance]
+pause_fullscreen = true
+sample_ms = 2000
+
+# La barra de Windows se oculta mientras Tessera esté abierto y vuelve al salir.
+# El botón de la flecha la muestra un momento, con los iconos de notificación.
+[taskbar]
+hide = true
+
+[keyboard]
+win = true              # la tecla Windows, sola, abre el inicio de Tessera
+alt_tab = true          # Alt+Tab con vistas en vivo de todos los escritorios
+
+[launcher]
+web = "https://www.google.com/search?q={}"
+
+# Ajustes de Windows. Sin valor, no se tocan. Se guarda el valor anterior y
+# `tesserac restore` lo devuelve.
+[system]
+# dark_mode = true
+# transparency = true
+# taskbar_align = "center"      # left, center
+# show_extensions = true
+# show_hidden_files = false
+# clock_seconds = false
+# wallpaper = 'C:\Users\yo\Pictures\fondo.jpg'
+
+[[bar]]
+position = "bottom"     # top, bottom
+monitor = "all"         # all, primary
+height = 48
+margin = 8
+radius = 14
+islands = true          # cada zona con su fondo; false: uno de lado a lado
+background = "$fondo"
+padding = 8
+gap = 8
+left = [
+  { type = "icon", icon = "start", size = 18, color = "$acento", width = 38, on_click = "toggle launcher" },
+  { type = "workspaces", color = "$tenue", accent = "$acento" },
+]
+center = [{ type = "apps", size = 26, color = "$tenue", accent = "$acento" }]
+right = [
+  { type = "icon", icon = "up", size = 12, color = "$tenue", width = 28, on_click = "toggle taskbar" },
+  { type = "row", gap = 8, padding = 4, on_click = "toggle controls", children = [
+    { type = "icon", icon = "volume", size = 14, color = "$tenue" },
+    { type = "text", text = "{volume}", color = "$tenue" },
+    { type = "text", text = "{time:%a %e %b}", color = "$tenue" },
+    { type = "text", text = "{time:%H:%M}", weight = 600 },
+  ] },
+]
+
+[[widget]]
+name = "sistema"
+enabled = false
+anchor = "bottom-right" # top-left, top, top-right, left, center, right, bottom-left, bottom, bottom-right
+x = 24
+y = 24
+width = 260
+background = "$panel"
+radius = 14
+padding = 16
+gap = 10
+children = [
+  { type = "text", text = "{time:%H:%M}", size = 44, weight = 300 },
+  { type = "text", text = "{time:%A %e de %B}", color = "$tenue" },
+  { type = "row", children = [{ type = "text", text = "CPU" }, { type = "spacer" }, { type = "text", text = "{cpu}%" }] },
+  { type = "graph", value = "cpu", height = 36, color = "$acento" },
+  { type = "row", children = [{ type = "text", text = "RAM" }, { type = "spacer" }, { type = "text", text = "{ram_used} / {ram_total} GB" }] },
+  { type = "gauge", value = "ram", color = "$verde" },
+]
+
+[keys]
+"alt+h" = "focus left"
+"alt+j" = "focus down"
+"alt+k" = "focus up"
+"alt+l" = "focus right"
+"alt+shift+h" = "move left"
+"alt+shift+j" = "move down"
+"alt+shift+k" = "move up"
+"alt+shift+l" = "move right"
+"alt+1" = "workspace 1"
+"alt+2" = "workspace 2"
+"alt+3" = "workspace 3"
+"alt+4" = "workspace 4"
+"alt+5" = "workspace 5"
+"alt+6" = "workspace 6"
+"alt+7" = "workspace 7"
+"alt+8" = "workspace 8"
+"alt+9" = "workspace 9"
+"alt+shift+1" = "send 1"
+"alt+shift+2" = "send 2"
+"alt+shift+3" = "send 3"
+"alt+shift+4" = "send 4"
+"alt+shift+5" = "send 5"
+"alt+shift+6" = "send 6"
+"alt+shift+7" = "send 7"
+"alt+shift+8" = "send 8"
+"alt+shift+9" = "send 9"
+"alt+n" = "layout next"
+"alt+m" = "toggle monocle"
+"alt+shift+space" = "toggle float"
+"alt+shift+plus" = "resize 5"
+"alt+shift+minus" = "resize -5"
+"alt+b" = "balance"
+"alt+shift+enter" = "swap main"
+"alt+enter" = "exec wt.exe"
+"alt+shift+q" = "close"
+"alt+shift+r" = "reload"
+"alt+shift+p" = "toggle pause"
+"alt+shift+c" = "toggle controls"
+"alt+shift+d" = "toggle launcher"
+
+[[rule]]
+class = "OperationStatusWindow" # copiar y mover archivos
+float = true

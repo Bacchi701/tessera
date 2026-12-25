@@ -1,152 +1,84 @@
-//! Paneles abiertos: inicio, centro de control y cambio de ventana.
+//! Paneles abiertos: centro de control, iconos de notificación, cambio de ventana y lo
+//! que tiene en común con ellos el inicio.
 
-use super::apps::image_id;
+use super::start::Home;
 use super::{App, T_PANEL, T_SWITCH, WM_MUSIC};
-use crate::surface::Surface;
-use crate::win::{self, id, wide};
-use crate::{icons, input, log, music, paths, programs, sample, tweaks};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::surface::{self, Renderer, Surface};
+use crate::win::{self, id};
+use crate::{icons, input, log, music, notify, sample, tweaks};
+use std::collections::BTreeSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 use tessera_core::command::{Command, Panel, Power};
 use tessera_core::config::Edge;
 use tessera_core::geom::Rect;
-use tessera_core::panels::{self, COLUMNS, Card, Controls, GRID_ROWS, Item, LIST_ROWS, Launcher};
-use tessera_core::search;
+use tessera_core::notify::{Gesture, Key};
+use tessera_core::panels::{self, Card, Controls};
 use tessera_core::template::{Snapshot, Source};
 use tessera_core::ui::RectF;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::System::DataExchange::*;
-use windows::Win32::System::Memory::*;
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const USES: &str = "usos.json";
 const OPENING: Duration = Duration::from_millis(170);
 const CLOSING: Duration = Duration::from_millis(90);
 /// Más allá no se distinguen unas de otras.
 const MAX_CARDS: usize = 40;
 
-/// Páginas de Configuración: dirección, nombre y palabras con las que se buscan.
-const SETTINGS: &[(&str, &str, &str)] = &[
-    ("display", "Pantalla", "Display"),
-    ("nightlight", "Luz nocturna", "Night light"),
-    ("sound", "Sonido", "Sound"),
-    ("apps-volume", "Mezclador de volumen", "Volume mixer"),
-    ("notifications", "Notificaciones", "Notifications"),
-    ("powersleep", "Energía y suspensión", "Power and sleep"),
-    ("storagesense", "Almacenamiento", "Storage"),
-    ("bluetooth", "Bluetooth y dispositivos", "Bluetooth and devices"),
-    ("printers", "Impresoras", "Printers"),
-    ("mousetouchpad", "Ratón", "Mouse"),
-    ("typing", "Teclado", "Keyboard"),
-    ("network-status", "Red e internet", "Network and internet"),
-    ("network-wifi", "Wi-Fi", "Wi-Fi"),
-    ("network-vpn", "VPN", "VPN"),
-    ("personalization-background", "Fondo de pantalla", "Wallpaper"),
-    ("colors", "Colores", "Colors"),
-    ("themes", "Temas", "Themes"),
-    ("lockscreen", "Pantalla de bloqueo", "Lock screen"),
-    ("fonts", "Fuentes", "Fonts"),
-    ("appsfeatures", "Aplicaciones instaladas", "Installed apps"),
-    ("defaultapps", "Aplicaciones predeterminadas", "Default apps"),
-    ("startupapps", "Aplicaciones de inicio", "Startup apps"),
-    ("signinoptions", "Opciones de inicio de sesión", "Sign-in options"),
-    ("dateandtime", "Fecha y hora", "Date and time"),
-    ("regionlanguage", "Idioma y región", "Language and region"),
-    ("gaming-gamemode", "Modo de juego", "Game mode"),
-    ("easeofaccess", "Accesibilidad", "Accessibility"),
-    ("privacy", "Privacidad", "Privacy"),
-    ("windowsupdate", "Windows Update", "Windows Update"),
-    ("about", "Acerca de este equipo", "About this PC"),
-];
-
-/// Qué hace un resultado al elegirlo.
-#[derive(Clone)]
-enum Act {
-    /// Posición en la lista de programas instalados.
-    App(usize),
-    Open(String),
-    Copy(String),
-    Run(Command),
-}
-
-struct Found {
-    act: Act,
-    title: String,
-    detail: &'static str,
-    glyph: &'static str,
-}
-
 #[derive(Default)]
-struct Search {
-    query: String,
-    found: Vec<Found>,
-    selected: usize,
-    first: usize,
-    confirm: Option<Power>,
-    /// Primera mitad de un carácter que llega en dos mensajes.
-    half: Option<u16>,
-}
-
-impl Search {
-    fn grid(&self) -> bool {
-        self.query.trim().is_empty()
-    }
-    fn page(&self) -> usize {
-        if self.grid() { COLUMNS * GRID_ROWS } else { LIST_ROWS }
-    }
-    /// Deja la selección a la vista.
-    fn follow(&mut self) {
-        let step = if self.grid() { COLUMNS } else { 1 };
-        self.selected = self.selected.min(self.found.len().saturating_sub(1));
-        let row = self.selected / step * step;
-        if row < self.first {
-            self.first = row;
-        } else if row >= self.first + self.page() {
-            self.first = row + step - self.page();
-        }
-    }
-    fn go(&mut self, by: isize) {
-        let last = self.found.len().saturating_sub(1);
-        self.selected = self.selected.saturating_add_signed(by).min(last);
-        self.follow();
-    }
-    fn scroll(&mut self, rows: isize) {
-        let step = if self.grid() { COLUMNS } else { 1 };
-        let last = self.found.len().div_ceil(step).saturating_sub(self.page() / step);
-        self.first = (self.first / step).saturating_add_signed(rows).min(last) * step;
-    }
-}
-
-#[derive(Default)]
-struct Dials {
+pub(super) struct Dials {
+    /// Solo procesador y memoria; el volumen va por su lado.
     snap: Snapshot,
     sampler: sample::Sampler,
+    volume: Option<f32>,
     playing: Option<(String, String)>,
-    /// El usuario está moviendo el volumen.
+    /// El usuario está moviendo el volumen, y hasta dónde lo ha llevado desde el
+    /// último cuadro.
     sliding: bool,
+    to: Option<i32>,
 }
 
 #[derive(Default)]
-struct Switch {
+pub(super) struct Switch {
     windows: Vec<isize>,
     selected: usize,
     thumbs: Vec<isize>,
 }
 
-enum View {
-    Launcher(Search),
+/// Un icono de notificación en el panel.
+struct Notice {
+    key: Key,
+    name: String,
+    image: u64,
+    side: f32,
+}
+
+#[derive(Default)]
+pub(super) struct Notices {
+    icons: Vec<Notice>,
+    /// El que está bajo el puntero.
+    over: Option<usize>,
+    selected: Option<usize>,
+    /// El último que se pulsó, para reconocer un doble clic.
+    last: Option<(Key, Instant)>,
+}
+
+pub(super) enum View {
+    Launcher(Box<Home>),
     Controls(Box<Dials>),
+    Tray(Notices),
     Switcher(Switch),
 }
 
 pub(super) struct Open {
     pub surface: Surface,
-    view: View,
+    /// Propio, para que todo lo que cargue se vaya con el panel.
+    renderer: Renderer,
+    pub view: View,
     since: Instant,
-    closing: bool,
+    pub closing: bool,
     settled: bool,
     /// Ventana a la que vuelve el teclado si se cierra sin elegir nada.
     back: isize,
@@ -168,34 +100,41 @@ impl App {
             !p.closing
                 && matches!(
                     (&p.view, which),
-                    (View::Launcher(_), Panel::Launcher) | (View::Controls(_), Panel::Controls)
+                    (View::Launcher(_), Panel::Launcher)
+                        | (View::Controls(_), Panel::Controls)
+                        | (View::Tray(_), Panel::Tray)
                 )
         });
         if same {
             return self.close_panel(true);
         }
+        self.leave_icons();
         self.panel = None;
         let view = match which {
             Panel::Launcher => {
                 self.update_index();
-                View::Launcher(Search::default())
+                View::Launcher(Box::new(Home::new()))
             }
             Panel::Controls => View::Controls(Box::default()),
+            Panel::Tray => View::Tray(Notices::default()),
         };
         let mut p = POINT::default();
         let _ = unsafe { GetCursorPos(&mut p) };
         let under = self.screens.iter().find(|s| s.full.contains(p.x, p.y)).or(self.screens.first());
         let Some((monitor, scale)) = under.map(|s| (s.id, s.scale)) else { return };
-        let Ok(mut surface) = Surface::panel(monitor, scale) else { return };
+        let (Ok(mut surface), Ok(renderer)) = (Surface::panel(monitor, scale), Renderer::new()) else { return };
         surface.hover = self.settings.look.hover();
+        surface.animated = self.pace() > 0.0;
         surface.alpha = 0;
         let hwnd = surface.hwnd;
         let back = self.foreground;
-        self.panel = Some(Open { surface, view, since: Instant::now(), closing: false, settled: false, back });
+        let since = Instant::now();
+        self.panel = Some(Open { surface, renderer, view, since, closing: false, settled: false, back });
         match which {
-            Panel::Launcher => self.search(),
+            Panel::Launcher => self.fill_home(false),
             Panel::Controls => {
                 self.sample_dials();
+                self.refresh_volume();
                 let main = id(self.main);
                 music::ask(move |found| {
                     let boxed = Box::into_raw(Box::new(found)) as isize;
@@ -206,8 +145,15 @@ impl App {
                 });
                 self.timer(T_PANEL, 400);
             }
+            Panel::Tray => {
+                if let Some(i) = &self.icons {
+                    i.watch(true);
+                    i.catch_up();
+                }
+                self.refresh_icons();
+            }
         }
-        self.refresh_panel();
+        self.show_panel();
         if let Some(p) = &mut self.panel {
             p.since = Instant::now();
             p.surface.show(true);
@@ -227,6 +173,7 @@ impl App {
         p.settled = false;
         p.since = Instant::now();
         let (to, had) = (p.back, unsafe { GetForegroundWindow() } == p.surface.hwnd);
+        self.leave_icons();
         if back && had {
             self.focus((to != 0).then_some(to));
         }
@@ -239,36 +186,64 @@ impl App {
         }
     }
 
-    /// El panel se está moviendo: el hilo principal sigue el ritmo del monitor.
+    /// Algo se mueve en el panel y hay que seguir dibujándolo.
     pub(super) fn panel_moving(&self) -> bool {
-        self.panel.as_ref().is_some_and(|p| !p.settled)
+        self.panel.as_ref().is_some_and(|p| {
+            let more = match &p.view {
+                View::Controls(d) => d.to.is_some(),
+                View::Launcher(h) => h.moving(),
+                _ => false,
+            };
+            more || !p.settled || p.surface.busy()
+        })
     }
 
+    /// Un cuadro del panel.
     pub(super) fn step_panel(&mut self) {
+        // El volumen sigue al ratón una vez por cuadro y no con cada aviso, que
+        // con algunos ratones son mil por segundo.
+        if let Some(View::Controls(d)) = self.panel.as_mut().map(|p| &mut p.view)
+            && let Some(x) = d.to.take()
+        {
+            self.slide(x);
+        }
+        let (now, animated) = (self.now(), self.pace() > 0.0);
+        let bottom = self.settings.bars.first().is_none_or(|b| b.edge == Edge::Bottom);
         let Some(p) = &mut self.panel else { return };
+        if let View::Launcher(h) = &mut p.view {
+            h.step(&self.index, &p.renderer, &mut p.surface, now);
+        }
+        if p.surface.busy() {
+            let _ = p.surface.draw(&p.renderer, now);
+        }
+        if p.settled {
+            return;
+        }
         let long = if p.closing { CLOSING } else { OPENING };
-        let animated = self.settings.animations.enabled && self.activity.animations();
         let t = if animated { (p.since.elapsed().as_secs_f32() / long.as_secs_f32()).min(1.0) } else { 1.0 };
         // Rápido al principio y suave al llegar.
         let eased = 1.0 - (1.0 - t).powi(3);
         let seen = if p.closing { 1.0 - eased } else { eased };
-        let bottom = self.settings.bars.first().is_none_or(|b| b.edge == Edge::Bottom);
         let travel = if matches!(p.view, View::Switcher(_)) { 0.0 } else { 18.0 * p.surface.scale };
         p.surface.alpha = (seen * 255.0) as u8;
         p.surface.offset = ((1.0 - seen) * travel * if bottom { 1.0 } else { -1.0 }) as i32;
-        let _ = p.surface.update();
+        let _ = p.surface.place();
         if t >= 1.0 {
             p.settled = true;
             if p.closing {
                 self.panel = None;
-                let used: Vec<u64> = self.apps.iter().map(|a| a.image).collect();
-                self.renderer.keep_images(|i| used.contains(&i));
+                surface::give_back();
             }
         }
     }
 
-    /// Vuelve a dibujar el panel abierto.
+    /// El panel abierto se vuelve a dibujar al acabar con los avisos pendientes.
     pub(super) fn refresh_panel(&mut self) {
+        self.panel_stale = true;
+    }
+
+    pub(super) fn show_panel(&mut self) {
+        self.panel_stale = false;
         let Some(mut p) = self.panel.take() else { return };
         if !p.closing
             && let Err(e) = self.draw_panel(&mut p)
@@ -280,8 +255,8 @@ impl App {
 
     fn draw_panel(&mut self, p: &mut Open) -> windows::core::Result<()> {
         let Some(screen) = self.screens.iter().find(|s| s.id == p.surface.monitor).copied() else { return Ok(()) };
-        let area = self.area(&screen);
-        let scale = p.surface.scale;
+        let (area, now) = (self.area(&screen), self.now());
+        let (scale, renderer) = (p.surface.scale, &p.renderer);
         let px = |v: f32| (v * scale).round() as i32;
         let gap = px(8.0);
         let edge = self.settings.bars.first().map_or(Edge::Bottom, |b| b.edge);
@@ -291,54 +266,46 @@ impl App {
         };
         let side = self.icon_side();
         match &mut p.view {
-            View::Launcher(s) => {
-                let page = s.page();
-                let mut items = vec![];
-                for f in s.found.iter().skip(s.first).take(page) {
-                    let image = if let Act::App(i) = f.act {
-                        let app = &self.index.apps[i];
-                        let image = image_id(&app.id.to_lowercase());
-                        if !self.renderer.has_image(image)
-                            && let Some(p) = self.index.icon(i)
-                        {
-                            self.renderer.add_image(image, &p);
-                        }
-                        Some(image)
-                    } else {
-                        None
-                    };
-                    items.push(Item { title: f.title.clone(), detail: f.detail.into(), image, glyph: f.glyph });
-                }
-                let view = Launcher {
-                    query: s.query.clone(),
-                    items,
-                    first: s.first,
-                    total: s.found.len(),
-                    selected: s.selected,
-                    grid: s.grid(),
-                    spanish: self.settings.spanish,
-                    confirm: s.confirm,
-                    loading: self.index.apps.is_empty(),
-                };
-                let ((w, h), scene) = panels::launcher(&view, &self.settings.look, &self.renderer);
+            View::Launcher(h) => {
+                let room = (area.h - 2 * gap) as f32 / scale;
+                let ((w, h), scene) = h.draw(&self.index, &self.settings, renderer, room, scale, now);
                 let rect = Rect::new(area.x + gap, along(px(h)), px(w), px(h));
-                p.surface.present(&self.renderer, rect, scene)?;
+                p.surface.present(renderer, rect, scene, now)?;
             }
             View::Controls(d) => {
                 let view = Controls {
                     time: sample::now(),
                     spanish: self.settings.spanish,
-                    volume: d.snap.volume,
+                    volume: d.volume,
                     dark: tweaks::is_dark(),
                     tiling: !self.activity.paused,
                     playing: d.playing.clone(),
-                    cpu: d.snap.cpu,
+                    cpu: d.sampler.cpu.shown(),
                     ram: d.snap.ram_used as f32 * 100.0 / d.snap.ram_total.max(1) as f32,
                     own_mb: super::memory().0,
                 };
-                let ((w, h), scene) = panels::controls(&view, &self.settings.look, &self.renderer);
+                let ((w, h), scene) = panels::controls(&view, &self.settings.look, renderer);
                 let rect = Rect::new(area.right() - gap - px(w), along(px(h)), px(w), px(h));
-                p.surface.present(&self.renderer, rect, scene)?;
+                p.surface.present(renderer, rect, scene, now)?;
+            }
+            View::Tray(t) => {
+                let view = panels::Tray {
+                    icons: t.icons.iter().map(|i| (i.image, i.side)).collect(),
+                    selected: t.selected,
+                    text: t.over.or(t.selected).and_then(|i| t.icons.get(i)).map_or(String::new(), |i| i.name.clone()),
+                    spanish: self.settings.spanish,
+                };
+                let ((w, h), scene) = panels::tray(&view, &self.settings.look);
+                let (w, h) = (px(w), px(h));
+                // Centrado sobre la flecha que lo abre.
+                let bars = self.placed.iter().filter(|b| b.surface.monitor == screen.id);
+                let arrow = bars.filter_map(|b| b.surface.place_of(&Command::Panel(Panel::Tray))).next();
+                let (left, right) = (area.x + gap, area.right() - gap - w);
+                let x = arrow.map_or(right, |a| a.x + (a.w - w) / 2).min(right).max(left);
+                p.surface.present(renderer, Rect::new(x, along(h), w, h), scene, now)?;
+                let at = |i: usize| p.surface.place_of(&Command::Pick(i));
+                let spots = t.icons.iter().enumerate().filter_map(|(i, n)| Some((n.key, at(i)?))).collect();
+                notify::spots(|s| s.icons = spots);
             }
             View::Switcher(s) => {
                 let mut cards = vec![];
@@ -348,21 +315,20 @@ impl App {
                     let size = win::window_rect(w)
                         .filter(|r| r.w > 200 && r.h > 100)
                         .map_or((16.0, 10.0), |r| (r.w as f32, r.h as f32));
-                    let image = self.apps.iter().find(|a| a.windows.contains(h)).map(|a| a.image);
-                    let image = image.unwrap_or_else(|| {
-                        let image = *h as u64;
-                        if !self.renderer.has_image(image) {
-                            self.renderer.add_image(image, &icons::or_blank(*h, &win::exe_path(w), side));
-                        }
-                        image
-                    });
+                    let app = self.apps.iter().find(|a| a.windows.contains(h));
+                    let image = app.map_or(*h as u64, |a| a.image);
+                    if !renderer.has_image(image) {
+                        let icon = app.map(|a| self.picture(a));
+                        let icon = icon.unwrap_or_else(|| icons::or_blank(*h, &win::exe_path(w), side));
+                        renderer.add_image(image, &icon);
+                    }
                     cards.push(Card { title: win::title(w), image: Some(image), size, live });
                 }
                 let max = (area.w as f32 / scale * 0.9, area.h as f32 / scale * 0.9);
                 let ((w, h), scene, places) = panels::switcher(&cards, s.selected, max, &self.settings.look);
                 let (w, h) = (px(w), px(h));
                 let rect = Rect::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h);
-                p.surface.present(&self.renderer, rect, scene)?;
+                p.surface.present(renderer, rect, scene, now)?;
                 if s.thumbs.is_empty() {
                     s.thumbs = live(p.surface.hwnd, &s.windows, &cards, &places, scale);
                 }
@@ -371,172 +337,100 @@ impl App {
         Ok(())
     }
 
-    // ------------------------------------------------------------------ inicio
-
-    /// Rehace los resultados con lo escrito hasta ahora.
-    fn search(&mut self) {
-        let Some(mut p) = self.panel.take() else { return };
-        if let View::Launcher(s) = &mut p.view {
-            s.found = self.results(&s.query);
-            s.selected = 0;
-            s.first = 0;
-            s.confirm = None;
-        }
-        self.panel = Some(p);
-    }
-
-    fn uses() -> BTreeMap<String, u32> {
-        let read = std::fs::read(paths::state_dir().join(USES)).ok();
-        read.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-    }
-
-    fn results(&self, query: &str) -> Vec<Found> {
-        let es = self.settings.spanish;
-        let tr = |a: &'static str, b: &'static str| if es { a } else { b };
-        let uses = Self::uses();
-        let used = |i: &usize| uses.get(&self.index.apps[*i].id).copied().unwrap_or(0);
-        let app = |i: usize| Found {
-            act: Act::App(i),
-            title: self.index.apps[i].name.clone(),
-            detail: tr("Programa", "App"),
-            glyph: "window",
-        };
-        let q = search::fold(query.trim());
-        if q.is_empty() {
-            // Primero lo que más se usa y después todo por orden alfabético.
-            let all = 0..self.index.apps.len();
-            let mut top: Vec<usize> = all.clone().filter(|i| used(i) > 0).collect();
-            top.sort_by_key(|i| std::cmp::Reverse(used(i)));
-            top.truncate(2 * COLUMNS);
-            let rest: Vec<usize> = all.filter(|i| !top.contains(i)).collect();
-            return top.into_iter().chain(rest).map(app).collect();
-        }
-
-        let mut ranked: Vec<(i32, Found)> = vec![];
-        for (i, a) in self.index.apps.iter().enumerate() {
-            if let Some(n) = search::score(&q, &search::fold(&a.name)) {
-                ranked.push((n + used(&i).min(20) as i32, app(i)));
-            }
-        }
-        for (page, a, b) in SETTINGS {
-            let best = search::score(&q, &search::fold(a)).max(search::score(&q, &search::fold(b)));
-            if let Some(n) = best {
-                let act = Act::Open(format!("ms-settings:{page}"));
-                let detail = tr("Configuración", "Settings");
-                ranked.push((n - 15, Found { act, title: tr(a, b).into(), detail, glyph: "settings" }));
-            }
-        }
-        for (what, a, b, glyph) in [
-            (Power::Lock, "Bloquear", "Lock", "lock"),
-            (Power::Sleep, "Suspender", "Sleep", "sleep"),
-            (Power::SignOut, "Cerrar sesión", "Sign out", "signout"),
-            (Power::Restart, "Reiniciar", "Restart", "restart"),
-            (Power::ShutDown, "Apagar", "Shut down", "power"),
-        ] {
-            let best = search::score(&q, &search::fold(a)).max(search::score(&q, &search::fold(b)));
-            if let Some(n) = best {
-                let act = Act::Run(Command::Power(what));
-                ranked.push((n - 25, Found { act, title: tr(a, b).into(), detail: tr("Equipo", "System"), glyph }));
-            }
-        }
-        ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
-        // Con aciertos claros, los de letras sueltas solo estorban.
-        if ranked.first().is_some_and(|r| r.0 >= 250) {
-            ranked.retain(|r| r.0 >= 150);
-        }
-        let mut out: Vec<Found> = vec![];
-        if let Some(r) = search::calculate(query) {
-            let detail = tr("Intro para copiar", "Enter to copy");
-            out.push(Found { act: Act::Copy(r.clone()), title: format!("= {r}"), detail, glyph: "calculator" });
-        }
-        out.extend(ranked.into_iter().take(40).map(|r| r.1));
-        let address = self.settings.launcher.web.replacen("{}", &encode(query.trim()), 1);
-        let title = format!("{} «{}»", tr("Buscar en la web", "Search the web for"), query.trim());
-        out.push(Found { act: Act::Open(address), title, detail: tr("Navegador", "Browser"), glyph: "web" });
-        out
-    }
-
     /// Elige un elemento del panel abierto.
     pub(super) fn pick(&mut self, i: usize) {
-        let act = match self.panel.as_mut().filter(|p| !p.closing).map(|p| &mut p.view) {
-            Some(View::Launcher(s)) => s.found.get(i).map(|f| f.act.clone()),
+        match self.panel.as_mut().filter(|p| !p.closing).map(|p| &mut p.view) {
+            Some(View::Launcher(_)) => self.choose(i),
+            Some(View::Tray(_)) => self.poke(i, Gesture::Left { double: false }),
             Some(View::Switcher(s)) => {
                 s.selected = i;
-                return self.switch_accept();
+                self.switch_accept();
             }
-            _ => None,
-        };
-        match act {
-            Some(Act::App(i)) => {
-                let Some(app) = self.index.apps.get(i) else { return };
-                let app = app.id.clone();
-                let mut uses = Self::uses();
-                *uses.entry(app.clone()).or_default() += 1;
-                if let Ok(b) = serde_json::to_vec(&uses) {
-                    let _ = paths::write_atomic(&paths::state_dir().join(USES), &b);
-                }
-                self.close_panel(false);
-                self.report(programs::open(&format!(r"shell:AppsFolder\{app}")));
-            }
-            Some(Act::Open(target)) => {
-                self.close_panel(false);
-                self.report(programs::open(&target));
-            }
-            Some(Act::Copy(text)) => {
-                copy(self.main, &text);
-                self.close_panel(true);
-            }
-            Some(Act::Run(c)) => self.panel_command(&c),
-            None => {}
+            _ => {}
         }
     }
 
     /// Orden pulsada dentro de un panel.
     pub(super) fn panel_command(&mut self, c: &Command) {
         if let Command::Power(what @ (Power::Restart | Power::ShutDown | Power::SignOut)) = c
-            && let Some(View::Launcher(s)) = self.panel.as_mut().map(|p| &mut p.view)
-            && s.confirm != Some(*what)
+            && let Some(View::Launcher(h)) = self.panel.as_mut().map(|p| &mut p.view)
+            && h.confirm != Some(*what)
         {
             // Cierra programas: hace falta pulsarlo dos veces.
-            s.confirm = Some(*what);
+            h.confirm = Some(*what);
             return self.refresh_panel();
         }
-        if let Command::Pick(i) = c {
-            return self.pick(*i);
+        match c {
+            Command::Pick(i) => return self.pick(*i),
+            Command::Fold(g) => return self.fold(*g),
+            _ => {}
         }
         if panels::closes(c) {
             self.close_panel(false);
         }
         self.run_command(c);
-        if let Some(View::Controls(_)) = self.panel.as_ref().map(|p| &p.view) {
-            self.sample_dials();
-            self.refresh_panel();
-        }
+        self.refresh_panel();
     }
 
     pub(super) fn on_panel(&mut self, msg: u32, wp: usize, lp: isize) {
         let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+        let now = self.now();
         let Some(p) = self.panel.as_mut().filter(|p| !p.closing) else { return };
         match msg {
             WM_ACTIVATE if wp & 0xFFFF == WA_INACTIVE as usize && !matches!(p.view, View::Switcher(_)) => {
                 self.close_panel(false);
             }
             WM_CLOSE => self.close_panel(true),
+            WM_KEYDOWN if wp as u16 == VK_ESCAPE.0 => self.close_panel(true),
+            _ if matches!(p.view, View::Launcher(_)) => {
+                if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP) {
+                    p.surface.press(msg == WM_LBUTTONDOWN, now);
+                }
+                self.on_home(msg, wp, x, y);
+            }
             WM_LBUTTONDOWN => {
                 let on = p.surface.hit(x, y).is_some_and(|h| h.command == Command::VolumeSlider);
+                p.surface.press(true, now);
                 if let (true, View::Controls(d)) = (on, &mut p.view) {
-                    d.sliding = true;
+                    (d.sliding, d.to) = (true, Some(x));
                     let _ = unsafe { SetCapture(p.surface.hwnd) };
-                    self.slide(x);
                 }
             }
-            WM_MOUSEMOVE if matches!(&p.view, View::Controls(d) if d.sliding) => self.slide(x),
+            WM_MOUSEMOVE | WM_MOUSELEAVE => match &mut p.view {
+                View::Controls(d) if d.sliding && msg == WM_MOUSEMOVE => d.to = Some(x),
+                View::Tray(t) => {
+                    let under = if msg == WM_MOUSEMOVE { p.surface.hit(x, y).map(|h| &h.command) } else { None };
+                    let over = if let Some(Command::Pick(i)) = under { Some(*i) } else { None };
+                    if over != t.over {
+                        let to = |i: Option<usize>, what| {
+                            if let Some(n) = i.and_then(|i| t.icons.get(i))
+                                && let Some(r) = p.surface.place_of(&Command::Pick(i.unwrap_or_default()))
+                            {
+                                notify::tell(&n.key, what, r.center());
+                            }
+                        };
+                        to(t.over, Gesture::Leave);
+                        to(over, Gesture::Enter);
+                        t.over = over;
+                        self.refresh_panel();
+                    }
+                }
+                _ => {}
+            },
+            WM_RBUTTONUP | WM_MBUTTONUP => {
+                if let Some(Command::Pick(i)) = p.surface.hit(x, y).map(|h| h.command.clone())
+                    && let View::Tray(_) = p.view
+                {
+                    self.poke(i, if msg == WM_RBUTTONUP { Gesture::Right } else { Gesture::Middle });
+                }
+            }
             WM_CAPTURECHANGED => {
                 if let View::Controls(d) = &mut p.view {
                     d.sliding = false;
                 }
             }
             WM_LBUTTONUP => {
+                p.surface.press(false, now);
                 if let View::Controls(d) = &mut p.view
                     && std::mem::take(&mut d.sliding)
                 {
@@ -547,71 +441,27 @@ impl App {
                     self.panel_command(&c);
                 }
             }
-            WM_MOUSEWHEEL => {
+            WM_MOUSEWHEEL if matches!(p.view, View::Controls(_)) => {
                 let up = (wp >> 16) as i16 > 0;
-                match &mut p.view {
-                    View::Launcher(s) => {
-                        s.scroll(if up { -1 } else { 1 });
-                        self.refresh_panel();
-                    }
-                    View::Controls(_) => self.panel_command(&Command::Volume(if up { 2 } else { -2 })),
-                    View::Switcher(_) => {}
-                }
-            }
-            WM_CHAR => {
-                let View::Launcher(s) = &mut p.view else { return };
-                let changed = match wp as u16 {
-                    8 => s.query.pop().is_some(),
-                    // Ctrl+Retroceso borra la última palabra.
-                    0x7F => {
-                        let kept = s.query.trim_end().rfind(' ').map_or(0, |i| i + 1);
-                        s.query.truncate(kept);
-                        true
-                    }
-                    0x16 => {
-                        let text = paste(self.main);
-                        s.query.extend(text.chars().filter(|c| !c.is_control()).take(200));
-                        true
-                    }
-                    c if c < 0x20 => false,
-                    c => {
-                        let units: Vec<u16> = s.half.take().into_iter().chain([c]).collect();
-                        if (0xD800..0xDC00).contains(&c) {
-                            s.half = Some(c);
-                        }
-                        let text = String::from_utf16(&units).unwrap_or_default();
-                        s.query.push_str(&text);
-                        !text.is_empty()
-                    }
-                };
-                if changed {
-                    self.search();
-                    self.refresh_panel();
-                }
+                self.panel_command(&Command::Volume(if up { 2 } else { -2 }));
             }
             WM_KEYDOWN => {
+                let View::Tray(t) = &mut p.view else { return };
                 let key = VIRTUAL_KEY(wp as u16);
-                if key == VK_ESCAPE {
-                    return self.close_panel(true);
-                }
-                let View::Launcher(s) = &mut p.view else { return };
-                let row = if s.grid() { COLUMNS as isize } else { 1 };
-                let page = s.page() as isize;
-                match key {
-                    VK_DOWN => s.go(row),
-                    VK_UP => s.go(-row),
-                    VK_TAB if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => s.go(-1),
-                    VK_TAB => s.go(1),
-                    VK_RIGHT if s.grid() => s.go(1),
-                    VK_LEFT if s.grid() => s.go(-1),
-                    VK_NEXT => s.go(page),
-                    VK_PRIOR => s.go(-page),
-                    VK_RETURN => {
-                        let i = s.selected;
-                        return self.pick(i);
+                let columns = panels::tray_columns(t.icons.len()) as isize;
+                let by = match key {
+                    VK_RIGHT | VK_TAB => 1,
+                    VK_LEFT => -1,
+                    VK_DOWN => columns,
+                    VK_UP => -columns,
+                    VK_RETURN | VK_SPACE | VK_APPS => {
+                        let what = if key == VK_APPS { Gesture::Right } else { Gesture::Left { double: false } };
+                        return t.selected.into_iter().for_each(|i| self.poke(i, what));
                     }
                     _ => return,
-                }
+                };
+                let last = t.icons.len().saturating_sub(1);
+                t.selected = Some(t.selected.map_or(0, |i| i.saturating_add_signed(by).min(last)));
                 self.refresh_panel();
             }
             _ => {}
@@ -624,7 +474,25 @@ impl App {
         if let Some(View::Controls(d)) = self.panel.as_mut().map(|p| &mut p.view) {
             let wanted = BTreeSet::from([Source::Cpu, Source::RamUsed]);
             d.sampler.read(&wanted, &mut d.snap);
-            d.snap.volume = self.sampler.audio.level();
+            self.refresh_panel();
+        }
+    }
+
+    pub(super) fn show_volume(&mut self, volume: Option<f32>) {
+        if let Some(View::Controls(d)) = self.panel.as_mut().map(|p| &mut p.view)
+            && d.volume != volume
+        {
+            d.volume = volume;
+            self.refresh_panel();
+        }
+    }
+
+    /// Lo que enseña el panel abierto, para las pruebas y `tesserac`.
+    pub(super) fn describe_panel(&self) -> serde_json::Value {
+        match self.panel.as_ref().map(|p| &p.view) {
+            Some(View::Controls(d)) => serde_json::json!({"cpu": d.sampler.cpu.shown(), "volume": d.volume}),
+            Some(View::Launcher(h)) => h.describe(self.now()),
+            _ => serde_json::Value::Null,
         }
     }
 
@@ -642,8 +510,74 @@ impl App {
         let to = (x as f32 / p.surface.scale - track.x) / track.w;
         self.sampler.audio.set(to);
         self.refresh_volume();
-        self.sample_dials();
+    }
+
+    // --------------------------------------------------- iconos de notificación
+
+    /// Vuelve a leer los iconos que registraron los programas.
+    pub(super) fn refresh_icons(&mut self) {
+        let Some(p) = self.panel.as_mut().filter(|p| !p.closing) else { return };
+        let View::Tray(t) = &mut p.view else { return };
+        let scale = p.surface.scale;
+        let max = (20.0 * scale).round() as u32;
+        let mut icons = vec![];
+        for s in notify::list(Some(max)).into_iter().take(panels::MAX_ICONS) {
+            let owner = notify::window(&s.key);
+            // Quien no da un dibujo sale con el de su programa.
+            let picture = s.picture.unwrap_or_else(|| icons::or_blank(owner, &win::exe_path(win::hwnd(owner)), max));
+            let mut h = DefaultHasher::new();
+            (picture.side, &picture.data).hash(&mut h);
+            let image = h.finish();
+            if !p.renderer.has_image(image) {
+                p.renderer.add_image(image, &picture);
+            }
+            icons.push(Notice { key: s.key, name: s.name, image, side: picture.side as f32 / scale });
+        }
+        p.renderer.keep_images(|i| icons.iter().any(|n| n.image == i));
+        // La lista puede haber cambiado debajo del puntero.
+        t.over = t.over.filter(|i| *i < icons.len());
+        t.selected = t.selected.filter(|i| *i < icons.len());
+        t.icons = icons;
         self.refresh_panel();
+    }
+
+    /// Ya no se ven los iconos: se deja de seguir sus cambios.
+    fn leave_icons(&mut self) {
+        let Some(View::Tray(t)) = self.panel.as_mut().map(|p| &mut p.view) else { return };
+        if let Some(n) = t.over.take().and_then(|i| t.icons.get(i)) {
+            notify::tell(&n.key, Gesture::Leave, (0, 0));
+        }
+        notify::spots(|s| s.icons.clear());
+        if let Some(i) = &self.icons {
+            i.watch(false);
+        }
+    }
+
+    /// Pasa un clic al programa dueño de un icono.
+    fn poke(&mut self, i: usize, what: Gesture) {
+        let Some(View::Tray(t)) = self.panel.as_mut().map(|p| &mut p.view) else { return };
+        let Some(key) = t.icons.get(i).map(|n| n.key) else { return };
+        let what = if let Gesture::Left { .. } = what {
+            let long = unsafe { GetDoubleClickTime() } as u128;
+            let double = t.last.is_some_and(|(k, at)| k == key && at.elapsed().as_millis() <= long);
+            t.last = (!double).then(|| (key, Instant::now()));
+            Gesture::Left { double }
+        } else {
+            what
+        };
+        if notify::window(&key) == id(self.main) {
+            // El menú de Tessera ocupa este hilo: el panel no se cerraría hasta el final.
+            self.close_panel(false);
+            self.panel = None;
+        }
+        let mut at = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut at) };
+        notify::tell(&key, what, (at.x, at.y));
+    }
+
+    /// Qué iconos hay, para las pruebas y `tesserac`.
+    pub(super) fn icon_names(&self) -> Vec<String> {
+        notify::list(None).into_iter().map(|s| s.name).collect()
     }
 
     // ----------------------------------------------------------------- Alt+Tab
@@ -682,19 +616,21 @@ impl App {
         let fg = win::monitor_of(unsafe { GetForegroundWindow() });
         let screen = self.screens.iter().find(|s| s.id == fg).or(self.screens.first());
         let Some((monitor, scale)) = screen.map(|s| (s.id, s.scale)) else { return };
-        let Ok(mut surface) = Surface::new(monitor, scale, true) else { return };
+        let (Ok(mut surface), Ok(renderer)) = (Surface::new(monitor, scale, true), Renderer::new()) else { return };
         surface.hover = self.settings.look.hover();
+        surface.animated = self.pace() > 0.0;
         surface.alpha = 0;
+        self.leave_icons();
         let view = View::Switcher(Switch { windows, selected, thumbs: vec![] });
-        self.panel =
-            Some(Open { surface, view, since: Instant::now(), closing: false, settled: true, back: self.foreground });
+        let (since, back) = (Instant::now(), self.foreground);
+        self.panel = Some(Open { surface, renderer, view, since, closing: false, settled: true, back });
         // Con un toque rápido se cambia sin llegar a enseñar nada.
         self.timer(T_SWITCH, 90);
     }
 
     pub(super) fn show_switcher(&mut self) {
         self.stop_timer(T_SWITCH);
-        self.refresh_panel();
+        self.show_panel();
         if let Some(p) = &mut self.panel {
             p.surface.show(true);
             p.since = Instant::now();
@@ -732,59 +668,6 @@ fn live(to: HWND, windows: &[isize], cards: &[Card], places: &[RectF], scale: f3
         };
         let _ = unsafe { DwmUpdateThumbnailProperties(thumb, &props) };
         out.push(thumb);
-    }
-    out
-}
-
-fn encode(text: &str) -> String {
-    let mut out = String::new();
-    for b in text.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-fn copy(owner: HWND, text: &str) {
-    let units = wide(text);
-    unsafe {
-        if OpenClipboard(Some(owner)).is_err() {
-            return;
-        }
-        let _ = EmptyClipboard();
-        if let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) {
-            let at = GlobalLock(m) as *mut u16;
-            if !at.is_null() {
-                std::ptr::copy_nonoverlapping(units.as_ptr(), at, units.len());
-                let _ = GlobalUnlock(m);
-                let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(m.0)));
-            }
-        }
-        let _ = CloseClipboard();
-    }
-}
-
-fn paste(owner: HWND) -> String {
-    let mut out = String::new();
-    unsafe {
-        if OpenClipboard(Some(owner)).is_err() {
-            return out;
-        }
-        if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
-            let m = HGLOBAL(h.0);
-            let at = GlobalLock(m) as *const u16;
-            if !at.is_null() {
-                let max = (GlobalSize(m) / 2).min(4096);
-                let units = std::slice::from_raw_parts(at, max);
-                let n = units.iter().position(|c| *c == 0).unwrap_or(max);
-                out = String::from_utf16_lossy(&units[..n]);
-                let _ = GlobalUnlock(m);
-            }
-        }
-        let _ = CloseClipboard();
     }
     out
 }

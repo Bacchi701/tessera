@@ -103,6 +103,42 @@ impl Motion {
     }
 }
 
+/// Un valor que persigue a su destino. Si cambia de idea a medio camino, sigue
+/// desde donde está y con la velocidad que llevaba. El tiempo va en segundos.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Track {
+    motion: Motion,
+    began: f64,
+}
+
+impl Track {
+    pub fn new(v: f32) -> Self {
+        Self { motion: Motion::still(v), began: 0.0 }
+    }
+
+    pub fn at(&self, now: f64) -> f32 {
+        self.motion.at((now - self.began) as f32).0
+    }
+
+    pub fn goal(&self) -> f32 {
+        self.motion.to
+    }
+
+    pub fn moves(&self, now: f64) -> bool {
+        self.motion.moves() && now - self.began < self.motion.seconds as f64
+    }
+
+    /// Cambia el destino. Con cero segundos llega de golpe.
+    pub fn go(&mut self, to: f32, now: f64, seconds: f32) {
+        if seconds <= 0.0 {
+            *self = Self::new(to);
+        } else if to != self.motion.to {
+            let (from, speed) = self.motion.at((now - self.began) as f32);
+            *self = Self { motion: Motion { from, to, speed, seconds, easing: Easing::Spring }, began: now };
+        }
+    }
+}
+
 /// Desplazamiento de una ventana. Solo se anima la posición: el tamaño final se
 /// aplica una vez al empezar, porque redimensionar en cada cuadro obliga a la
 /// aplicación a redibujarse y es lo que hace que otros gestores den tirones.
@@ -168,6 +204,25 @@ mod tests {
         assert_eq!(back.at(0.0), (v, speed));
         assert!(back.at(0.004).0 > v, "sigue un instante en la dirección que llevaba");
         assert!(Motion::still(5.0).cubics().is_empty());
+    }
+
+    #[test]
+    fn un_valor_cambia_de_destino_sin_saltos() {
+        let mut t = Track::new(0.0);
+        assert!(!t.moves(5.0));
+        t.go(1.0, 10.0, 0.2);
+        assert_eq!(t.at(10.0), 0.0);
+        let half = t.at(10.05);
+        assert!(half > 0.1 && half < 1.0 && t.moves(10.05));
+        t.go(1.0, 10.06, 0.2);
+        assert_eq!(t.at(10.05), half, "pedir lo mismo no lo reinicia");
+        t.go(0.0, 10.05, 0.2);
+        assert!((t.at(10.05) - half).abs() < 1e-6);
+        assert!(t.at(10.055) > half, "conserva la velocidad");
+        assert!(!t.moves(10.3));
+        assert_eq!(t.at(10.3), 0.0);
+        t.go(1.0, 10.4, 0.0);
+        assert!(t.at(10.4) == 1.0 && !t.moves(10.4));
     }
 
     #[test]

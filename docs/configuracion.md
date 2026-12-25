@@ -6,6 +6,9 @@ dónde está y conserva la configuración anterior. `tesserac check` lo valida s
 aplicarlo. Si nunca lo cambiaste, una versión nueva lo renueva y guarda el anterior
 al lado, con su número de versión.
 
+Con `enabled = false` en `[animations]` todo cambia de golpe: ventanas, barra y paneles.
+Esa opción es la que manda; «Efectos de animación» de Windows no influye en Tessera.
+
 ## Secciones
 
 | Sección | Opciones |
@@ -17,7 +20,7 @@ al lado, con su número de versión.
 | `[borders]` | `enabled`, `active`, `inactive`, `corners`: `default`, `round`, `small`, `square` |
 | `[opacity]` | `enabled`, `inactive` (0.2 a 1) |
 | `[performance]` | `pause_fullscreen`, `sample_ms`: cada cuánto se leen CPU, RAM, etc. |
-| `[taskbar]` | `hide`: oculta la barra de Windows mientras Tessera esté abierto |
+| `[taskbar]` | `hide`: oculta la barra de Windows mientras Tessera esté abierto. `icons`: enseña los iconos de notificación en un panel propio; con `false`, la flecha muestra un momento la barra de Windows |
 | `[keyboard]` | `win`: la tecla Windows abre el inicio; `alt_tab`: Alt+Tab de Tessera |
 | `[launcher]` | `web`: dirección del buscador, con `{}` donde va el texto |
 | `[system]` | `dark_mode`, `transparency`, `taskbar_align`, `show_extensions`, `show_hidden_files`, `clock_seconds`, `wallpaper` |
@@ -55,7 +58,7 @@ Valen en atajos, en `on_click` y, salvo `exec`, `open`, `power` y `app`, en `tes
 | `send 1`…`9`, `send monitor next\|prev` | Envía la ventana |
 | `layout <nombre>\|next` | Cambia la disposición |
 | `toggle float\|monocle\|pause\|bar\|widgets` | Alterna |
-| `toggle launcher\|controls` | Abre o cierra el inicio o los ajustes rápidos |
+| `toggle launcher\|controls\|tray` | Abre o cierra el inicio, los ajustes rápidos o los iconos de notificación |
 | `toggle taskbar` | Muestra un momento la barra de Windows |
 | `toggle dark` | Modo claro u oscuro de Windows |
 | `app 1`…`99` | Programa de la barra, por posición |
