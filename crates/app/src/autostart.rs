@@ -23,6 +23,11 @@ pub fn set(on: bool) -> Result<(), String> {
     if r == ERROR_SUCCESS || (!on && r == ERROR_FILE_NOT_FOUND) { Ok(()) } else { Err(r.to_hresult().message()) }
 }
 
+/// Si Tessera ya arranca con Windows, que lo haga esta copia: es la última que se abrió.
+pub fn follow() -> Result<(), String> {
+    if enabled() { set(true) } else { Ok(()) }
+}
+
 pub fn enabled() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, w!("Tessera"), RRF_RT_REG_SZ, None, None, None) == ERROR_SUCCESS }
 }

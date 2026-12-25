@@ -126,7 +126,11 @@ fn inicio() {
         until("inicio", || if open { panel().is_some_and(|p| p == front()) } else { panel().is_none() });
         wait(350);
     };
-    let still = || until("quieto", || state()["moving"] == false);
+    let still = || {
+        // La pregunta puede adelantarse a la tecla o a la rueda que lo pone en marcha.
+        wait(60);
+        until("quieto", || state()["moving"] == false);
+    };
     let place = |does: &str| {
         let s = state();
         s["buttons"].as_array().unwrap().iter().find(|b| b["does"] == does).map(|b| rect(&b["rect"]))

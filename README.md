@@ -46,6 +46,8 @@ y, si no hay nada, busca en la web.
    ejecutable no está firmado, así que Windows puede pedir confirmación la primera vez.
 2. Clic en el icono y «Editar configuración». Los cambios se aplican al guardar.
 3. Para que arranque con Windows, marca «Iniciar con Windows» en ese menú.
+4. Para actualizar, abre la versión nueva: cierra la que estaba y ocupa su lugar,
+   también al arrancar con Windows.
 
 | Atajo | Acción |
 | --- | --- |

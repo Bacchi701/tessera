@@ -132,8 +132,8 @@ unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, event: u32, h: HWND, ob
 pub fn run() -> i32 {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let Ok(_mutex) = CreateMutexW(None, true, w!(r"Local\Tessera")) else { return 1 };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let Ok(only) = CreateMutexW(None, true, w!(r"Local\Tessera")) else { return 1 };
+        if GetLastError() == ERROR_ALREADY_EXISTS && !take_over(only) {
             return 0;
         }
         if let Err(e) = paths::ensure() {
@@ -172,6 +172,26 @@ pub fn run() -> i32 {
         app.stop();
     }
     0
+}
+
+/// Con otra copia en marcha, la recién abierta ocupa su lugar: para actualizar basta con
+/// abrir la versión nueva. Si es la misma, no hay nada que hacer.
+fn take_over(only: HANDLE) -> bool {
+    let other = unsafe { FindWindowW(CLASS_MAIN, None) }.map(win::exe_path).unwrap_or_default();
+    let me = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    if other.is_empty() || other.eq_ignore_ascii_case(&me) {
+        return false;
+    }
+    log::line("se abrió otra copia de Tessera y ocupa el lugar de esta");
+    let _ = ipc::request("quit");
+    let free = unsafe { WaitForSingleObject(only, 15_000) };
+    if free != WAIT_OBJECT_0 && free != WAIT_ABANDONED {
+        fatal(
+            "Ya hay otra copia de Tessera abierta y no se pudo cerrar. Ciérrala desde su icono y vuelve a abrir esta.",
+        );
+        return false;
+    }
+    true
 }
 
 fn fatal(text: &str) {
@@ -436,6 +456,9 @@ impl App {
         self.host_icons();
         if let Err(e) = guard::start() {
             log::line(&format!("sin proceso guardián: {e}"));
+        }
+        if let Err(e) = autostart::follow() {
+            log::line(&format!("inicio con Windows: {e}"));
         }
     }
 
