@@ -58,6 +58,12 @@ impl Tessera {
 
 impl Drop for Tessera {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("--- estado\n{:#?}", self.try_ask("query state"));
+            for h in win::top_level().into_iter().filter(|h| win::class(*h) == "PruebaTessera") {
+                eprintln!("{} visible {:?} total {:?}", id(h), win::visible_rect(h), win::window_rect(h));
+            }
+        }
         let _ = self.try_ask("quit");
         std::thread::sleep(Duration::from_millis(500));
         let _ = self.child.kill();

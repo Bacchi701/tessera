@@ -42,9 +42,14 @@ fn cumple_las_metas() {
     println!("Animación: {frames} cuadros; último intervalo {} us", after["last_frame_us"]);
     println!("{after}");
     if let Some(p) = std::env::var_os("TESSERA_CAPTURA") {
-        let script = "Add-Type -A System.Windows.Forms,System.Drawing;$b=[Windows.Forms.SystemInformation]::VirtualScreen;\
-            $i=New-Object Drawing.Bitmap $b.Width,$b.Height;\
-            [Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location,[Drawing.Point]::Empty,$b.Size);$i.Save($env:TESSERA_CAPTURA)";
+        // Además del archivo, una versión reducida en el registro de la CI.
+        let script = r#"Add-Type -A System.Windows.Forms,System.Drawing
+            $b=[Windows.Forms.SystemInformation]::VirtualScreen
+            $i=New-Object Drawing.Bitmap $b.Width,$b.Height
+            [Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location,[Drawing.Point]::Empty,$b.Size)
+            $i.Save($env:TESSERA_CAPTURA)
+            $m=New-Object IO.MemoryStream; $i.Save($m,[Drawing.Imaging.ImageFormat]::Jpeg)
+            'JPG:'+[Convert]::ToBase64String($m.ToArray())"#;
         let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", script]).status();
         println!("captura: {}", p.display());
     }

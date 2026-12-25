@@ -751,7 +751,7 @@ impl App {
                 s
             }
             None => {
-                if self.fresh.contains(&h) && !self.retile_soon && self.retile_tries < 5 {
+                if !self.retile_soon && self.retile_tries < 5 {
                     self.retile_soon = true;
                     self.retile_tries += 1;
                     self.timer(T_CHECK, 120);
@@ -912,6 +912,7 @@ impl App {
         self.screens = found;
         if rebuild {
             self.shadows.clear();
+            self.retile_tries = 0;
             self.build_surfaces();
             // Registrar la barra cambia el área de trabajo.
             self.screens = win::screens();
