@@ -39,6 +39,8 @@ programa pasa de 80 MB o del 0,5 % de un núcleo en reposo.
   reciben fuera de proceso.
 - **Sin privilegios.** No pide permisos de administrador ni instala servicios o
   controladores.
+- **DLL solo del sistema.** El ejecutable no carga bibliotecas de su propia carpeta,
+  así que un archivo dejado en Descargas no puede colarse.
 - **Sin red.** No se conecta a internet ni envía datos. El registro local no guarda
   títulos de ventanas.
 - **Registro de Windows.** Solo escribe en una lista cerrada de valores del usuario

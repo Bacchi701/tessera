@@ -19,7 +19,9 @@ Windows lo impide.
 
 ## Uso
 
-1. Abre `tessera.exe`. Aparece un icono junto al reloj.
+1. Descarga el zip de [Releases](https://github.com/Bacchi701/tessera/releases), extráelo
+   en una carpeta fija y abre `tessera.exe`. Aparece un icono junto al reloj. El
+   ejecutable no está firmado, así que Windows puede pedir confirmación la primera vez.
 2. Clic en el icono y «Editar configuración». Los cambios se aplican al guardar.
 3. Para que arranque con Windows, marca «Iniciar con Windows» en ese menú.
 

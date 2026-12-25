@@ -25,4 +25,5 @@ jobs:
           $zip = "tessera-$env:ETIQUETA-x64.zip"
           Compress-Archive target/release/tessera.exe, target/release/tesserac.exe, README.md $zip
           (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  $zip" | Set-Content SHA256SUMS.txt
-          gh release create $env:ETIQUETA $zip SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes
+          $prueba = if ($env:ETIQUETA -match '-') { @('--prerelease') } else { @() }
+          gh release create $env:ETIQUETA $zip SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes @prueba
