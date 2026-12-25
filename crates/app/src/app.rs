@@ -186,7 +186,8 @@ struct App {
     foreground: isize,
     hotkeys: Vec<Command>,
     hidden: HashSet<isize>,
-    shadows: HashMap<isize, [i32; 4]>,
+    /// Monitor en el que se midió y bordes invisibles de cada ventana.
+    shadows: HashMap<isize, (isize, [i32; 4])>,
     /// Ventanas recién añadidas: se colocan aunque sigan maximizadas.
     fresh: HashSet<isize>,
     denied: HashSet<isize>,
@@ -718,7 +719,13 @@ impl App {
             return;
         }
         let left = self.fullscreen.is_some() && now.is_none();
-        self.fullscreen = now;
+        let previous = std::mem::replace(&mut self.fullscreen, now);
+        if let Some(h) = now {
+            self.fade(h, 1.0);
+        }
+        if let Some(h) = previous.filter(|h| self.wm.is_managed(*h)) {
+            self.style(h, h == self.foreground);
+        }
         self.activity.fullscreen = now.is_some() && self.settings.performance.pause_fullscreen;
         self.activity_changed();
         if left {
@@ -741,27 +748,30 @@ impl App {
 
     // -------------------------------------------------------------- disposición
 
-    fn shadow(&mut self, h: isize) -> [i32; 4] {
-        if let Some(s) = self.shadows.get(&h) {
-            return *s;
+    /// Bordes invisibles de una ventana que va a estar en `monitor`. Dependen de
+    /// la escala, así que solo valen si se midieron en ese mismo monitor.
+    fn shadow(&mut self, h: isize, monitor: isize) -> [i32; 4] {
+        let cached = self.shadows.get(&h).copied();
+        if let Some((m, s)) = cached
+            && m == monitor
+        {
+            return s;
         }
         let w = win::hwnd(h);
         // Maximizada, los bordes son otros; se mide cuando termine de restaurarse.
-        let known = if unsafe { IsZoomed(w) }.as_bool() { None } else { win::shadow(w) };
-        match known {
-            Some(s) => {
-                self.shadows.insert(h, s);
-                s
-            }
-            None => {
-                if !self.retile_soon && self.retile_tries < 5 {
-                    self.retile_soon = true;
-                    self.retile_tries += 1;
-                    self.timer(T_CHECK, 120);
-                }
-                [0; 4]
-            }
+        if !unsafe { IsZoomed(w) }.as_bool()
+            && win::monitor_of(w) == monitor
+            && let Some(s) = win::shadow(w)
+        {
+            self.shadows.insert(h, (monitor, s));
+            return s;
         }
+        if !self.retile_soon && self.retile_tries < 5 {
+            self.retile_soon = true;
+            self.retile_tries += 1;
+            self.timer(T_CHECK, 120);
+        }
+        cached.map_or([0; 4], |c| c.1)
     }
 
     fn arrange(&mut self, animated: bool) {
@@ -791,7 +801,9 @@ impl App {
                 if self.fullscreen == Some(h) || (zoomed && !self.fresh.contains(&h)) {
                     continue;
                 }
-                let [l, t, rr, b] = self.shadow(h);
+                let (cx, cy) = r.center();
+                let monitor = self.screens.iter().find(|s| s.full.contains(cx, cy)).map_or(0, |s| s.id);
+                let [l, t, rr, b] = self.shadow(h, monitor);
                 moves.push((h, Rect::new(r.x - l, r.y - t, r.w + l + rr, r.h + t + b)));
             }
         }
@@ -833,6 +845,11 @@ impl App {
 
     fn style(&self, h: isize, active: bool) {
         let w = win::hwnd(h);
+        // A pantalla completa Windows entrega los cuadros sin pasar por el
+        // compositor; cualquier efecto se lo impediría al juego.
+        if win::is_fullscreen(w) {
+            return;
+        }
         let b = &self.settings.borders;
         if b.enabled || b.corners != Corners::Default {
             let known = recovery::get(|s| s.styled.iter().any(|m| m.hwnd == h));
@@ -1152,6 +1169,7 @@ impl App {
                     self.fresh.extend(self.wm.windows());
                 }
                 if relayout {
+                    self.retile_tries = 0;
                     self.arrange(true);
                 } else {
                     self.paint();

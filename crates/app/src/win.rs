@@ -224,25 +224,29 @@ pub fn screens() -> Vec<Screen> {
 }
 
 fn screen(m: HMONITOR) -> Option<Screen> {
-    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     let (mut dx, mut dy) = (96, 96);
     unsafe {
-        if !GetMonitorInfoW(m, &mut mi).as_bool() {
+        if !GetMonitorInfoW(m, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
             return None;
         }
         let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
     }
+    // Se identifica por nombre de salida: el manejador cambia al desconectar y
+    // volver a conectar un monitor, y sus escritorios no volverían a él.
+    let id = mi.szDevice.iter().take_while(|c| **c != 0).fold(5381i32, |h, c| h.wrapping_mul(33) ^ *c as i32);
     Some(Screen {
-        id: m.0 as isize,
-        full: from_rect(mi.rcMonitor),
-        work: from_rect(mi.rcWork),
-        primary: mi.dwFlags & MONITORINFOF_PRIMARY != 0,
+        id: id as isize,
+        full: from_rect(mi.monitorInfo.rcMonitor),
+        work: from_rect(mi.monitorInfo.rcWork),
+        primary: mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
         scale: dx as f32 / 96.0,
     })
 }
 
 pub fn monitor_of(h: HWND) -> isize {
-    unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) }.0 as isize
+    screen(unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) }).map_or(0, |s| s.id)
 }
 
 /// Una ventana que ocupa el monitor entero sin ser una maximizada normal: juego,

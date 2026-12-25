@@ -75,6 +75,9 @@ fn write(key: &str, name: &str, v: Option<u32>) -> Result<(), String> {
 
 /// Aplica lo pedido y devuelve a su valor original lo que ya no se pide.
 pub fn apply(s: &System) -> Result<(), String> {
+    // Dos recargas seguidas no deben mezclarse.
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = TURN.lock();
     let mut changed = false;
     let mut errors = vec![];
     for (key, name) in VALUES {
