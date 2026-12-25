@@ -1,0 +1,122 @@
+# Configuración
+
+El archivo está en `%APPDATA%\Tessera\tessera.toml`. Se crea la primera vez y se
+vuelve a leer cada vez que lo guardas. Si tiene un error, Tessera avisa, indica
+dónde está y conserva la configuración anterior. `tesserac check` lo valida sin
+aplicarlo.
+
+## Secciones
+
+| Sección | Opciones |
+| --- | --- |
+| `[general]` | `language`: `es` o `en`, para los nombres de días y meses |
+| `[theme]` | `font`, `font_size`, `colors`. Los colores se usan después como `$nombre` |
+| `[tiling]` | `enabled`, `layout`, `gap_inner`, `gap_outer`, `main_ratio` |
+| `[animations]` | `enabled`, `duration_ms` (0 a 1000), `easing` |
+| `[borders]` | `enabled`, `active`, `inactive`, `corners`: `default`, `round`, `small`, `square` |
+| `[opacity]` | `enabled`, `inactive` (0.2 a 1) |
+| `[performance]` | `pause_fullscreen`, `sample_ms`: cada cuánto se leen CPU, RAM, etc. |
+| `[taskbar]` | `hide`: oculta la barra de Windows mientras Tessera esté abierto |
+| `[system]` | `dark_mode`, `transparency`, `taskbar_align`, `show_extensions`, `show_hidden_files`, `clock_seconds`, `wallpaper` |
+
+Lo que no pongas en `[system]` no se toca. Si quitas una opción que habías puesto,
+vuelve el valor que tenía Windows antes.
+
+Disposiciones: `dwindle`, `master`, `columns`, `rows`, `grid`, `monocle`.
+
+Curvas: `linear`, `out-cubic`, `out-expo`, `in-out-cubic`.
+
+## Atajos
+
+```toml
+[keys]
+"alt+enter" = "exec wt.exe"
+"alt+shift+s" = "open ms-settings:"
+```
+
+Teclas: letras, números, `f1`–`f24`, `enter`, `space`, `tab`, `esc`, flechas
+(`left`…), `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`, `backspace`,
+`plus`, `minus`, `comma`, `period`. Hace falta `alt`, `ctrl` o `win`, salvo en las
+teclas de función. Windows reserva muchas combinaciones con `win`.
+
+## Comandos
+
+Valen en atajos, en `on_click` y, salvo `exec` y `open`, en `tesserac`.
+
+| Comando | Efecto |
+| --- | --- |
+| `focus left\|right\|up\|down\|next\|prev` | Cambia el foco |
+| `focus monitor next\|prev` | Pasa a otro monitor |
+| `move left\|right\|up\|down` | Mueve la ventana |
+| `workspace 1`…`9` | Va a un escritorio |
+| `send 1`…`9`, `send monitor next\|prev` | Envía la ventana |
+| `layout <nombre>\|next` | Cambia la disposición |
+| `toggle float\|monocle\|pause\|bar\|widgets` | Alterna |
+| `resize <-50 a 50>`, `balance`, `swap main` | Ajusta el reparto |
+| `close`, `retile`, `reload`, `quit` | |
+| `volume <-100 a 100>`, `volume mute` | Volumen |
+| `media play\|next\|prev` | Reproducción |
+| `exec <programa> <argumentos>` | Abre un programa directamente, sin `cmd` |
+| `open <archivo o dirección>` | Abre con la aplicación asociada |
+
+## Reglas
+
+```toml
+[[rule]]
+exe = "Spotify.exe"     # también class y title; admiten *
+workspace = 9
+opacity = 0.95
+float = false
+# ignore = true         # no tocar la ventana
+```
+
+Si coinciden varias reglas, manda la última.
+
+## Barra
+
+`[[bar]]` admite `position`, `monitor`, `height`, `margin`, `radius`, `padding`,
+`gap`, `background` y las listas `left`, `center` y `right`. Puedes poner varias.
+
+## Widgets
+
+`[[widget]]` admite `name`, `enabled`, `monitor`, `layer` (`desktop` detrás de las
+ventanas, `top` delante), `anchor`, `x`, `y`, `width`, `height`, `background`,
+`radius`, `padding`, `gap` y `children`. El widget `sistema` viene de ejemplo:
+cámbialo a `enabled = true`.
+
+Elementos:
+
+| `type` | Opciones propias |
+| --- | --- |
+| `text` | `text`, `font`, `size`, `weight`, `align` |
+| `gauge` | `value`, `max`, `track` |
+| `ring` | `value`, `max`, `track`, `thickness` |
+| `graph` | `value`, `max` |
+| `workspaces` | `accent` |
+| `row`, `column` | `children`, `gap` |
+| `spacer` | Empuja lo que sigue hacia el otro extremo |
+
+Todos admiten `color`, `background`, `width`, `height`, `padding`, `radius` y
+`on_click`.
+
+## Datos
+
+En los textos van entre llaves: `"CPU {cpu}%"`. Para escribir una llave, `{{`.
+
+| Dato | Contenido |
+| --- | --- |
+| `{time:%H:%M}` | Hora y fecha: `%H %I %M %S %p %d %e %m %y %Y %a %A %b %B` |
+| `{cpu}` `{ram}` `{disk:C}` `{battery}` `{volume}` | Porcentajes; valen en `value` |
+| `{net_down}` `{net_up}` | Red; valen en `value` |
+| `{ram_used}` `{ram_total}` | En GB |
+| `{uptime}` `{title}` `{workspace}` `{layout}` | |
+| `{custom:nombre}` | Primera línea que escriba uno de tus programas |
+
+Usar `%S` hace que Tessera despierte cada segundo en vez de cada minuto.
+
+```toml
+[[source]]
+name = "gpu"
+command = ["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader"]
+interval_s = 10
+```

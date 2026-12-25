@@ -192,6 +192,8 @@ struct App {
     /// Ventanas por revisar y cuántas veces se ha intentado.
     pending: HashMap<isize, u8>,
     retile_soon: bool,
+    /// Límite para ventanas cuyos bordes nunca llegan a conocerse.
+    retile_tries: u8,
     bars_on: bool,
     widgets_on: bool,
     program_runs: Vec<Option<Instant>>,
@@ -265,6 +267,7 @@ impl App {
                 opacity: HashMap::new(),
                 pending: HashMap::new(),
                 retile_soon: false,
+                retile_tries: 0,
                 bars_on: true,
                 widgets_on: true,
                 program_runs: vec![None; settings.programs.len()],
@@ -589,6 +592,7 @@ impl App {
         let float = v.float.unwrap_or(float) || win::is_fullscreen(w);
         self.wm.add(h, Some(win::monitor_of(w)), float, v.workspace);
         self.fresh.insert(h);
+        self.retile_tries = 0;
         if let Some(o) = v.opacity {
             self.opacity.insert(h, o);
         }
@@ -747,8 +751,9 @@ impl App {
                 s
             }
             None => {
-                if self.fresh.contains(&h) {
+                if self.fresh.contains(&h) && !self.retile_soon && self.retile_tries < 5 {
                     self.retile_soon = true;
+                    self.retile_tries += 1;
                     self.timer(T_CHECK, 120);
                 }
                 [0; 4]
