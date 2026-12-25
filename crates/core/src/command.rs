@@ -1,0 +1,185 @@
+use crate::geom::Dir;
+use crate::layout::Layout;
+
+pub const WORKSPACES: u8 = 9;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Focus(Dir),
+    FocusStep(i32),
+    FocusMonitor(i32),
+    Move(Dir),
+    Workspace(u8),
+    /// Envía la ventana enfocada a otro escritorio.
+    Send(u8),
+    SendMonitor(i32),
+    SetLayout(Layout),
+    NextLayout,
+    ToggleFloat,
+    ToggleMonocle,
+    Resize(f32),
+    Balance,
+    SwapMain,
+    Close,
+    Retile,
+    Reload,
+    TogglePause,
+    ToggleBar,
+    ToggleWidgets,
+    Quit,
+    /// Cambio de volumen en puntos porcentuales.
+    Volume(i32),
+    Mute,
+    Media(Media),
+    /// Programa y argumentos. Nunca pasa por un intérprete de comandos.
+    Exec(Vec<String>),
+    /// Abre un archivo, carpeta o dirección con la aplicación asociada.
+    Open(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Media {
+    PlayPause,
+    Next,
+    Previous,
+}
+
+impl Command {
+    /// Lanzar programas solo se permite desde la configuración del usuario, no
+    /// desde el canal de control.
+    pub fn allowed_over_ipc(&self) -> bool {
+        !matches!(self, Command::Exec(_) | Command::Open(_))
+    }
+
+    pub fn parse(text: &str) -> Result<Command, String> {
+        let words = split_words(text)?;
+        let w: Vec<&str> = words.iter().map(String::as_str).collect();
+        let bad = || format!("comando no reconocido: «{text}»");
+        Ok(match w.as_slice() {
+            ["focus", "next"] => Command::FocusStep(1),
+            ["focus", "prev"] => Command::FocusStep(-1),
+            ["focus", "monitor", s] => Command::FocusMonitor(step(s).ok_or_else(bad)?),
+            ["focus", d] => Command::Focus(dir(d).ok_or_else(bad)?),
+            ["move", d] => Command::Move(dir(d).ok_or_else(bad)?),
+            ["workspace", n] => Command::Workspace(workspace(n)?),
+            ["send", "monitor", s] => Command::SendMonitor(step(s).ok_or_else(bad)?),
+            ["send", n] => Command::Send(workspace(n)?),
+            ["layout", "next"] => Command::NextLayout,
+            ["layout", l] => Command::SetLayout(Layout::parse(l).ok_or_else(bad)?),
+            ["toggle", "float"] => Command::ToggleFloat,
+            ["toggle", "monocle"] => Command::ToggleMonocle,
+            ["toggle", "pause"] => Command::TogglePause,
+            ["toggle", "bar"] => Command::ToggleBar,
+            ["toggle", "widgets"] => Command::ToggleWidgets,
+            ["resize", pct] => {
+                let v: f32 = pct.parse().map_err(|_| bad())?;
+                if !v.is_finite() || v.abs() > 50.0 {
+                    return Err("resize admite entre -50 y 50".into());
+                }
+                Command::Resize(v / 100.0)
+            }
+            ["balance"] => Command::Balance,
+            ["swap", "main"] => Command::SwapMain,
+            ["close"] => Command::Close,
+            ["retile"] => Command::Retile,
+            ["reload"] => Command::Reload,
+            ["volume", "mute"] => Command::Mute,
+            ["volume", v] => Command::Volume(v.parse().ok().filter(|v| (-100..=100).contains(v)).ok_or_else(bad)?),
+            ["media", "play"] => Command::Media(Media::PlayPause),
+            ["media", "next"] => Command::Media(Media::Next),
+            ["media", "prev"] => Command::Media(Media::Previous),
+            ["quit"] => Command::Quit,
+            ["exec", rest @ ..] if !rest.is_empty() => Command::Exec(rest.iter().map(|s| s.to_string()).collect()),
+            ["open", target] => Command::Open(target.to_string()),
+            _ => return Err(bad()),
+        })
+    }
+}
+
+fn dir(s: &str) -> Option<Dir> {
+    Some(match s {
+        "left" => Dir::Left,
+        "right" => Dir::Right,
+        "up" => Dir::Up,
+        "down" => Dir::Down,
+        _ => return None,
+    })
+}
+
+fn step(s: &str) -> Option<i32> {
+    match s {
+        "next" => Some(1),
+        "prev" => Some(-1),
+        _ => None,
+    }
+}
+
+fn workspace(s: &str) -> Result<u8, String> {
+    match s.parse::<u8>() {
+        Ok(n) if (1..=WORKSPACES).contains(&n) => Ok(n),
+        _ => Err(format!("el escritorio debe estar entre 1 y {WORKSPACES}: «{s}»")),
+    }
+}
+
+/// Separa por espacios respetando comillas dobles. La barra invertida es literal
+/// porque aparece en todas las rutas de Windows.
+fn split_words(text: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let (mut quoted, mut started) = (false, false);
+    for c in text.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    out.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if quoted {
+        return Err(format!("comillas sin cerrar: «{text}»"));
+    }
+    if started {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comandos_validos() {
+        assert_eq!(Command::parse("focus left"), Ok(Command::Focus(Dir::Left)));
+        assert_eq!(Command::parse("  send   3 "), Ok(Command::Send(3)));
+        assert_eq!(Command::parse("resize -5"), Ok(Command::Resize(-0.05)));
+        assert_eq!(
+            Command::parse(r#"exec "C:\Program Files\a.exe" --x "a b""#),
+            Ok(Command::Exec(vec![r"C:\Program Files\a.exe".into(), "--x".into(), "a b".into()]))
+        );
+    }
+
+    #[test]
+    fn comandos_invalidos() {
+        for s in ["", "workspace 0", "workspace 10", "resize NaN", "resize 900", "focus", "exec", "exec \"a", "layout x"] {
+            assert!(Command::parse(s).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn el_canal_de_control_no_lanza_programas() {
+        assert!(!Command::parse("exec cmd").unwrap().allowed_over_ipc());
+        assert!(!Command::parse("open https://example.com").unwrap().allowed_over_ipc());
+        assert!(Command::parse("focus left").unwrap().allowed_over_ipc());
+    }
+}

@@ -1,0 +1,553 @@
+//! Modelo de escritorios al estilo de i3: nueve escritorios globales que se
+//! reparten entre los monitores conectados.
+
+use crate::command::{Command, WORKSPACES};
+use crate::geom::{Dir, Rect, neighbor};
+use crate::layout::{Layout, MAX_RATIO, MIN_RATIO, arrange};
+use serde::Serialize;
+
+pub type WinId = isize;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tuning {
+    pub gap_inner: i32,
+    pub gap_outer: i32,
+    pub layout: Layout,
+    pub main_ratio: f32,
+    pub tiling: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Workspace {
+    pub index: u8,
+    pub layout: Layout,
+    pub tiled: Vec<WinId>,
+    pub floating: Vec<WinId>,
+    pub focused: Option<WinId>,
+    #[serde(skip)]
+    ratios: Vec<f32>,
+    #[serde(skip)]
+    home: Option<isize>,
+}
+
+impl Workspace {
+    fn contains(&self, id: WinId) -> bool {
+        self.tiled.contains(&id) || self.floating.contains(&id)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.tiled.is_empty() && self.floating.is_empty()
+    }
+    fn all(&self) -> impl Iterator<Item = WinId> + '_ {
+        self.tiled.iter().chain(&self.floating).copied()
+    }
+    fn remove(&mut self, id: WinId) {
+        let pos = self.tiled.iter().position(|w| *w == id);
+        self.tiled.retain(|w| *w != id);
+        self.floating.retain(|w| *w != id);
+        if self.focused == Some(id) {
+            // El foco pasa a la vecina, no al principio de la lista.
+            self.focused = pos
+                .and_then(|p| self.tiled.get(p.min(self.tiled.len().saturating_sub(1))).copied())
+                .or_else(|| self.floating.last().copied())
+                .or_else(|| self.tiled.last().copied());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Monitor {
+    pub id: isize,
+    /// Área disponible, ya descontadas la barra y la barra de tareas.
+    pub area: Rect,
+    pub active: u8,
+    /// Factor de escala para los márgenes (1.0 = 96 ppp).
+    pub scale: f32,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Plan {
+    pub place: Vec<(WinId, Rect)>,
+    pub show: Vec<WinId>,
+    pub hide: Vec<WinId>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outcome {
+    /// Hay que recalcular posiciones.
+    pub relayout: bool,
+    /// Ventana a la que hay que dar el foco.
+    pub focus: Option<WinId>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Wm {
+    #[serde(skip)]
+    pub tuning: Tuning,
+    pub monitors: Vec<Monitor>,
+    pub workspaces: Vec<Workspace>,
+    pub focused_monitor: usize,
+}
+
+impl Wm {
+    pub fn new(tuning: Tuning) -> Self {
+        let workspaces = (1..=WORKSPACES)
+            .map(|index| Workspace {
+                index,
+                layout: tuning.layout,
+                tiled: vec![],
+                floating: vec![],
+                focused: None,
+                ratios: vec![],
+                home: None,
+            })
+            .collect();
+        Self { tuning, monitors: vec![], workspaces, focused_monitor: 0 }
+    }
+
+    /// Aplica una configuración nueva sin perder el orden de las ventanas.
+    pub fn retune(&mut self, tuning: Tuning) {
+        if tuning.layout != self.tuning.layout {
+            self.workspaces.iter_mut().for_each(|w| w.layout = tuning.layout);
+        }
+        self.tuning = tuning;
+    }
+
+    pub fn ws(&self, index: u8) -> &Workspace {
+        &self.workspaces[(index - 1) as usize]
+    }
+    fn ws_mut(&mut self, index: u8) -> &mut Workspace {
+        &mut self.workspaces[(index - 1) as usize]
+    }
+
+    pub fn active(&self) -> u8 {
+        self.monitors.get(self.focused_monitor).map_or(1, |m| m.active)
+    }
+    pub fn focused(&self) -> Option<WinId> {
+        self.ws(self.active()).focused
+    }
+    pub fn workspace_of(&self, id: WinId) -> Option<u8> {
+        self.workspaces.iter().find(|w| w.contains(id)).map(|w| w.index)
+    }
+    pub fn is_managed(&self, id: WinId) -> bool {
+        self.workspace_of(id).is_some()
+    }
+    pub fn is_floating(&self, id: WinId) -> bool {
+        self.workspaces.iter().any(|w| w.floating.contains(&id))
+    }
+    pub fn monitor_showing(&self, ws: u8) -> Option<usize> {
+        self.monitors.iter().position(|m| m.active == ws)
+    }
+    pub fn windows(&self) -> Vec<WinId> {
+        self.workspaces.iter().flat_map(Workspace::all).collect()
+    }
+
+    /// Actualiza los monitores. Al desconectar uno, sus escritorios quedan
+    /// accesibles desde los demás; al volver, recupera los suyos.
+    pub fn set_monitors(&mut self, found: &[(isize, Rect, f32)]) {
+        let focused_id = self.monitors.get(self.focused_monitor).map(|m| m.id);
+        let old = std::mem::take(&mut self.monitors);
+        let mut used: Vec<u8> = old.iter().filter(|m| found.iter().any(|f| f.0 == m.id)).map(|m| m.active).collect();
+        for &(id, area, scale) in found {
+            let active = match old.iter().find(|m| m.id == id) {
+                Some(m) => m.active,
+                None => {
+                    let free = |w: &&Workspace| !used.contains(&w.index);
+                    let pick = self
+                        .workspaces
+                        .iter()
+                        .filter(free)
+                        .find(|w| w.home == Some(id))
+                        .or_else(|| self.workspaces.iter().find(free))
+                        .map_or(1, |w| w.index);
+                    used.push(pick);
+                    pick
+                }
+            };
+            self.ws_mut(active).home = Some(id);
+            self.monitors.push(Monitor { id, area, active, scale });
+        }
+        self.focused_monitor = focused_id.and_then(|id| self.monitors.iter().position(|m| m.id == id)).unwrap_or(0);
+    }
+
+    pub fn add(&mut self, id: WinId, monitor: Option<isize>, float: bool, workspace: Option<u8>) {
+        if self.is_managed(id) {
+            return;
+        }
+        let target = workspace.filter(|w| (1..=WORKSPACES).contains(w)).unwrap_or_else(|| {
+            monitor.and_then(|m| self.monitors.iter().find(|x| x.id == m)).map_or(self.active(), |m| m.active)
+        });
+        let ws = self.ws_mut(target);
+        if float {
+            ws.floating.push(id);
+        } else {
+            let at = ws.focused.and_then(|f| ws.tiled.iter().position(|w| *w == f)).map_or(ws.tiled.len(), |i| i + 1);
+            ws.tiled.insert(at, id);
+        }
+        ws.focused = Some(id);
+    }
+
+    pub fn remove(&mut self, id: WinId) -> bool {
+        match self.workspace_of(id) {
+            Some(w) => {
+                self.ws_mut(w).remove(id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// El usuario (o Windows) enfocó una ventana. Devuelve `true` si hubo que
+    /// cambiar de escritorio para mostrarla.
+    pub fn on_focus(&mut self, id: WinId) -> bool {
+        let Some(w) = self.workspace_of(id) else { return false };
+        self.ws_mut(w).focused = Some(id);
+        match self.monitor_showing(w) {
+            Some(m) => {
+                self.focused_monitor = m;
+                false
+            }
+            None => {
+                self.show(w);
+                true
+            }
+        }
+    }
+
+    fn show(&mut self, index: u8) {
+        if let Some(m) = self.monitor_showing(index) {
+            self.focused_monitor = m;
+            return;
+        }
+        let ws = self.ws(index);
+        // Un escritorio con ventanas vuelve a su monitor; uno vacío se abre donde
+        // está el usuario.
+        let home = ws.home.filter(|_| !ws.is_empty()).and_then(|h| self.monitors.iter().position(|m| m.id == h));
+        let m = home.unwrap_or(self.focused_monitor);
+        let Some(mon) = self.monitors.get_mut(m) else { return };
+        mon.active = index;
+        let id = mon.id;
+        self.focused_monitor = m;
+        self.ws_mut(index).home = Some(id);
+    }
+
+    fn send(&mut self, id: WinId, to: u8) {
+        let Some(from) = self.workspace_of(id) else { return };
+        if from == to {
+            return;
+        }
+        let float = self.is_floating(id);
+        self.ws_mut(from).remove(id);
+        self.add(id, None, float, Some(to));
+    }
+
+    fn tiles(&self, m: &Monitor) -> Vec<(WinId, Rect)> {
+        let ws = self.ws(m.active);
+        let px = |v: i32| (v as f32 * m.scale).round() as i32;
+        let area = m.area.inset(px(self.tuning.gap_outer));
+        let rects =
+            arrange(ws.layout, area, ws.tiled.len(), &ws.ratios, self.tuning.main_ratio, px(self.tuning.gap_inner));
+        ws.tiled.iter().copied().zip(rects).collect()
+    }
+
+    pub fn plan(&self) -> Plan {
+        let mut plan = Plan::default();
+        if self.monitors.is_empty() {
+            return plan;
+        }
+        for ws in &self.workspaces {
+            let list = if self.monitor_showing(ws.index).is_some() { &mut plan.show } else { &mut plan.hide };
+            list.extend(ws.all());
+        }
+        if self.tuning.tiling {
+            plan.place = self.monitors.iter().flat_map(|m| self.tiles(m)).collect();
+        }
+        plan
+    }
+
+    fn directional(&self, dir: Dir) -> Option<WinId> {
+        let cur = self.focused()?;
+        let all: Vec<_> = self.monitors.iter().flat_map(|m| self.tiles(m)).collect();
+        let from = all.iter().find(|(w, _)| *w == cur)?.1;
+        let others: Vec<_> = all.iter().filter(|(w, _)| *w != cur).copied().collect();
+        let rects: Vec<Rect> = others.iter().map(|o| o.1).collect();
+        neighbor(from, dir, &rects).map(|i| others[i].0)
+    }
+
+    fn step_monitor(&self, by: i32) -> Option<usize> {
+        let n = self.monitors.len() as i32;
+        (n > 1).then(|| (self.focused_monitor as i32 + by).rem_euclid(n) as usize)
+    }
+
+    /// Ejecuta un comando de gestión. Los demás comandos no cambian el modelo.
+    pub fn run(&mut self, cmd: &Command) -> Outcome {
+        let cur = self.focused();
+        let active = self.active();
+        let relayout = Outcome { relayout: true, focus: None };
+        match *cmd {
+            Command::Focus(dir) => {
+                let ws = self.ws(active);
+                if ws.layout == Layout::Monocle && ws.tiled.len() > 1 {
+                    return self.run(&Command::FocusStep(if matches!(dir, Dir::Left | Dir::Up) { -1 } else { 1 }));
+                }
+                match self.directional(dir) {
+                    Some(id) => {
+                        self.on_focus(id);
+                        Outcome { relayout: false, focus: Some(id) }
+                    }
+                    None => Outcome::default(),
+                }
+            }
+            Command::FocusStep(by) => {
+                let list: Vec<_> = self.ws(active).all().collect();
+                if list.is_empty() {
+                    return Outcome::default();
+                }
+                let i = cur.and_then(|c| list.iter().position(|w| *w == c)).unwrap_or(0) as i32;
+                let id = list[(i + by).rem_euclid(list.len() as i32) as usize];
+                self.ws_mut(active).focused = Some(id);
+                Outcome { relayout: false, focus: Some(id) }
+            }
+            Command::FocusMonitor(by) => match self.step_monitor(by) {
+                Some(m) => {
+                    self.focused_monitor = m;
+                    Outcome { relayout: false, focus: self.focused() }
+                }
+                None => Outcome::default(),
+            },
+            Command::Move(dir) => {
+                let (Some(cur), Some(other)) = (cur, self.directional(dir)) else { return Outcome::default() };
+                let target = self.workspace_of(other).unwrap_or(active);
+                if target == active {
+                    let t = &mut self.ws_mut(active).tiled;
+                    if let (Some(a), Some(b)) = (t.iter().position(|w| *w == cur), t.iter().position(|w| *w == other)) {
+                        t.swap(a, b);
+                    }
+                } else {
+                    self.send(cur, target);
+                    self.on_focus(cur);
+                }
+                Outcome { relayout: true, focus: Some(cur) }
+            }
+            Command::Workspace(n) => {
+                if n == active {
+                    return Outcome::default();
+                }
+                self.show(n);
+                Outcome { relayout: true, focus: self.focused() }
+            }
+            Command::Send(n) => {
+                let Some(cur) = cur else { return Outcome::default() };
+                self.send(cur, n);
+                Outcome { relayout: true, focus: self.focused() }
+            }
+            Command::SendMonitor(by) => {
+                let (Some(cur), Some(m)) = (cur, self.step_monitor(by)) else { return Outcome::default() };
+                self.send(cur, self.monitors[m].active);
+                self.on_focus(cur);
+                Outcome { relayout: true, focus: Some(cur) }
+            }
+            Command::SetLayout(l) => {
+                self.ws_mut(active).layout = l;
+                relayout
+            }
+            Command::NextLayout => {
+                let ws = self.ws_mut(active);
+                ws.layout = ws.layout.next();
+                relayout
+            }
+            Command::ToggleMonocle => {
+                let normal = if self.tuning.layout == Layout::Monocle { Layout::Dwindle } else { self.tuning.layout };
+                let ws = self.ws_mut(active);
+                ws.layout = if ws.layout == Layout::Monocle { normal } else { Layout::Monocle };
+                relayout
+            }
+            Command::ToggleFloat => {
+                let Some(cur) = cur else { return Outcome::default() };
+                let float = !self.is_floating(cur);
+                self.ws_mut(active).remove(cur);
+                self.add(cur, None, float, Some(active));
+                relayout
+            }
+            Command::Resize(delta) => {
+                let main = self.tuning.main_ratio;
+                let ws = self.ws_mut(active);
+                let Some(i) = cur.and_then(|c| ws.tiled.iter().position(|w| *w == c)) else {
+                    return Outcome::default();
+                };
+                let n = ws.tiled.len();
+                if n < 2 {
+                    return Outcome::default();
+                }
+                let (cut, first) = match ws.layout {
+                    // La última ventana comparte corte con la anterior y crece
+                    // al reducirla.
+                    Layout::Dwindle => (i.min(n - 2), i < n - 1),
+                    Layout::Master => (0, i == 0),
+                    _ => return Outcome::default(),
+                };
+                while ws.ratios.len() <= cut {
+                    ws.ratios.push(if ws.ratios.is_empty() { main } else { 0.5 });
+                }
+                let d = if first { delta } else { -delta };
+                ws.ratios[cut] = (ws.ratios[cut] + d).clamp(MIN_RATIO, MAX_RATIO);
+                relayout
+            }
+            Command::Balance => {
+                self.ws_mut(active).ratios.clear();
+                relayout
+            }
+            Command::SwapMain => {
+                let ws = self.ws_mut(active);
+                let Some(i) = cur.and_then(|c| ws.tiled.iter().position(|w| *w == c)) else {
+                    return Outcome::default();
+                };
+                ws.tiled.swap(0, i);
+                relayout
+            }
+            Command::Retile => relayout,
+            _ => Outcome::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wm(monitors: usize) -> Wm {
+        let mut wm = Wm::new(Tuning {
+            gap_inner: 8,
+            gap_outer: 8,
+            layout: Layout::Dwindle,
+            main_ratio: 0.5,
+            tiling: true,
+        });
+        let ms: Vec<_> = (0..monitors).map(|i| (i as isize + 100, Rect::new(i as i32 * 1920, 0, 1920, 1080), 1.0)).collect();
+        wm.set_monitors(&ms);
+        wm
+    }
+
+    #[test]
+    fn foco_y_movimiento() {
+        let mut w = wm(1);
+        for id in 1..=3 {
+            w.add(id, None, false, None);
+        }
+        assert_eq!(w.focused(), Some(3));
+        assert_eq!(w.run(&Command::Focus(Dir::Left)).focus, Some(1));
+        assert_eq!(w.run(&Command::Focus(Dir::Left)).focus, None);
+        w.run(&Command::Move(Dir::Right));
+        assert_eq!(w.focused(), Some(1));
+        assert_ne!(w.ws(1).tiled[0], 1);
+    }
+
+    #[test]
+    fn cambiar_de_escritorio_oculta_y_muestra() {
+        let mut w = wm(1);
+        w.add(1, None, false, None);
+        w.add(2, None, true, None);
+        w.run(&Command::Workspace(4));
+        let p = w.plan();
+        assert_eq!((p.show.len(), p.hide), (0, vec![1, 2]));
+        assert!(w.on_focus(1), "enfocar una ventana oculta trae su escritorio");
+        assert_eq!(w.active(), 1);
+        assert_eq!(w.plan().show, vec![1, 2]);
+    }
+
+    #[test]
+    fn desconectar_un_monitor_no_pierde_ventanas() {
+        let mut w = wm(2);
+        w.add(7, Some(101), false, None);
+        let lost = w.workspace_of(7).unwrap();
+        w.set_monitors(&[(100, Rect::new(0, 0, 1920, 1080), 1.0)]);
+        assert_eq!(w.plan().hide, vec![7]);
+        w.run(&Command::Workspace(lost));
+        assert_eq!(w.plan().show, vec![7]);
+    }
+
+    #[test]
+    fn mover_entre_monitores() {
+        let mut w = wm(2);
+        w.add(1, Some(100), false, None);
+        w.add(2, Some(101), false, None);
+        w.on_focus(1);
+        w.run(&Command::SendMonitor(1));
+        assert_eq!(w.focused_monitor, 1);
+        assert_eq!(w.ws(2).tiled.len(), 2);
+    }
+
+    #[test]
+    fn redimensionar_la_ultima_ventana_la_hace_crecer() {
+        let mut w = wm(1);
+        w.add(1, None, false, None);
+        w.add(2, None, false, None);
+        let before = w.plan().place[1].1.w;
+        w.run(&Command::Resize(0.1));
+        assert!(w.plan().place[1].1.w > before);
+        w.run(&Command::Balance);
+        assert_eq!(w.plan().place[1].1.w, before);
+    }
+
+    /// Secuencias aleatorias: cada ventana está siempre en un solo sitio y el
+    /// foco apunta a algo que existe.
+    #[test]
+    fn invariantes_con_ordenes_aleatorias() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut rnd = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        let mut w = wm(3);
+        let mut alive: Vec<WinId> = vec![];
+        for step in 0..20_000 {
+            let dir = [Dir::Left, Dir::Right, Dir::Up, Dir::Down][rnd(4) as usize];
+            match rnd(16) {
+                0 | 1 if alive.len() < 25 => {
+                    let id = step as isize + 1;
+                    w.add(id, Some(100 + rnd(4) as isize), rnd(4) == 0, (rnd(5) == 0).then(|| rnd(12) as u8));
+                    alive.push(id);
+                }
+                2 if !alive.is_empty() => {
+                    let id = alive.swap_remove(rnd(alive.len() as u32) as usize);
+                    assert!(w.remove(id));
+                }
+                3 => {
+                    let n = rnd(4) as i32;
+                    let ms: Vec<_> = (0..n).map(|i| (100 + i as isize, Rect::new(i * 800, 0, 800, 600), 1.25)).collect();
+                    w.set_monitors(&ms);
+                }
+                4 => drop(w.run(&Command::Focus(dir))),
+                5 => drop(w.run(&Command::Move(dir))),
+                6 => drop(w.run(&Command::Workspace(1 + rnd(9) as u8))),
+                7 => drop(w.run(&Command::Send(1 + rnd(9) as u8))),
+                8 => drop(w.run(&Command::NextLayout)),
+                9 => drop(w.run(&Command::ToggleFloat)),
+                10 => drop(w.run(&Command::Resize(0.2))),
+                11 => drop(w.run(&Command::SendMonitor(1))),
+                12 => drop(w.run(&Command::FocusStep(-1))),
+                13 => drop(w.run(&Command::SwapMain)),
+                14 if !alive.is_empty() => drop(w.on_focus(alive[rnd(alive.len() as u32) as usize])),
+                _ => drop(w.run(&Command::ToggleMonocle)),
+            }
+            let mut have = w.windows();
+            have.sort();
+            let mut want = alive.clone();
+            want.sort();
+            assert_eq!(have, want);
+            for ws in &w.workspaces {
+                assert!(ws.focused.is_none_or(|f| ws.contains(f)));
+                assert_eq!(ws.focused.is_none(), ws.is_empty());
+            }
+            let p = w.plan();
+            if !w.monitors.is_empty() {
+                assert_eq!(p.show.len() + p.hide.len(), alive.len());
+                let mut shown: Vec<_> = w.monitors.iter().map(|m| m.active).collect();
+                shown.sort();
+                shown.dedup();
+                assert_eq!(shown.len(), w.monitors.len(), "dos monitores con el mismo escritorio");
+            }
+        }
+    }
+}

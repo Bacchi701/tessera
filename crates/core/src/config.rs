@@ -1,0 +1,693 @@
+//! Configuración en TOML. Se valida entera antes de aplicarse: si algo está mal
+//! se conserva la anterior y se explica el error.
+
+use crate::anim::Easing;
+use crate::command::{Command, WORKSPACES};
+use crate::keys::{self, Chord};
+use crate::layout::Layout;
+use crate::rules::Rule;
+use crate::template::{Source, Template};
+use crate::ui::{Align, Color, Font, Kind, Node};
+use crate::wm::Tuning;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const DEFAULT: &str = include_str!("default.toml");
+/// Tope de tamaño para no cargar por error un archivo enorme.
+pub const MAX_BYTES: u64 = 1 << 20;
+const MAX_SURFACES: usize = 64;
+const MAX_NODES: usize = 1024;
+const MAX_DEPTH: usize = 8;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Raw {
+    general: General,
+    theme: Theme,
+    tiling: Tiling,
+    animations: Animations,
+    borders: RawBorders,
+    opacity: Opacity,
+    performance: Performance,
+    taskbar: Taskbar,
+    system: System,
+    bar: Vec<RawBar>,
+    widget: Vec<RawWidget>,
+    source: Vec<Program>,
+    keys: BTreeMap<String, String>,
+    rule: Vec<Rule>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct General {
+    language: String,
+}
+impl Default for General {
+    fn default() -> Self {
+        Self { language: "es".into() }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Theme {
+    font: String,
+    font_size: f32,
+    colors: BTreeMap<String, String>,
+}
+impl Default for Theme {
+    fn default() -> Self {
+        Self { font: "Segoe UI".into(), font_size: 13.0, colors: BTreeMap::new() }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Tiling {
+    enabled: bool,
+    layout: Layout,
+    gap_inner: i32,
+    gap_outer: i32,
+    main_ratio: f32,
+}
+impl Default for Tiling {
+    fn default() -> Self {
+        Self { enabled: true, layout: Layout::Dwindle, gap_inner: 8, gap_outer: 8, main_ratio: 0.5 }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Animations {
+    pub enabled: bool,
+    pub duration_ms: u32,
+    pub easing: Easing,
+}
+impl Default for Animations {
+    fn default() -> Self {
+        Self { enabled: true, duration_ms: 160, easing: Easing::OutExpo }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Corners {
+    #[default]
+    Default,
+    Round,
+    Small,
+    Square,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawBorders {
+    enabled: bool,
+    active: String,
+    inactive: String,
+    corners: Corners,
+}
+impl Default for RawBorders {
+    fn default() -> Self {
+        Self { enabled: false, active: "#7AA2F7".into(), inactive: "#2A2E3B".into(), corners: Corners::Default }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Borders {
+    pub enabled: bool,
+    pub active: Color,
+    pub inactive: Color,
+    pub corners: Corners,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Opacity {
+    pub enabled: bool,
+    pub inactive: f32,
+}
+impl Default for Opacity {
+    fn default() -> Self {
+        Self { enabled: false, inactive: 0.94 }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Performance {
+    pub pause_fullscreen: bool,
+    pub sample_ms: u32,
+}
+impl Default for Performance {
+    fn default() -> Self {
+        Self { pause_fullscreen: true, sample_ms: 2000 }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Taskbar {
+    pub hide: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskbarAlign {
+    Left,
+    Center,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct System {
+    pub dark_mode: Option<bool>,
+    pub transparency: Option<bool>,
+    pub taskbar_align: Option<TaskbarAlign>,
+    pub show_extensions: Option<bool>,
+    pub show_hidden_files: Option<bool>,
+    pub clock_seconds: Option<bool>,
+    pub wallpaper: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Program {
+    pub name: String,
+    /// Ejecutable y argumentos, sin intérprete de por medio.
+    pub command: Vec<String>,
+    #[serde(default = "default_interval")]
+    pub interval_s: u32,
+}
+fn default_interval() -> u32 {
+    60
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Edge {
+    #[default]
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Screens {
+    #[default]
+    All,
+    Primary,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawBar {
+    position: Edge,
+    monitor: Screens,
+    height: f32,
+    margin: f32,
+    radius: f32,
+    padding: f32,
+    gap: f32,
+    background: String,
+    left: Vec<RawNode>,
+    center: Vec<RawNode>,
+    right: Vec<RawNode>,
+}
+impl Default for RawBar {
+    fn default() -> Self {
+        Self {
+            position: Edge::Top,
+            monitor: Screens::All,
+            height: 32.0,
+            margin: 0.0,
+            radius: 0.0,
+            padding: 10.0,
+            gap: 12.0,
+            background: "#11131AE6".into(),
+            left: vec![],
+            center: vec![],
+            right: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Anchor {
+    #[default]
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    Center,
+    Right,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+
+impl Anchor {
+    /// Fracción horizontal y vertical: 0 al inicio, 1 al final.
+    pub fn factors(self) -> (f32, f32) {
+        use Anchor::*;
+        let h = match self {
+            TopLeft | Left | BottomLeft => 0.0,
+            Top | Center | Bottom => 0.5,
+            _ => 1.0,
+        };
+        let v = match self {
+            TopLeft | Top | TopRight => 0.0,
+            Left | Center | Right => 0.5,
+            _ => 1.0,
+        };
+        (h, v)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Layer {
+    /// Detrás de las ventanas, como en Rainmeter.
+    #[default]
+    Desktop,
+    Top,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawWidget {
+    name: String,
+    enabled: bool,
+    monitor: Screens,
+    layer: Layer,
+    anchor: Anchor,
+    x: f32,
+    y: f32,
+    width: Option<f32>,
+    height: Option<f32>,
+    background: Option<String>,
+    radius: f32,
+    padding: f32,
+    gap: f32,
+    children: Vec<RawNode>,
+}
+impl Default for RawWidget {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            monitor: Screens::Primary,
+            layer: Layer::Desktop,
+            anchor: Anchor::TopLeft,
+            x: 24.0,
+            y: 24.0,
+            width: None,
+            height: None,
+            background: None,
+            radius: 12.0,
+            padding: 16.0,
+            gap: 8.0,
+            children: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawKind {
+    Text,
+    Gauge,
+    Ring,
+    Graph,
+    Workspaces,
+    Row,
+    Column,
+    Spacer,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNode {
+    #[serde(rename = "type")]
+    kind: RawKind,
+    text: Option<String>,
+    value: Option<String>,
+    max: Option<f32>,
+    font: Option<String>,
+    size: Option<f32>,
+    weight: Option<u16>,
+    align: Option<Align>,
+    color: Option<String>,
+    accent: Option<String>,
+    track: Option<String>,
+    background: Option<String>,
+    width: Option<f32>,
+    height: Option<f32>,
+    thickness: Option<f32>,
+    #[serde(default)]
+    padding: f32,
+    #[serde(default)]
+    radius: f32,
+    gap: Option<f32>,
+    on_click: Option<String>,
+    #[serde(default)]
+    children: Vec<RawNode>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Bar {
+    pub edge: Edge,
+    pub screens: Screens,
+    pub height: f32,
+    pub margin: f32,
+    pub radius: f32,
+    pub padding: f32,
+    pub background: Color,
+    pub zones: [Node; 3],
+}
+
+#[derive(Clone, Debug)]
+pub struct Widget {
+    pub name: String,
+    pub screens: Screens,
+    pub layer: Layer,
+    pub anchor: Anchor,
+    pub x: f32,
+    pub y: f32,
+    pub root: Node,
+}
+
+/// Configuración validada y lista para usar.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub spanish: bool,
+    pub tuning: Tuning,
+    pub animations: Animations,
+    pub borders: Borders,
+    pub opacity: Opacity,
+    pub performance: Performance,
+    pub taskbar: Taskbar,
+    pub system: System,
+    pub bars: Vec<Bar>,
+    pub widgets: Vec<Widget>,
+    pub programs: Vec<Program>,
+    pub keys: Vec<(Chord, Command)>,
+    pub rules: Vec<Rule>,
+    /// Datos que necesitan las superficies activas.
+    pub sources: BTreeSet<Source>,
+    pub graphs: BTreeSet<Source>,
+}
+
+struct Ctx<'a> {
+    theme: &'a Theme,
+    nodes: usize,
+}
+
+type Res<T> = Result<T, String>;
+
+fn within(name: &str, v: f32, lo: f32, hi: f32) -> Res<f32> {
+    if v.is_finite() && (lo..=hi).contains(&v) { Ok(v) } else { Err(format!("{name} debe estar entre {lo} y {hi}")) }
+}
+
+impl Ctx<'_> {
+    fn color(&self, s: &str) -> Res<Color> {
+        let raw = match s.strip_prefix('$') {
+            Some(name) => self.theme.colors.get(name).ok_or_else(|| format!("el tema no define el color «{name}»"))?,
+            None => s,
+        };
+        Color::parse(raw).ok_or_else(|| format!("color no válido «{raw}»; usa #RRGGBB o #RRGGBBAA"))
+    }
+
+    fn list(&mut self, raw: &[RawNode], depth: usize) -> Res<Vec<Node>> {
+        raw.iter()
+            .enumerate()
+            .map(|(i, n)| self.node(n, depth).map_err(|e| format!("elemento {}: {e}", i + 1)))
+            .collect()
+    }
+
+    fn node(&mut self, n: &RawNode, depth: usize) -> Res<Node> {
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return Err(format!("demasiados elementos (máximo {MAX_NODES})"));
+        }
+        if depth > MAX_DEPTH {
+            return Err(format!("demasiados niveles anidados (máximo {MAX_DEPTH})"));
+        }
+        let color = n.color.as_deref().map_or(Ok(self.text_color()), |c| self.color(c))?;
+        let accent = n.accent.as_deref().map_or(Ok(color), |c| self.color(c))?;
+        let track = n.track.as_deref().map_or(Ok(color.faded(0.2)), |c| self.color(c))?;
+        let font = Font {
+            family: n.font.clone().unwrap_or_else(|| self.theme.font.clone()),
+            size: within("size", n.size.unwrap_or(self.theme.font_size), 4.0, 400.0)?,
+            weight: n.weight.unwrap_or(400).clamp(1, 999),
+        };
+        let max = within("max", n.max.unwrap_or(100.0), 0.001, 1e12)?;
+        let value = || Source::numeric(n.value.as_deref().ok_or("falta «value»")?);
+        let kind = match n.kind {
+            RawKind::Text => Kind::Text {
+                text: Template::parse(n.text.as_deref().ok_or("falta «text»")?)?,
+                font,
+                align: n.align.unwrap_or_default(),
+            },
+            RawKind::Gauge => Kind::Gauge { value: value()?, max, track },
+            RawKind::Ring => {
+                let thickness = within("thickness", n.thickness.unwrap_or(5.0), 0.5, 100.0)?;
+                Kind::Ring { value: value()?, max, track, thickness }
+            }
+            RawKind::Graph => Kind::Graph { value: value()?, max },
+            RawKind::Workspaces => Kind::Workspaces { font, accent },
+            RawKind::Row => Kind::Row(self.list(&n.children, depth + 1)?),
+            RawKind::Column => Kind::Column(self.list(&n.children, depth + 1)?),
+            RawKind::Spacer => Kind::Spacer,
+        };
+        if !n.children.is_empty() && !matches!(kind, Kind::Row(_) | Kind::Column(_)) {
+            return Err("solo «row» y «column» admiten «children»".into());
+        }
+        let dim = |name, v: Option<f32>| v.map(|v| within(name, v, 1.0, 8192.0)).transpose();
+        Ok(Node {
+            kind,
+            color,
+            background: n.background.as_deref().map(|c| self.color(c)).transpose()?,
+            width: dim("width", n.width)?,
+            height: dim("height", n.height)?,
+            padding: within("padding", n.padding, 0.0, 500.0)?,
+            gap: within("gap", n.gap.unwrap_or(8.0), 0.0, 500.0)?,
+            radius: within("radius", n.radius, 0.0, 500.0)?,
+            on_click: n.on_click.as_deref().map(Command::parse).transpose()?,
+        })
+    }
+
+    fn text_color(&self) -> Color {
+        self.color("$texto").or_else(|_| self.color("$text")).unwrap_or(Color { r: 230, g: 232, b: 239, a: 255 })
+    }
+
+    fn container(&self, kind: Kind, gap: f32) -> Node {
+        Node {
+            kind,
+            color: self.text_color(),
+            background: None,
+            width: None,
+            height: None,
+            padding: 0.0,
+            gap,
+            radius: 0.0,
+            on_click: None,
+        }
+    }
+
+    fn bar(&mut self, b: &RawBar) -> Res<Bar> {
+        let gap = within("gap", b.gap, 0.0, 500.0)?;
+        let mut zone = |raw: &[RawNode], name: &str| -> Res<Node> {
+            let c = self.list(raw, 1).map_err(|e| format!("{name}, {e}"))?;
+            Ok(self.container(Kind::Row(c), gap))
+        };
+        let zones = [zone(&b.left, "left")?, zone(&b.center, "center")?, zone(&b.right, "right")?];
+        Ok(Bar {
+            edge: b.position,
+            screens: b.monitor,
+            height: within("height", b.height, 12.0, 200.0)?,
+            margin: within("margin", b.margin, 0.0, 200.0)?,
+            radius: within("radius", b.radius, 0.0, 100.0)?,
+            padding: within("padding", b.padding, 0.0, 500.0)?,
+            background: self.color(&b.background)?,
+            zones,
+        })
+    }
+
+    fn widget(&mut self, w: &RawWidget) -> Res<Widget> {
+        let dim = |name, v: Option<f32>| v.map(|v| within(name, v, 1.0, 8192.0)).transpose();
+        let children = self.list(&w.children, 1)?;
+        let mut root = self.container(Kind::Column(children), within("gap", w.gap, 0.0, 500.0)?);
+        root.width = dim("width", w.width)?;
+        root.height = dim("height", w.height)?;
+        root.padding = within("padding", w.padding, 0.0, 500.0)?;
+        root.radius = within("radius", w.radius, 0.0, 500.0)?;
+        root.background = w.background.as_deref().map(|c| self.color(c)).transpose()?;
+        Ok(Widget {
+            name: w.name.clone(),
+            screens: w.monitor,
+            layer: w.layer,
+            anchor: w.anchor,
+            x: within("x", w.x, -10000.0, 10000.0)?,
+            y: within("y", w.y, -10000.0, 10000.0)?,
+            root,
+        })
+    }
+}
+
+impl Settings {
+    pub fn parse(text: &str) -> Res<Settings> {
+        let raw: Raw = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut ctx = Ctx { theme: &raw.theme, nodes: 0 };
+        within("theme.font_size", raw.theme.font_size, 4.0, 400.0)?;
+        within("tiling.main_ratio", raw.tiling.main_ratio, 0.1, 0.9)?;
+        within("tiling.gap_inner", raw.tiling.gap_inner as f32, 0.0, 200.0)?;
+        within("tiling.gap_outer", raw.tiling.gap_outer as f32, 0.0, 200.0)?;
+        within("animations.duration_ms", raw.animations.duration_ms as f32, 0.0, 1000.0)?;
+        within("opacity.inactive", raw.opacity.inactive, 0.2, 1.0)?;
+        within("performance.sample_ms", raw.performance.sample_ms as f32, 250.0, 3_600_000.0)?;
+        if raw.bar.len() + raw.widget.len() > MAX_SURFACES {
+            return Err(format!("demasiadas barras y widgets (máximo {MAX_SURFACES})"));
+        }
+
+        let borders = Borders {
+            enabled: raw.borders.enabled,
+            active: ctx.color(&raw.borders.active).map_err(|e| format!("borders.active: {e}"))?,
+            inactive: ctx.color(&raw.borders.inactive).map_err(|e| format!("borders.inactive: {e}"))?,
+            corners: raw.borders.corners,
+        };
+        let bars = raw
+            .bar
+            .iter()
+            .enumerate()
+            .map(|(i, b)| ctx.bar(b).map_err(|e| format!("bar {}: {e}", i + 1)))
+            .collect::<Res<Vec<_>>>()?;
+        // Los widgets apagados también se validan, para que activarlos no falle.
+        let widgets = raw
+            .widget
+            .iter()
+            .enumerate()
+            .map(|(i, w)| Ok((w.enabled, ctx.widget(w).map_err(|e| format!("widget {} «{}»: {e}", i + 1, w.name))?)))
+            .collect::<Res<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|(on, w)| on.then_some(w))
+            .collect::<Vec<_>>();
+
+        let mut keys = Vec::new();
+        let mut seen = BTreeMap::new();
+        for (chord, cmd) in &raw.keys {
+            let c = keys::parse(chord).map_err(|e| format!("keys: {e}"))?;
+            if let Some(other) = seen.insert((c.mods, c.vk), chord) {
+                return Err(format!("keys: «{chord}» repite «{other}»"));
+            }
+            keys.push((c, Command::parse(cmd).map_err(|e| format!("keys, «{chord}»: {e}"))?));
+        }
+        for (i, r) in raw.rule.iter().enumerate() {
+            let at = |e: String| format!("rule {}: {e}", i + 1);
+            if r.exe.is_none() && r.class.is_none() && r.title.is_none() {
+                return Err(at("indica exe, class o title".into()));
+            }
+            if r.workspace.is_some_and(|w| !(1..=WORKSPACES).contains(&w)) {
+                return Err(at(format!("workspace debe estar entre 1 y {WORKSPACES}")));
+            }
+            if let Some(o) = r.opacity {
+                within("opacity", o, 0.2, 1.0).map_err(at)?;
+            }
+        }
+        for p in &raw.source {
+            if p.command.first().is_none_or(|c| c.is_empty()) {
+                return Err(format!("source «{}»: falta el programa en command", p.name));
+            }
+            if p.interval_s == 0 {
+                return Err(format!("source «{}»: interval_s debe ser al menos 1", p.name));
+            }
+        }
+
+        let (mut sources, mut graphs) = (BTreeSet::new(), BTreeSet::new());
+        bars.iter().flat_map(|b| &b.zones).chain(widgets.iter().map(|w| &w.root)).for_each(|n| {
+            n.sources(&mut sources, &mut graphs);
+        });
+        for s in &sources {
+            if let Source::Custom(n) = s {
+                if !raw.source.iter().any(|p| p.name == *n) {
+                    return Err(format!("se usa {{custom:{n}}} pero no hay ningún [[source]] con ese nombre"));
+                }
+            }
+        }
+        let mut programs = raw.source;
+        programs.retain(|p| sources.contains(&Source::Custom(p.name.clone())));
+
+        Ok(Settings {
+            spanish: raw.general.language != "en",
+            tuning: Tuning {
+                gap_inner: raw.tiling.gap_inner,
+                gap_outer: raw.tiling.gap_outer,
+                layout: raw.tiling.layout,
+                main_ratio: raw.tiling.main_ratio,
+                tiling: raw.tiling.enabled,
+            },
+            animations: raw.animations,
+            borders,
+            opacity: raw.opacity,
+            performance: raw.performance,
+            taskbar: raw.taskbar,
+            system: raw.system,
+            bars,
+            widgets,
+            programs,
+            keys,
+            rules: raw.rule,
+            sources,
+            graphs,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn la_configuracion_de_serie_es_valida() {
+        let s = Settings::parse(DEFAULT).unwrap();
+        assert_eq!(s.bars.len(), 1);
+        assert!(s.widgets.is_empty(), "el widget de ejemplo viene apagado");
+        assert!(!s.sources.iter().any(Source::ticks_every_second), "de serie no debe despertar cada segundo");
+        assert!(s.keys.len() > 30);
+    }
+
+    #[test]
+    fn un_archivo_vacio_funciona() {
+        Settings::parse("").unwrap();
+    }
+
+    #[test]
+    fn errores_con_ubicacion() {
+        for (text, expect) in [
+            ("[tiling]\ngapp = 3", "gapp"),
+            ("[keys]\n\"alt+h\" = \"volar\"", "alt+h"),
+            ("[keys]\n\"alt+h\" = \"close\"\n\"ALT+H\" = \"close\"", "repite"),
+            ("[[bar]]\nleft = [{type='text', text='{nada}'}]", "bar 1: left, elemento 1"),
+            ("[[bar]]\nbackground = '$x'", "«x»"),
+            ("[[widget]]\nenabled = false\nname = 'w'\nchildren = [{type='gauge'}]", "value"),
+            ("[[widget]]\nchildren = [{type='text', text='{custom:gpu}'}]", "[[source]]"),
+            ("[[rule]]\nfloat = true", "rule 1"),
+            ("[animations]\nduration_ms = 99999", "duration_ms"),
+            ("[theme]\nfont_size = nan", "font_size"),
+        ] {
+            let e = Settings::parse(text).unwrap_err();
+            assert!(e.contains(expect), "{text} -> {e}");
+        }
+    }
+
+    #[test]
+    fn limita_la_anidacion() {
+        let mut n = "{type='spacer'}".to_string();
+        for _ in 0..20 {
+            n = format!("{{type='row', children=[{n}]}}");
+        }
+        assert!(Settings::parse(&format!("[[widget]]\nchildren=[{n}]")).unwrap_err().contains("niveles"));
+    }
+}
