@@ -1326,6 +1326,7 @@ impl App {
         self.update_visibility();
         self.watch_keys();
         if self.activity.sampling() {
+            self.placed.iter_mut().for_each(|p| p.surface.renew());
             self.sampler.forget();
             self.sample();
             self.schedule();

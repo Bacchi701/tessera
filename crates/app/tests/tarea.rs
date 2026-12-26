@@ -74,9 +74,10 @@ fn un_solo_proceso_que_windows_vigila() {
     let keys = "[keys]\n\"ctrl+alt+shift+f9\" = \"exec notepad.exe\"";
     std::fs::create_dir_all(base("APPDATA")).unwrap();
     std::fs::write(base("APPDATA").join("tessera.toml"), DEFAULT.replacen("[keys]", keys, 1)).unwrap();
-    // La primera vez, con los permisos de un programa corriente: bastan para crear la tarea.
+    // La primera vez, sin elevar, crea la tarea. Con la cuenta «Administrador» de Windows, que
+    // es la de la máquina de pruebas, haría falta además estar en su grupo.
     let _ = guard::remove_task();
-    spawn_trimmed(exe.to_str().unwrap());
+    spawn_limited(exe.to_str().unwrap());
     until("en marcha", || request("query state").is_ok());
     wait(3000);
     let all = processes();
@@ -94,6 +95,17 @@ fn un_solo_proceso_que_windows_vigila() {
     capture("t-inicio");
     tap(VK_ESCAPE);
     until("inicio cerrado", || panel().is_none());
+    // Mantenida enseña los atajos hasta que se suelta. Un teclado repite la que se mantiene.
+    for _ in 0..40 {
+        key(VK_LWIN, true);
+    }
+    until("hoja de atajos", || request("query state").unwrap()["data"]["shows"]["keys"] == true);
+    wait(300);
+    capture("t-hoja");
+    key(VK_LWIN, false);
+    until("se va al soltarla", || panel().is_none());
+    wait(500);
+    assert!(panel().is_none(), "ni se abre el inicio");
 
     // A la fuerza, con una ventana en otro escritorio y la barra de Windows quitada: todo
     // vuelve a su sitio, y un programa abierto desde Tessera sigue.

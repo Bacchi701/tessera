@@ -73,6 +73,16 @@ impl RectF {
         let (x, y) = (self.x.min(o.x), self.y.min(o.y));
         Self::new(x, y, self.right().max(o.right()) - x, self.bottom().max(o.bottom()) - y)
     }
+    /// Cabe entero en otro de esquinas redondeadas, sin llegar a su borde.
+    pub fn inside(&self, o: &RectF, radius: f32) -> bool {
+        let o = o.inset(1.0);
+        let r = (radius - 1.0).clamp(0.0, o.w.min(o.h) / 2.0);
+        // Lo que se sale de la cruz del centro, que es lo que queda al quitar las esquinas.
+        let past = |v: f32, from: f32, to: f32| (from + r - v).max(v - to + r).max(0.0);
+        let holds = |x: f32, y: f32| past(x, o.x, o.right()).hypot(past(y, o.y, o.bottom())) <= r;
+        // Es una forma convexa: basta con que estén dentro las cuatro esquinas.
+        [self.x, self.right()].iter().all(|x| [self.y, self.bottom()].iter().all(|y| holds(*x, *y)))
+    }
     /// De este rectángulo a otro, con `t` de 0 a 1.
     pub fn mix(&self, to: &RectF, t: f32) -> Self {
         let f = |a: f32, b: f32| a + (b - a) * t;
@@ -969,6 +979,24 @@ mod tests {
         let many: Vec<Op> = (0..40).map(|i| r(i as f32 * 100.0, 1)).collect();
         assert!(changed(&many, &[]).len() <= 8);
         assert!(changed(&many, &[]).iter().any(|z| z.meets(&grown(3900.0))));
+    }
+
+    #[test]
+    fn se_sabe_que_queda_lejos_del_borde() {
+        let island = RectF::new(100.0, 0.0, 200.0, 48.0);
+        let inside = |x, y, w, h| RectF::new(x, y, w, h).inside(&island, 14.0);
+        assert!(inside(150.0, 39.0, 60.0, 5.0));
+        assert!(inside(115.0, 2.0, 170.0, 44.0));
+        // Toca un lado, o llega justo a él.
+        assert!(!inside(150.0, 43.0, 60.0, 5.0) && !inside(150.0, 42.5, 60.0, 5.0));
+        // Está dentro del rectángulo, pero en una esquina redondeada.
+        assert!(!inside(102.0, 2.0, 20.0, 20.0) && inside(102.0, 14.0, 20.0, 20.0));
+        assert!(inside(106.0, 6.0, 20.0, 20.0));
+        assert!(!inside(0.0, 10.0, 60.0, 5.0));
+        // Un círculo.
+        let round = RectF::new(0.0, 0.0, 20.0, 20.0);
+        assert!(RectF::new(5.0, 5.0, 10.0, 10.0).inside(&round, 10.0));
+        assert!(!RectF::new(3.0, 3.0, 14.0, 14.0).inside(&round, 10.0));
     }
 
     #[test]
