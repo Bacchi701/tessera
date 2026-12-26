@@ -65,7 +65,8 @@ y, si no hay nada, busca en la web.
 3. Lo que no está en los menús se cambia con «Editar la configuración», en el mismo sitio.
    Se aplica al guardar.
 4. Para actualizar, abre la versión nueva: cierra la que estaba y ocupa su lugar,
-   también al arrancar con Windows.
+   también al arrancar con Windows. Si colocas programas de administrador y hay un ayudante
+   nuevo, te ofrece cambiarlo; Windows pedirá confirmación.
 
 | Atajo | Acción |
 | --- | --- |

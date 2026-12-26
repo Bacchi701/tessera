@@ -11,8 +11,11 @@ use std::process::Command;
 use std::time::Instant;
 use tessera_app::ipc::request;
 use tessera_app::win::{self, id};
+use tessera_app::{guard, helper};
 use tessera_core::config::DEFAULT;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Los procesos de Tessera: número y con qué orden se abrió.
 fn processes() -> Vec<(u32, String)> {
@@ -51,7 +54,8 @@ impl Drop for Clean {
             println!("--- {}\n{}", dir.display(), std::fs::read_to_string(dir.join("tessera.log")).unwrap_or_default());
             let _ = std::fs::remove_dir_all(dir);
         }
-        let _ = tessera_app::guard::remove_task();
+        let _ = guard::remove_task();
+        let _ = helper::remove();
     }
 }
 
@@ -70,7 +74,10 @@ fn un_solo_proceso_que_windows_vigila() {
     let keys = "[keys]\n\"ctrl+alt+shift+f9\" = \"exec notepad.exe\"";
     std::fs::create_dir_all(base("APPDATA")).unwrap();
     std::fs::write(base("APPDATA").join("tessera.toml"), DEFAULT.replacen("[keys]", keys, 1)).unwrap();
-    start(exe);
+    // La primera vez, con los permisos de un programa corriente: bastan para crear la tarea.
+    let _ = guard::remove_task();
+    spawn_trimmed(exe.to_str().unwrap());
+    until("en marcha", || request("query state").is_ok());
     wait(3000);
     let all = processes();
     println!("{all:?} {}", request("query stats").unwrap()["data"]);
@@ -79,6 +86,14 @@ fn un_solo_proceso_que_windows_vigila() {
     // Volver a abrirlo no hace nada.
     start(exe);
     assert_eq!(processes(), all);
+    // Abierto así también puede quedarse con el teclado.
+    let panel = || request("query state").unwrap()["data"]["panel"].as_i64().map(|p| p as isize);
+    tap(VK_LWIN);
+    until("inicio", || panel().is_some_and(|p| p == front()));
+    wait(500);
+    capture("t-inicio");
+    tap(VK_ESCAPE);
+    until("inicio cerrado", || panel().is_none());
 
     // A la fuerza, con una ventana en otro escritorio y la barra de Windows quitada: todo
     // vuelve a su sitio, y un programa abierto desde Tessera sigue.
@@ -118,6 +133,32 @@ fn un_solo_proceso_que_windows_vigila() {
     let all = processes();
     assert!(all.len() == 1 && all[0].1.contains("nueva"), "{all:?}");
     assert!(!bar());
+
+    // Si el ayudante de administrador es de la 0.3, se ofrece el nuevo una sola vez.
+    let old = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join("Tessera").join("ayudante.exe");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, "").unwrap();
+    let asks = |answer: MESSAGEBOX_RESULT| {
+        let mut p = Command::new(&copy).spawn().unwrap();
+        let mut asked = false;
+        until("termina", || {
+            let mine = |h: &HWND| win::pid(*h) == p.id() && win::class(*h) == "#32770";
+            if let Some(h) = win::top_level().into_iter().find(mine).filter(|_| !asked) {
+                wait(500);
+                capture("t-pregunta");
+                asked = true;
+                unsafe { PostMessageW(Some(h), WM_COMMAND, WPARAM(answer.0 as usize), LPARAM(0)) }.unwrap();
+            }
+            p.try_wait().unwrap().is_some()
+        });
+        asked
+    };
+    assert!(asks(IDNO) && helper::outdated());
+    assert!(!asks(IDNO), "ya se preguntó");
+    std::fs::remove_file(base("LOCALAPPDATA").join("ayudante.json")).unwrap();
+    assert!(asks(IDYES) && helper::installed() && !helper::outdated() && !old.exists());
+    helper::remove().unwrap();
+    assert_eq!(processes().len(), 1);
 
     // Al salir no queda ningún proceso, tampoco el repaso; y al dejarlo todo como estaba,
     // tampoco la tarea ni el inicio con Windows.

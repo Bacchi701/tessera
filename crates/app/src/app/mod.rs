@@ -1799,9 +1799,8 @@ impl App {
         }
     }
 
-    /// Instala o quita el ayudante de administrador.
-    fn toggle_helper(&self) {
-        let what = if helper::installed() { helper::REMOVE } else { helper::INSTALL };
+    /// Instala, actualiza o quita el ayudante de administrador.
+    fn change_helper(&self, what: &'static str) {
         let main = id(self.main);
         // La confirmación de Windows espera al usuario; Tessera, no.
         std::thread::spawn(move || {

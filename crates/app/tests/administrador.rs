@@ -62,8 +62,14 @@ fn ventanas_de_administrador() {
     until("recuperadas", || visible(b) && visible(c));
     until("ayudante cerrado", || !working());
     drop(t);
-    assert!(run(helper::REMOVE).success());
-    assert!(!helper::installed());
     close(b);
     close(c);
+    // Uno de la 0.3 se cambia por el nuevo sin dejar restos.
+    let dir = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join("Tessera");
+    std::fs::rename(dir.join("ayudante-2.exe"), dir.join("ayudante.exe")).unwrap();
+    assert!(helper::installed() && helper::outdated());
+    assert!(run(helper::INSTALL).success());
+    assert!(helper::installed() && !helper::outdated() && !dir.join("ayudante.exe").exists());
+    assert!(run(helper::REMOVE).success());
+    assert!(!helper::installed() && !dir.exists());
 }

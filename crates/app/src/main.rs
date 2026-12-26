@@ -32,7 +32,7 @@ fn main() {
             }
         }
         // Sin órdenes lo abre el usuario, o Windows al iniciar la sesión.
-        [] if guard::hand_over() => {}
+        [] if guard::hand_over() => helper::offer(),
         _ => std::process::exit(app::run()),
     }
 }

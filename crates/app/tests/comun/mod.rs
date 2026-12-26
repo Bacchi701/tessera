@@ -103,14 +103,29 @@ impl Drop for Tessera {
     }
 }
 
+/// Sin permisos para tocar las ventanas de un programa de administrador.
 pub fn spawn_limited(exe: &str) -> u32 {
+    spawn_with(exe, false)
+}
+
+/// Con los permisos que da Windows a lo que abre una cuenta de administrador mientras no
+/// se confirme otra cosa: los de una cuenta corriente.
+pub fn spawn_trimmed(exe: &str) -> u32 {
+    spawn_with(exe, true)
+}
+
+fn spawn_with(exe: &str, trimmed: bool) -> u32 {
     use windows::Win32::Security::*;
     use windows::Win32::System::Threading::*;
     use windows::core::{PWSTR, w};
     unsafe {
         let (mut own, mut token) = (HANDLE::default(), HANDLE::default());
         OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own).unwrap();
-        DuplicateTokenEx(own, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut token).unwrap();
+        if trimmed {
+            CreateRestrictedToken(own, LUA_TOKEN, None, None, None, &mut token).unwrap();
+        } else {
+            DuplicateTokenEx(own, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut token).unwrap();
+        }
         let mut sid = PSID::default();
         windows::Win32::Security::Authorization::ConvertStringSidToSidW(w!("S-1-16-8192"), &mut sid).unwrap();
         let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: 0x20 } };

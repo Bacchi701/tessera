@@ -56,7 +56,8 @@ pub(super) enum Act {
     Set(Vec<(Place, String)>),
     Accent(&'static str),
     Autostart(bool),
-    Helper,
+    /// Instala, actualiza o quita el ayudante de administrador.
+    Helper(&'static str),
     /// Salir sin dejar nada en Windows.
     Leave,
 }
@@ -373,14 +374,21 @@ impl App {
                 Item::line(),
             ]);
         }
+        let admin = helper::installed();
         v.extend([
             Item::switch("start", tr("Iniciar con Windows", "Start with Windows"), auto, Act::Autostart(!auto)),
             Item::switch(
                 "shield",
                 tr("Colocar también los programas de administrador", "Tile administrator apps too"),
-                helper::installed(),
-                Act::Helper,
+                admin,
+                Act::Helper(if admin { helper::REMOVE } else { helper::INSTALL }),
             ),
+        ]);
+        if helper::outdated() {
+            let text = tr("Actualizar el ayudante de administrador", "Update the administrator helper");
+            v.push(Item::new("shield", text, Act::Helper(helper::INSTALL)));
+        }
+        v.extend([
             Item::line(),
             open(
                 "edit",
@@ -744,7 +752,7 @@ impl App {
                 self.configure(|text| edit::set_inside(text, COLORS, name, &format!("\"{color}\"")));
             }
             Act::Autostart(on) => self.report(autostart::set(on)),
-            Act::Helper => self.toggle_helper(),
+            Act::Helper(what) => self.change_helper(what),
             Act::Leave => (self.quit, self.traceless) = (true, true),
         }
     }

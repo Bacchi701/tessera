@@ -9,9 +9,12 @@
 //! programada sin horario permite arrancarlo cuando aparece una ventana que lo
 //! necesita. En cuanto la deja en su sitio se cierra: solo sigue en marcha mientras
 //! tenga alguna oculta, porque nadie más podría volver a mostrarla.
+//!
+//! Tessera no puede cambiarlo por su cuenta. Cuando una versión trae uno distinto,
+//! ofrece actualizarlo al abrirla; mientras tanto, el anterior sigue sirviendo.
 
 use crate::win::{self, wide};
-use crate::{log, programs};
+use crate::{log, paths, programs};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -28,7 +31,10 @@ const NAME: PCWSTR = w!("Tessera");
 const PLACE: u32 = WM_APP + 20;
 const SHOW: u32 = WM_APP + 21;
 const TASK: &str = r"Tessera\Ayudante";
-const FILE: &str = "ayudante.exe";
+/// El número sube cuando el ayudante cambia, y así se sabe si el instalado es de los de ahora.
+const FILE: &str = "ayudante-2.exe";
+/// El de la 0.3, que no se iba hasta que se cerraban las ventanas que había colocado.
+const OLD: &str = "ayudante.exe";
 
 /// Lo que espera otra orden antes de cerrarse. Cubre una transición y su repaso.
 const LINGER: Duration = Duration::from_millis(1500);
@@ -105,7 +111,30 @@ fn dir() -> Option<PathBuf> {
 }
 
 pub fn installed() -> bool {
-    dir().is_some_and(|d| d.join(FILE).is_file())
+    dir().is_some_and(|d| [FILE, OLD].iter().any(|f| d.join(f).is_file()))
+}
+
+/// El que hay instalado es de una versión anterior.
+pub fn outdated() -> bool {
+    dir().is_some_and(|d| d.join(OLD).is_file() && !d.join(FILE).is_file())
+}
+
+/// Ofrece actualizar el instalado, si es de una versión anterior. Se pregunta una sola vez,
+/// al abrir la nueva; después queda en el menú de Tessera.
+pub fn offer() {
+    const ASKED: &str = "ayudante.json";
+    let asked = || paths::load::<String>(ASKED).is_some_and(|f| f == FILE);
+    // Si no se puede apuntar, tampoco se pregunta: se repetiría cada vez.
+    if !outdated() || asked() || paths::save(ASKED, &FILE).is_err() {
+        return;
+    }
+    let text = w!(
+        "El ayudante que coloca los programas de administrador es el de la versión anterior, que se queda abierto mientras los uses. El nuevo se cierra solo en cuanto termina.\n\n¿Quieres actualizarlo? Windows te pedirá confirmación. Si prefieres dejarlo para más tarde, está en el menú de Tessera."
+    );
+    let how = MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND;
+    if unsafe { MessageBoxW(None, text, w!("Tessera"), how) } == IDYES {
+        elevate(INSTALL, HWND::default());
+    }
 }
 
 pub fn start() -> Result<(), String> {
@@ -173,18 +202,34 @@ pub fn install() -> Result<(), String> {
     let _ = std::fs::remove_file(&xml_file);
     if made.is_err() {
         let _ = std::fs::remove_file(&file);
+    } else {
+        // Desde ahora solo se abre el nuevo.
+        dismiss();
+        let _ = std::fs::remove_file(dir.join(OLD));
     }
     made
 }
 
-pub fn remove() -> Result<(), String> {
-    if let Some(h) = alive() {
-        let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        std::thread::sleep(Duration::from_millis(500));
+/// Cierra el que esté en marcha y espera a que suelte su archivo.
+fn dismiss() {
+    let Some(h) = alive() else { return };
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, false, win::pid(h));
+        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        if let Ok(p) = process {
+            WaitForSingleObject(p, 3000);
+            let _ = CloseHandle(p);
+        }
     }
+}
+
+pub fn remove() -> Result<(), String> {
+    dismiss();
     let r = programs::system_wait("schtasks.exe", &["/delete", "/f", "/tn", TASK]);
     if let Some(d) = dir() {
-        let _ = std::fs::remove_file(d.join(FILE));
+        for f in [FILE, OLD] {
+            let _ = std::fs::remove_file(d.join(f));
+        }
         // Solo si quedó vacía.
         let _ = std::fs::remove_dir(d);
     }
