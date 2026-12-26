@@ -12,11 +12,12 @@
 //! (github.com/fursonek/smooth, MIT o Apache-2.0). Que esas funciones existen y qué se les
 //! pasa lo contó ADeltaX en un gist público; aquí no hay código suyo.
 
-use crate::{log, win};
+use crate::{log, paths, tweaks, win};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use tessera_core::config::GlassStyle;
 use tessera_core::geom::Rect;
 use tessera_core::ui::{Color, RectF};
@@ -179,6 +180,104 @@ impl Style {
 pub struct Piece {
     pub rect: RectF,
     pub radius: f32,
+}
+
+/// Por qué no hay vidrio aunque esté pedido.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NoGlass {
+    /// Ahorro de energía.
+    Saver,
+    /// Windows tiene apagados los «Efectos de transparencia».
+    Opaque,
+    /// Windows dice que en este equipo los pagaría el procesador.
+    Slow,
+}
+
+/// El vidrio líquido usa funciones de Windows sin documentar. Por si en alguna edición
+/// cerraran el programa o el compositor, se apunta que se va a usar y se borra al verlo puesto:
+/// si la nota sigue ahí dos arranques después, se usa el esmerilado hasta la próxima versión.
+pub struct Liquid {
+    note: &'static str,
+    tries: u32,
+    broken: bool,
+    since: Option<Instant>,
+    falls: u32,
+}
+
+impl Liquid {
+    /// `note` es el archivo donde se apunta: cada programa el suyo.
+    pub fn load(note: &'static str) -> Self {
+        let kept = paths::load::<(String, u32)>(note);
+        let tries = kept.filter(|(v, _)| v == env!("CARGO_PKG_VERSION")).map_or(0, |(_, n)| n);
+        if tries >= 2 {
+            log::line("el vidrio líquido no llegó a ponerse las últimas veces: se usa el esmerilado");
+        }
+        Self { note, tries, broken: tries >= 2, since: None, falls: 0 }
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    fn save(&self) {
+        if let Err(e) = paths::save(self.note, &(env!("CARGO_PKG_VERSION"), self.tries)) {
+            log::line(&e);
+        }
+    }
+
+    pub fn start(&mut self) {
+        self.tries += 1;
+        self.since = Some(Instant::now());
+        self.save();
+    }
+
+    pub fn worked(&mut self) {
+        if self.tries > 0 && !self.broken {
+            self.tries = 0;
+            let _ = std::fs::remove_file(paths::state_dir().join(self.note));
+        }
+    }
+
+    /// Windows no lo ofrece: por ahora no se vuelve a pedir, y no cuenta como un cierre.
+    pub fn give_up(&mut self) {
+        self.worked();
+        self.broken = true;
+    }
+
+    /// El compositor se ha reiniciado. Dos veces al poco de ponerlo no es casualidad.
+    pub fn lost(&mut self) {
+        if self.since.take().is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            self.falls += 1;
+            if self.falls >= 2 && !self.broken {
+                log::line("Windows no puede con el vidrio líquido: se usa el esmerilado");
+                (self.tries, self.broken) = (2, true);
+                self.save();
+            }
+        }
+    }
+}
+
+impl NoGlass {
+    pub fn reason(self) -> &'static str {
+        match self {
+            NoGlass::Saver => "lo apaga el ahorro de energía",
+            NoGlass::Opaque => "Windows tiene apagada la transparencia",
+            NoGlass::Slow => "la tarjeta gráfica no puede ahora",
+        }
+    }
+}
+
+/// Qué impide ahora el vidrio, si algo lo impide.
+pub fn blocked(battery_saver: bool) -> Option<NoGlass> {
+    if battery_saver {
+        Some(NoGlass::Saver)
+    } else if !tweaks::is_transparent() {
+        Some(NoGlass::Opaque)
+    } else if !is_fast() {
+        Some(NoGlass::Slow)
+    } else {
+        None
+    }
 }
 
 /// Lo que comparten todos los vidrios.
@@ -426,9 +525,12 @@ impl View {
         }
         let images = self.images.borrow();
         let Some(images) = images.as_ref() else { return Ok(()) };
-        // Ninguna de las propias: se verían a sí mismas.
+        // Ninguna de las propias: se verían a sí mismas. Ni, desde un programa aparte, los
+        // vidrios de otro: si ese también ve el de aquí, se redibujarían los dos sin parar.
         let me = std::process::id();
-        let own: Vec<HWND> = win::top_level().into_iter().filter(|h| win::pid(*h) == me).collect();
+        let apart = unsafe { FindWindowW(crate::app::CLASS_MAIN, None) }.is_ok_and(|h| win::pid(h) != me);
+        let out = |h: &HWND| win::pid(*h) == me || (apart && win::class(*h) == "TesseraGlass");
+        let own: Vec<HWND> = win::top_level().into_iter().filter(out).collect();
         let (area, size) = (win::to_rect(screen), SIZE { cx: screen.w, cy: screen.h });
         unsafe {
             (self.update_many)(images.windows, null(), 0, own.as_ptr(), own.len() as u32, &area, &size, 1).ok()?;

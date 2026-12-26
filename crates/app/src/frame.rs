@@ -4,17 +4,19 @@
 //! Como en [`crate::app`], el procedimiento de ventana solo encola. La excepción es mover
 //! o cambiar de tamaño: Windows entra entonces en su propio bucle y se atiende desde él.
 
+use crate::glass::{self, Glass, Liquid, Style};
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, wheel_lines, wide};
-use crate::{animator, log, paths};
+use crate::{animator, log, paths, sample};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 use tessera_core::anim::Track;
 use tessera_core::command::Command;
-use tessera_core::config::{DEFAULT, Settings};
+use tessera_core::config::{DEFAULT, GlassStyle, Settings};
 use tessera_core::geom::Rect;
 use tessera_core::menu::{self, Does, Item};
 use tessera_core::panels::Look;
@@ -33,6 +35,11 @@ use windows::core::{PCWSTR, w};
 /// Con `TESSERA_STATE_DIR`, escribe [`Program::describe`] en un archivo. Para las pruebas.
 pub const WM_DESCRIBE: u32 = WM_APP + 1;
 const WM_WAKE: u32 = WM_APP + 2;
+
+/// `DWMWA_REDIRECTIONBITMAP_ALPHA`, desde Windows 11 24H2.
+const SEE_THROUGH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(39);
+/// Reloj que mira qué hay detrás del vidrio.
+const T_BEHIND: usize = 1;
 
 /// Lo que avanza una lista por cada renglón de los que mueve la rueda, en puntos.
 const LINE: f32 = 32.0;
@@ -121,6 +128,10 @@ pub struct Window {
     surface: Surface,
     renderer: Renderer,
     settings: Settings,
+    /// El aspecto con el que se dibuja: el de la configuración, o el que va sobre vidrio.
+    look: Look,
+    glass: Option<Rc<Glass>>,
+    liquid: Liquid,
     /// Cuándo se guardó la configuración que se está usando.
     stamp: Option<SystemTime>,
     scroll: Track,
@@ -173,8 +184,9 @@ impl Window {
             Err(e) => return log::line(&format!("menú: {}", e.message())),
         };
         let mut m = Menu { surface, items, selected: None };
-        (m.surface.animated, m.surface.hover) = (false, self.settings.look.hover());
-        let ((w, h), _) = menu::draw(&m.items, None, &self.settings.look, &self.renderer);
+        (m.surface.animated, m.surface.hover) = (false, self.look.hover());
+        m.surface.glass = self.glass.clone();
+        let ((w, h), _) = menu::draw(&m.items, None, &self.look, &self.renderer);
         let px = |v: f32| (v * screen.scale).round() as i32;
         let (w, h, area) = (px(w), px(h), screen.work);
         let x = if at.0 + w > area.right() { at.0 - w } else { at.0 };
@@ -285,7 +297,7 @@ impl Window {
         self.stale = false;
         let now = self.now();
         let by = self.scroll.at(now);
-        let mut scene = p.draw(self.room(), by, &self.settings.look, &self.renderer);
+        let mut scene = p.draw(self.room(), by, &self.look, &self.renderer);
         let list = scene.ops.iter().find_map(|o| if let Op::Scroll(s) = o { *s } else { None });
         let most = list.map_or(0.0, |s| (s.long - s.clip.h).max(0.0));
         if by > most || self.scroll.goal() > most {
@@ -302,7 +314,7 @@ impl Window {
     fn draw_menu(&mut self) {
         let now = self.now();
         let Some(m) = &mut self.menu else { return };
-        let (_, scene) = menu::draw(&m.items, m.selected, &self.settings.look, &self.renderer);
+        let (_, scene) = menu::draw(&m.items, m.selected, &self.look, &self.renderer);
         if let Err(e) = m.surface.present(&self.renderer, m.surface.rect, scene, now) {
             log::line(&format!("menú: {}", e.message()));
         }
@@ -320,19 +332,25 @@ impl Window {
         if shown {
             let rect = Rect::new(at.x, at.y, r.right, r.bottom);
             self.stale |= (rect.w, rect.h) != (self.surface.rect.w, self.surface.rect.h);
-            if rect != self.surface.rect {
-                self.menu = None;
-            }
+            let moved = rect != self.surface.rect;
             self.surface.rect = rect;
+            if moved {
+                self.menu = None;
+                if let Err(e) = self.surface.place() {
+                    log::line(&format!("vidrio: {}", e.message()));
+                }
+            }
             self.surface.monitor = win::monitor_of(h);
             if !unsafe { IsZoomed(h) }.as_bool() {
                 self.normal = rect;
             }
         }
         let seen = shown && !self.locked;
+        self.surface.follow(seen);
         if seen != self.seen {
             self.seen = seen;
             self.stale = true;
+            self.watch_behind();
             if !seen {
                 self.menu = None;
                 self.surface.sleep(&self.renderer);
@@ -349,10 +367,77 @@ impl Window {
         win::set_dwm(h, DWMWA_CAPTION_COLOR, back);
         win::set_dwm(h, DWMWA_TEXT_COLOR, win::colorref(k.text));
         BACK.set(back);
-        self.surface.hover = k.hover();
         self.surface.animated = self.settings.animations.enabled;
+        self.glaze();
         self.renderer.clear_cache();
         self.stale = true;
+    }
+
+    /// Pone o quita el vidrio, según lo pedido y lo que permita Windows ahora.
+    fn glaze(&mut self) {
+        let g = self.settings.glass;
+        let h = self.surface.hwnd;
+        // Hace falta que Windows respete la opacidad de lo dibujado en una ventana corriente.
+        let on = 1u32;
+        let clear = || unsafe { DwmSetWindowAttribute(h, SEE_THROUGH, (&raw const on).cast(), 4) }.is_ok();
+        if !g.enabled || glass::blocked(sample::battery_saver()).is_some() || !clear() {
+            self.glass = None;
+        } else {
+            let kind = if self.liquid.is_broken() { GlassStyle::Frosted } else { g.style };
+            let style = Style { kind, tone: self.settings.look.background, saturation: g.saturation };
+            if self.glass.as_ref().is_none_or(|g| g.style != style || !g.fits()) {
+                self.glass = self.make_glass(style);
+            }
+        }
+        let solid = &self.settings.look;
+        let look = match &self.glass {
+            Some(made) => solid.over_glass(made.style.kind.tint(g.panels)),
+            None => solid.clone(),
+        };
+        self.stale |= look != self.look || self.glass.is_some() != self.surface.glass.is_some();
+        self.look = look;
+        (self.surface.glass, self.surface.hover) = (self.glass.clone(), self.look.hover());
+        self.watch_behind();
+    }
+
+    fn watch_behind(&self) {
+        let h = Some(self.surface.hwnd);
+        unsafe {
+            if self.glass.is_some() && self.seen {
+                SetTimer(h, T_BEHIND, 1000, None);
+            } else {
+                let _ = KillTimer(h, T_BEHIND);
+            }
+        }
+    }
+
+    fn make_glass(&mut self, style: Style) -> Option<Rc<Glass>> {
+        let liquid = style.kind == GlassStyle::Liquid;
+        if liquid {
+            self.liquid.start();
+        }
+        match Glass::new(style) {
+            Ok(g) => Some(Rc::new(g)),
+            Err(e) => {
+                log::line(&format!("sin vidrio {:?}: {}", style.kind, e.message()));
+                if !liquid {
+                    return None;
+                }
+                self.liquid.give_up();
+                self.make_glass(Style { kind: GlassStyle::Frosted, ..style })
+            }
+        }
+    }
+
+    /// Cuáles son las ventanas de detrás y en qué orden están.
+    fn look_behind(&mut self) {
+        let Some(glass) = self.glass.clone().filter(|_| self.seen) else { return };
+        if glass.refresh().is_ok() {
+            return self.liquid.worked();
+        }
+        self.glass = None;
+        self.liquid.lost();
+        self.glaze();
     }
 
     /// Relee la configuración si se guardó otra.
@@ -414,7 +499,10 @@ impl Window {
                 } else {
                     self.reload();
                 }
+                self.look_behind();
             }
+            WM_TIMER if wp == T_BEHIND => self.look_behind(),
+            WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => self.glaze(),
             WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => self.menu = None,
             WM_CAPTURECHANGED => self.let_go(),
             WM_MOUSEMOVE => {
@@ -518,6 +606,7 @@ impl Window {
                 let name = self.options.memory.replace(".json", "-vista.json");
                 let mut v = p.describe(self);
                 v["window"] = (self.surface.hwnd.0 as isize).into();
+                v["glass"] = self.glass.as_ref().map(|g| format!("{:?}", g.style.kind)).into();
                 v["paints"] = self.paints.into();
                 v["menu"] = self.menu.as_ref().map_or(Value::Null, |m| {
                     let item = |(n, i): (usize, &Item<usize>)| {
@@ -778,6 +867,9 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         let hwnd = surface.hwnd;
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let mut window = Window {
+            look: settings.look.clone(),
+            glass: None,
+            liquid: Liquid::load("vidrio-tareas.json"),
             options: o,
             surface,
             renderer,

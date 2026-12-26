@@ -10,7 +10,7 @@ mod start;
 mod transitions;
 
 use crate::animator::{self, Batch, Msg, STATS};
-use crate::glass::{self, Glass, Style};
+use crate::glass::{self, Glass, Liquid, NoGlass, Style};
 use crate::index::Index;
 use crate::input::{self, Keys, Shortcut, TILED};
 use crate::recovery::{self, Mark};
@@ -235,91 +235,6 @@ fn fatal(text: &str) {
     unsafe { MessageBoxW(None, PCWSTR(wide(text).as_ptr()), w!("Tessera"), MB_ICONERROR | MB_OK) };
 }
 
-/// Por qué no hay vidrio aunque esté pedido.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum NoGlass {
-    /// Ahorro de energía.
-    Saver,
-    /// Windows tiene apagados los «Efectos de transparencia».
-    Opaque,
-    /// Windows dice que en este equipo los pagaría el procesador.
-    Slow,
-}
-
-/// El vidrio líquido usa funciones de Windows sin documentar. Por si en alguna edición
-/// cerraran el programa o el compositor, se apunta que se va a usar y se borra al verlo puesto:
-/// si la nota sigue ahí dos arranques después, se usa el esmerilado hasta la próxima versión.
-struct Liquid {
-    tries: u32,
-    broken: bool,
-    since: Option<Instant>,
-    falls: u32,
-}
-
-const TRIES: &str = "vidrio.json";
-
-impl Liquid {
-    fn load() -> Self {
-        let kept = paths::load::<(String, u32)>(TRIES);
-        let tries = kept.filter(|(v, _)| v == env!("CARGO_PKG_VERSION")).map_or(0, |(_, n)| n);
-        if tries >= 2 {
-            log::line("el vidrio líquido no llegó a ponerse las últimas veces: se usa el esmerilado");
-        }
-        Self { tries, broken: tries >= 2, since: None, falls: 0 }
-    }
-
-    fn is_broken(&self) -> bool {
-        self.broken
-    }
-
-    fn save(&self) {
-        if let Err(e) = paths::save(TRIES, &(env!("CARGO_PKG_VERSION"), self.tries)) {
-            log::line(&e);
-        }
-    }
-
-    fn start(&mut self) {
-        self.tries += 1;
-        self.since = Some(Instant::now());
-        self.save();
-    }
-
-    fn worked(&mut self) {
-        if self.tries > 0 && !self.broken {
-            self.tries = 0;
-            let _ = std::fs::remove_file(paths::state_dir().join(TRIES));
-        }
-    }
-
-    /// Windows no lo ofrece: por ahora no se vuelve a pedir, y no cuenta como un cierre.
-    fn give_up(&mut self) {
-        self.worked();
-        self.broken = true;
-    }
-
-    /// El compositor se ha reiniciado. Dos veces al poco de ponerlo no es casualidad.
-    fn lost(&mut self) {
-        if self.since.take().is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
-            self.falls += 1;
-            if self.falls >= 2 && !self.broken {
-                log::line("Windows no puede con el vidrio líquido: se usa el esmerilado");
-                (self.tries, self.broken) = (2, true);
-                self.save();
-            }
-        }
-    }
-}
-
-impl NoGlass {
-    fn reason(self) -> &'static str {
-        match self {
-            NoGlass::Saver => "lo apaga el ahorro de energía",
-            NoGlass::Opaque => "Windows tiene apagada la transparencia",
-            NoGlass::Slow => "la tarjeta gráfica no puede ahora",
-        }
-    }
-}
-
 struct App {
     main: HWND,
     settings: Settings,
@@ -495,7 +410,7 @@ impl App {
                 renderer,
                 glass: None,
                 glass_lost: None,
-                liquid: Liquid::load(),
+                liquid: Liquid::load("vidrio.json"),
                 no_glass: None,
                 look: settings.look.clone(),
                 placed: vec![],
@@ -1678,15 +1593,7 @@ impl App {
     /// Pone o quita el vidrio, según lo que se pida y lo que Windows permita ahora.
     /// Lo que impide ahora mismo que haya vidrio, aunque esté pedido.
     fn no_glass(&self) -> Option<NoGlass> {
-        if self.activity.battery_saver {
-            Some(NoGlass::Saver)
-        } else if !tweaks::is_transparent() {
-            Some(NoGlass::Opaque)
-        } else if !glass::is_fast() {
-            Some(NoGlass::Slow)
-        } else {
-            None
-        }
+        glass::blocked(self.activity.battery_saver)
     }
 
     /// Un vidrio nuevo. Si el líquido no puede ser, el esmerilado.

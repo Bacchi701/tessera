@@ -13,8 +13,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[test]
 fn ventana() {
+    force_effects();
     let mut t = Tareas::start(DEFAULT);
-    wait(500);
+    wait(1500);
+    println!("vidrio: {}", t.view()["glass"]);
     capture("t-ventana");
     println!("{}", t.view());
 
@@ -69,6 +71,24 @@ fn ventana() {
     wait(500);
     capture("t-estrecha");
     println!("estrecha {:?}", win::visible_rect(hwnd(t.hwnd)));
+
+    // Con dos ventanas de colores detrás se lee, y se ve que están.
+    let light = open("clara", Shape { color: 0xF0F0F0, ..NORMAL });
+    let red = open("roja", Shape { color: 0x2020E0, ..NORMAL });
+    unsafe {
+        SetWindowPos(hwnd(light), None, 20, 20, 420, 640, SWP_NOZORDER).unwrap();
+        SetWindowPos(hwnd(red), None, 440, 20, 520, 640, SWP_NOZORDER).unwrap();
+        SetWindowPos(hwnd(t.hwnd), None, 60, 60, 860, 560, SWP_NOZORDER).unwrap();
+    }
+    win::to_front(hwnd(t.hwnd));
+    wait(2500);
+    capture("t-vidrio");
+    let r = win::visible_rect(hwnd(t.hwnd)).unwrap();
+    let names = tessera_core::geom::Rect::new(r.x + 12, r.y + 44, 150, 100);
+    println!("contraste de la columna: {}", contrast(names));
+    assert!(contrast(names) > 60);
+    close(light);
+    close(red);
 
     // Al cerrarla no queda nada.
     close(t.hwnd);
