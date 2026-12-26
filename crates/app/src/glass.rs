@@ -257,6 +257,15 @@ impl Liquid {
     }
 }
 
+/// Cerrar el programa antes de verlo puesto no es que Windows lo haya cerrado.
+impl Drop for Liquid {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.worked();
+        }
+    }
+}
+
 impl NoGlass {
     pub fn reason(self) -> &'static str {
         match self {

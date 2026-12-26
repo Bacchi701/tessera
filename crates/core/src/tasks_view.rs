@@ -358,7 +358,7 @@ pub fn performance(meters: &[Meter], room: (f32, f32), by: f32, spanish: bool, k
             let left = RectF { w: (r.w - 28.0) * 0.6, ..line(10.0, 22.0) };
             s.text(left, m.title.as_str(), &k.font(13.5, 600), k.text, Align::Left);
             let right = RectF::new(left.right(), left.y, r.right() - 14.0 - left.right(), left.h);
-            s.text(right, m.value.as_str(), &k.font(13.5, 600), k.accent, Align::Right);
+            s.text(right, m.value.as_str(), &k.font(13.5, 600), k.accent.mix(k.text, 0.45), Align::Right);
             s.text(line(32.0, 18.0), m.detail.as_str(), &k.font(12.0, 400), k.dim, Align::Left);
             let g = line(60.0, 84.0);
             s.rect(g, 6.0, k.text.faded(0.05));
@@ -438,7 +438,13 @@ pub fn startup(all: &[Entry], note: &str, room: (f32, f32), by: f32, spanish: bo
         "Las aplicaciones de la Tienda y las del equipo, en Configuración",
         "Store apps and computer-wide ones, in Settings",
     );
-    s.text(RectF::new(r.x + 14.0, r.y, r.w - 50.0, r.h), text, &k.font(12.5, 400), k.accent, Align::Left);
+    s.text(
+        RectF::new(r.x + 14.0, r.y, r.w - 50.0, r.h),
+        text,
+        &k.font(12.5, 400),
+        k.accent.mix(k.text, 0.45),
+        Align::Left,
+    );
     s.text(RectF::new(r.right() - 34.0, r.y, 24.0, r.h), glyph("forward"), &k.symbols(11.0), k.dim, Align::Center);
     s.end_list(k.text.faded(0.25));
     let foot = RectF::new(area.x + 8.0, room.1 - FOOT, area.w - 16.0, FOOT);

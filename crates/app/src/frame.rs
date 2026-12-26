@@ -25,7 +25,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::RemoteDesktop::*;
-use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
+use windows::Win32::System::Threading::{CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -789,22 +789,34 @@ fn settings() -> Settings {
     own.or_else(|_| Settings::parse(DEFAULT)).expect("la configuración de serie es válida")
 }
 
-/// Le pide a la copia abierta que se ponga delante. Devuelve si contestó.
-fn call(class: PCWSTR) -> bool {
+/// Qué ha sido de la copia que ya estaba abierta.
+enum Other {
+    Answered,
+    /// Se estaba cerrando, y ahora le toca a esta.
+    Gone,
+    Stuck,
+}
+
+/// Le pide a la copia abierta, que es la que tiene `only`, que se ponga delante.
+fn call(class: PCWSTR, only: HANDLE) -> Other {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(2) {
+        if matches!(unsafe { WaitForSingleObject(only, 50) }, WAIT_OBJECT_0 | WAIT_ABANDONED) {
+            return Other::Gone;
+        }
         if let Ok(h) = unsafe { FindWindowW(class, None) } {
             unsafe {
                 let _ = AllowSetForegroundWindow(win::pid(h));
                 let mut answer = 0;
                 let flags = SMTO_ABORTIFHUNG;
                 SendMessageTimeoutW(h, come(), WPARAM(0), LPARAM(0), flags, 2000, Some(&mut answer));
-                return answer == 1;
+                if answer == 1 {
+                    return Other::Answered;
+                }
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
-    false
+    Other::Stuck
 }
 
 /// Dónde abrirla: donde estaba, si sigue siendo una pantalla, o en el centro de la que
@@ -834,9 +846,13 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let only = wide(&format!(r"Local\Tessera.{}", o.memory));
-        let Ok(_only) = CreateMutexW(None, true, PCWSTR(only.as_ptr())) else { return 1 };
+        let Ok(only) = CreateMutexW(None, true, PCWSTR(only.as_ptr())) else { return 1 };
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            return if call(o.class) { 0 } else { STUCK };
+            match call(o.class, only) {
+                Other::Answered => return 0,
+                Other::Stuck => return STUCK,
+                Other::Gone => {}
+            }
         }
         let _ = std::fs::create_dir_all(paths::state_dir());
         for (class, style) in [(o.class, CS_DBLCLKS), (surface::CLASS, WNDCLASS_STYLES(0))] {
@@ -908,6 +924,8 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         if let Some(f) = &last {
             f.window.remember(f.program.keep());
         }
+        // Quien la vuelva a abrir ya no tiene que esperar a que termine este proceso.
+        let _ = ReleaseMutex(only);
         drop(last);
     }
     0

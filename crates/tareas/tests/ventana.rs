@@ -32,7 +32,7 @@ fn ventana() {
     // Se repinta al destaparla: igual que antes de taparla. La columna de páginas no cambia sola.
     let r = win::visible_rect(hwnd(t.hwnd)).unwrap();
     let column = |r: tessera_core::geom::Rect| -> Vec<u32> {
-        (0..40).map(|i| pixel(r.x + 20 + i * 3, r.y + 60 + i * 4)).collect()
+        pixels(&(0..40).map(|i| (r.x + 20 + i * 3, r.y + 60 + i * 4)).collect::<Vec<_>>())
     };
     let before = column(r);
     let over = open("encima", NORMAL);
@@ -93,6 +93,24 @@ fn ventana() {
     // Al cerrarla no queda nada.
     close(t.hwnd);
     until_ms(1000, "proceso fuera", || t.child.try_wait().unwrap().is_some());
+
+    // Cerrada nada más salir y vuelta a abrir enseguida, sale otra vez, y con su vidrio.
+    for _ in 0..4 {
+        let mut c = Command::new(exe("tessera-tareas.exe")).spawn().unwrap();
+        until("sale", || find(TAREAS).is_some_and(|h| win::pid(hwnd(h)) == c.id()));
+        close(find(TAREAS).unwrap());
+        until("cerrada", || find(TAREAS).is_none());
+        let mut next = Command::new(exe("tessera-tareas.exe")).spawn().unwrap();
+        until("la primera se va", || c.try_wait().unwrap().is_some());
+        until("sale la segunda", || {
+            assert!(next.try_wait().unwrap().is_none(), "se fue también");
+            find(TAREAS).is_some_and(|h| win::pid(hwnd(h)) == next.id())
+        });
+        close(find(TAREAS).unwrap());
+        assert_eq!(next.wait().unwrap().code(), Some(0));
+    }
+    let state = std::path::PathBuf::from(std::env::var_os("TESSERA_STATE_DIR").unwrap());
+    assert!(!state.join("vidrio-tareas.json").exists(), "un cierre cuenta como un fallo del vidrio");
     drop(t);
 
     // Vuelve a una pantalla que existe, y en claro.

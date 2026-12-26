@@ -164,16 +164,16 @@ pub fn open_own(exe: PathBuf, instead: String) {
                 let _ = unsafe { AllowSetForegroundWindow(child.id()) };
                 loop {
                     match child.try_wait() {
-                        Ok(Some(s)) => break !s.success(),
+                        Ok(Some(s)) => break (!s.success()).then(|| s.to_string()),
                         Ok(None) if start.elapsed() < SHOWN => std::thread::sleep(Duration::from_millis(50)),
-                        _ => break false,
+                        _ => break None,
                     }
                 }
             }
-            Err(_) => true,
+            Err(e) => Some(e.to_string()),
         };
-        if failed {
-            log::line(&format!("{} no se pudo abrir: va el de Windows", exe.display()));
+        if let Some(why) = failed {
+            log::line(&format!("{} no se pudo abrir ({why}): va el de Windows", exe.display()));
             if let Err(e) = open(&instead) {
                 log::line(&e);
             }

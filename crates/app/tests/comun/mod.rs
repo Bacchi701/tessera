@@ -454,6 +454,16 @@ pub fn looks(at: (i32, i32), color: u32) -> bool {
     same
 }
 
+/// El color de varios puntos, de una sola mirada. Con vidrio, mirar cada uno cuesta un cuadro.
+pub fn pixels(at: &[(i32, i32)]) -> Vec<u32> {
+    let (info, px) = shot();
+    let color = |&(x, y): &(i32, i32)| {
+        let i = (((info.biHeight - 1 - y) * info.biWidth + x) * 4) as usize;
+        px[i] as u32 | (px[i + 1] as u32) << 8 | (px[i + 2] as u32) << 16
+    };
+    at.iter().map(color).collect()
+}
+
 /// Deja en el registro una captura de pantalla reducida, para poder verla desde
 /// la integración continua. Se toma al instante; la conversión viene después.
 pub fn capture(name: &str) {

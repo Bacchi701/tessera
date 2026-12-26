@@ -1609,7 +1609,6 @@ impl App {
         });
     }
 
-    /// Pone o quita el vidrio, según lo que se pida y lo que Windows permita ahora.
     /// Lo que impide ahora mismo que haya vidrio, aunque esté pedido.
     fn no_glass(&self) -> Option<NoGlass> {
         glass::blocked(self.activity.battery_saver)
@@ -1647,6 +1646,7 @@ impl App {
         }
     }
 
+    /// Pone o quita el vidrio, según lo que se pida y lo que Windows permita ahora.
     fn refresh_glass(&mut self) {
         let g = self.settings.glass;
         let kind = if self.liquid.is_broken() { GlassStyle::Frosted } else { g.style };
