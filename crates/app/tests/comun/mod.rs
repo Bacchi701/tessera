@@ -23,14 +23,18 @@ pub struct Tessera {
 
 impl Tessera {
     pub fn start(config: &str) -> Self {
-        Self::launch(config, false)
+        Self::launch(config, false, None)
+    }
+    /// Como si una vez anterior hubiera dejado un archivo en su carpeta.
+    pub fn start_after(config: &str, name: &str, text: &str) -> Self {
+        Self::launch(config, false, Some((name, text)))
     }
     /// Con los permisos de un programa corriente, aunque la prueba sea de
     /// administrador: así Windows le impide tocar las ventanas de la prueba.
     pub fn start_limited(config: &str) -> Self {
-        Self::launch(config, true)
+        Self::launch(config, true, None)
     }
-    fn launch(config: &str, limited: bool) -> Self {
+    fn launch(config: &str, limited: bool, left: Option<(&str, &str)>) -> Self {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
@@ -38,6 +42,9 @@ impl Tessera {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("tessera.toml"), config).unwrap();
+        if let Some((name, text)) = left {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
         // El cliente del canal y el programa comparten estas carpetas.
         unsafe {
             std::env::set_var("TESSERA_CONFIG_DIR", &dir);

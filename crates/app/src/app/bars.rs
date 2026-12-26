@@ -209,8 +209,9 @@ impl App {
 
     /// Un color del tema puesto como fondo: sobre vidrio, solo lo tiñe.
     fn island(&self, color: Color, radius: f32, padding: f32, cover: f32) -> Island {
-        let glass = self.glass.is_some().then_some(self.look.text);
-        let a = if glass.is_some() { color.a.min((cover * 255.0) as u8) } else { color.a };
+        let glass = self.glass.as_ref().map(|_| self.look.text);
+        let tint = self.glass.as_ref().map(|g| (g.style.kind.tint(cover) * 255.0) as u8);
+        let a = tint.map_or(color.a, |t| color.a.min(t));
         Island { color: Color { a, ..color }, radius, padding, glass }
     }
 

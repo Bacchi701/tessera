@@ -25,6 +25,10 @@ impl Color {
     pub fn faded(self, by: f32) -> Color {
         Color { a: (self.a as f32 * by.clamp(0.0, 1.0)) as u8, ..self }
     }
+    /// Más cerca del blanco que del negro.
+    pub fn is_light(self) -> bool {
+        0.3 * self.r as f32 + 0.59 * self.g as f32 + 0.11 * self.b as f32 > 127.5
+    }
     /// De este color a otro, con `t` de 0 a 1.
     pub fn mix(self, to: Color, t: f32) -> Color {
         let t = t.clamp(0.0, 1.0);
@@ -409,7 +413,9 @@ impl Scene {
     pub fn glass(&mut self, rect: RectF, radius: f32, tint: Color, light: Color) {
         self.glass.push((rect, radius));
         self.rect(rect, radius, tint);
-        self.edge(rect, radius, 1.0, (light.faded(0.26), light.faded(0.08)));
+        // El canto, más vivo arriba, y por dentro el brillo que deja en el grueso del vidrio.
+        self.edge(rect, radius, 1.0, (light.faded(0.5), light.faded(0.24)));
+        self.edge(rect.inset(1.0), (radius - 1.0).max(0.0), 1.5, (light.faded(0.12), light.faded(0.04)));
     }
 
     pub fn text(&mut self, rect: RectF, text: impl Into<String>, font: &Font, color: Color, align: Align) {

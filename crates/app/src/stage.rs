@@ -9,7 +9,6 @@
 //! MIT o Apache-2.0).
 
 use crate::win;
-use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tessera_core::anim::{Easing, Motion};
@@ -17,33 +16,14 @@ use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HRESULT, IUnknown, Interface, PCSTR, PCWSTR, Result, w};
+use windows::core::{IUnknown, Interface, PCWSTR, Result, w};
 
 const CLASS: PCWSTR = w!("TesseraStage");
 
 /// El escenario no atiende nada: ni se ve afectado por el ratón ni recibe foco.
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(h, m, w, l) }
-}
-
-type SharedThumbnail = unsafe extern "system" fn(
-    HWND,
-    HWND,
-    u32,
-    *const DWM_THUMBNAIL_PROPERTIES,
-    *mut c_void,
-    *mut *mut c_void,
-    *mut isize,
-) -> HRESULT;
-
-/// `DwmpCreateSharedThumbnailVisual`, con la que Windows hace su propio Alt+Tab.
-fn shared_thumbnail() -> Option<SharedThumbnail> {
-    unsafe {
-        let f = GetProcAddress(GetModuleHandleW(w!("dwmapi.dll")).ok()?, PCSTR(147 as _))?;
-        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, SharedThumbnail>(f))
-    }
 }
 
 /// Lo que se espera, como mucho, a que se vea un escenario.
@@ -116,7 +96,7 @@ pub struct Stage {
     device: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
     root: IDCompositionVisual2,
-    thumbnail: SharedThumbnail,
+    thumbnail: win::SharedThumbnail,
     area: Rect,
     /// Fondo del escritorio; tapa las ventanas reales.
     backdrop: Option<isize>,
@@ -133,7 +113,7 @@ impl Stage {
     pub fn new() -> Result<Stage> {
         unsafe {
             let missing = || windows::core::Error::from_hresult(E_NOTIMPL);
-            let thumbnail = shared_thumbnail().ok_or_else(missing)?;
+            let thumbnail = win::shared_thumbnail().ok_or_else(missing)?;
             // Falla sin consecuencias si ya estaba registrada.
             RegisterClassExW(&WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,

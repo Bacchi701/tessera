@@ -579,19 +579,19 @@ impl Surface {
             self.aim(now);
         }
         self.stale |= resized;
-        self.glaze();
+        let fresh = self.glaze();
         let drawn = self.draw(r, now)?;
-        if moved && !drawn {
+        if (moved || fresh) && !drawn {
             self.place()?;
         }
         Ok(drawn)
     }
 
-    /// Pone vidrio donde lo pide el dibujo.
-    fn glaze(&mut self) {
+    /// Pone vidrio donde lo pide el dibujo. Devuelve si es otro y aún no está en su sitio.
+    fn glaze(&mut self) -> bool {
         let Some(glass) = self.glass.as_ref().filter(|_| !self.scene.glass.is_empty()) else {
             self.pane = None;
-            return;
+            return false;
         };
         let (scale, front) = (self.scale, self.hwnd);
         let piece = |(r, radius): &(RectF, f32)| Piece {
@@ -599,14 +599,17 @@ impl Surface {
             radius: radius * scale,
         };
         let pieces: Vec<Piece> = self.scene.glass.iter().map(piece).collect();
-        let shaped = match self.pane.take().filter(|p| p.is_from(glass)) {
+        let old = self.pane.take().filter(|p| p.is_from(glass));
+        let fresh = old.is_none();
+        let shaped = match old {
             Some(p) => Ok(p),
-            None => Pane::new(glass, front, self.floats.then_some(scale)).inspect(|p| p.show(self.visible)),
+            None => Pane::new(glass, front, scale, self.floats).inspect(|p| p.show(self.visible)),
         };
         match shaped.and_then(|mut p| p.shape(&pieces).map(|_| p)) {
             Ok(p) => self.pane = Some(p),
             Err(e) => log::line(&format!("vidrio: {}", e.message())),
         }
+        fresh
     }
 
     /// Orden de un elemento y cuál es entre los que la comparten.

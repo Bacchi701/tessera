@@ -11,7 +11,7 @@ use crate::win::{self, Screen, id};
 use crate::{autostart, helper, input, paths, programs, tweaks};
 use tessera_core::catalog::Group;
 use tessera_core::command::{Command, Panel, Power, WORKSPACES};
-use tessera_core::config::{Edge, Settings};
+use tessera_core::config::{Edge, GlassStyle, Settings};
 use tessera_core::edit::{self, Place};
 use tessera_core::geom::Rect;
 use tessera_core::layout::Layout;
@@ -330,6 +330,26 @@ impl App {
         let widgets: Items =
             widgets.map(|(nth, (name, on))| flag("", name, *on, Place { nth, ..one("widget", "enabled") })).collect();
         let mut v = vec![flag("", tr("Vidrio", "Glass"), s.glass.enabled, one("glass", "enabled"))];
+        if self.glass.is_some() {
+            let g = s.glass;
+            let style = |text: &str, kind, value: &str| {
+                let act = Act::Set(vec![(one("glass", "style"), format!("\"{value}\""))]);
+                Item::switch("", text, g.style == kind, act)
+            };
+            let cover = |text: &str, bar: f32, panels: f32| {
+                let values = vec![(one("glass", "bar"), bar.to_string()), (one("glass", "panels"), panels.to_string())];
+                Item::switch("", text, (g.bar, g.panels) == (bar, panels), Act::Set(values))
+            };
+            let looks = vec![
+                style(tr("Líquido", "Liquid"), GlassStyle::Liquid, "liquid"),
+                style(tr("Esmerilado", "Frosted"), GlassStyle::Frosted, "frosted"),
+                Item::line(),
+                cover(tr("Más transparente", "Clearer"), 0.12, 0.2),
+                cover(tr("Equilibrado", "Balanced"), 0.3, 0.4),
+                cover(tr("Con más color", "More tinted"), 0.5, 0.6),
+            ];
+            v.push(Item::more("", tr("Aspecto del vidrio", "Glass look"), looks));
+        }
         // Pedido y sin verse: lo que falta, con el sitio de Windows donde se cambia.
         if s.glass.enabled && self.glass.is_none() {
             v.push(match self.no_glass() {

@@ -52,10 +52,22 @@ uno dormido, de menos de 1 MB.
 - **Vista general.** Usa el mismo escenario: las ventanas de verdad no se mueven ni cambian
   de tamaño, lo que encoge son sus imágenes. Abierta y quieta no gasta nada.
 - **Vidrio.** Detrás de la barra y de los paneles va una ventana que solo enseña lo que hay
-  debajo, desenfocado (`glass.rs`). Lo calcula el compositor de Windows en la tarjeta
-  gráfica; Tessera le da la forma una vez. No crea un dispositivo de GPU propio y cuesta
-  medio MB. Con el ahorro de energía, sin transparencia en Windows o sin tarjeta gráfica, el
-  fondo es liso; también mientras el compositor se reinicia, y luego el vidrio vuelve solo.
+  debajo (`glass.rs`). Lo calcula el compositor de Windows en la tarjeta gráfica; Tessera le
+  da la forma una vez. No crea un dispositivo de GPU propio. Con el ahorro de energía, sin
+  transparencia en Windows o sin tarjeta gráfica, el fondo es liso; también mientras el
+  compositor se reinicia, y luego el vidrio vuelve solo.
+  - El **líquido** parte de la imagen viva del escritorio y de las ventanas, la misma que usa
+    Windows en Alt+Tab, sin las de Tessera. Un desenfoque corto, una curva que baja lo muy
+    claro para que se lea encima, y nueve marcos concéntricos, cada uno con lo de detrás un
+    poco más encogido, que juntos doblan los bordes como una lente. La imagen sigue sola a
+    las ventanas que ya conoce; cuando aparece, se va o pasa delante alguna, Tessera se lo
+    dice, en un milisegundo. Sin ningún vidrio a la vista, como en un juego, la imagen se
+    suelta. No se captura la pantalla: los puntos no llegan a este programa.
+  - Usa funciones de Windows sin documentar. Si faltan o fallan se usa el **esmerilado**, el
+    desenfoque que Windows ofrece a los programas. Por si en alguna edición cerraran el
+    programa, se apunta antes de usarlas (`vidrio.json`) y se borra al verlo puesto: con dos
+    arranques fallidos se queda el esmerilado hasta la versión siguiente. Igual si el
+    compositor se reinicia dos veces recién puesto.
 - **Programas que tardan.** El tamaño mínimo de una ventana se le pregunta a su programa
   desde otro hilo, porque mientras carga puede no contestar. Hasta que atiende se le ve
   en su hueco gracias al escenario, segundo y medio como mucho, y la tardanza no se toma

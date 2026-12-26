@@ -20,7 +20,7 @@ Esa opción es la que manda; «Efectos de animación» de Windows no influye en 
 | `[theme]` | `font`, `font_size`, `colors`. Los colores se usan después como `$nombre` |
 | `[tiling]` | `enabled`, `layout`, `gap_inner`, `gap_outer`, `main_ratio` |
 | `[animations]` | `enabled`, `duration_ms` (0 a 1000), `easing` |
-| `[glass]` | `enabled`; `bar` y `panels`: cuánto tapa el color del tema lo que hay detrás, de 0 a 1; `saturation` (0 a 3). Sin efecto con el ahorro de energía, con «Efectos de transparencia» de Windows apagados o en un escritorio remoto |
+| `[glass]` | `enabled`; `style`: `liquid` (claro, con bordes que doblan lo de detrás) o `frosted` (esmerilado); `bar` y `panels`: cuánto tapa el color del tema lo que hay detrás, de 0 a 1, y en el líquido la mitad; `saturation` (0 a 3). Sin efecto con el ahorro de energía, con «Efectos de transparencia» de Windows apagados o en un escritorio remoto |
 | `[borders]` | `enabled`, `active`, `inactive`, `corners`: `default`, `round`, `small`, `square` |
 | `[opacity]` | `enabled`, `inactive` (0.2 a 1) |
 | `[performance]` | `pause_fullscreen`, `sample_ms`: cada cuánto se leen CPU, RAM, etc. |

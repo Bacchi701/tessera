@@ -1,0 +1,158 @@
+//! El vidrio deja ver de verdad lo que hay detrás, lo sigue cuando se mueve y no gasta.
+//! Sin tarjeta gráfica solo hay vidrio con `--nocapture`: ver `force_effects`.
+#![cfg(windows)]
+
+mod comun;
+
+use comun::*;
+use tessera_app::win::{self, hwnd, id};
+use tessera_core::config::DEFAULT;
+use tessera_core::geom::Rect;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Pinta en una ventana sin que ella se entere: Windows no avisa de que ha cambiado.
+fn paint(h: isize, color: u32, stripes: bool) {
+    unsafe {
+        let dc = GetDC(Some(hwnd(h)));
+        let mut r = RECT::default();
+        GetClientRect(hwnd(h), &mut r).unwrap();
+        let fill = |r: &RECT, color| {
+            let brush = CreateSolidBrush(COLORREF(color));
+            FillRect(dc, r, brush);
+            let _ = DeleteObject(brush.into());
+        };
+        fill(&r, color);
+        for i in (0..r.right / 40).filter(|_| stripes) {
+            let c = [0x3030E0, 0x30C030, 0xE08030, 0x20C0F0, 0x201008][i as usize % 5];
+            fill(&RECT { left: i * 40, right: i * 40 + 9, ..r }, c);
+            let text = win::wide("El veloz murciélago hindú comía feliz cardillo y kiwi");
+            SetBkMode(dc, TRANSPARENT);
+            let _ = TextOutW(dc, 12, i * 26, &text[..text.len() - 1]);
+        }
+        ReleaseDC(Some(hwnd(h)), dc);
+    }
+}
+
+#[test]
+fn deja_ver_lo_de_detras() {
+    force_effects();
+    let t = Tessera::start(DEFAULT);
+    let stats = || t.ask("query stats");
+    until("lista de programas", || t.ask("query state")["installed"].as_u64().unwrap() > 5);
+    if stats()["glass"] != true {
+        println!("aquí no hay vidrio: {}", stats()["no_glass"]);
+        return;
+    }
+    assert_eq!(stats()["glass_style"], "liquid", "{}", t.log());
+
+    // Una ventana que pasa por debajo de la barra, en un hueco sin nada escrito.
+    let bar = t.button("Panel(Launcher)").unwrap();
+    let first = t.button("App(0)").map_or(win::screens()[0].full.w / 2, |b| b.x);
+    let at = (bar.right() + (first - bar.right()) / 2, bar.center().1);
+    // Rojo menos azul, para no depender de cuánto se oscurezca.
+    let warm = || {
+        let c = pixel(at.0, at.1);
+        (c & 255) as i32 - (c >> 16 & 255) as i32
+    };
+    let below = open("debajo", Shape { style: WS_POPUP, color: 0x1010E0, ..NORMAL });
+    let place = |x: i32| {
+        let r = Rect::new(x, at.1 - 120, 400, 240);
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        unsafe { SetWindowPos(hwnd(below), None, r.x, r.y, r.w, r.h, flags) }.unwrap();
+    };
+    place(at.0 - 200);
+    until("se ve roja", || warm() > 60);
+    wait(300);
+    capture("v-barra");
+    paint(below, 0xE01010, false);
+    until("cambia de color con ella", || warm() < -40);
+    paint(below, 0x1010E0, false);
+    until("y vuelve", || warm() > 60);
+    place(at.0 + 300);
+    until("se aparta", || warm() < 40);
+    place(at.0 - 200);
+    until("vuelve a pasar", || warm() > 60);
+    let _ = unsafe { ShowWindowAsync(hwnd(below), SW_MINIMIZE) };
+    until("minimizada no se ve", || warm() < 40);
+    let _ = unsafe { ShowWindowAsync(hwnd(below), SW_RESTORE) };
+    until("restaurada, sí", || warm() > 60);
+    close(below);
+    until("cerrada no se ve", || warm() < 40);
+
+    // Los paneles y los menús, sobre algo claro y sobre algo oscuro.
+    let a = open("fondo", NORMAL);
+    until("mosaico", || settled(&t, a));
+    let state = || t.ask("query state");
+    let panel = || state()["panel"].as_i64().map(|p| p as isize);
+    for (name, color) in [("claro", 0xF4F4F4), ("oscuro", 0x281E1A)] {
+        paint(a, color, true);
+        t.ask("toggle controls");
+        until("panel", || panel().is_some());
+        wait(900);
+        capture(&format!("v-panel-{name}"));
+        t.ask("toggle controls");
+        until("sin panel", || panel().is_none());
+        right_click(at.0, at.1);
+        until("menú", || t.item("Personalizar").is_some());
+        wait(500);
+        capture(&format!("v-menu-{name}"));
+        for item in ["Personalizar", "Administrador"] {
+            let r = rect(&t.item(item).unwrap()["rect"]);
+            let seen = contrast(r);
+            println!("«{item}» resalta {seen} sobre fondo {name}");
+            assert!(seen > 90, "«{item}» no se lee sobre fondo {name}");
+        }
+        tap(VK_ESCAPE);
+        until("sin menú", || t.item("Personalizar").is_none());
+    }
+
+    // Quieto no trabaja nadie.
+    wait(2500);
+    let before = stats();
+    wait(8000);
+    let after = stats();
+    let n = |v: &serde_json::Value, k: &str| v[k].as_f64().unwrap();
+    println!(
+        "en reposo con vidrio: {:.2} % de un núcleo, {} MB",
+        (n(&after, "cpu_ms") - n(&before, "cpu_ms")) / 80.0,
+        after["private_working_set_mb"]
+    );
+    assert!(n(&after, "private_working_set_mb") < 16.0);
+    assert!(!t.dir.join("vidrio.json").exists(), "se ha visto: no queda la nota");
+
+    // Desde el menú se cambia por el esmerilado y se vuelve.
+    right_click(at.0, at.1);
+    t.choose("Personalizar");
+    t.choose("Aspecto del vidrio");
+    t.choose("Esmerilado");
+    until("esmerilado", || stats()["glass_style"] == "frosted");
+    wait(500);
+    capture("v-esmerilado");
+    t.choose("Más transparente");
+    t.choose("Líquido");
+    until("líquido", || stats()["glass_style"] == "liquid");
+    wait(500);
+    capture("v-transparente");
+    // El del medio no ha cambiado de dibujo, pero también tiene que llevar su vidrio nuevo.
+    let level = |i: usize| hwnd(state()["menu"][i]["window"].as_i64().unwrap() as isize);
+    for i in 0..3 {
+        let under = unsafe { GetWindow(level(i), GW_HWNDNEXT) }.unwrap();
+        let (front, back) = (win::window_rect(level(i)).unwrap(), win::window_rect(under).unwrap());
+        assert_eq!(win::class(under), "TesseraGlass");
+        assert!(back.w >= front.w && back.h >= front.h, "menú {i}: {front:?} sobre {back:?}");
+    }
+    tap(VK_ESCAPE);
+    tap(VK_ESCAPE);
+    tap(VK_ESCAPE);
+    until("de vuelta", || id(unsafe { GetForegroundWindow() }) == a);
+    drop(t);
+
+    // Si las últimas veces se cerró al ponerlo, no se insiste.
+    let note = format!("[\"{}\",2]", env!("CARGO_PKG_VERSION"));
+    let t = Tessera::start_after(DEFAULT, "vidrio.json", &note);
+    until("esmerilado", || t.ask("query stats")["glass_style"] == "frosted");
+    close(a);
+}

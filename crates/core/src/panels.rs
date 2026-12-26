@@ -115,7 +115,7 @@ impl Look {
     pub fn over_glass(&self, cover: f32) -> Look {
         let background = Color { a: 255, ..self.background }.faded(cover);
         // Lo tenue se perdería sobre algo claro.
-        Look { background, dim: self.dim.mix(self.text, 0.3), glass: true, ..self.clone() }
+        Look { background, dim: self.dim.mix(self.text, 0.5), glass: true, ..self.clone() }
     }
     pub(crate) fn frame(&self, w: f32, h: f32) -> Scene {
         let mut s = Scene::default();
