@@ -79,6 +79,24 @@ fn deja_ver_lo_de_detras() {
     until("minimizada no se ve", || warm() < 40);
     let _ = unsafe { ShowWindowAsync(hwnd(below), SW_RESTORE) };
     until("restaurada, sí", || warm() > 60);
+    // Al cambiar de tamaño se ve como es y no estirada: donde estaba lo azul cae ahora lo rojo.
+    let halves = |w: i32| {
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        unsafe { SetWindowPos(hwnd(below), None, at.0 - 350, at.1 - 120, w, 240, flags) }.unwrap();
+        wait(100);
+        paint(below, 0x1010E0, false);
+        unsafe {
+            let dc = GetDC(Some(hwnd(below)));
+            let brush = CreateSolidBrush(COLORREF(0xE01010));
+            FillRect(dc, &RECT { left: w * 3 / 4, top: 0, right: w, bottom: 240 }, brush);
+            let _ = DeleteObject(brush.into());
+            ReleaseDC(Some(hwnd(below)), dc);
+        }
+    };
+    halves(400);
+    until("lo de la derecha, azul", || warm() < -40);
+    halves(800);
+    until("al crecer, lo de la izquierda", || warm() > 60);
     close(below);
     until("cerrada no se ve", || warm() < 40);
 
@@ -127,6 +145,30 @@ fn deja_ver_lo_de_detras() {
     assert!(n(&after, "private_working_set_mb") < 16.0);
     assert!(!t.dir.join("vidrio.json").exists(), "se ha visto: no queda la nota");
 
+    // Tampoco Windows, que es quien hace el vidrio; y si cambia lo de detrás, lo hace una vez.
+    let dwm = compositor();
+    let idle = |secs: u64| {
+        let before = cpu_ms(dwm);
+        wait(secs * 1000);
+        (cpu_ms(dwm) - before) / (secs * 10) as f64
+    };
+    let alone = idle(6);
+    t.ask("toggle controls");
+    until("panel", || panel().is_some());
+    wait(2500);
+    let under = idle(6);
+    let before = cpu_ms(dwm);
+    for i in 0..10 {
+        paint(a, [0xF4F4F4, 0x281E1A][i % 2], true);
+        wait(400);
+    }
+    let each = (cpu_ms(dwm) - before) / 10.0 - under * 4.0;
+    t.ask("toggle controls");
+    until("sin panel", || panel().is_none());
+    println!(
+        "lo que hace Windows: {alone:.1} % con la barra, {under:.1} % con un panel, {each:.0} ms por cambio detrás de él"
+    );
+
     // Desde el menú se cambia por el esmerilado y se vuelve.
     right_click(at.0, at.1);
     t.choose("Personalizar");
@@ -152,6 +194,25 @@ fn deja_ver_lo_de_detras() {
     tap(VK_ESCAPE);
     tap(VK_ESCAPE);
     until("de vuelta", || id(unsafe { GetForegroundWindow() }) == a);
+
+    // Si lo que compone la pantalla se reinicia, el vidrio vuelve a enseñar lo de detrás.
+    let below = open("debajo", Shape { style: WS_POPUP, color: 0x1010E0, ..NORMAL });
+    let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+    unsafe { SetWindowPos(hwnd(below), None, at.0 - 200, at.1 - 120, 400, 240, flags) }.unwrap();
+    until("se ve roja", || warm() > 60);
+    force_effects();
+    until("tras reiniciarse el compositor", || stats()["glass_style"] == "liquid" && warm() > 60);
+    // También si nadie lo miraba, como en un juego.
+    let full = win::screens()[0].full;
+    let game = window("juego", true);
+    unsafe { SetWindowPos(hwnd(game), None, 0, 0, full.w, full.h, SWP_NOZORDER) }.unwrap();
+    until("en pausa", || stats()["activity"]["fullscreen"] == true);
+    force_effects();
+    close(game);
+    until("fin del juego", || stats()["activity"]["fullscreen"] == false);
+    until("y se ve roja otra vez", || warm() > 60);
+    capture("v-reinicio");
+    close(below);
     drop(t);
 
     // Si las últimas veces se cerró al ponerlo, no se insiste.

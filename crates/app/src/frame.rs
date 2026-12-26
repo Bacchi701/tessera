@@ -28,6 +28,7 @@ use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, INFINITE, ReleaseMutex, TerminateProcess, WaitForSingleObject,
 };
+use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -37,6 +38,8 @@ use windows::core::{PCWSTR, w};
 /// Con `TESSERA_STATE_DIR`, escribe [`Program::describe`] en un archivo. Para las pruebas.
 pub const WM_DESCRIBE: u32 = WM_APP + 1;
 const WM_WAKE: u32 = WM_APP + 2;
+/// Le pasa algo a la ventana de otro programa: qué aviso es y de cuál.
+const WM_OTHER: u32 = WM_APP + 3;
 
 /// `DWMWA_REDIRECTIONBITMAP_ALPHA`, desde Windows 11 24H2.
 const SEE_THROUGH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(39);
@@ -151,6 +154,10 @@ pub struct Window {
     look: Look,
     glass: Option<Rc<Glass>>,
     liquid: Liquid,
+    /// Mientras se ve el vidrio: si cambia la ventana activa o se arrastra alguna.
+    others: Vec<Hook>,
+    /// Los pasos de la que se arrastra.
+    dragged: Option<Hook>,
     /// Cuándo se guardó la configuración que se está usando.
     stamp: Option<SystemTime>,
     scroll: Track,
@@ -404,7 +411,7 @@ impl Window {
         } else {
             let kind = if self.liquid.is_broken() { GlassStyle::Frosted } else { g.style };
             let style = Style { kind, tone: self.settings.look.background, saturation: g.saturation };
-            if self.glass.as_ref().is_none_or(|g| g.style != style || !g.fits()) {
+            if self.glass.as_ref().is_none_or(|g| g.style != style) {
                 self.glass = self.make_glass(style);
             }
         }
@@ -419,15 +426,32 @@ impl Window {
         self.watch_behind();
     }
 
-    fn watch_behind(&self) {
+    fn watch_behind(&mut self) {
         let h = Some(self.surface.hwnd);
-        unsafe {
-            if self.glass.is_some() && self.seen {
-                SetTimer(h, T_BEHIND, 1000, None);
-            } else {
-                let _ = KillTimer(h, T_BEHIND);
-            }
+        let on = self.glass.is_some() && self.seen;
+        if on && self.others.is_empty() {
+            let of = [
+                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+            ];
+            self.others = of.map(|(first, last)| Hook::new(first, last, None)).into();
+            unsafe { SetTimer(h, T_BEHIND, 1000, None) };
+        } else if !on {
+            (self.others, self.dragged) = (vec![], None);
+            let _ = unsafe { KillTimer(h, T_BEHIND) };
         }
+    }
+
+    fn on_other(&mut self, event: u32, h: HWND) {
+        match event {
+            EVENT_SYSTEM_MOVESIZESTART => {
+                self.dragged = Some(Hook::new(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, Some(h)));
+            }
+            EVENT_SYSTEM_MOVESIZEEND => self.dragged = None,
+            EVENT_OBJECT_LOCATIONCHANGE if self.glass.as_ref().is_none_or(|g| g.moved(h).is_ok()) => return,
+            _ => {}
+        }
+        self.look_behind();
     }
 
     fn make_glass(&mut self, style: Style) -> Option<Rc<Glass>> {
@@ -452,7 +476,8 @@ impl Window {
     fn look_behind(&mut self) {
         let Some(glass) = self.glass.clone().filter(|_| self.seen) else { return };
         if glass.refresh().is_ok() {
-            return self.liquid.worked();
+            self.liquid.worked();
+            return;
         }
         self.glass = None;
         self.liquid.lost();
@@ -478,6 +503,9 @@ impl Window {
 
     fn handle(&mut self, e: Event, p: &mut dyn Program) {
         let (h, msg, wp, lp) = e;
+        if msg == WM_OTHER {
+            return self.on_other(wp as u32, win::hwnd(lp));
+        }
         if let Some(m) = &self.menu
             && m.surface.hwnd.0 as isize == h
         {
@@ -521,7 +549,10 @@ impl Window {
                 self.look_behind();
             }
             WM_TIMER if wp == T_BEHIND => self.look_behind(),
-            WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => self.glaze(),
+            WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => {
+                self.look_behind();
+                self.glaze();
+            }
             WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => self.menu = None,
             WM_CAPTURECHANGED => self.let_go(),
             WM_MOUSEMOVE => {
@@ -753,6 +784,29 @@ fn attend() {
     });
 }
 
+/// Un aviso sobre las ventanas de otros programas. Al soltarlo deja de llegar.
+struct Hook(HWINEVENTHOOK);
+
+impl Hook {
+    /// Con `of`, solo los del hilo de esa ventana.
+    fn new(first: u32, last: u32, of: Option<HWND>) -> Self {
+        unsafe extern "system" fn on_event(_: HWINEVENTHOOK, e: u32, h: HWND, object: i32, child: i32, _: u32, _: u32) {
+            if object == OBJID_WINDOW.0 && child == 0 && !h.is_invalid() {
+                QUEUE.with(|q| q.borrow_mut().push_back((0, WM_OTHER, e as usize, win::id(h))));
+            }
+        }
+        let (mut pid, how) = (0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let thread = of.map_or(0, |h| unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) });
+        Self(unsafe { SetWinEventHook(first, last, None, Some(on_event), pid, thread, how) })
+    }
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        let _ = unsafe { UnhookWinEvent(self.0) };
+    }
+}
+
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let mut out = LRESULT(0);
@@ -909,6 +963,8 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             look: settings.look.clone(),
             glass: None,
             liquid: Liquid::load("vidrio-tareas.json"),
+            others: vec![],
+            dragged: None,
             options: o,
             surface,
             renderer,
@@ -948,7 +1004,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         let last = FRAME.with(|f| f.borrow_mut().take());
         if let Some(mut f) = last {
             f.window.remember(f.program.keep());
-            f.window.liquid.worked();
+            f.window.liquid.forget();
             // Quien la vuelva a abrir ya no tiene que esperar a que termine este proceso.
             let _ = ReleaseMutex(only);
             // No queda nada por guardar. Recoger el vidrio pieza a pieza ha llegado a tardar

@@ -15,6 +15,7 @@ pub mod edit;
 pub mod geom;
 pub mod keys;
 pub mod layout;
+pub mod lens;
 pub mod live;
 pub mod menu;
 pub mod notify;

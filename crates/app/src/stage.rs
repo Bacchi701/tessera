@@ -469,7 +469,7 @@ impl Drop for Stage {
 }
 
 /// Radio de las esquinas que Windows pone a una ventana.
-fn corner(h: HWND) -> f32 {
+pub fn corner(h: HWND) -> f32 {
     let mut v = 0u32;
     let known = unsafe { DwmGetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &mut v as *mut _ as *mut _, 4) };
     let r = match DWM_WINDOW_CORNER_PREFERENCE(v as i32) {

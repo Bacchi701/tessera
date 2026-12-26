@@ -59,13 +59,19 @@ uno dormido, de menos de 1 MB.
   da la forma una vez. No crea un dispositivo de GPU propio. Con el ahorro de energía, sin
   transparencia en Windows o sin tarjeta gráfica, el fondo es liso; también mientras el
   compositor se reinicia, y luego el vidrio vuelve solo.
-  - El **líquido** parte de la imagen viva del escritorio y de las ventanas, la misma que usa
-    Windows en Alt+Tab, sin las de Tessera. Un desenfoque corto, una curva que baja lo muy
-    claro para que se lea encima, y nueve marcos concéntricos, cada uno con lo de detrás un
-    poco más encogido, que juntos doblan los bordes como una lente. La imagen sigue sola a
-    las ventanas que ya conoce; cuando aparece, se va o pasa delante alguna, Tessera se lo
-    dice, en un milisegundo. Sin ningún vidrio a la vista, como en un juego, la imagen se
-    suelta. No se captura la pantalla: los puntos no llegan a este programa.
+  - El **líquido** parte de la imagen viva del escritorio y de las ventanas que de verdad
+    quedan detrás (`behind.rs`), como las de las vistas previas. En los bordes entra también,
+    encogido, lo que hay más allá (`core/lens.rs`), y por eso doblan como una lente. Encima,
+    un desenfoque corto y una curva que baja lo muy claro para que se lea. Las imágenes siguen
+    solas a lo que pinta cada programa; dónde está cada ventana se lo dice Tessera cuando
+    Windows avisa de un cambio, y con la que se arrastra, en cada cuadro. Sin ningún vidrio a
+    la vista, como en un juego, se sueltan. No se captura la pantalla: los puntos no llegan a
+    este programa.
+  - Lo que cuesta no se ve en Tessera sino en `dwm.exe`. Por eso las imágenes van sueltas y no
+    en la única que Windows ofrece de toda la pantalla, que obliga a rehacer el vidrio con
+    cualquier aviso, y por eso todo se junta antes de desenfocar: una imagen usada a varios
+    tamaños se calcula entera para cada uno. Quieto lo de detrás, no trabaja nadie; lo
+    comprueba `tests/vidrio.rs`.
   - Usa funciones de Windows sin documentar. Si faltan o fallan se usa el **esmerilado**, el
     desenfoque que Windows ofrece a los programas. Por si en alguna edición cerraran el
     programa, se apunta antes de usarlas (`vidrio.json`) y se borra al verlo puesto: con dos

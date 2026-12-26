@@ -543,6 +543,27 @@ pub fn lightness(r: Rect) -> u32 {
     sum / (r.w * r.h) as u32
 }
 
+/// El proceso que compone la pantalla. Lo que le cuesta un vidrio no sale en el gasto de
+/// Tessera; sin tarjeta gráfica, lo paga entero el procesador.
+pub fn compositor() -> u32 {
+    let script = "Get-Process dwm | ? SessionId -eq (Get-Process -Id $PID).SessionId | % Id";
+    let out = Command::new("powershell").args(["-NoProfile", "-Command", script]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+}
+
+/// Lo que ha trabajado un proceso, en milisegundos de procesador.
+pub fn cpu_ms(pid: u32) -> f64 {
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap();
+        let (mut a, mut b, mut kernel, mut user) = Default::default();
+        GetProcessTimes(h, &mut a, &mut b, &mut kernel, &mut user).unwrap();
+        let _ = CloseHandle(h);
+        let ms = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 / 10_000.0;
+        ms(kernel) + ms(user)
+    }
+}
+
 fn screen_bmp() -> Vec<u8> {
     let (info, px) = shot();
     let mut out = Vec::with_capacity(px.len() + 54);
