@@ -4,7 +4,7 @@
 
 use super::bars::{PATIENCE, What};
 use super::panel::View;
-use super::{App, T_MENU};
+use super::{App, NoGlass, T_MENU};
 use crate::programs::How;
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, Screen, id};
@@ -50,6 +50,8 @@ pub(super) enum Act {
     Float(isize, bool),
     Layout(u8, Layout),
     Pin(String),
+    /// Enciende los «Efectos de transparencia» de Windows.
+    SeeThrough,
     /// Algo de un programa del inicio.
     Home(String, Tweak),
     /// Cambia la configuración.
@@ -76,7 +78,7 @@ impl Act {
     /// Se puede querer probar varias veces seguidas: el menú sigue abierto.
     fn stays(&self) -> bool {
         match self {
-            Act::Set(_) | Act::Accent(_) | Act::Layout(..) | Act::Autostart(_) => true,
+            Act::Set(_) | Act::Accent(_) | Act::Layout(..) | Act::Autostart(_) | Act::SeeThrough => true,
             Act::Run(c) => matches!(c, Command::DarkMode | Command::TogglePause | Command::Mute),
             _ => false,
         }
@@ -327,8 +329,27 @@ impl App {
         let widgets = s.widget_names.iter().enumerate();
         let widgets: Items =
             widgets.map(|(nth, (name, on))| flag("", name, *on, Place { nth, ..one("widget", "enabled") })).collect();
-        let mut v = vec![
-            flag("", tr("Vidrio", "Glass"), s.glass.enabled, one("glass", "enabled")),
+        let mut v = vec![flag("", tr("Vidrio", "Glass"), s.glass.enabled, one("glass", "enabled"))];
+        // Pedido y sin verse: lo que falta, con el sitio de Windows donde se cambia.
+        if s.glass.enabled && self.glass.is_none() {
+            v.push(match self.no_glass() {
+                Some(NoGlass::Opaque) => Item::new(
+                    "",
+                    tr("Activar la transparencia de Windows", "Turn on transparency in Windows"),
+                    Act::SeeThrough,
+                ),
+                Some(NoGlass::Saver) => open(
+                    "",
+                    tr("Lo apaga el ahorro de energía", "Turned off by energy saver"),
+                    "ms-settings:powersleep",
+                ),
+                _ => {
+                    let text = tr("La tarjeta gráfica no puede ahora", "The graphics card can't do it now");
+                    Item::new("", text, Act::SeeThrough).only_if(false)
+                }
+            });
+        }
+        v.extend([
             flag("", tr("Animaciones", "Animations"), s.animations.enabled, one("animations", "enabled")),
             Item::switch("", tr("Modo oscuro", "Dark mode"), tweaks::is_dark(), Act::Run(Command::DarkMode)),
             flag(
@@ -339,7 +360,7 @@ impl App {
             ),
             Item::more("", tr("Color", "Color"), accents.into()),
             Item::line(),
-        ];
+        ]);
         if let Some(b) = s.bars.first() {
             let top = b.edge == Edge::Top;
             let to = if top { "\"bottom\"" } else { "\"top\"" };
@@ -753,6 +774,7 @@ impl App {
                 self.arrange(true);
             }
             Act::Pin(key) => self.toggle_pin(&key),
+            Act::SeeThrough => self.report(tweaks::set_transparent(true)),
             Act::Home(id, what) => self.tweak_home(&id, what),
             Act::Set(all) => self.configure(|text| {
                 all.iter().try_fold(text.to_string(), |text, (at, value)| edit::set(&text, *at, value))

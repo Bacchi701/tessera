@@ -234,6 +234,27 @@ fn fatal(text: &str) {
     unsafe { MessageBoxW(None, PCWSTR(wide(text).as_ptr()), w!("Tessera"), MB_ICONERROR | MB_OK) };
 }
 
+/// Por qué no hay vidrio aunque esté pedido.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NoGlass {
+    /// Ahorro de energía.
+    Saver,
+    /// Windows tiene apagados los «Efectos de transparencia».
+    Opaque,
+    /// Windows dice que en este equipo los pagaría el procesador.
+    Slow,
+}
+
+impl NoGlass {
+    fn reason(self) -> &'static str {
+        match self {
+            NoGlass::Saver => "lo apaga el ahorro de energía",
+            NoGlass::Opaque => "Windows tiene apagada la transparencia",
+            NoGlass::Slow => "la tarjeta gráfica no puede ahora",
+        }
+    }
+}
+
 struct App {
     main: HWND,
     settings: Settings,
@@ -249,6 +270,8 @@ struct App {
     glass: Option<Rc<Glass>>,
     /// Cuándo dejó de poder ponerse.
     glass_lost: Option<Instant>,
+    /// Lo que impedía el vidrio la última vez que se miró.
+    no_glass: Option<NoGlass>,
     look: Look,
     placed: Vec<Placed>,
     tray: Tray,
@@ -406,6 +429,7 @@ impl App {
                 renderer,
                 glass: None,
                 glass_lost: None,
+                no_glass: None,
                 look: settings.look.clone(),
                 placed: vec![],
                 tray: Tray::new(main, settings.borders.active),
@@ -1580,10 +1604,29 @@ impl App {
     }
 
     /// Pone o quita el vidrio, según lo que se pida y lo que Windows permita ahora.
+    /// Lo que impide ahora mismo que haya vidrio, aunque esté pedido.
+    fn no_glass(&self) -> Option<NoGlass> {
+        if self.activity.battery_saver {
+            Some(NoGlass::Saver)
+        } else if !tweaks::is_transparent() {
+            Some(NoGlass::Opaque)
+        } else if !glass::is_fast() {
+            Some(NoGlass::Slow)
+        } else {
+            None
+        }
+    }
+
     fn refresh_glass(&mut self) {
         let g = self.settings.glass;
         let style = Style { tone: self.settings.look.background, saturation: g.saturation };
-        let wanted = g.enabled && !self.activity.battery_saver && tweaks::is_transparent() && glass::is_fast();
+        let why = self.no_glass().filter(|_| g.enabled);
+        let changed = why != self.no_glass;
+        if changed {
+            self.no_glass = why;
+            log::line(&format!("vidrio: {}", why.map_or("nada lo impide", NoGlass::reason)));
+        }
+        let wanted = g.enabled && why.is_none();
         let had = self.glass.is_some();
         if !wanted {
             self.glass = None;
@@ -1608,6 +1651,8 @@ impl App {
         if old != self.look {
             self.paint();
             self.refresh_panel();
+        }
+        if old != self.look || changed {
             self.refresh_menu();
         }
     }
@@ -2055,6 +2100,7 @@ impl App {
             "last_frame_us": STATS.last_interval_us.load(Relaxed),
             "activity": self.activity,
             "glass": self.glass.is_some(),
+            "no_glass": self.no_glass.map(NoGlass::reason),
         })
     }
 }
