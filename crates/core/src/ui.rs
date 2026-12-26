@@ -25,6 +25,10 @@ impl Color {
     pub fn faded(self, by: f32) -> Color {
         Color { a: (self.a as f32 * by.clamp(0.0, 1.0)) as u8, ..self }
     }
+    /// Este color con cuatro opacidades, para el canto del vidrio.
+    pub fn shades(self, by: [f32; 4]) -> [Color; 4] {
+        by.map(|b| self.faded(b))
+    }
     /// Más cerca del blanco que del negro.
     pub fn is_light(self) -> bool {
         0.3 * self.r as f32 + 0.59 * self.g as f32 + 0.11 * self.b as f32 > 127.5
@@ -180,13 +184,13 @@ pub enum Op {
         fraction: f32,
         color: Color,
     },
-    /// Borde que recibe la luz desde arriba. La línea va por dentro de `rect`.
+    /// Borde que va cambiando de color de la esquina de arriba a la izquierda a la de abajo a la
+    /// derecha. La línea va por dentro de `rect`.
     Edge {
         rect: RectF,
         radius: f32,
         line: f32,
-        top: Color,
-        bottom: Color,
+        light: [Color; 4],
     },
     /// Imagen guardada por quien dibuja; si no la tiene, no pinta nada.
     Image {
@@ -404,18 +408,25 @@ impl Scene {
         self.rect(rect, 0.0, Color { a: 1, ..Color::default() });
     }
 
-    /// Un borde de `line` de grueso que pasa de un color a otro de arriba abajo.
-    pub fn edge(&mut self, rect: RectF, radius: f32, line: f32, (top, bottom): (Color, Color)) {
-        self.ops.push(Op::Edge { rect, radius, line, top, bottom });
+    /// Un borde de `line` de grueso.
+    pub fn edge(&mut self, rect: RectF, radius: f32, line: f32, light: [Color; 4]) {
+        self.ops.push(Op::Edge { rect, radius, line, light });
     }
 
-    /// Un fondo de vidrio: el tinte y el borde en el que da la luz.
-    pub fn glass(&mut self, rect: RectF, radius: f32, tint: Color, light: Color) {
+    /// Un fondo de vidrio: el tinte y el canto. La luz entra por una esquina y asoma otra vez por
+    /// donde sale, y por dentro deja un brillo en el grueso del vidrio.
+    pub fn glass(&mut self, rect: RectF, radius: f32, tint: Color, text: Color) {
         self.glass.push((rect, radius));
         self.rect(rect, radius, tint);
-        // El canto, más vivo arriba, y por dentro el brillo que deja en el grueso del vidrio.
-        self.edge(rect, radius, 1.0, (light.faded(0.5), light.faded(0.24)));
-        self.edge(rect.inset(1.0), (radius - 1.0).max(0.0), 1.5, (light.faded(0.12), light.faded(0.04)));
+        let (line, shine) = if tint.is_light() {
+            // Un brillo blanco no se separa de un fondo claro: el contorno es una línea oscura.
+            let white = Color { r: 255, g: 255, b: 255, a: 255 };
+            (text.shades([0.16; 4]), white.shades([0.9, 0.4, 0.35, 0.8]))
+        } else {
+            (text.shades([0.75, 0.32, 0.28, 0.62]), text.shades([0.2, 0.08, 0.06, 0.16]))
+        };
+        self.edge(rect, radius, 1.0, line);
+        self.edge(rect.inset(1.0), (radius - 1.0).max(0.0), 1.5, shine);
     }
 
     pub fn text(&mut self, rect: RectF, text: impl Into<String>, font: &Font, color: Color, align: Align) {

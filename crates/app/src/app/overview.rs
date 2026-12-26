@@ -126,7 +126,7 @@ impl App {
         self.close_menu(false);
         self.close_panel(false);
         let (now, animated) = (self.now(), self.pace() > 0.0);
-        (surface.hover, surface.glass) = (self.look.hover(), self.glass.clone());
+        (surface.hover, surface.glass) = (self.look.hover(), self.glazier.glass.clone());
         (surface.animated, surface.alpha, surface.rect) = (animated, 0, area);
         let hwnd = id(surface.hwnd);
         let mut seen = Track::new(0.0);

@@ -4,7 +4,8 @@
 //! Como en [`crate::app`], el procedimiento de ventana solo encola. La excepción es mover
 //! o cambiar de tamaño: Windows entra entonces en su propio bucle y se atiende desde él.
 
-use crate::glass::{self, Glass, Liquid, Style};
+use crate::glass::Style;
+use crate::glazier::{Glazier, NoGlass};
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, wheel_lines, wide};
 use crate::{animator, log, paths, sample};
@@ -12,11 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 use tessera_core::anim::Track;
 use tessera_core::command::Command;
-use tessera_core::config::{DEFAULT, GlassStyle, Settings};
+use tessera_core::config::{DEFAULT, Settings};
 use tessera_core::geom::Rect;
 use tessera_core::menu::{self, Does, Item};
 use tessera_core::panels::Look;
@@ -152,8 +152,7 @@ pub struct Window {
     settings: Settings,
     /// El aspecto con el que se dibuja: el de la configuración, o el que va sobre vidrio.
     look: Look,
-    glass: Option<Rc<Glass>>,
-    liquid: Liquid,
+    glazier: Glazier,
     /// Mientras se ve el vidrio: si cambia la ventana activa o se arrastra alguna.
     others: Vec<Hook>,
     /// Los pasos de la que se arrastra.
@@ -211,7 +210,7 @@ impl Window {
         };
         let mut m = Menu { surface, items, selected: None };
         (m.surface.animated, m.surface.hover) = (false, self.look.hover());
-        m.surface.glass = self.glass.clone();
+        m.surface.glass = self.glazier.glass.clone();
         let ((w, h), _) = menu::draw(&m.items, None, &self.look, &self.renderer);
         let px = |v: f32| (v * screen.scale).round() as i32;
         let (w, h, area) = (px(w), px(h), screen.work);
@@ -406,40 +405,47 @@ impl Window {
         // Hace falta que Windows respete la opacidad de lo dibujado en una ventana corriente.
         let on = 1u32;
         let clear = || unsafe { DwmSetWindowAttribute(h, SEE_THROUGH, (&raw const on).cast(), 4) }.is_ok();
-        if !g.enabled || glass::blocked(sample::battery_saver()).is_some() || !clear() {
-            self.glass = None;
-        } else {
-            let kind = if self.liquid.is_broken() { GlassStyle::Frosted } else { g.style };
-            let style = Style { kind, tone: self.settings.look.background, saturation: g.saturation };
-            if self.glass.as_ref().is_none_or(|g| g.style != style) {
-                self.glass = self.make_glass(style);
-            }
-        }
+        let can = g.enabled && NoGlass::now(sample::battery_saver()).is_none() && clear();
+        let style = Style { kind: g.style, tone: self.settings.look.background, saturation: g.saturation };
+        self.glazier.set(can.then_some(style));
+        let glass = self.glazier.glass.clone();
         let solid = &self.settings.look;
-        let look = match &self.glass {
+        let look = match &glass {
             Some(made) => solid.over_glass(made.style.kind.tint(g.panels)),
             None => solid.clone(),
         };
-        self.stale |= look != self.look || self.glass.is_some() != self.surface.glass.is_some();
+        self.stale |= look != self.look || glass.is_some() != self.surface.glass.is_some();
         self.look = look;
-        (self.surface.glass, self.surface.hover) = (self.glass.clone(), self.look.hover());
+        (self.surface.glass, self.surface.hover) = (glass, self.look.hover());
         self.watch_behind();
     }
 
+    /// Mientras se ve el vidrio se entera de qué ventanas pasan por detrás; y si Windows no puede
+    /// ponerlo, por si es solo un momento, se le pide otra vez.
     fn watch_behind(&mut self) {
         let h = Some(self.surface.hwnd);
-        let on = self.glass.is_some() && self.seen;
-        if on && self.others.is_empty() {
+        let on = self.glazier.glass.is_some() && self.seen;
+        if !on {
+            (self.others, self.dragged) = (vec![], None);
+        } else if self.others.is_empty() {
             let of = [
                 (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                 (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
             ];
             self.others = of.map(|(first, last)| Hook::new(first, last, None)).into();
-            unsafe { SetTimer(h, T_BEHIND, 1000, None) };
-        } else if !on {
-            (self.others, self.dragged) = (vec![], None);
-            let _ = unsafe { KillTimer(h, T_BEHIND) };
         }
+        unsafe {
+            if on || self.is_missing() {
+                SetTimer(h, T_BEHIND, 1000, None);
+            } else {
+                let _ = KillTimer(h, T_BEHIND);
+            }
+        }
+    }
+
+    /// Falta el vidrio que se pidió, y puede volver en cualquier momento.
+    fn is_missing(&self) -> bool {
+        self.seen && self.settings.glass.enabled && self.glazier.is_waiting()
     }
 
     fn on_other(&mut self, event: u32, h: HWND) {
@@ -448,40 +454,17 @@ impl Window {
                 self.dragged = Some(Hook::new(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, Some(h)));
             }
             EVENT_SYSTEM_MOVESIZEEND => self.dragged = None,
-            EVENT_OBJECT_LOCATIONCHANGE if self.glass.as_ref().is_none_or(|g| g.moved(h).is_ok()) => return,
+            EVENT_OBJECT_LOCATIONCHANGE if self.glazier.glass.as_ref().is_none_or(|g| g.moved(h).is_ok()) => return,
             _ => {}
         }
         self.look_behind();
     }
 
-    fn make_glass(&mut self, style: Style) -> Option<Rc<Glass>> {
-        let liquid = style.kind == GlassStyle::Liquid;
-        if liquid {
-            self.liquid.start();
-        }
-        match Glass::new(style) {
-            Ok(g) => Some(Rc::new(g)),
-            Err(e) => {
-                log::line(&format!("sin vidrio {:?}: {}", style.kind, e.message()));
-                if !liquid {
-                    return None;
-                }
-                self.liquid.give_up();
-                self.make_glass(Style { kind: GlassStyle::Frosted, ..style })
-            }
-        }
-    }
-
     /// Cuáles son las ventanas de detrás y en qué orden están.
     fn look_behind(&mut self) {
-        let Some(glass) = self.glass.clone().filter(|_| self.seen) else { return };
-        if glass.refresh().is_ok() {
-            self.liquid.worked();
-            return;
+        if (self.seen && self.glazier.look().is_err()) || self.is_missing() {
+            self.glaze();
         }
-        self.glass = None;
-        self.liquid.lost();
-        self.glaze();
     }
 
     /// Relee la configuración si se guardó otra.
@@ -549,8 +532,9 @@ impl Window {
                 self.look_behind();
             }
             WM_TIMER if wp == T_BEHIND => self.look_behind(),
-            WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => {
-                self.look_behind();
+            WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE => self.glaze(),
+            WM_DWMCOMPOSITIONCHANGED => {
+                self.glazier.fell();
                 self.glaze();
             }
             WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => self.menu = None,
@@ -655,7 +639,7 @@ impl Window {
                 let name = self.options.memory.replace(".json", "-vista.json");
                 let mut v = p.describe(self);
                 v["window"] = (self.surface.hwnd.0 as isize).into();
-                v["glass"] = self.glass.as_ref().map(|g| format!("{:?}", g.style.kind)).into();
+                v["glass"] = self.glazier.glass.as_ref().map(|g| format!("{:?}", g.style.kind)).into();
                 v["paints"] = self.paints.into();
                 v["menu"] = self.menu.as_ref().map_or(Value::Null, |m| {
                     let item = |(n, i): (usize, &Item<usize>)| {
@@ -961,8 +945,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let mut window = Window {
             look: settings.look.clone(),
-            glass: None,
-            liquid: Liquid::load("vidrio-tareas.json"),
+            glazier: Glazier::new("vidrio-tareas.json"),
             others: vec![],
             dragged: None,
             options: o,
@@ -1004,7 +987,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         let last = FRAME.with(|f| f.borrow_mut().take());
         if let Some(mut f) = last {
             f.window.remember(f.program.keep());
-            f.window.liquid.forget();
+            f.window.glazier.forget();
             // Quien la vuelva a abrir ya no tiene que esperar a que termine este proceso.
             let _ = ReleaseMutex(only);
             // No queda nada por guardar. Recoger el vidrio pieza a pieza ha llegado a tardar

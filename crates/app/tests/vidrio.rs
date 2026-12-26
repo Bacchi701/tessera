@@ -146,28 +146,34 @@ fn deja_ver_lo_de_detras() {
     assert!(!t.dir.join("vidrio.json").exists(), "se ha visto: no queda la nota");
 
     // Tampoco Windows, que es quien hace el vidrio; y si cambia lo de detrás, lo hace una vez.
+    // Este equipo no tiene tarjeta gráfica y hace más cosas: de varias medidas, la del medio.
     let dwm = compositor();
-    let idle = |secs: u64| {
-        let before = cpu_ms(dwm);
-        wait(secs * 1000);
-        (cpu_ms(dwm) - before) / (secs * 10) as f64
+    let middle = |times: usize, ms: u64, act: &dyn Fn(usize)| {
+        let mut all: Vec<f64> = (0..times)
+            .map(|i| {
+                let before = cpu_ms(dwm);
+                act(i);
+                wait(ms);
+                cpu_ms(dwm) - before
+            })
+            .collect();
+        all.sort_by(f64::total_cmp);
+        all[times / 2]
     };
-    let alone = idle(6);
+    let idle = || middle(5, 1500, &|_| ()) / 15.0;
+    let alone = idle();
     t.ask("toggle controls");
     until("panel", || panel().is_some());
     wait(2500);
-    let under = idle(6);
-    let before = cpu_ms(dwm);
-    for i in 0..10 {
-        paint(a, [0xF4F4F4, 0x281E1A][i % 2], true);
-        wait(400);
-    }
-    let each = (cpu_ms(dwm) - before) / 10.0 - under * 4.0;
+    let under = idle();
+    let each = middle(9, 400, &|i| paint(a, [0xF4F4F4, 0x281E1A][i % 2], true)) - under * 4.0;
     t.ask("toggle controls");
     until("sin panel", || panel().is_none());
     println!(
         "lo que hace Windows: {alone:.1} % con la barra, {under:.1} % con un panel, {each:.0} ms por cambio detrás de él"
     );
+    assert!(alone < 8.0 && under < 8.0, "Windows no para de rehacer el vidrio");
+    assert!(each < 250.0, "a Windows le cuesta demasiado cada cambio");
 
     // Desde el menú se cambia por el esmerilado y se vuelve.
     right_click(at.0, at.1);
@@ -202,7 +208,9 @@ fn deja_ver_lo_de_detras() {
     until("se ve roja", || warm() > 60);
     force_effects();
     until("tras reiniciarse el compositor", || stats()["glass_style"] == "liquid" && warm() > 60);
-    // También si nadie lo miraba, como en un juego.
+    // También si nadie lo miraba, como en un juego. Dos veces seguidas no sería casualidad y se
+    // quedaría el esmerilado: se deja pasar un rato.
+    wait(10_500);
     let full = win::screens()[0].full;
     let game = window("juego", true);
     unsafe { SetWindowPos(hwnd(game), None, 0, 0, full.w, full.h, SWP_NOZORDER) }.unwrap();
@@ -210,7 +218,7 @@ fn deja_ver_lo_de_detras() {
     force_effects();
     close(game);
     until("fin del juego", || stats()["activity"]["fullscreen"] == false);
-    until("y se ve roja otra vez", || warm() > 60);
+    until("y se ve roja otra vez", || stats()["glass_style"] == "liquid" && warm() > 60);
     capture("v-reinicio");
     close(below);
     drop(t);

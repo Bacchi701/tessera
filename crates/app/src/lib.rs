@@ -17,6 +17,7 @@ pub mod bridge;
 pub mod clipboard;
 pub mod frame;
 pub mod glass;
+pub mod glazier;
 pub mod guard;
 pub mod helper;
 pub mod icons;
