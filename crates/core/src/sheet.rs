@@ -74,6 +74,10 @@ fn about(c: &Command, spanish: bool) -> Option<(usize, String)> {
         ),
         Command::App(_) => (APPS, tr("Abrir un programa de la barra", "Open an app from the bar")),
         Command::NewWindow(_) => (APPS, tr("Abrir otra ventana suya", "Open another window of it")),
+        // Así se llama el programa de la terminal de Windows.
+        Command::Exec(argv) if argv.first().is_some_and(|a| stem(a) == "wt") => {
+            (APPS, tr("Abrir la terminal", "Open the terminal"))
+        }
         Command::Exec(argv) => (APPS, format!("{} {}", tr("Abrir", "Open"), stem(argv.first()?))),
         Command::Open(target) => (APPS, format!("{} {}", tr("Abrir", "Open"), stem(target))),
         Command::Focus(_) | Command::FocusStep(_) => (WINDOWS, tr("Ir a la ventana de al lado", "Focus a neighbor")),
@@ -262,7 +266,7 @@ mod tests {
         assert_eq!(row(&g, "Mover la ventana o ampliarla").combos, [["Win", "← ↑ ↓ →"]]);
         assert_eq!(row(&g, "Ir a la ventana de al lado").combos, [["Alt", "H", "J", "K", "L"]]);
         assert_eq!(row(&g, "Inicio y búsqueda").combos[..2], [vec!["Win"], vec!["Win", "S", "Q"]]);
-        assert_eq!(row(&g, "Abrir wt").combos, [["Alt", "Intro"]]);
+        assert_eq!(row(&g, "Abrir la terminal").combos, [["Alt", "Intro"]]);
         assert_eq!(row(&g, "Cambiar de ventana").combos, [["Alt", "Tab"]]);
     }
 
