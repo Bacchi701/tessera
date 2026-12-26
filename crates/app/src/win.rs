@@ -257,8 +257,8 @@ pub fn taskbar() -> Option<HWND> {
     let shell = pid(unsafe { GetShellWindow() });
     let mut after = None;
     while let Ok(h) = unsafe { FindWindowExW(None, after, w!("Shell_TrayWnd"), None) } {
-        let owner = pid(h);
-        if owner == shell || (shell == 0 && owner != std::process::id()) {
+        // Recién abierto, el Explorador tiene su barra antes que su escritorio.
+        if pid(h) == shell || (shell == 0 && exe(h).eq_ignore_ascii_case("explorer.exe")) {
             return Some(h);
         }
         after = Some(h);
