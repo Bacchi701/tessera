@@ -5,7 +5,7 @@
 mod comun;
 
 use comun::*;
-use tessera_app::win::{self, hwnd, id};
+use tessera_app::win::{self, hwnd};
 use tessera_core::config::DEFAULT;
 use tessera_core::geom::Rect;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
