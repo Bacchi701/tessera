@@ -134,8 +134,9 @@ cambio para todo el equipo y lo confirma un administrador (`replace.rs`).
   File Execution Options\taskmgr.exe`, lo mismo que hace «Replace Task Manager» en Process
   Explorer. No apunta a un programa de Tessera, sino al puente (`bridge.rs`): una copia de
   `tessera.exe` en Archivos de programa.
-- **El puente** pregunta a la Tessera abierta. Si no contesta que sí en 0,8 segundos, abre el
-  de Windows. No lo impiden Tessera cerrada, parada o borrada, otra cuenta ni el modo seguro.
+- **El puente** pregunta a la Tessera abierta, que contesta desde un hilo aparte aunque el
+  resto esté ocupado. Si no dice que sí en 0,8 segundos, el puente abre el de Windows. No lo
+  impiden Tessera cerrada, parada o borrada, otra cuenta ni el modo seguro.
 - **Ctrl+Alt+Supr** abre siempre el de Windows: es la salida de emergencia, y lo que sale ahí
   tiene permisos que el de Tessera nunca tiene. Lo mismo «Ejecutar como administrador» y F12.
 - **Al ponerlo** se comprueba que se abren los dos. Si algo falla se deshace, y si ya lo

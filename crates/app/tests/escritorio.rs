@@ -278,6 +278,12 @@ fn drag(from: (i32, i32), to: (i32, i32)) {
         let at = |a: i32, b: i32| a + (b - a) * i / 10;
         let _ = unsafe { SetCursorPos(at(from.0, to.0), at(from.1, to.1)) };
         std::thread::sleep(Duration::from_millis(20));
+        if i == 2 {
+            until("agarrada", || {
+                let mut g = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+                unsafe { GetGUIThreadInfo(0, &mut g) }.is_ok() && g.flags.contains(GUI_INMOVESIZE)
+            });
+        }
     }
     button(MOUSEEVENTF_LEFTUP);
 }

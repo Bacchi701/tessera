@@ -8,10 +8,10 @@
 
 use crate::programs::{self, OWN, Own};
 use crate::win::{self, wide};
-use crate::{app, helper};
+use crate::{helper, log};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Once, OnceLock};
 pub use tessera_core::bridge::ORDER;
 use tessera_core::bridge::{DIRECT, Want, after, plain, want};
 use tessera_core::config::Tools;
@@ -29,6 +29,9 @@ pub const PROBED_ADMIN: i32 = 78;
 
 /// Lo que se espera a que Tessera conteste, en milisegundos.
 const PATIENCE: u32 = 800;
+
+/// La ventana de Tessera que contesta. Solo recibe mensajes.
+const CLASS: PCWSTR = w!("TesseraPuente");
 
 // ---------------------------------------------------------------- el puente
 
@@ -74,7 +77,7 @@ fn message(own: &Own) -> u32 {
 /// Le pide a Tessera que abra el suyo.
 fn ask(own: &Own, startup: bool) -> bool {
     unsafe {
-        let Ok(h) = FindWindowW(app::CLASS_MAIN, None) else { return false };
+        let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), None, CLASS, None) else { return false };
         // Quien recibió el clic es este proceso: que lo suyo pueda ponerse delante.
         let _ = AllowSetForegroundWindow(win::pid(h));
         let (now, mut answer) = (LPARAM(GetTickCount() as isize), 0);
@@ -145,10 +148,42 @@ pub fn enabled(own: &Own, tools: &Tools) -> bool {
 pub fn allow(tools: &Tools) {
     let bits = OWN.iter().enumerate().filter(|(_, o)| enabled(o, tools)).fold(0, |b, (i, _)| b | 1 << i);
     ALLOWED.store(bits, Relaxed);
+    static LISTENING: Once = Once::new();
+    if bits != 0 {
+        LISTENING.call_once(|| {
+            let thread = std::thread::Builder::new().name("puente".into()).stack_size(64 * 1024);
+            let _ = thread.spawn(|| listen().inspect_err(|e| log::line(&format!("puente: {}", e.message()))));
+        });
+    }
+}
+
+/// Espera a que pregunte el puente. Tiene un hilo para ella sola: si el resto de Tessera
+/// estuviera ocupado y tardase en contestar, saldría el de Windows.
+fn listen() -> windows::core::Result<()> {
+    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        answer(msg, wp.0, lp.0).unwrap_or_else(|| unsafe { DefWindowProcW(h, msg, wp, lp) })
+    }
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let me = win::instance();
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: me,
+            lpszClassName: CLASS,
+            ..Default::default()
+        });
+        let (ex, style, parent) = (WINDOW_EX_STYLE(0), WINDOW_STYLE(0), Some(HWND_MESSAGE));
+        CreateWindowExW(ex, CLASS, None, style, 0, 0, 0, 0, parent, None, Some(me), None)?;
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            DispatchMessageW(&m);
+        }
+    }
+    Ok(())
 }
 
 /// Lo que Tessera contesta al puente, sin esperar a nada. `None` si el mensaje no es suyo.
-pub fn answer(msg: u32, wp: usize, lp: isize) -> Option<LRESULT> {
+fn answer(msg: u32, wp: usize, lp: isize) -> Option<LRESULT> {
     // Los que tienen nombre empiezan ahí.
     if msg < 0xC000 {
         return None;

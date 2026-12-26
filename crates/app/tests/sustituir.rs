@@ -12,7 +12,7 @@ use std::time::Instant;
 use tessera_app::{replace, win};
 use tessera_core::bridge::{State, value};
 use tessera_core::config::DEFAULT;
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, NTSTATUS};
 use windows::Win32::System::Diagnostics::Debug::CheckRemoteDebuggerPresent;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -40,6 +40,27 @@ fn debugged(h: isize) -> bool {
         let _ = CloseHandle(p);
         yes.as_bool()
     }
+}
+
+/// Todo Tessera, parada o en marcha.
+fn freeze(t: &Tessera, stop: bool) {
+    windows_core::link!("ntdll.dll" "system" fn NtSuspendProcess(process: HANDLE) -> NTSTATUS);
+    windows_core::link!("ntdll.dll" "system" fn NtResumeProcess(process: HANDLE) -> NTSTATUS);
+    unsafe {
+        let p = OpenProcess(PROCESS_SUSPEND_RESUME, false, t.pid).unwrap();
+        if stop { NtSuspendProcess(p) } else { NtResumeProcess(p) }.ok().unwrap();
+        let _ = CloseHandle(p);
+    }
+}
+
+/// Espera a que salga, sin que la prueba termine si no sale.
+fn comes(class: &str) -> bool {
+    let start = Instant::now();
+    while find(class).is_none() && start.elapsed().as_secs() < 8 {
+        wait(30);
+    }
+    println!("{class} en {:?}", start.elapsed());
+    find(class).is_some()
 }
 
 fn running(name: &str) -> bool {
@@ -85,15 +106,19 @@ fn everything(open: &dyn Fn(&str)) {
     assert!(find(TAREAS).is_none());
     gone(WINDOWS);
 
-    // Tessera parada: el de Windows, y al volver no sale el suyo con retraso.
+    // Tessera ocupada con otra cosa: contesta igual.
     main_thread(true);
-    let start = open("/2");
-    while find(WINDOWS).is_none() && start.elapsed().as_secs() < 8 {
-        wait(30);
-    }
-    let there = find(WINDOWS).is_some();
-    println!("parada: el de Windows en {:?}", start.elapsed());
+    open("/2");
+    let there = comes(TAREAS);
     main_thread(false);
+    assert!(there && find(WINDOWS).is_none(), "no sale con Tessera ocupada");
+    gone(TAREAS);
+
+    // Parada del todo: el de Windows, y al volver no sale el suyo con retraso.
+    freeze(&t, true);
+    open("/2");
+    let there = comes(WINDOWS);
+    freeze(&t, false);
     assert!(there, "no sale con Tessera parada");
     wait(1500);
     assert!(find(TAREAS).is_none());
@@ -138,22 +163,25 @@ fn dir() -> PathBuf {
     PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join("Tessera")
 }
 
+/// Pase lo que pase, las pruebas siguientes no encuentran nada de esta.
 struct Back;
 
 impl Drop for Back {
     fn drop(&mut self) {
         println!("{:?}", run(replace::BACK));
+        [WINDOWS, TAREAS].into_iter().filter_map(find).for_each(close);
+        wait(1000);
     }
 }
 
 #[test]
 fn sustituir() {
     println!("administrador {}, con dos permisos {}", win::elevated(), win::split());
-    everything(&through);
-
     let before = values();
     assert_eq!(replace::state(), State::Off);
     let _back = Back;
+    everything(&through);
+
     assert!(run(replace::PUT).success());
     let bridge = dir().join("puente-1.exe");
     let ours = value(&bridge.display().to_string(), "taskmgr");

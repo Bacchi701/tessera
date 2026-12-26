@@ -147,10 +147,6 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         _ => {}
     }
-    // Lo que pide el puente se contesta ya: quien lo abrió está esperando.
-    if let Some(r) = bridge::answer(msg, wp.0, lp.0) {
-        return r;
-    }
     push(Event::Message(h, msg, wp.0, lp.0));
     unsafe { DefWindowProcW(h, msg, wp, lp) }
 }
