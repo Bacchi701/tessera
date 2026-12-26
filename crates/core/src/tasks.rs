@@ -2,7 +2,7 @@
 //! se puede ordenar, agrupar y filtrar.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::search::fold;
 
@@ -290,9 +290,115 @@ pub fn bytes(v: u64, spanish: bool) -> String {
     format!("{} MB", number(megas(v), spanish))
 }
 
+/// Una tarjeta gráfica. `luid` es su número en Windows y `load`, su uso en %.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Card {
+    pub luid: u64,
+    pub load: f32,
+    /// Memoria propia ocupada, en bytes.
+    pub memory: u64,
+    /// Lo que la usa cada proceso, en %.
+    pub by: HashMap<u32, f32>,
+}
+
+/// Las tarjetas, a partir de los contadores de Windows. Cada una vale lo que su
+/// motor más ocupado, y cada proceso, lo que el motor que más usa.
+pub fn cards(engines: &[(String, f64)], memory: &[(String, f64)]) -> Vec<Card> {
+    let mut all: BTreeMap<u64, Card> = BTreeMap::new();
+    let mut busy: HashMap<(u64, &str), f64> = HashMap::new();
+    for (name, v) in engines {
+        let (Some(luid), Some((_, engine))) = (luid(name), name.split_once("_eng_")) else { continue };
+        let card = all.entry(luid).or_insert_with(|| Card { luid, ..Card::default() });
+        *busy.entry((luid, engine)).or_default() += v.max(0.0);
+        let pid = name.strip_prefix("pid_").and_then(|n| n.split('_').next()?.parse().ok());
+        if let Some(pid) = pid {
+            let by = card.by.entry(pid).or_default();
+            *by = by.max(v.clamp(0.0, 100.0) as f32);
+        }
+    }
+    for ((luid, _), v) in busy {
+        if let Some(c) = all.get_mut(&luid) {
+            c.load = c.load.max(v.min(100.0) as f32);
+        }
+    }
+    for (name, v) in memory {
+        if let Some(luid) = luid(name) {
+            all.entry(luid).or_insert_with(|| Card { luid, ..Card::default() }).memory += v.max(0.0) as u64;
+        }
+    }
+    all.into_values().collect()
+}
+
+/// El número de la tarjeta: «…luid_0x00000000_0x0000E4F8…».
+fn luid(name: &str) -> Option<u64> {
+    let mut parts = name.split_once("luid_0x")?.1.splitn(3, '_');
+    let high = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let low = u32::from_str_radix(parts.next()?.strip_prefix("0x")?, 16).ok()?;
+    Some((high as u64) << 32 | low as u64)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Disk {
+    pub number: u32,
+    /// Sus unidades: «C: D:».
+    pub letters: String,
+    /// % del tiempo que está ocupado.
+    pub active: f32,
+    /// Bytes por segundo.
+    pub read: u64,
+    pub written: u64,
+}
+
+/// Los discos. Windows cuenta el tiempo que están parados: lo que falta es el ocupado.
+pub fn disks(idle: &[(String, f64)], read: &[(String, f64)], written: &[(String, f64)]) -> Vec<Disk> {
+    let of =
+        |all: &[(String, f64)], name: &str| all.iter().find(|(n, _)| n == name).map_or(0, |(_, v)| v.max(0.0) as u64);
+    let mut out: Vec<Disk> = idle
+        .iter()
+        .filter_map(|(name, v)| {
+            let (number, letters) = name.split_once(' ').unwrap_or((name, ""));
+            Some(Disk {
+                number: number.parse().ok()?,
+                letters: letters.into(),
+                active: (100.0 - v).clamp(0.0, 100.0) as f32,
+                read: of(read, name),
+                written: of(written, name),
+            })
+        })
+        .collect();
+    out.sort_by_key(|d| d.number);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn la_tarjeta_vale_lo_que_su_motor_mas_ocupado() {
+        let e = |pid: u32, n: u32, kind: &str, v: f64| {
+            (format!("pid_{pid}_luid_0x00000000_0x0000E4F8_phys_0_eng_{n}_engtype_{kind}"), v)
+        };
+        let memory = [("luid_0x00000000_0x0000E4F8_phys_0".to_string(), 5e8)];
+        let all = cards(&[e(4, 0, "3D", 40.0), e(9, 0, "3D", 20.0), e(9, 6, "VideoEncode", 30.0)], &memory);
+        let [c] = &all[..] else { panic!("{all:?}") };
+        assert_eq!((c.luid, c.load, c.by[&9], c.memory), (0xE4F8, 60.0, 30.0, 500_000_000));
+    }
+
+    #[test]
+    fn un_nombre_raro_no_hace_dano() {
+        for name in ["basura", "", "pid_x_luid_0x_0x_eng_", "luid_0x1", "luid_0xZZ_0x1_eng_0"] {
+            assert!(cards(&[(name.into(), 3.0)], &[(name.into(), 3.0)]).is_empty(), "{name}");
+        }
+        assert!(disks(&[("_Total".into(), 90.0), ("".into(), 1.0)], &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn el_disco_activo_es_lo_que_falta_del_inactivo() {
+        let d = disks(&[("0 C:".into(), 48.75), ("_Total".into(), 90.0)], &[("0 C:".into(), 7.0)], &[]);
+        assert_eq!((d.len(), d[0].active, d[0].read), (1, 51.25, 7));
+        assert_eq!(d[0].letters, "C:");
+    }
 
     fn id(pid: u32, born: u64) -> Id {
         Id { pid, born }
