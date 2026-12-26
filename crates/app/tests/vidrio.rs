@@ -85,6 +85,10 @@ fn deja_ver_lo_de_detras() {
     // Los paneles y los menús, sobre algo claro y sobre algo oscuro.
     let a = open("fondo", NORMAL);
     until("mosaico", || settled(&t, a));
+    // Se pasa a ella: es a la que tiene que volver el teclado después.
+    let title = t.tile(a).unwrap();
+    click(title.center().0, title.y + 12);
+    until("delante", || front() == a);
     let state = || t.ask("query state");
     let panel = || state()["panel"].as_i64().map(|p| p as isize);
     for (name, color) in [("claro", 0xF4F4F4), ("oscuro", 0x281E1A)] {
