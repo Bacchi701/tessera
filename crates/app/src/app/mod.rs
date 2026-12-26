@@ -10,7 +10,8 @@ mod start;
 mod transitions;
 
 use crate::animator::{self, Batch, Msg, STATS};
-use crate::glass::{self, Glass, Style};
+use crate::glass::Style;
+use crate::glazier::{Glazier, NoGlass};
 use crate::index::Index;
 use crate::input::{self, Keys, Shortcut, TILED};
 use crate::recovery::{self, Mark};
@@ -25,14 +26,13 @@ use menu::{About, At};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::rc::Rc;
 use std::sync::Weak;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use tessera_core::anim::Easing;
 use tessera_core::command::{Command, Media, Panel, Power};
-use tessera_core::config::{self, Corners, GlassStyle, Layer, Settings};
+use tessera_core::config::{self, Corners, Layer, Settings};
 use tessera_core::geom::{Dir, Rect};
 use tessera_core::keys::{self, Chord};
 use tessera_core::layout::Layout;
@@ -235,100 +235,6 @@ fn fatal(text: &str) {
     unsafe { MessageBoxW(None, PCWSTR(wide(text).as_ptr()), w!("Tessera"), MB_ICONERROR | MB_OK) };
 }
 
-/// Por qué no hay vidrio aunque esté pedido.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum NoGlass {
-    /// Ahorro de energía.
-    Saver,
-    /// Windows tiene apagados los «Efectos de transparencia».
-    Opaque,
-    /// Windows dice que en este equipo los pagaría el procesador.
-    Slow,
-}
-
-/// El vidrio líquido usa funciones de Windows sin documentar. Por si en alguna edición
-/// cerraran el programa o el compositor, se apunta que se va a usar y se borra al verlo puesto:
-/// si la nota sigue ahí dos arranques después, se usa el esmerilado hasta la próxima versión.
-struct Liquid {
-    tries: u32,
-    broken: bool,
-    since: Option<Instant>,
-    falls: u32,
-}
-
-const TRIES: &str = "vidrio.json";
-
-impl Liquid {
-    fn load() -> Self {
-        let kept = paths::load::<(String, u32)>(TRIES);
-        let tries = kept.filter(|(v, _)| v == env!("CARGO_PKG_VERSION")).map_or(0, |(_, n)| n);
-        if tries >= 2 {
-            log::line("el vidrio líquido no llegó a ponerse las últimas veces: se usa el esmerilado");
-        }
-        Self { tries, broken: tries >= 2, since: None, falls: 0 }
-    }
-
-    fn is_broken(&self) -> bool {
-        self.broken
-    }
-
-    fn save(&self) {
-        if let Err(e) = paths::save(TRIES, &(env!("CARGO_PKG_VERSION"), self.tries)) {
-            log::line(&e);
-        }
-    }
-
-    fn start(&mut self) {
-        self.tries += 1;
-        self.since = Some(Instant::now());
-        self.save();
-    }
-
-    /// Se ve puesto. Devuelve si lleva ya un momento, y entonces la nota sobra.
-    fn worked(&mut self) -> bool {
-        let soon = self.tries > 0 && self.since.is_some_and(|t| t.elapsed() < Duration::from_millis(900));
-        if !soon {
-            self.forget();
-        }
-        !soon
-    }
-
-    fn forget(&mut self) {
-        if self.tries > 0 && !self.broken {
-            self.tries = 0;
-            let _ = std::fs::remove_file(paths::state_dir().join(TRIES));
-        }
-    }
-
-    /// Windows no lo ofrece: por ahora no se vuelve a pedir, y no cuenta como un cierre.
-    fn give_up(&mut self) {
-        self.forget();
-        self.broken = true;
-    }
-
-    /// El compositor se ha reiniciado. Dos veces al poco de ponerlo no es casualidad.
-    fn lost(&mut self) {
-        if self.since.take().is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
-            self.falls += 1;
-            if self.falls >= 2 && !self.broken {
-                log::line("Windows no puede con el vidrio líquido: se usa el esmerilado");
-                (self.tries, self.broken) = (2, true);
-                self.save();
-            }
-        }
-    }
-}
-
-impl NoGlass {
-    fn reason(self) -> &'static str {
-        match self {
-            NoGlass::Saver => "lo apaga el ahorro de energía",
-            NoGlass::Opaque => "Windows tiene apagada la transparencia",
-            NoGlass::Slow => "la tarjeta gráfica no puede ahora",
-        }
-    }
-}
-
 struct App {
     main: HWND,
     settings: Settings,
@@ -340,15 +246,12 @@ struct App {
     data: Data,
     sampler: Sampler,
     renderer: Renderer,
-    /// Lo que hace el vidrio, si está puesto, y el aspecto de los paneles que le toca.
-    glass: Option<Rc<Glass>>,
-    /// Cuándo dejó de poder ponerse.
-    glass_lost: Option<Instant>,
-    /// Ya está previsto mirar qué tiene detrás.
+    glazier: Glazier,
+    /// Ya está previsto mirar qué tiene detrás el vidrio.
     glass_due: bool,
-    liquid: Liquid,
     /// Lo que impedía el vidrio la última vez que se miró.
     no_glass: Option<NoGlass>,
+    /// El aspecto de los paneles, que cambia si van sobre vidrio.
     look: Look,
     placed: Vec<Placed>,
     tray: Tray,
@@ -504,10 +407,8 @@ impl App {
                 data: Data::default(),
                 sampler,
                 renderer,
-                glass: None,
-                glass_lost: None,
+                glazier: Glazier::new("vidrio.json"),
                 glass_due: false,
-                liquid: Liquid::load(),
                 no_glass: None,
                 look: settings.look.clone(),
                 placed: vec![],
@@ -921,6 +822,10 @@ impl App {
                 self.open_menu(About::Tessera, At::Point(p.x, p.y));
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => self.timer(T_SCREENS, 200),
+            WM_DWMCOMPOSITIONCHANGED => {
+                self.glazier.fell();
+                self.timer(T_SCREENS, 200);
+            }
             WM_WTSSESSION_CHANGE => {
                 match wp as u32 {
                     WTS_SESSION_LOCK => self.activity.locked = true,
@@ -1043,8 +948,10 @@ impl App {
             | EVENT_OBJECT_UNCLOAKED => self.app_window_changed(h),
             _ => {}
         }
-        match (event, &self.glass) {
+        match (event, &self.glazier.glass) {
             (EVENT_OBJECT_NAMECHANGE, _) | (_, None) => {}
+            // Lo que pasa dentro de una ventana no cambia cuáles hay.
+            _ if win::style(win::hwnd(h)).0.contains(WS_CHILD) => {}
             (EVENT_OBJECT_LOCATIONCHANGE, Some(g)) if g.moved(win::hwnd(h)).is_ok() => {}
             _ => self.glance_soon(),
         }
@@ -1694,33 +1601,7 @@ impl App {
 
     /// Lo que impide ahora mismo que haya vidrio, aunque esté pedido.
     fn no_glass(&self) -> Option<NoGlass> {
-        if self.activity.battery_saver {
-            Some(NoGlass::Saver)
-        } else if !tweaks::is_transparent() {
-            Some(NoGlass::Opaque)
-        } else if !glass::is_fast() {
-            Some(NoGlass::Slow)
-        } else {
-            None
-        }
-    }
-
-    /// Un vidrio nuevo. Si el líquido no puede ser, el esmerilado.
-    fn make_glass(&mut self, style: Style) -> Option<Rc<Glass>> {
-        let fail = |e: windows::core::Error| log::line(&format!("sin vidrio {:?}: {e}", style.kind));
-        if style.kind == GlassStyle::Liquid {
-            self.liquid.start();
-            match Glass::new(style) {
-                Ok(g) => {
-                    self.timer(T_GLASS, 1000);
-                    return Some(Rc::new(g));
-                }
-                Err(e) => fail(e),
-            }
-            self.liquid.give_up();
-            return self.make_glass(Style { kind: GlassStyle::Frosted, ..style });
-        }
-        Glass::new(style).map(Rc::new).inspect_err(|e| fail(e.clone())).ok()
+        NoGlass::now(self.activity.battery_saver)
     }
 
     /// Ha cambiado qué ventanas hay. Suelen venir varios avisos seguidos: se mira una vez.
@@ -1730,14 +1611,13 @@ impl App {
         }
     }
 
-    /// Mira qué ventanas hay detrás del vidrio y si se ha puesto bien.
+    /// Mira qué ventanas hay detrás del vidrio.
     fn follow_glass(&mut self) {
         self.stop_timer(T_GLASS);
         self.glass_due = false;
-        let Some(glass) = &self.glass else { return };
-        match glass.refresh() {
-            Ok(()) if glass.is_seen() && !self.liquid.worked() => self.timer(T_GLASS, 1000),
-            Ok(()) => {}
+        match self.glazier.look() {
+            Ok(false) => {}
+            Ok(true) => self.timer(T_GLASS, 1000),
             Err(e) => {
                 log::line(&format!("vidrio: {e}"));
                 self.refresh_glass();
@@ -1748,39 +1628,30 @@ impl App {
     /// Pone o quita el vidrio, según lo que se pida y lo que Windows permita ahora.
     fn refresh_glass(&mut self) {
         let g = self.settings.glass;
-        let kind = if self.liquid.is_broken() { GlassStyle::Frosted } else { g.style };
-        let style = Style { kind, tone: self.settings.look.background, saturation: g.saturation };
         let why = self.no_glass().filter(|_| g.enabled);
         let changed = why != self.no_glass;
         if changed {
             self.no_glass = why;
             log::line(&format!("vidrio: {}", why.map_or("nada lo impide", NoGlass::reason)));
         }
-        let wanted = g.enabled && why.is_none();
-        let had = self.glass.is_some();
-        if !wanted {
-            self.glass = None;
-        } else if self.glass.as_ref().is_none_or(|g| g.style != style || g.refresh().is_err()) {
-            self.glass = self.make_glass(style);
-        }
-        if had && self.glass.is_none() {
-            self.glass_lost = Some(Instant::now());
-            self.liquid.lost();
-        }
-        // Mientras el compositor se reinicia dice que no puede: se le pregunta un rato más.
-        let recent = self.glass_lost.is_some_and(|t| t.elapsed() < Duration::from_secs(20));
-        if g.enabled && self.glass.is_none() && recent {
-            self.timer(T_SCREENS, 5000);
+        let style = Style { kind: g.style, tone: self.settings.look.background, saturation: g.saturation };
+        self.glazier.set((g.enabled && why.is_none()).then_some(style));
+        if self.glazier.glass.is_some() {
+            // Para comprobar que se ha puesto bien; lo de detrás ya lo ha mirado.
+            self.glass_due = false;
+            self.timer(T_GLASS, 1000);
+        } else if g.enabled && self.glazier.is_waiting() {
+            self.timer(T_SCREENS, 2000);
         }
         let solid = &self.settings.look;
-        let look = match &self.glass {
+        let look = match &self.glazier.glass {
             Some(made) => solid.over_glass(made.style.kind.tint(g.panels)),
             None => solid.clone(),
         };
         let old = std::mem::replace(&mut self.look, look);
         self.dress();
         for s in self.panel.iter_mut().map(|p| &mut p.surface).chain(self.overview.iter_mut().map(|o| &mut o.surface)) {
-            (s.glass, s.hover) = (self.glass.clone(), self.look.hover());
+            (s.glass, s.hover) = (self.glazier.glass.clone(), self.look.hover());
         }
         if old != self.look {
             self.paint();
@@ -2233,8 +2104,8 @@ impl App {
             "frames": STATS.frames.load(Relaxed),
             "last_frame_us": STATS.last_interval_us.load(Relaxed),
             "activity": self.activity,
-            "glass": self.glass.is_some(),
-            "glass_style": self.glass.as_ref().map(|g| format!("{:?}", g.style.kind).to_lowercase()),
+            "glass": self.glazier.glass.is_some(),
+            "glass_style": self.glazier.glass.as_ref().map(|g| format!("{:?}", g.style.kind).to_lowercase()),
             "no_glass": self.no_glass.map(NoGlass::reason),
         })
     }

@@ -330,7 +330,7 @@ impl App {
         let widgets: Items =
             widgets.map(|(nth, (name, on))| flag("", name, *on, Place { nth, ..one("widget", "enabled") })).collect();
         let mut v = vec![flag("", tr("Vidrio", "Glass"), s.glass.enabled, one("glass", "enabled"))];
-        if self.glass.is_some() {
+        if self.glazier.glass.is_some() {
             let g = s.glass;
             let style = |text: &str, kind, value: &str| {
                 let act = Act::Set(vec![(one("glass", "style"), format!("\"{value}\""))]);
@@ -351,7 +351,7 @@ impl App {
             v.push(Item::more("", tr("Aspecto del vidrio", "Glass look"), looks));
         }
         // Pedido y sin verse: lo que falta, con el sitio de Windows donde se cambia.
-        if s.glass.enabled && self.glass.is_none() {
+        if s.glass.enabled && self.glazier.glass.is_none() {
             v.push(match self.no_glass() {
                 Some(NoGlass::Opaque) => Item::new(
                     "",
@@ -923,7 +923,7 @@ impl App {
         place: impl FnOnce((i32, i32)) -> (Rect, f32),
     ) {
         let now = self.now();
-        surface.glass = self.glass.clone();
+        surface.glass = self.glazier.glass.clone();
         surface.animated = false;
         surface.alpha = 0;
         let Some(m) = &mut self.menu else { return };
@@ -1017,7 +1017,7 @@ impl App {
     pub(super) fn refresh_menu(&mut self) {
         let Some(m) = self.menu.as_ref().filter(|m| m.closing.is_none()) else { return };
         let mut items = self.items(&m.about);
-        let glass = self.glass.clone();
+        let glass = self.glazier.glass.clone();
         let mut i = 0;
         while let Some(m) = &mut self.menu {
             let next = m.levels.get(i + 1).map(|l| l.from);

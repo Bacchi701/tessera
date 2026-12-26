@@ -210,7 +210,7 @@ pub fn draw(v: &View, k: &Look, m: &dyn Measure) -> Scene {
         let chosen = v.over == Some(i);
         if chosen {
             let ring = w.at.inset(-5.0);
-            s.edge(ring, 11.0, 3.0, (k.accent, k.accent));
+            s.edge(ring, 11.0, 3.0, [k.accent; 4]);
         }
         s.area(w.at, Command::Pick(i));
         // El título va en una etiqueta, para que se lea sobre cualquier fondo.
@@ -226,7 +226,7 @@ pub fn draw(v: &View, k: &Look, m: &dyn Measure) -> Scene {
         if chosen && v.pointed && v.held.is_none() {
             let x = RectF::new(w.at.right() - 15.0, w.at.y - 13.0, 28.0, 28.0);
             s.rect(x, 14.0, cover.faded(0.96));
-            s.edge(x, 14.0, 1.0, (k.text.faded(0.3), k.text.faded(0.14)));
+            s.edge(x, 14.0, 1.0, k.text.shades([0.4, 0.18, 0.16, 0.32]));
             s.click(x, 14.0, Command::Pick(v.windows.len() + i));
             s.text(x, glyph("close"), &k.symbols(10.0), k.text, Align::Center);
         }

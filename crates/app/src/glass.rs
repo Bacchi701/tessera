@@ -5,8 +5,8 @@
 //!
 //! Hay dos. El esmerilado usa el desenfoque que Windows ofrece a los programas, muy fuerte y
 //! siempre igual. El líquido parte de la imagen viva de lo que tiene detrás (`behind.rs`), la
-//! desenfoca apenas y dobla los bordes como una lente; para eso hacen falta funciones de
-//! Windows sin documentar, y si no están se usa el otro.
+//! dobla en los bordes como una lente y la desenfoca un poco, menos cuanto más cerca del canto;
+//! para eso hacen falta funciones de Windows sin documentar, y si no están se usa el otro.
 //!
 //! La forma de describir los efectos al compositor se aprendió de `smooth-compose`
 //! (github.com/fursonek/smooth, MIT o Apache-2.0). Que esas funciones existen y qué se les
@@ -26,7 +26,7 @@ use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Core::CompositorController;
 use windows::UI::Composition::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_BLEND_MODE_COLOR, D2D1_BORDER_MODE_HARD};
+use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
@@ -152,15 +152,20 @@ impl Style {
         effect(CLSID_D2D1Blend, vec![how], vec![self.vivid(named(h!("detras"))?), tone]).cast()
     }
 
-    /// Casi lo que hay detrás: apenas desenfocado y con la luz recogida hacia la del tema,
-    /// lo justo para leer encima: lo muy claro baja a la mitad y lo oscuro casi no cambia.
+    /// Casi lo que hay detrás: apenas desenfocado por el medio, donde se escribe, y nítido hacia
+    /// el canto, donde se ve cómo dobla. La luz se recoge hacia la del tema lo justo para leer
+    /// encima: lo muy claro baja a la mitad y lo oscuro casi no cambia.
     fn liquid(&self, scale: f32) -> Result<IGraphicsEffect> {
+        let behind = named(h!("detras"))?;
         let blur = vec![
             Value::Number(SOFT * scale),
             Value::Choice(D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32),
             Value::Choice(D2D1_BORDER_MODE_HARD.0 as u32),
         ];
-        let soft = effect(CLSID_D2D1GaussianBlur, blur, vec![named(h!("detras"))?]);
+        let soft = effect(CLSID_D2D1GaussianBlur, blur, vec![behind.clone()]);
+        let soft = effect(CLSID_D2D1AlphaMask, vec![], vec![soft, named(h!("medio"))?]);
+        let over = Value::Choice(D2D1_COMPOSITE_MODE_SOURCE_OVER.0 as u32);
+        let seen = effect(CLSID_D2D1Composite, vec![over], vec![behind, soft]);
         let (gain, power, lift) = if self.tone.is_light() { (0.4, 1.0, 0.6) } else { (0.62, 0.65, 0.0) };
         let mut curve = vec![];
         for _ in 0..3 {
@@ -169,7 +174,7 @@ impl Style {
         // La opacidad no se toca.
         curve.extend([Value::Number(1.0), Value::Number(1.0), Value::Number(0.0), Value::Flag(true)]);
         curve.push(Value::Flag(false));
-        effect(CLSID_D2D1GammaTransfer, curve, vec![self.vivid(soft)]).cast()
+        effect(CLSID_D2D1GammaTransfer, curve, vec![self.vivid(seen)]).cast()
     }
 }
 
@@ -223,6 +228,8 @@ impl Glass {
         prepare()?;
         if style.kind == GlassStyle::Liquid {
             let (compositor, view) = View::new()?;
+            // Si no puede ser, mejor saberlo aquí que con un panel ya abierto y sin fondo.
+            compositor.CreateEffectFactory(&style.liquid(1.0)?)?;
             return Ok(Glass { style, compositor, maker: Maker::Liquid(view) });
         }
         let controller = CompositorController::new()?;
@@ -303,6 +310,29 @@ pub(crate) fn window(more: WINDOW_EX_STYLE) -> Result<HWND> {
 const BEVEL: f32 = 16.0;
 const BEND: f32 = 30.0;
 
+/// Radio del dibujo del que sale la máscara del medio.
+const DOT: f32 = 32.0;
+
+/// Un punto que se desvanece hacia fuera. Partido en nueve y estirado por el centro, da para
+/// cualquier vidrio una máscara que vale todo en la parte plana y nada en el canto.
+fn dot(c: &Compositor) -> Result<CompositionSurfaceBrush> {
+    let fade = c.CreateRadialGradientBrush()?;
+    for (at, alpha) in [(0.0, 255), (1.0, 0)] {
+        let color = windows::UI::Color { A: alpha, R: 255, G: 255, B: 255 };
+        fade.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, color)?)?;
+    }
+    let size = Vector2 { x: 2.0 * DOT + 1.0, y: 2.0 * DOT + 1.0 };
+    let drawing = c.CreateSpriteVisual()?;
+    drawing.SetSize(size)?;
+    drawing.SetBrush(&fade)?;
+    let surface = c.CreateVisualSurface()?;
+    surface.SetSourceVisual(&drawing)?;
+    surface.SetSourceSize(size)?;
+    let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
+    brush.SetStretch(CompositionStretch::Fill)?;
+    Ok(brush)
+}
+
 /// Con lo que se hace un trozo de vidrio.
 enum Body {
     Frosted(Cut),
@@ -377,6 +407,12 @@ impl Tile {
     }
 }
 
+/// Lo que comparten los trozos de vidrio líquido de una ventana.
+struct Kit {
+    factory: CompositionEffectFactory,
+    dot: CompositionSurfaceBrush,
+}
+
 /// Un trozo de vidrio líquido: una cuadrícula en la que el centro enseña lo de detrás tal cual
 /// y los bordes, encogido, también lo de más allá. Las celdas son reflejos y no copias: se
 /// juntan en una sola imagen, que se desenfoca y se recorta una vez. Con una copia por tramo de
@@ -384,6 +420,8 @@ impl Tile {
 struct Lens {
     cut: Cut,
     bent: CompositionVisualSurface,
+    /// Dónde se ve desenfocado.
+    middle: CompositionNineGridBrush,
     /// Lo de detrás, con el origen en la esquina del vidrio.
     near: RedirectVisual,
     /// Lo que no tapa ninguna imagen, como una pantalla sin fondo, es negro.
@@ -394,7 +432,7 @@ struct Lens {
 }
 
 impl Lens {
-    fn new(c: &Compositor, view: &View, factory: &CompositionEffectFactory) -> Result<Lens> {
+    fn new(c: &Compositor, view: &View, kit: &Kit) -> Result<Lens> {
         let (source, grid) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
         let near = c.CreateRedirectVisualWithSourceVisual(&view.all)?;
         source.Children()?.InsertAtTop(&near)?;
@@ -408,11 +446,15 @@ impl Lens {
         image.SetStretch(CompositionStretch::None)?;
         image.SetHorizontalAlignmentRatio(0.0)?;
         image.SetVerticalAlignmentRatio(0.0)?;
-        let brush = factory.CreateBrush()?;
+        let middle = c.CreateNineGridBrush()?;
+        middle.SetSource(&kit.dot)?;
+        middle.SetInsets(DOT)?;
+        let brush = kit.factory.CreateBrush()?;
         brush.SetSourceParameter(h!("detras"), &image)?;
+        brush.SetSourceParameter(h!("medio"), &middle)?;
         let cut = Cut::new(c)?;
         cut.sprite.SetBrush(&brush)?;
-        Ok(Lens { cut, bent, near, black, cells, _held: [source, grid] })
+        Ok(Lens { cut, bent, middle, near, black, cells, _held: [source, grid] })
     }
 
     fn shape(&self, r: RectF, radius: f32, scale: f32) -> Result<()> {
@@ -422,6 +464,7 @@ impl Lens {
         for (i, cell) in self.cells.iter().enumerate() {
             cell.shape(xs[i % SPANS], ys[i / SPANS])?;
         }
+        self.middle.SetInsetScales(bevel / DOT)?;
         self.black.SetSize(size)?;
         self.bent.SetSourceSize(size)
     }
@@ -453,8 +496,8 @@ pub struct Pane {
     root: ContainerVisual,
     shadow: Option<Shadow>,
     pieces: Vec<(Piece, Body)>,
-    /// El efecto del vidrio líquido, que se prepara una vez para todos los trozos.
-    factory: Option<CompositionEffectFactory>,
+    /// Solo con el vidrio líquido.
+    kit: Option<Kit>,
     scale: f32,
     /// Lo que sobresale la ventana por cada lado, para que quepa la sombra.
     margin: i32,
@@ -473,13 +516,15 @@ impl Pane {
             let root = c.CreateContainerVisual()?;
             target.SetRoot(&root)?;
             let shadow = floats.then(|| Shadow::new(c, &root, scale)).transpose()?;
-            let factory = match &glass.maker {
-                Maker::Liquid(_) => Some(c.CreateEffectFactory(&glass.style.liquid(scale)?)?),
+            let kit = match &glass.maker {
+                Maker::Liquid(_) => {
+                    Some(Kit { factory: c.CreateEffectFactory(&glass.style.liquid(scale)?)?, dot: dot(c)? })
+                }
                 Maker::Frosted { .. } => None,
             };
-            Ok((target, root, shadow, factory))
+            Ok((target, root, shadow, kit))
         };
-        let (target, root, shadow, factory) = build().inspect_err(|_| {
+        let (target, root, shadow, kit) = build().inspect_err(|_| {
             let _ = unsafe { DestroyWindow(hwnd) };
         })?;
         let margin = if floats { ((BLUR + DROP) * 1.2 * scale).ceil() as i32 } else { 0 };
@@ -490,7 +535,7 @@ impl Pane {
             root,
             shadow,
             pieces: vec![],
-            factory,
+            kit,
             scale,
             margin,
             at: Cell::new(None),
@@ -503,8 +548,8 @@ impl Pane {
 
     fn body(&self) -> Result<Body> {
         let c = &self.glass.compositor;
-        let body = match (&self.glass.maker, &self.factory) {
-            (Maker::Liquid(view), Some(factory)) => Body::Liquid(Box::new(Lens::new(c, view, factory)?)),
+        let body = match (&self.glass.maker, &self.kit) {
+            (Maker::Liquid(view), Some(kit)) => Body::Liquid(Box::new(Lens::new(c, view, kit)?)),
             (Maker::Frosted { brush, .. }, _) => {
                 let cut = Cut::new(c)?;
                 cut.sprite.SetBrush(brush)?;

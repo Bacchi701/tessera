@@ -14,6 +14,7 @@ pub mod audio;
 pub mod autostart;
 pub mod behind;
 pub mod glass;
+pub mod glazier;
 pub mod guard;
 pub mod helper;
 pub mod icons;

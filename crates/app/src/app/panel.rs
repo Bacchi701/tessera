@@ -128,7 +128,7 @@ impl App {
             return;
         };
         surface.hover = self.look.hover();
-        surface.glass = self.glass.clone();
+        surface.glass = self.glazier.glass.clone();
         surface.animated = self.pace() > 0.0;
         surface.alpha = 0;
         let hwnd = surface.hwnd;
@@ -659,7 +659,7 @@ impl App {
         let Some((monitor, scale)) = screen.map(|s| (s.id, s.scale)) else { return };
         let (Ok(mut surface), Ok(renderer)) = (Surface::panel(monitor, scale, false), Renderer::new()) else { return };
         surface.hover = self.look.hover();
-        surface.glass = self.glass.clone();
+        surface.glass = self.glazier.glass.clone();
         surface.animated = self.pace() > 0.0;
         surface.alpha = 0;
         self.leave_icons();

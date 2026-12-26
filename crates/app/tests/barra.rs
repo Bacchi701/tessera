@@ -64,7 +64,8 @@ fn se_esconde_y_vuelve() {
     };
     let flag = |on: bool| t.item("Vidrio").is_some_and(|i| i["on"] == on);
     let item = || t.item("Vidrio").map(|i| rect(&i["rect"]));
-    let had = glass();
+    let style = || t.ask("query stats")["glass_style"].clone();
+    let (had, kept) = (glass(), style());
     assert!(legible(item()));
     t.choose("Vidrio");
     until("sin vidrio", || flag(false) && !glass());
@@ -75,6 +76,7 @@ fn se_esconde_y_vuelve() {
     wait(400);
     capture("b-vidrio");
     assert!(legible(item()), "el vidrio lo tapa");
+    assert_eq!(style(), kept);
 
     // Si es Windows quien no deja que haya vidrio, el menú lo dice y lo arregla.
     let notice = || t.item("Activar la transparencia").is_some();
@@ -85,6 +87,7 @@ fn se_esconde_y_vuelve() {
     t.choose("Activar la transparencia");
     until("ya no hace falta", || !notice() && flag(true) && glass() == had);
     assert!(tweaks::is_transparent());
+    assert_eq!(style(), kept, "apagarlo y encenderlo no lo cambia por otro");
 
     // Más grande con todo lo que lleva dentro: las ventanas le hacen sitio y los menús que
     // hay encima se apartan.
@@ -221,7 +224,7 @@ fn se_esconde_y_vuelve() {
     // Si Windows reinicia lo que dibuja la pantalla, como tras un fallo de la tarjeta
     // gráfica, el vidrio vuelve solo.
     force_effects();
-    until("el vidrio vuelve", || glass() == had);
+    until("el vidrio vuelve", || style() == kept);
     wait(400);
     capture("b-reinicio");
     assert!(legible(None), "el vidrio la tapa");
