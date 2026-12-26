@@ -44,7 +44,9 @@ uno dormido, de menos de 1 MB.
   «escenario»: una ventana de DirectComposition con miniaturas vivas de cada una, que
   el compositor de Windows mueve por su cuenta a la frecuencia del monitor. Mover o
   redimensionar las ventanas de verdad en cada cuadro obligaría a cada programa a
-  redibujarse. Si el sistema no lo permite, se anima solo la posición.
+  redibujarse. El escenario tarda uno o dos cuadros en verse, y quien lo espera antes de
+  colocarlas es el animador: la barra no se detiene. Si el sistema no lo permite, se
+  anima solo la posición.
 - **Vista general.** Usa el mismo escenario: las ventanas de verdad no se mueven ni cambian
   de tamaño, lo que encoge son sus imágenes. Abierta y quieta no gasta nada.
 - **Vidrio.** Detrás de la barra y de los paneles va una ventana que solo enseña lo que hay

@@ -1415,11 +1415,12 @@ impl App {
         hide.extend(std::mem::take(&mut self.leaving));
         // La vista general se pone al día aunque no haya animaciones.
         let travel = animate.or(self.overview_on().map(|_| (0, Easing::Linear)));
+        let mut after = vec![];
         if let Some((ms, easing)) = travel
             && self.dragging.is_none()
-            && self.transition(&goals, &show, &hide, ms, easing)
+            && let Some(curtains) = self.transition(&goals, &show, &hide, ms, easing)
         {
-            animate = None;
+            (animate, after) = (None, curtains);
             self.leaving = std::mem::take(&mut hide);
         }
         if !self.retile_soon {
@@ -1433,7 +1434,7 @@ impl App {
             self.timer(T_VERIFY, ms);
         }
         if let Some(tx) = &self.animator {
-            let _ = tx.send(Msg::Place(Batch { moves, animate, show, hide }));
+            let _ = tx.send(Msg::Place(Batch { after, moves, animate, show, hide }));
         }
         self.paint();
     }

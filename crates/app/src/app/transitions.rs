@@ -4,7 +4,7 @@ use super::menu::Menu;
 use super::{App, T_STAGE, T_VERIFY, WM_ANSWER};
 use crate::animator::{Batch, Msg, STATS};
 use crate::log;
-use crate::stage::{Actor, Stage};
+use crate::stage::{Actor, Curtain, Stage};
 use crate::surface::Surface;
 use crate::win::{self, id};
 use std::collections::HashMap;
@@ -32,8 +32,9 @@ pub(super) struct Question {
 }
 
 impl App {
-    /// Prepara la transición hacia `goals`. Devuelve `false` si no se puede y hay
-    /// que mover las ventanas de otra forma. Sin tiempo solo pone al día la vista general.
+    /// Prepara la transición hacia `goals` y devuelve lo que tiene que verse antes de colocar
+    /// las ventanas, o `None` si no se puede y hay que moverlas de otra forma. Sin tiempo solo
+    /// pone al día la vista general.
     pub(super) fn transition(
         &mut self,
         goals: &[(isize, Rect)],
@@ -41,9 +42,9 @@ impl App {
         hide: &[isize],
         ms: u32,
         easing: Easing,
-    ) -> bool {
+    ) -> Option<Vec<Curtain>> {
         if self.no_stage {
-            return false;
+            return None;
         }
         let goals: HashMap<isize, Rect> = goals.iter().copied().collect();
         let order = win::top_level();
@@ -51,15 +52,12 @@ impl App {
         let mut monitors = self.wm.monitors.clone();
         // La vista general, primero: lo que pase en otra pantalla no puede dejarla a medias.
         monitors.sort_by_key(|m| view != Some(m.id));
-        let mut played = false;
+        let (mut played, mut curtains) = (false, vec![]);
         for m in monitors.iter().filter(|m| ms > 0 || view == Some(m.id)) {
             let actors = if view == Some(m.id) {
                 self.spread_out(m, &order, &goals, show, hide)
             } else {
-                match self.actors(m, &order, &goals, show, hide) {
-                    Some(a) => a,
-                    None => return false,
-                }
+                self.actors(m, &order, &goals, show, hide)?
             };
             let still = actors.iter().all(|a| a.from == a.to && !a.enters);
             let playing = self.stages.get(&m.id).filter(|s| s.playing());
@@ -79,18 +77,19 @@ impl App {
                     Err(err) => {
                         log::line(&format!("sin transiciones completas: {}", err.message()));
                         self.no_stage = true;
-                        return false;
+                        return None;
                     }
                 },
             };
             match stage.play(m.area, &actors, ms as f32 / 1000.0, easing, under) {
-                Ok(()) => {
+                Ok(curtain) => {
                     played = true;
+                    curtains.push(curtain);
                     self.returned(m.id);
                 }
                 Err(e) => {
                     log::line(&format!("transición: {}", e.message()));
-                    return false;
+                    return None;
                 }
             }
         }
@@ -99,7 +98,7 @@ impl App {
             self.patient = true;
             self.timer(T_STAGE, ms);
         }
-        played
+        played.then_some(curtains)
     }
 
     /// Todo lo que se ve en un monitor, de atrás adelante. `None` si algo a la
@@ -211,7 +210,7 @@ impl App {
         if !self.leaving.is_empty() {
             let hide = std::mem::take(&mut self.leaving);
             if let Some(tx) = &self.animator {
-                let _ = tx.send(Msg::Place(Batch { moves: vec![], animate: None, show: vec![], hide }));
+                let _ = tx.send(Msg::Place(Batch { hide, ..Default::default() }));
             }
             self.timer(T_STAGE, 40);
             return;

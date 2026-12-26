@@ -53,7 +53,7 @@ fn las_ventanas_viajan() {
     let ready = private_mb();
     let shot = |name: &str| capture(name);
     let t = std::time::Instant::now();
-    s.play(area, &[Actor::new(a, left, right)], 2.0, Easing::Linear, None).unwrap();
+    s.play(area, &[Actor::new(a, left, right)], 2.0, Easing::Linear, None).unwrap().wait();
     println!("play tarda {:?}", t.elapsed());
     place(a, right);
     std::thread::sleep(Duration::from_millis(900));
@@ -68,7 +68,7 @@ fn las_ventanas_viajan() {
     shot("medio");
     // Cambio de destino a medio camino.
     let t = std::time::Instant::now();
-    s.play(area, &[Actor::new(a, right, left)], 2.0, Easing::Spring, None).unwrap();
+    s.play(area, &[Actor::new(a, right, left)], 2.0, Easing::Spring, None).unwrap().wait();
     println!("segundo play tarda {:?}", t.elapsed());
     std::thread::sleep(Duration::from_millis(2100));
     println!(

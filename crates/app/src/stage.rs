@@ -10,6 +10,7 @@
 
 use crate::win;
 use std::ffi::c_void;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tessera_core::anim::{Easing, Motion};
 use tessera_core::geom::Rect;
@@ -42,6 +43,38 @@ fn shared_thumbnail() -> Option<SharedThumbnail> {
     unsafe {
         let f = GetProcAddress(GetModuleHandleW(w!("dwmapi.dll")).ok()?, PCSTR(147 as _))?;
         Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, SharedThumbnail>(f))
+    }
+}
+
+/// Lo que se espera, como mucho, a que se vea un escenario.
+const LATE: Duration = Duration::from_secs(1);
+
+/// Un escenario que ya está listo y se verá en el siguiente cuadro. Hasta entonces nada tapa
+/// las ventanas de verdad: quien vaya a moverlas espera antes, en su propio hilo.
+#[must_use]
+pub struct Curtain {
+    device: IDCompositionDesktopDevice,
+    /// Cuándo empezó a verse. Se anota al soltar el telón, se haya esperado o no.
+    up: Arc<OnceLock<Instant>>,
+}
+
+// SAFETY: los objetos de DirectComposition no pertenecen a ningún hilo y admiten llamadas de
+// varios a la vez (learn.microsoft.com/windows/win32/directcomp/basic-concepts).
+unsafe impl Send for Curtain {}
+
+impl Curtain {
+    /// Vuelve cuando el escenario está en la pantalla, uno o dos cuadros después.
+    pub fn wait(self) {
+        unsafe {
+            let _ = self.device.WaitForCommitCompletion();
+            let _ = DwmFlush();
+        }
+    }
+}
+
+impl Drop for Curtain {
+    fn drop(&mut self) {
+        let _ = self.up.set(Instant::now());
     }
 }
 
@@ -89,7 +122,9 @@ pub struct Stage {
     /// Está a la vista.
     on: bool,
     started: Instant,
-    ends: Instant,
+    /// Lo que dura el recorrido, y desde cuándo se ve.
+    lasts: Duration,
+    up: Arc<OnceLock<Instant>>,
 }
 
 impl Stage {
@@ -127,7 +162,6 @@ impl Stage {
             let (device, _target, root) = build().inspect_err(|_| {
                 let _ = DestroyWindow(hwnd);
             })?;
-            let now = Instant::now();
             Ok(Stage {
                 hwnd,
                 device,
@@ -138,8 +172,9 @@ impl Stage {
                 backdrop: None,
                 cast: vec![],
                 on: false,
-                started: now,
-                ends: now,
+                started: Instant::now(),
+                lasts: Duration::ZERO,
+                up: Arc::default(),
             })
         }
     }
@@ -157,8 +192,14 @@ impl Stage {
         self.on && self.cast.len() == actors.len() && actors.iter().all(there)
     }
 
+    /// Lo que falta para que termine. Cuenta desde que se ve: hasta entonces no se han colocado
+    /// debajo las ventanas de verdad.
     pub fn remaining(&self) -> Duration {
-        self.ends.saturating_duration_since(Instant::now())
+        match self.up.get() {
+            Some(up) => (*up + self.lasts).saturating_duration_since(Instant::now()),
+            None if self.on && self.started.elapsed() < LATE => self.lasts.max(Duration::from_millis(10)),
+            None => Duration::ZERO,
+        }
     }
 
     /// Dónde se está viendo ahora mismo una ventana.
@@ -169,9 +210,8 @@ impl Stage {
         Some(Rect::new(x, y, w, h))
     }
 
-    /// Muestra el recorrido. Al volver, el escenario ya está en pantalla y las
-    /// ventanas reales pueden cambiar debajo sin que se note. Queda por debajo de `under`,
-    /// o encima de todo.
+    /// Muestra el recorrido, por debajo de `under` o encima de todo. Pasado el telón que
+    /// devuelve, las ventanas reales pueden cambiar debajo sin que se note.
     pub fn play(
         &mut self,
         area: Rect,
@@ -179,7 +219,7 @@ impl Stage {
         seconds: f32,
         easing: Easing,
         under: Option<HWND>,
-    ) -> Result<()> {
+    ) -> Result<Curtain> {
         let elapsed = self.started.elapsed().as_secs_f32();
         let was = self.playing() && self.area == area;
         if !was {
@@ -194,7 +234,7 @@ impl Stage {
             self.clear();
             return Err(e);
         }
-        Ok(())
+        Ok(Curtain { device: self.device.clone(), up: self.up.clone() })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -244,14 +284,11 @@ impl Stage {
             }
             self.device.Commit()?;
             self.started = Instant::now();
-            self.ends = self.started + Duration::from_secs_f32(seconds);
+            (self.lasts, self.up) = (Duration::from_secs_f32(seconds), Arc::default());
             let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
             let after = under.unwrap_or(HWND_TOPMOST);
             SetWindowPos(self.hwnd, Some(after), area.x, area.y, area.w, area.h, flags)?;
             self.on = true;
-            // Hasta el siguiente cuadro no hay nada que tape a las ventanas.
-            let _ = self.device.WaitForCommitCompletion();
-            let _ = DwmFlush();
         }
         Ok(())
     }
