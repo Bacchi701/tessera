@@ -4,6 +4,7 @@
 crates/core   Lógica pura: disposición, escritorios, configuración, widgets.
               Sin Windows y sin código unsafe. Se prueba en cualquier sistema.
 crates/app    Capa de Windows. Produce tessera.exe y tesserac.exe.
+crates/tareas El Administrador de tareas. Produce tessera-tareas.exe con las dos anteriores.
 ```
 
 `core` decide y `app` ejecuta. Los eventos de Windows solo se encolan; el hilo
@@ -27,6 +28,7 @@ termina:
 | Qué suena | Un instante al abrir los ajustes rápidos |
 | Abrir un programa | Hasta que enseña su ventana, tres segundos como mucho. Windows carga para ello decenas de bibliotecas, que así no se quedan en Tessera ni detienen su dibujo |
 | Repaso | Un instante después de que Tessera termine, para devolver lo que hubiera quedado a medias |
+| Administrador de tareas | Mientras su ventana esté abierta. Es otro ejecutable, `tessera-tareas.exe` |
 | Ayudante de administrador | Opcional. Lo que tarda en colocar una ventana de administrador, o mientras tenga alguna oculta |
 
 Del repaso se encarga el Programador de tareas de Windows (`guard.rs`). Al abrir
@@ -100,6 +102,27 @@ final por palabras de su nombre. Los más usados salen de lo que Windows ya apun
 propio inicio (UserAssist) y de lo que se abre desde Tessera; lo de hace un mes cuenta la
 mitad. Lo que se fija, se pliega o se cambia de grupo se guarda en `inicio.json`.
 
+## Administrador de tareas
+
+Es un programa aparte para que Tessera no gaste más por tenerlo. Ocupa el lugar del de
+Windows cuando lo pides con Ctrl+Mayús+Esc, desde los menús, el inicio o su botón en la
+barra (`OWN` en `programs.rs`), y no cambia nada del sistema: el de Windows sigue entero y se
+abre si el propio falta, se cierra con un error o no contesta. También es el que sale con
+Ctrl+Alt+Supr, durante un juego y con un programa de administrador delante, donde el gancho
+del teclado no recibe teclas.
+
+- **Lectura.** Un hilo pide a Windows todos los procesos en una sola llamada, una vez por
+  segundo y solo con la ventana a la vista. Minimizado, en otro escritorio o con la sesión
+  bloqueada no lee nada. Un proceso se reconoce por su número y por cuándo nació, porque
+  Windows reutiliza los números.
+- **Cifras.** El procesador, sobre todo el equipo, como el de Windows. El disco suma lo que
+  cada proceso lee y escribe, también lo que sale de la memoria, y puede dar más que el de
+  Windows. En la tarjeta gráfica cuenta su motor más ocupado.
+- **Ventana.** `frame.rs` es una ventana corriente con el marco de Windows, el dibujo de los
+  paneles y el mismo vidrio. Entra en el mosaico como cualquier otra.
+- **Límites comprobados** (`crates/tareas/tests/consumo.rs`): 20 MB y 3 % de un núcleo con
+  la lista a la vista, 25 MB y 5 % con las gráficas, y 0,1 % sin verse.
+
 ## Iconos de notificación
 
 Los programas entregan sus iconos a la ventana de la barra de Windows. Con `icons = true`
@@ -113,9 +136,9 @@ programa dueño de cada icono igual que los manda Windows.
 - **Sin inyección.** Los eventos de ventanas se reciben fuera de proceso.
 - **Teclado.** Los atajos usan `RegisterHotKey`, que solo entrega las combinaciones
   configuradas. La tecla Windows y Alt+Tab no se pueden registrar así y necesitan un
-  gancho (`input.rs`): reconoce esas teclas, deja pasar las demás sin guardarlas ni
-  registrarlas y se quita en los juegos. Con las cuatro opciones de `[keyboard]` en `false`,
-  y sin atajos tuyos en teclas que Windows se reserva, no se instala.
+  gancho (`input.rs`), igual que Ctrl+Mayús+Esc: reconoce esas teclas, deja pasar las demás sin guardarlas ni
+  registrarlas y se quita en los juegos. Con las cuatro opciones de `[keyboard]` y
+  `task_manager` de `[tools]` en `false`, y sin atajos tuyos en teclas que Windows se reserva, no se instala.
 - **Sin privilegios.** Tessera no se ejecuta como administrador ni instala servicios o
   controladores. El ayudante opcional (`helper.rs`) sí es de administrador, pero solo
   acepta dos mensajes numéricos: colocar una ventana y mostrarla u ocultarla. Vive en
@@ -142,8 +165,13 @@ programa dueño de cada icono igual que los manda Windows.
 - **Recuperación.** Antes de ocultar una ventana o cambiar un ajuste se anota en
   `%LOCALAPPDATA%\Tessera\estado.json`. Se deshace al salir, con `tesserac restore` o,
   tras un cierre forzado, gracias al repaso.
-- **Finalizar tarea.** Solo a petición, desde el menú de un programa, y con los permisos del
-  usuario: Windows impide terminar así los de administrador y los del sistema.
+- **Finalizar tarea.** Solo a petición, desde el menú de un programa o el Administrador de
+  tareas, y con los permisos del usuario. Para uno de administrador, Windows pide confirmación
+  cada vez. Los procesos sin los que Windows no funciona no se ofrecen. Antes de terminar uno se
+  comprueba que sigue siendo el que elegiste.
+- **Programas de inicio.** El Administrador de tareas usa el mismo interruptor que
+  Configuración, y solo para los del usuario actual. Es un cambio tuyo en Windows: no se deshace
+  al salir de Tessera.
 
 ## Decisiones
 

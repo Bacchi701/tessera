@@ -3,6 +3,7 @@ name: CI
 # Al fusionar no se repite: es lo que el PR acaba de probar, y `publicar.yml` compila.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -19,31 +20,59 @@ jobs:
     name: Núcleo y formato
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      tessera: ${{ steps.toca.outputs.tessera }}
+      tareas: ${{ steps.toca.outputs.tareas }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - run: cargo fmt --check
       - run: cargo test --locked -p tessera-core
+      # Los minutos de Windows son caros. Con el PR en borrador, cada empujón prueba solo lo
+      # que toca; al marcarlo como listo, y en cualquier duda, todo.
+      - name: Qué hay que probar
+        id: toca
+        env:
+          BORRADOR: ${{ github.event.pull_request.draft && github.event.action == 'synchronize' }}
+          ANTES: ${{ github.event.before }}
+          AHORA: ${{ github.event.after }}
+        run: |
+          tessera=si tareas=si
+          if [ "$BORRADOR" = true ] && cambios=$(git diff --name-only "$ANTES" "$AHORA"); then
+            codigo=$(grep -vE '^(docs/|README\.md$|LICENCIAS\.txt$)' <<< "$cambios" || true)
+            [ -n "$codigo" ] || tareas=no
+            grep -qvE '^(crates/tareas/|crates/core/src/(tasks|tasks_view|startup)\.rs$|$)' <<< "$codigo" || tessera=no
+          fi
+          printf 'tessera=%s\ntareas=%s\n' $tessera $tareas | tee -a "$GITHUB_OUTPUT"
 
   windows:
     name: Windows
     needs: nucleo
+    if: needs.nucleo.outputs.tareas == 'si'
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Análisis
         run: cargo clippy --locked --release --all-targets -- -D warnings
+      # Antes que las pruebas: abren los ejecutables que hay junto a `tessera.exe`.
+      - name: Compilar
+        id: compilar
+        run: cargo build --locked --release
+      - name: Pruebas del Administrador de tareas
+        run: cargo test --locked --release -p tessera-tareas --no-fail-fast -- --nocapture
+        env:
+          RUST_BACKTRACE: 1
       - name: Pruebas en el escritorio
+        if: ${{ !cancelled() && steps.compilar.outcome == 'success' && needs.nucleo.outputs.tessera == 'si' }}
         run: cargo test --locked --release -p tessera --no-fail-fast -- --nocapture
         env:
           TESSERA_CAPTURA: ${{ github.workspace }}\captura.png
           RUST_BACKTRACE: 1
-      - name: Compilar
-        run: cargo build --locked --release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -52,4 +81,5 @@ jobs:
             captura.png
             target/release/tessera.exe
             target/release/tesserac.exe
+            target/release/tessera-tareas.exe
           if-no-files-found: warn
