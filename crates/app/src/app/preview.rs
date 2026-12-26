@@ -76,7 +76,8 @@ impl App {
     fn open_preview(&mut self, i: usize) {
         let Some(key) = self.apps.get(i).map(|a| a.key.clone()) else { return self.close_preview() };
         let bar = self.placed.iter().find(|p| self.pointer_in == Some(id(p.surface.hwnd)));
-        let Some((monitor, scale)) = bar.map(|p| (p.surface.monitor, p.surface.scale)) else { return };
+        let screen = bar.and_then(|p| self.screens.iter().find(|s| s.id == p.surface.monitor));
+        let Some((monitor, scale)) = screen.map(|s| (s.id, s.scale)) else { return };
         let now = self.now();
         match &mut self.preview {
             Some(p) if p.surface.monitor == monitor => {

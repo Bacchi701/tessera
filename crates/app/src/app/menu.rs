@@ -7,7 +7,7 @@ use super::panel::View;
 use super::{App, T_MENU};
 use crate::programs::How;
 use crate::surface::{self, Renderer, Surface};
-use crate::win::{self, id};
+use crate::win::{self, Screen, id};
 use crate::{autostart, helper, input, paths, programs, tweaks};
 use tessera_core::catalog::Group;
 use tessera_core::command::{Command, Panel, Power, WORKSPACES};
@@ -154,6 +154,7 @@ impl Menu {
 
 const TOP_BAR: Place = Place { section: "bar", nth: 0, key: "position" };
 const AUTOHIDE: Place = Place { section: "bar", nth: 0, key: "autohide" };
+const BAR_SCALE: Place = Place { section: "bar", nth: 0, key: "scale" };
 const COLORS: Place = Place { section: "theme", nth: 0, key: "colors" };
 
 fn one(section: &'static str, key: &'static str) -> Place {
@@ -342,6 +343,15 @@ impl App {
         if let Some(b) = s.bars.first() {
             let top = b.edge == Edge::Top;
             let to = if top { "\"bottom\"" } else { "\"top\"" };
+            let sizes = [
+                (0.85, tr("Pequeña", "Small")),
+                (1.0, tr("Normal", "Normal")),
+                (1.15, tr("Grande", "Large")),
+                (1.3, tr("Muy grande", "Very large")),
+            ];
+            let sizes = sizes
+                .map(|(n, text)| Item::switch("", text, n == b.scale, Act::Set(vec![(BAR_SCALE, format!("{n:?}"))])));
+            v.push(Item::more("", tr("Tamaño de la barra", "Bar size"), sizes.into()));
             v.push(flag(
                 "",
                 tr("Ocultar la barra automáticamente", "Automatically hide the bar"),
@@ -837,28 +847,29 @@ impl App {
             return;
         };
         let hwnd = id(surface.hwnd);
-        let area = self.panel_area(&screen);
+        let area = self.menu_area(&screen);
         self.menu = Some(Menu { about, renderer, levels: vec![], closing: None, back, over: 0 });
-        self.push_level(surface, items, 0, |(w, h)| {
-            let gap = (8.0 * screen.scale).round() as i32;
-            match at {
-                At::Bar(r) => {
-                    let x = r.x + (r.w - w) / 2;
-                    let x = x.min(area.right() - gap - w).max(area.x + gap);
-                    let below = py < area.y + area.h / 2;
-                    let y = if below { area.y + gap } else { area.bottom() - gap - h };
-                    (Rect::new(x, y, w, h), if below { -TRAVEL } else { TRAVEL })
-                }
-                At::Point(x, y) => {
-                    let x = if x + w > area.right() { x - w } else { x };
-                    let up = y + h > area.bottom();
-                    let y = if up { y - h } else { y };
-                    let y = y.min(area.bottom() - h).max(area.y);
-                    (Rect::new(x.max(area.x), y, w, h), if up { TRAVEL } else { -TRAVEL })
-                }
+        self.push_level(surface, items, 0, |(w, h)| match at {
+            At::Bar(r) => {
+                let x = (r.x + (r.w - w) / 2).min(area.right() - w).max(area.x);
+                let below = py < area.y + area.h / 2;
+                let y = if below { area.y } else { area.bottom() - h };
+                (Rect::new(x, y, w, h), if below { -TRAVEL } else { TRAVEL })
+            }
+            At::Point(x, y) => {
+                let x = if x + w > area.right() { x - w } else { x };
+                let up = y + h > area.bottom();
+                let y = if up { y - h } else { y };
+                let y = y.min(area.bottom() - h).max(area.y);
+                (Rect::new(x.max(area.x), y, w, h), if up { TRAVEL } else { -TRAVEL })
             }
         });
         self.focus(Some(hwnd));
+    }
+
+    /// Donde caben los menús, con aire alrededor.
+    fn menu_area(&self, s: &Screen) -> Rect {
+        self.panel_area(s).inset((8.0 * s.scale).round() as i32)
     }
 
     /// Añade un nivel, donde diga `place` según lo que ocupe.
@@ -889,13 +900,17 @@ impl App {
 
     fn draw_level(&mut self, i: usize) {
         let now = self.now();
+        let Some(screen) = self.screens.iter().find(|s| Some(s.id) == self.menu_on()) else { return };
+        let area = self.menu_area(screen);
         let Some(m) = &mut self.menu else { return };
         let Some(l) = m.levels.get_mut(i) else { return };
         let ((w, h), scene) = menu::draw(&l.items, l.selected, &self.look, &m.renderer);
         let px = |v: f32| (v * l.surface.scale).round() as i32;
         let old = l.surface.rect;
-        // Si cambia de alto, sigue apoyado en el mismo lado.
+        // Si cambia de alto, sigue apoyado en el mismo lado. Desde él se puede agrandar la
+        // barra, que entonces lo empuja.
         let y = if l.slide > 0.0 { old.bottom() - px(h) } else { old.y };
+        let y = y.min(area.bottom() - px(h)).max(area.y);
         let rect = Rect::new(old.x, y, px(w), px(h));
         if let Err(e) = l.surface.present(&m.renderer, rect, scene, now) {
             crate::log::line(&format!("menú: {}", e.message()));
@@ -1007,7 +1022,7 @@ impl App {
             let Some(screen) = self.screens.iter().find(|s| s.id == l.surface.monitor).copied() else { return };
             self.keep_levels(level + 1);
             let Ok(surface) = Surface::panel(screen.id, scale, false) else { return };
-            let area = self.panel_area(&screen);
+            let area = self.menu_area(&screen);
             self.push_level(surface, items, n, |(w, h)| {
                 let lap = (4.0 * scale).round() as i32;
                 let right = parent.right() - lap;

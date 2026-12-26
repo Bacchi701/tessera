@@ -161,7 +161,7 @@ impl App {
         let on = |s: &Screen, which: Screens| which == Screens::All || s.primary;
         for s in self.screens.clone() {
             for (i, b) in self.settings.bars.iter().enumerate().filter(|(_, b)| self.bars_on && on(&s, b.screens)) {
-                let Ok(surface) = Surface::new(s.id, s.scale, true) else { continue };
+                let Ok(surface) = Surface::new(s.id, s.scale * b.scale, true) else { continue };
                 let (bar, appbar) = reserve(&surface, &s, b);
                 if s.primary {
                     notify::place(bar);
@@ -481,7 +481,7 @@ fn appbar(h: HWND) -> APPBARDATA {
 /// Reserva espacio en el borde para que las ventanas maximizadas no tapen la barra. Una
 /// que se esconde no lo necesita: solo se registra para saber si algo ocupa la pantalla.
 fn reserve(s: &Surface, screen: &Screen, b: &config::Bar) -> (Rect, bool) {
-    let h = ((b.height + b.margin) * screen.scale).round() as i32;
+    let h = ((b.height + b.margin) * s.scale).round() as i32;
     let (f, top) = (screen.full, b.edge == Edge::Top);
     let along = |r: Rect| Rect::new(r.x, if top { r.y } else { r.bottom() - h }, r.w, h);
     let mut d = appbar(s.hwnd);

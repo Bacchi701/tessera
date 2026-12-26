@@ -51,6 +51,27 @@ fn se_esconde_y_vuelve() {
     assert_eq!(bar(), first, "la misma ventana");
     t.choose("Azul");
     until("el de antes", || t.item("Azul").is_some_and(|i| i["on"] == true));
+
+    // Más grande con todo lo que lleva dentro: las ventanas le hacen sitio y los menús que
+    // hay encima se apartan.
+    let place = |h: isize| win::window_rect(win::hwnd(h)).unwrap();
+    let normal = place(bar()).h;
+    t.choose("Tamaño de la barra");
+    t.choose("Muy grande");
+    until("muy grande", || t.item("Muy grande").is_some_and(|i| i["on"] == true));
+    let large = place(bar());
+    assert_eq!(large.h, (normal as f32 * 1.3).round() as i32);
+    assert!(t.button("App(0)").unwrap().w > apps.w, "también lo de dentro");
+    until("más sitio", || t.tile(a).unwrap().bottom() == low - (large.h - normal) && settled(&t, a));
+    for l in state()["menu"].as_array().unwrap() {
+        let menu = place(l["window"].as_i64().unwrap() as isize);
+        assert!(menu.bottom() < large.y, "{menu:?} tapa {large:?}");
+    }
+    wait(400);
+    capture("b-grande");
+    t.choose("Normal");
+    until("el tamaño de antes", || t.item("Normal").is_some_and(|i| i["on"] == true));
+    until("y su sitio", || t.tile(a).unwrap().bottom() == low && settled(&t, a));
     t.choose("Ocultar la barra");
     until("se esconde sola", || t.item("Ocultar la barra").is_some_and(|i| i["on"] == true));
     until("las ventanas ocupan su sitio", || t.tile(a).unwrap().bottom() == full.bottom() - 8 && settled(&t, a));

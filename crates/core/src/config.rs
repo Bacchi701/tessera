@@ -265,6 +265,8 @@ pub enum Screens {
 struct RawBar {
     position: Edge,
     monitor: Screens,
+    /// Agranda o encoge la barra con todo lo que lleva dentro.
+    scale: f32,
     height: f32,
     margin: f32,
     radius: f32,
@@ -284,6 +286,7 @@ impl Default for RawBar {
         Self {
             position: Edge::Top,
             monitor: Screens::All,
+            scale: 1.0,
             height: 32.0,
             margin: 0.0,
             radius: 0.0,
@@ -429,6 +432,7 @@ struct RawNode {
 pub struct Bar {
     pub edge: Edge,
     pub screens: Screens,
+    pub scale: f32,
     pub height: f32,
     pub margin: f32,
     pub radius: f32,
@@ -625,6 +629,7 @@ impl Ctx<'_> {
         Ok(Bar {
             edge: b.position,
             screens: b.monitor,
+            scale: within("scale", b.scale, 0.5, 2.0)?,
             height: within("height", b.height, 12.0, 200.0)?,
             margin: within("margin", b.margin, 0.0, 200.0)?,
             radius: within("radius", b.radius, 0.0, 100.0)?,
@@ -689,7 +694,7 @@ impl Settings {
     /// Lo que decide cuántas barras y widgets hay y qué sitio ocupan. Si no cambia, basta
     /// con volver a dibujarlos.
     pub fn shape(&self) -> impl PartialEq + use<> {
-        let bar = |b: &Bar| (b.edge, b.screens, b.height.to_bits(), b.margin.to_bits(), b.autohide);
+        let bar = |b: &Bar| (b.edge, b.screens, [b.scale, b.height, b.margin].map(f32::to_bits), b.autohide);
         let widget = |w: &Widget| (w.screens, w.layer);
         (self.bars.iter().map(bar).collect::<Vec<_>>(), self.widgets.iter().map(widget).collect::<Vec<_>>())
     }
@@ -888,6 +893,15 @@ mod tests {
             let e = Settings::parse(text).unwrap_err();
             assert!(e.contains(expect), "{text} -> {e}");
         }
+    }
+
+    #[test]
+    fn el_tamano_de_la_barra_cambia_el_sitio_que_ocupa() {
+        let bar = |text: &str| Settings::parse(&format!("[[bar]]\n{text}"));
+        assert_eq!(bar("").unwrap().bars[0].scale, 1.0);
+        assert!(bar("scale = 1").unwrap().shape() == bar("").unwrap().shape());
+        assert!(bar("scale = 1.15").unwrap().shape() != bar("").unwrap().shape());
+        assert!(bar("scale = 9").unwrap_err().contains("scale"));
     }
 
     #[test]

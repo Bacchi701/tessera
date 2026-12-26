@@ -106,11 +106,11 @@ Si coinciden varias reglas, manda la última.
 
 ## Barra
 
-`[[bar]]` admite `position`, `monitor`, `height`, `margin`, `radius`, `padding`,
-`gap`, `background` y las listas `left`, `center` y `right`. Puedes poner varias. Con
-`islands = true` cada lista lleva su propio fondo y entre ellas se ve el escritorio. Con
-`autohide = true` la barra se esconde sola, deja su sitio a las ventanas y vuelve al llevar el
-ratón a su borde.
+`[[bar]]` admite `position`, `monitor`, `scale`, `height`, `margin`, `radius`, `padding`,
+`gap`, `background` y las listas `left`, `center` y `right`. Puedes poner varias. `scale`
+agranda o encoge la barra con todo lo que lleva dentro, de 0.5 a 2. Con `islands = true`
+cada lista lleva su propio fondo y entre ellas se ve el escritorio. Con `autohide = true` la
+barra se esconde sola, deja su sitio a las ventanas y vuelve al llevar el ratón a su borde.
 
 ## Widgets
 

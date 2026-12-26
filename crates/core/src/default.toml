@@ -72,6 +72,7 @@ web = "https://www.google.com/search?q={}"
 [[bar]]
 position = "bottom"     # top, bottom
 monitor = "all"         # all, primary
+scale = 1.0             # 0.85 la encoge con todo lo que lleva dentro; 1.3 la agranda
 height = 48
 margin = 8
 radius = 14
