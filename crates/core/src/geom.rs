@@ -27,6 +27,13 @@ impl Rect {
     pub fn covers(&self, o: &Rect) -> bool {
         self.x <= o.x && self.y <= o.y && self.right() >= o.right() && self.bottom() >= o.bottom()
     }
+    /// Si alguna esquina sigue donde estaba. Al tirar de un borde de una ventana siempre queda
+    /// una; al moverla entera, ninguna.
+    pub fn keeps_corner(&self, now: &Rect) -> bool {
+        let same = |a: i32, b: i32| (a - b).abs() <= 4;
+        (same(self.x, now.x) || same(self.right(), now.right()))
+            && (same(self.y, now.y) || same(self.bottom(), now.bottom()))
+    }
     /// Reduce el rectángulo por cada lado sin llegar nunca a tamaño nulo.
     pub fn inset(&self, by: i32) -> Rect {
         let by = by.max(0);
@@ -97,6 +104,24 @@ mod tests {
         let diagonal = Rect::new(110, 200, 100, 100);
         assert_eq!(neighbor(from, Dir::Right, &[diagonal, recta]), Some(1));
         assert_eq!(neighbor(from, Dir::Left, &[diagonal, recta]), None);
+    }
+
+    #[test]
+    fn tirar_de_un_borde_no_es_mover() {
+        let r = Rect::new(10, 40, 500, 300);
+        // Cada borde y cada esquina, hacia fuera y hacia dentro.
+        for by in [-90, 0, 90] {
+            for (l, t, rr, b) in [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1), (1, 1, 0, 0), (0, 0, 1, 1)] {
+                let now = Rect::new(r.x + l * by, r.y + t * by, r.w + (rr - l) * by, r.h + (b - t) * by);
+                assert!(r.keeps_corner(&now), "{now:?}");
+            }
+        }
+        // En línea recta y en diagonal.
+        for (x, y) in [(400, 0), (0, 300), (200, -30)] {
+            assert!(!r.keeps_corner(&Rect::new(r.x + x, r.y + y, r.w, r.h)), "{x} {y}");
+        }
+        // Al pasar a otro monitor cambia también de tamaño.
+        assert!(!r.keeps_corner(&Rect::new(1930, 60, 750, 450)));
     }
 
     #[test]

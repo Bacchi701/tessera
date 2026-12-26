@@ -290,6 +290,9 @@ struct App {
     /// Ventana que el usuario tiene agarrada con el ratón.
     dragging: Option<isize>,
     dragged_at: Instant,
+    /// Cómo era al agarrarla, y si lo que se mueve es solo uno de sus bordes.
+    grabbed: Option<Rect>,
+    pulling: bool,
     /// Ventanas que no quedaron donde se les pidió y cuántas veces.
     stubborn: HashMap<isize, u8>,
     /// Lo preguntado al programa de cada ventana desde que se colocó.
@@ -428,6 +431,8 @@ impl App {
                 leaving: vec![],
                 dragging: None,
                 dragged_at: Instant::now(),
+                grabbed: None,
+                pulling: false,
                 stubborn: HashMap::new(),
                 asked: HashMap::new(),
                 patient: false,
@@ -964,7 +969,11 @@ impl App {
                 self.hurry();
                 self.follow_moves();
                 if self.wm.tile_of(h).is_some() && !self.activity.paused {
+                    let w = win::hwnd(h);
                     self.dragging = Some(h);
+                    // De una maximizada no se tira: se encoge ella sola al empezar a moverla.
+                    self.grabbed = win::visible_rect(w).filter(|_| !unsafe { IsZoomed(w) }.as_bool());
+                    self.pulling = false;
                 }
             }
             EVENT_SYSTEM_MOVESIZEEND => self.on_drag_end(h),
@@ -1150,19 +1159,21 @@ impl App {
         }
     }
 
-    /// Con cambio de tamaño se ajusta el reparto; si solo se movió, se intercambia
-    /// con la ventana sobre la que está el puntero. Devuelve si cambió algo.
+    /// Si se tira de un borde se ajusta el reparto; si se mueve entera, se intercambia con la
+    /// ventana sobre la que está el puntero. Devuelve si cambió algo.
     fn follow_drag(&mut self, h: isize) -> bool {
         let (Some(old), Some(new)) = (self.wm.tile_of(h), win::visible_rect(win::hwnd(h))) else { return false };
-        if (old.w - new.w).abs() > 4 || (old.h - new.h).abs() > 4 {
+        // Comparar con su hueco no basta: al cruzarse con otra recibe el de esa, que puede ser
+        // de otro tamaño, y ella conserva el suyo hasta que se suelta.
+        let far = |a: i32, b: i32| (a - b).abs() > 4;
+        self.pulling =
+            self.grabbed.is_some_and(|g| g.keeps_corner(&new) && (self.pulling || far(g.w, new.w) || far(g.h, new.h)));
+        if self.pulling {
             let snap = |a: i32, b: i32| if (a - b).abs() <= 4 { a } else { b };
             let (l, t) = (snap(old.x, new.x), snap(old.y, new.y));
             let (r, b) = (snap(old.right(), new.right()), snap(old.bottom(), new.bottom()));
-            // Al soltar una ventana maximizada cambia de tamaño y también de sitio.
-            if l == old.x || r == old.right() || t == old.y || b == old.bottom() {
-                self.wm.resized(h, Rect::new(l, t, r - l, b - t));
-                return self.wm.tile_of(h) != Some(old);
-            }
+            self.wm.resized(h, Rect::new(l, t, r - l, b - t));
+            return self.wm.tile_of(h) != Some(old);
         }
         let mut p = POINT::default();
         let _ = unsafe { GetCursorPos(&mut p) };
