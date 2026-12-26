@@ -34,7 +34,13 @@ fn ventana() {
     let column = |r: tessera_core::geom::Rect| -> Vec<u32> {
         pixels(&(0..40).map(|i| (r.x + 20 + i * 3, r.y + 60 + i * 4)).collect::<Vec<_>>())
     };
-    let before = column(r);
+    // Recién restaurada todavía se está moviendo.
+    let mut before = column(r);
+    until("quieta", || {
+        wait(400);
+        let last = std::mem::replace(&mut before, column(r));
+        last == before
+    });
     let over = open("encima", NORMAL);
     let place = SWP_SHOWWINDOW | SWP_NOACTIVATE;
     unsafe { SetWindowPos(hwnd(over), Some(HWND_TOPMOST), r.x, r.y, r.w, r.h, place) }.unwrap();

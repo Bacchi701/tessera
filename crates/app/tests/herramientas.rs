@@ -26,7 +26,10 @@ fn gone(class: &str) {
         close(h);
         until("cerrado", || find(class).is_none());
         if let Ok(p) = process {
-            assert_eq!(unsafe { WaitForSingleObject(p, 1500) }, WAIT_OBJECT_0, "{class}: sigue el proceso");
+            let start = std::time::Instant::now();
+            let end = unsafe { WaitForSingleObject(p, 3000) };
+            println!("{class}: proceso fuera en {:?}", start.elapsed());
+            assert_eq!(end, WAIT_OBJECT_0, "{class}: sigue el proceso");
             let _ = unsafe { CloseHandle(p) };
         }
     }

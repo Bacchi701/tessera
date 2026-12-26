@@ -25,7 +25,9 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::RemoteDesktop::*;
-use windows::Win32::System::Threading::{CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, INFINITE, ReleaseMutex, TerminateProcess, WaitForSingleObject,
+};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -919,14 +921,16 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         win::to_front(hwnd);
         pump();
         let _ = WTSUnRegisterSessionNotification(hwnd);
-        // Fuera del préstamo: cerrar la ventana vuelve a llamar a `wndproc`.
         let last = FRAME.with(|f| f.borrow_mut().take());
-        if let Some(f) = &last {
+        if let Some(mut f) = last {
             f.window.remember(f.program.keep());
+            f.window.liquid.worked();
+            // Quien la vuelva a abrir ya no tiene que esperar a que termine este proceso.
+            let _ = ReleaseMutex(only);
+            // No queda nada por guardar. Recoger el vidrio pieza a pieza ha llegado a tardar
+            // más de segundo y medio sin tarjeta gráfica; Windows lo hace de una vez.
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
         }
-        // Quien la vuelva a abrir ya no tiene que esperar a que termine este proceso.
-        let _ = ReleaseMutex(only);
-        drop(last);
     }
     0
 }
