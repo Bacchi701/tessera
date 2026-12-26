@@ -159,6 +159,10 @@ fn accept(msg: Msg, slides: &mut HashMap<isize, Slide>, now: f64, notify: isize)
             return;
         }
     };
+    // Hace falta el ayudante y no está: que lo llame quien puede.
+    let denied = |h: isize| {
+        let _ = unsafe { PostMessageW(Some(win::hwnd(notify)), crate::app::WM_DENIED, WPARAM(h as usize), LPARAM(0)) };
+    };
     for (h, to) in batch.moves {
         let Some(cur) = win::window_rect(win::hwnd(h)) else {
             slides.remove(&h);
@@ -175,9 +179,7 @@ fn accept(msg: Msg, slides: &mut HashMap<isize, Slide>, now: f64, notify: isize)
             slides.remove(&h);
             // Ventana de un programa elevado: Windows solo deja moverla al ayudante.
             if e.code() == E_ACCESSDENIED && !helper::place(h, to) {
-                let _ = unsafe {
-                    PostMessageW(Some(win::hwnd(notify)), crate::app::WM_DENIED, WPARAM(h as usize), LPARAM(0))
-                };
+                denied(h);
             }
             continue;
         }
@@ -190,10 +192,14 @@ fn accept(msg: Msg, slides: &mut HashMap<isize, Slide>, now: f64, notify: isize)
         }
     }
     for h in batch.show {
-        helper::show(h, SW_SHOWNA);
+        if !helper::show(h, SW_SHOWNA) {
+            denied(h);
+        }
     }
     for h in batch.hide {
         slides.remove(&h);
-        helper::show(h, SW_HIDE);
+        if !helper::show(h, SW_HIDE) {
+            denied(h);
+        }
     }
 }

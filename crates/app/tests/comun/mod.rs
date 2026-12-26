@@ -62,6 +62,23 @@ impl Tessera {
         let s = self.ask("query state");
         Some(rect(&s["tiles"].as_array()?.iter().find(|t| t["window"] == h)?["rect"]))
     }
+    /// Dónde está el botón que da una orden, en la barra o en el panel abierto.
+    pub fn button(&self, does: &str) -> Option<Rect> {
+        let s = self.ask("query state");
+        s["buttons"].as_array()?.iter().find(|b| b["does"] == does).map(|b| rect(&b["rect"]))
+    }
+    /// Un elemento de los menús abiertos, por cómo empieza su texto.
+    pub fn item(&self, text: &str) -> Option<Value> {
+        let s = self.ask("query state");
+        let all = s["menu"].as_array()?.iter().flat_map(|l| l["items"].as_array().cloned().unwrap_or_default());
+        all.into_iter().find(|i| i["text"].as_str().is_some_and(|t| t.starts_with(text)) && i["active"] == true)
+    }
+    /// Pulsa un elemento de los menús abiertos.
+    pub fn choose(&self, text: &str) {
+        until(text, || self.item(text).is_some());
+        let (x, y) = rect(&self.item(text).unwrap()["rect"]).center();
+        click(x, y);
+    }
     pub fn log(&self) -> String {
         std::fs::read_to_string(self.dir.join("tessera.log")).unwrap_or_default()
     }
@@ -86,7 +103,7 @@ impl Drop for Tessera {
     }
 }
 
-fn spawn_limited(exe: &str) -> u32 {
+pub fn spawn_limited(exe: &str) -> u32 {
     use windows::Win32::Security::*;
     use windows::Win32::System::Threading::*;
     use windows::core::{PWSTR, w};
@@ -247,11 +264,36 @@ pub fn click_with(button: [MOUSE_EVENT_FLAGS; 2], x: i32, y: i32) {
     let _ = unsafe { SetCursorPos(x, y) };
     wait(60);
     for flags in button {
-        let mi = MOUSEINPUT { dwFlags: flags, ..Default::default() };
-        let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
-        unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+        press(flags);
         wait(40);
     }
+}
+
+/// Un botón del ratón, donde esté el puntero.
+pub fn press(flags: MOUSE_EVENT_FLAGS) {
+    let mi = MOUSEINPUT { dwFlags: flags, ..Default::default() };
+    let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
+    unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+}
+
+/// Lleva el puntero a un sitio poco a poco, como una mano.
+pub fn glide(to: (i32, i32)) {
+    let mut p = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut p) };
+    for i in 1..=12 {
+        let _ = unsafe { SetCursorPos(p.x + (to.0 - p.x) * i / 12, p.y + (to.1 - p.y) * i / 12) };
+        wait(15);
+    }
+}
+
+pub fn right_click(x: i32, y: i32) {
+    click_with([MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP], x, y);
+}
+
+/// Un atajo: mantiene las primeras y pulsa la última.
+pub fn chord(keys: &[VIRTUAL_KEY]) {
+    keys.iter().for_each(|k| key(*k, true));
+    keys.iter().rev().for_each(|k| key(*k, false));
 }
 
 pub fn front() -> isize {
@@ -278,6 +320,17 @@ pub fn pixel(x: i32, y: i32) -> u32 {
         ReleaseDC(None, dc);
         c
     }
+}
+
+/// Un punto de la pantalla se ve de un color. Al encoger, el compositor redondea un poco.
+pub fn looks(at: (i32, i32), color: u32) -> bool {
+    let part = |c: u32, i: u32| (c >> (8 * i) & 0xFF) as i32;
+    let now = pixel(at.0, at.1);
+    let same = (0..3).all(|i| (part(now, i) - part(color, i)).abs() <= 4);
+    if !same {
+        println!("en {at:?} se ve {now:06x} y no {color:06x}");
+    }
+    same
 }
 
 /// Deja en el registro una captura de pantalla reducida, para poder verla desde
@@ -327,4 +380,18 @@ fn screen_bmp() -> Vec<u8> {
         out.extend(px);
         out
     }
+}
+
+/// Los equipos de la integración continua no tienen tarjeta gráfica: se le pide a
+/// Windows que ponga los efectos de todas formas, para poder ver el vidrio.
+/// Solo al mirar las capturas: con `--nocapture`.
+pub fn force_effects() {
+    if std::env::var_os("CI").is_none() || !std::env::args().any(|a| a == "--nocapture") {
+        return;
+    }
+    let s = "New-Item 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm' -Force -ErrorAction SilentlyContinue | Out-Null; \
+        Set-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm' ForceEffectMode 2 -Type DWord; \
+        Stop-Process -Name dwm -Force; Start-Sleep 4";
+    let _ = Command::new("powershell").args(["-NoProfile", "-Command", s]).status();
+    wait(1000);
 }

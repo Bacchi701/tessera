@@ -15,11 +15,12 @@ fn main() {
             }
         }
         ["--musica"] => music::print(),
-        ["--abrir", target] => {
-            if let Err(e) = programs::open_here(target) {
+        [how, target] if let Some(how) = programs::How::parse(how) => {
+            if let Err(e) = programs::open_here(how, target) {
                 log::line(&format!("no se pudo abrir {target}: {}", e.message()));
             }
         }
+        [guard::TIDY] => guard::tidy(),
         ["--guardia", pid] => guard::detach(number(pid)),
         ["--vigila", pid] => guard::run(number(pid)),
         ["--ayudante"] => helper::run(),
@@ -30,6 +31,8 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        // Sin órdenes lo abre el usuario, o Windows al iniciar la sesión.
+        [] if guard::hand_over() => {}
         _ => std::process::exit(app::run()),
     }
 }

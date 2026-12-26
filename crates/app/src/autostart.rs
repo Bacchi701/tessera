@@ -1,5 +1,5 @@
+use crate::paths;
 use crate::win::wide;
-use std::path::PathBuf;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::*;
 use windows::core::w;
@@ -13,9 +13,7 @@ pub fn set(on: bool) -> Result<(), String> {
         if !exe.exists() {
             return Err(format!("no se encontró {}", exe.display()));
         }
-        // Abierto desde el zip, Windows lo deja en una carpeta que después borra.
-        let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
-        if real(exe.clone()).starts_with(real(std::env::temp_dir())) {
+        if paths::is_temporary(&exe) {
             return Err("extrae antes Tessera en una carpeta fija".into());
         }
         // Entre comillas: sin ellas una ruta con espacios podría lanzar otro programa.

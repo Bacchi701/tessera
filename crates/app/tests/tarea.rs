@@ -1,0 +1,135 @@
+//! Abierto como lo abre una persona, Tessera es un solo proceso: el Programador de tareas
+//! de Windows vigila por si se cierra a la fuerza. Usa la tarea y las carpetas de verdad,
+//! así que solo se hace en la integración continua.
+#![cfg(windows)]
+
+mod comun;
+
+use comun::*;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+use tessera_app::ipc::request;
+use tessera_app::win::{self, id};
+use tessera_core::config::DEFAULT;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+/// Los procesos de Tessera: número y con qué orden se abrió.
+fn processes() -> Vec<(u32, String)> {
+    let script =
+        "Get-CimInstance Win32_Process -Filter \"Name='tessera.exe'\" | % { \"$($_.ProcessId) $($_.CommandLine)\" }";
+    let out = Command::new("powershell").args(["-NoProfile", "-Command", script]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.lines().filter_map(|l| l.split_once(' ')).map(|(p, c)| (p.parse().unwrap(), c.to_string())).collect()
+}
+
+fn task_name() -> String {
+    format!("Tessera-{}", win::user_sid().unwrap())
+}
+
+/// Lo abre como al pulsar su icono: ese proceso pide a la tarea que lo abra, y termina.
+fn start(exe: &Path) {
+    let began = Instant::now();
+    assert!(Command::new(exe).status().unwrap().success());
+    println!("abierto en {:?}", began.elapsed());
+    until("en marcha", || request("query state").is_ok());
+}
+
+fn kill(more: &[&str]) {
+    let pid = processes()[0].0.to_string();
+    Command::new("taskkill").args(["/F", "/PID", &pid]).args(more).status().unwrap();
+}
+
+/// Lo que se usa de verdad se quita al acabar, vaya bien o mal.
+struct Clean(Vec<PathBuf>);
+
+impl Drop for Clean {
+    fn drop(&mut self) {
+        let _ = request("quit");
+        wait(1500);
+        for dir in &self.0 {
+            println!("--- {}\n{}", dir.display(), std::fs::read_to_string(dir.join("tessera.log")).unwrap_or_default());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = tessera_app::guard::remove_task();
+    }
+}
+
+#[test]
+fn un_solo_proceso_que_windows_vigila() {
+    if std::env::var_os("CI").is_none() {
+        println!("solo en la integración continua");
+        return;
+    }
+    let base = |v: &str| PathBuf::from(std::env::var_os(v).unwrap()).join("Tessera");
+    let _clean = Clean(vec![base("LOCALAPPDATA"), base("APPDATA")]);
+    let exe = Path::new(env!("CARGO_BIN_EXE_tessera"));
+    let bar = || win::taskbar().is_some_and(|h| visible(id(h)));
+    let find = |class: &str| win::top_level().into_iter().find(|h| win::class(*h) == class).map(id);
+
+    let keys = "[keys]\n\"ctrl+alt+shift+f9\" = \"exec notepad.exe\"";
+    std::fs::create_dir_all(base("APPDATA")).unwrap();
+    std::fs::write(base("APPDATA").join("tessera.toml"), DEFAULT.replacen("[keys]", keys, 1)).unwrap();
+    start(exe);
+    wait(3000);
+    let all = processes();
+    println!("{all:?} {}", request("query stats").unwrap()["data"]);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].1.ends_with("--tarea"), "{all:?}");
+    // Volver a abrirlo no hace nada.
+    start(exe);
+    assert_eq!(processes(), all);
+
+    // A la fuerza, con una ventana en otro escritorio y la barra de Windows quitada: todo
+    // vuelve a su sitio, y un programa abierto desde Tessera sigue.
+    let (a, b) = (window("una", false), window("otra", false));
+    until("las dos", || visible(a) && visible(b) && front() == b && !bar());
+    wait(700);
+    chord(&[VK_CONTROL, VK_MENU, VK_SHIFT, VK_F9]);
+    until("bloc de notas", || find("Notepad").is_some());
+    let note = find("Notepad").unwrap();
+    for (i, tree) in [&[] as &[&str], &["/T"]].into_iter().enumerate() {
+        until("la otra delante", || {
+            win::to_front(win::hwnd(b));
+            front() == b
+        });
+        wait(300);
+        request("send 2").unwrap();
+        until("oculta", || !visible(b));
+        wait(500);
+        let began = Instant::now();
+        kill(tree);
+        until("todo de vuelta", || visible(b) && visible(a) && bar());
+        println!("de vuelta a los {:?}", began.elapsed());
+        until("sin procesos", || processes().is_empty());
+        wait(3000);
+        assert!(visible(note), "lo abierto desde Tessera sigue: {i}");
+        start(exe);
+        until("en su sitio otra vez", || !bar());
+        wait(1500);
+    }
+
+    // Una copia nueva ocupa el lugar de la otra, y sigue siendo un solo proceso.
+    let copy = exe.with_file_name("nueva").join("tessera.exe");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::copy(exe, &copy).unwrap();
+    start(&copy);
+    wait(3000);
+    let all = processes();
+    assert!(all.len() == 1 && all[0].1.contains("nueva"), "{all:?}");
+    assert!(!bar());
+
+    // Al salir no queda ningún proceso, tampoco el repaso; y al dejarlo todo como estaba,
+    // tampoco la tarea ni el inicio con Windows.
+    let task = || Command::new("schtasks").args(["/query", "/tn", &task_name()]).status().unwrap().success();
+    let run = || {
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        Command::new("reg").args(["query", key, "/v", "Tessera"]).status().unwrap().success()
+    };
+    let cli = |line: &[&str]| Command::new(env!("CARGO_BIN_EXE_tesserac")).args(line).status().unwrap().success();
+    assert!(cli(&["autostart", "on"]) && run() && task());
+    assert!(cli(&["restore"]));
+    until("cerrada", || processes().is_empty() && bar());
+    assert!(!run() && !task());
+    [a, b, note].into_iter().for_each(close);
+}

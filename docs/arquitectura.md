@@ -17,16 +17,24 @@ principal los procesa de uno en uno, actualiza el modelo y aplica la diferencia.
 | Iconos de notificación | Cuando un programa cambia el suyo |
 | Canal de control | Cuando `tesserac` se conecta |
 
-Lo que gasta mucha memoria o necesita sobrevivir a Tessera va en procesos aparte, que
-son el mismo ejecutable con otra orden:
+Tessera es un solo proceso. Lo que gasta mucha memoria o carga bibliotecas que no hacen
+falta después va en otro aparte, el mismo ejecutable con otra orden, que hace una cosa y
+termina:
 
 | Proceso | Vida |
 | --- | --- |
 | Índice de programas e iconos | Un par de segundos cuando cambian los programas instalados |
 | Qué suena | Un instante al abrir los ajustes rápidos |
 | Abrir un programa | Hasta que enseña su ventana, tres segundos como mucho. Windows carga para ello decenas de bibliotecas, que así no se quedan en Tessera ni detienen su dibujo |
-| Guardián | Toda la sesión, dormido: menos de 1 MB en uso. No es hijo de Tessera, para que terminar su árbol de procesos no se lo lleve |
-| Ayudante de administrador | Opcional, solo mientras haya ventanas de administrador |
+| Repaso | Un instante después de que Tessera termine, para devolver lo que hubiera quedado a medias |
+| Ayudante de administrador | Opcional. Lo que tarda en colocar una ventana de administrador, o mientras tenga alguna oculta |
+
+Del repaso se encarga el Programador de tareas de Windows (`guard.rs`). Al abrir
+`tessera.exe`, este deja al día una tarea del usuario, sin horario ni permisos de
+administrador, le pide que se ejecute y termina. La tarea tiene dos acciones: la primera es
+Tessera y la segunda, el repaso, que Windows lanza en cuanto la primera acaba por el motivo
+que sea. Así no hace falta ningún proceso vigilando. Donde no se pueda usar una tarea vigila
+uno dormido, de menos de 1 MB.
 
 ## Rendimiento
 
@@ -37,10 +45,20 @@ son el mismo ejecutable con otra orden:
   el compositor de Windows mueve por su cuenta a la frecuencia del monitor. Mover o
   redimensionar las ventanas de verdad en cada cuadro obligaría a cada programa a
   redibujarse. Si el sistema no lo permite, se anima solo la posición.
+- **Vista general.** Usa el mismo escenario: las ventanas de verdad no se mueven ni cambian
+  de tamaño, lo que encoge son sus imágenes. Abierta y quieta no gasta nada.
+- **Vidrio.** Detrás de la barra y de los paneles va una ventana que solo enseña lo que hay
+  debajo, desenfocado (`glass.rs`). Lo calcula el compositor de Windows en la tarjeta
+  gráfica; Tessera le da la forma una vez. No crea un dispositivo de GPU propio y cuesta
+  medio MB. Con el ahorro de energía, sin transparencia en Windows o sin tarjeta gráfica, el
+  fondo es liso.
 - **Programas que tardan.** El tamaño mínimo de una ventana se le pregunta a su programa
   desde otro hilo, porque mientras carga puede no contestar. Hasta que atiende se le ve
   en su hueco gracias al escenario, segundo y medio como mucho, y la tardanza no se toma
   por un límite de tamaño. En cuanto se usa otra ventana, el escenario se retira.
+- **Ratón.** Windows avisa de lo que hace la ventana activa con lo mismo que del puntero que
+  pasa por ella, hasta mil veces por segundo. Al primer aviso que no interesa se deja de
+  escuchar un cuarto de segundo y después se mira si la ventana se movió.
 - **Barra y paneles.** Solo se repinta y se entrega a Windows la zona que cambia. Una
   lista que se desplaza mueve lo que ya estaba pintado y pinta la franja que asoma.
   Cuando no se mueve nada no hay ningún temporizador de animación.
@@ -49,8 +67,8 @@ son el mismo ejecutable con otra orden:
   pocas veces por minuto. Cada panel carga lo suyo al abrirse y lo suelta entero al
   cerrarse.
 - **Juegos.** Con una ventana a pantalla completa se detienen temporizadores,
-  dibujo y animaciones, y se oculta la barra de ese monitor. También con la sesión
-  bloqueada o la pantalla apagada. El ahorro de batería quita las animaciones.
+  dibujo y animaciones, y se oculta la barra de ese monitor con su vidrio. También con la
+  sesión bloqueada o la pantalla apagada. El ahorro de batería quita las animaciones.
 
 Los límites se comprueban en cada cambio: `crates/app/tests/consumo.rs` falla si el
 programa pasa de 16 MB o del 0,5 % de un núcleo en reposo, o si los paneles no devuelven
@@ -80,8 +98,8 @@ programa dueño de cada icono igual que los manda Windows.
 - **Teclado.** Los atajos usan `RegisterHotKey`, que solo entrega las combinaciones
   configuradas. La tecla Windows y Alt+Tab no se pueden registrar así y necesitan un
   gancho (`input.rs`): reconoce esas teclas, deja pasar las demás sin guardarlas ni
-  registrarlas y se quita en los juegos. Con `win = false` y `alt_tab = false` en
-  `[keyboard]` no se instala.
+  registrarlas y se quita en los juegos. Con las cuatro opciones de `[keyboard]` en `false`,
+  y sin atajos tuyos en teclas que Windows se reserva, no se instala.
 - **Sin privilegios.** Tessera no se ejecuta como administrador ni instala servicios o
   controladores. El ayudante opcional (`helper.rs`) sí es de administrador, pero solo
   acepta dos mensajes numéricos: colocar una ventana y mostrarla u ocultarla. Vive en
@@ -105,14 +123,17 @@ programa dueño de cada icono igual que los manda Windows.
   `exec`, `open`, `power` y `app`.
 - **Recuperación.** Antes de ocultar una ventana o cambiar un ajuste se anota en
   `%LOCALAPPDATA%\Tessera\estado.json`. Se deshace al salir, con `tesserac restore` o,
-  tras un cierre forzado, gracias al proceso guardián.
+  tras un cierre forzado, gracias al repaso.
+- **Finalizar tarea.** Solo a petición, desde el menú de un programa, y con los permisos del
+  usuario: Windows impide terminar así los de administrador y los del sistema.
 
 ## Decisiones
 
 | Decisión | Motivo |
 | --- | --- |
 | Rust con Win32 directo | Sin runtime ni recolector de basura; el ejecutable es pequeño |
-| Interfaz dibujada por CPU | Windows.UI.Composition pide un dispositivo de GPU y decenas de MB; aquí se pinta pocas veces |
+| Interfaz dibujada por CPU | Pintarla con la GPU pide un dispositivo propio y decenas de MB; aquí se pinta pocas veces. El compositor de Windows solo se usa para el vidrio, que no lo necesita |
+| Vigilar con el Programador de tareas | Ya está en marcha en todos los equipos. Un guardián propio era un proceso más a la vista para no hacer nada |
 | No inyectar código | Estabilidad con cada actualización de Windows y compatibilidad con los sistemas antitrampas. A cambio, no se puede modificar el Explorador por dentro |
 | Ocultar ventanas de otros escritorios | Desaparecen de la barra de tareas y no consumen dibujo. Exige la recuperación descrita arriba |
 | Comodines en vez de expresiones regulares | Un título malicioso no puede bloquear el programa |

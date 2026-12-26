@@ -1,7 +1,7 @@
 //! Canal de control local. Solo acepta al mismo usuario en este equipo y no
 //! permite lanzar programas.
 
-use crate::win::wide;
+use crate::win::{self, wide};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
@@ -14,9 +14,8 @@ use windows::Win32::Security::Authorization::*;
 use windows::Win32::Security::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Pipes::*;
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 
 const MAX_LINE: usize = 4096;
 const MAX_REPLY: u64 = 4 << 20;
@@ -32,33 +31,13 @@ pub fn drain() -> Vec<Request> {
     std::mem::take(&mut *QUEUE.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-fn user_sid() -> windows::core::Result<String> {
-    unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
-        let mut len = 0;
-        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-        // u64 para garantizar la alineación de TOKEN_USER.
-        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
-        let r = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr() as _), len, &mut len);
-        let _ = CloseHandle(token);
-        r?;
-        let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut s = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut s)?;
-        let out = s.to_string().unwrap_or_default();
-        LocalFree(Some(HLOCAL(s.0 as _)));
-        Ok(out)
-    }
-}
-
 fn pipe_name(sid: &str) -> String {
     format!(r"\\.\pipe\tessera-{sid}")
 }
 
 /// Arranca el servidor. Falla si otro proceso ya ocupa el nombre.
 pub fn serve(notify: isize) -> Result<(), String> {
-    let sid = user_sid().map_err(|e| e.message())?;
+    let sid = win::user_sid().map_err(|e| e.message())?;
     let name = wide(&pipe_name(&sid));
     let first = create(&name, &sid, true).map_err(|e| e.message())?;
     let first = first.0 as isize;
@@ -153,7 +132,7 @@ fn handle(raw: isize, notify: isize) {
 }
 
 fn connect() -> std::io::Result<std::fs::File> {
-    let sid = user_sid().map_err(std::io::Error::other)?;
+    let sid = win::user_sid().map_err(std::io::Error::other)?;
     let open = || {
         std::fs::OpenOptions::new()
             .read(true)

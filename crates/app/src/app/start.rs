@@ -3,10 +3,10 @@
 
 use super::App;
 use super::apps::image_id;
+use super::menu::{About, At, Tweak};
 use super::panel::View;
 use crate::index::{self, Index, Pictures};
 use crate::surface::{Renderer, Surface};
-use crate::tray::{self, Entry};
 use crate::usage::Usage;
 use crate::win::wide;
 use crate::{paths, programs};
@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tessera_core::anim::Track;
 use tessera_core::catalog::{Group, faded};
 use tessera_core::command::{Command, Power};
-use tessera_core::config::Settings;
+use tessera_core::panels::Look;
 use tessera_core::search;
 use tessera_core::start::{self, Fold, Item, Layout, Section, Shape, Start, Step};
 use tessera_core::ui::Scene;
@@ -207,7 +207,8 @@ impl Home {
     }
 
     /// El dibujo del panel, en un sitio de `room` puntos de alto.
-    pub fn draw(&mut self, index: &Index, set: &Settings, r: &Renderer, room: f32, scale: f32, now: f64) -> Drawn {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&mut self, index: &Index, k: &Look, es: bool, r: &Renderer, room: f32, scale: f32, now: f64) -> Drawn {
         self.height = start::height(room);
         let by = self.place(now, scale);
         self.load(index, r, by);
@@ -218,11 +219,11 @@ impl Home {
             selected: self.selected,
             height: self.height,
             scroll: by,
-            spanish: set.spanish,
+            spanish: es,
             confirm: self.confirm,
             loading: index.apps.is_empty(),
         };
-        start::start(&view, &set.look, r)
+        start::start(&view, k, r)
     }
 
     /// Lo que enseña, para las pruebas y `tesserac`.
@@ -432,67 +433,54 @@ impl App {
         }
     }
 
-    /// Menú de un programa: fijarlo, anclarlo o llevarlo a otro grupo.
-    fn app_options(&mut self, n: usize, at: Option<(i32, i32)>) {
-        const OPEN: usize = 1;
-        const PIN: usize = 2;
-        const FIRST: usize = 3;
-        const BAR: usize = 4;
-        const MOVE: usize = 10;
-        let es = self.settings.spanish;
-        let tr = |a: &'static str, b: &'static str| if es { a } else { b };
+    /// Menú de un programa: fijarlo, anclarlo, llevarlo a otro grupo…
+    pub(super) fn home_menu(&mut self, n: usize, at: Option<At>) {
+        let Some(p) = &self.panel else { return };
+        let View::Launcher(h) = &p.view else { return };
+        let Some(Act::App(i)) = h.acts.get(n) else { return };
+        let Some(app) = self.index.apps.get(*i).map(|a| a.id.clone()) else { return };
+        let under = p.surface.place_of(&Command::Pick(n)).map(|r| At::Point(r.x + 8, r.bottom()));
+        if let Some(at) = at.or(under) {
+            self.open_menu(About::Installed(app), at);
+        }
+    }
+
+    /// Grupo de un programa y su puesto entre los fijados, si está.
+    pub(super) fn home_place(&self, id: &str) -> Option<(Group, Option<usize>)> {
+        let Some(View::Launcher(h)) = self.panel.as_ref().map(|p| &p.view) else { return None };
+        let app = &self.index.apps[self.index.by_id(id)?];
+        let pins = h.saved.pins.as_ref().or(self.pins.as_ref());
+        let at = pins.and_then(|p| p.iter().position(|p| p.eq_ignore_ascii_case(id)));
+        Some((h.saved.group(app), at))
+    }
+
+    /// Hace lo que se eligió en el menú de un programa.
+    pub(super) fn tweak_home(&mut self, id: &str, what: Tweak) {
         let (index, bar) = (&self.index, self.pins.clone().unwrap_or_default());
         let Some(p) = self.panel.as_mut().filter(|p| !p.closing) else { return };
         let View::Launcher(h) = &mut p.view else { return };
-        let Some(Act::App(i)) = h.acts.get(n) else { return };
-        let Some(app) = index.apps.get(*i) else { return };
-        let (id, group) = (app.id.clone(), h.saved.group(app));
-        let has = |list: &[String]| list.iter().position(|p| p.eq_ignore_ascii_case(&id));
-        let mut pins = h.saved.pins.clone().unwrap_or_else(|| bar.clone());
-        let (pinned, in_bar) = (has(&pins), has(&bar).is_some());
-        let mut entries = vec![Entry::Item(OPEN, tr("Abrir", "Open")), Entry::Line];
-        entries.push(Entry::Item(
-            PIN,
-            if pinned.is_some() {
-                tr("Quitar de fijados", "Unpin from start")
-            } else {
-                tr("Fijar en el inicio", "Pin to start")
-            },
-        ));
-        if pinned.is_some_and(|i| i > 0) {
-            entries.push(Entry::Item(FIRST, tr("Poner el primero", "Move to front")));
-        }
-        entries.push(Entry::Item(
-            BAR,
-            if in_bar { tr("Desanclar de la barra", "Unpin from bar") } else { tr("Anclar a la barra", "Pin to bar") },
-        ));
-        let groups = Group::ALL.iter().enumerate().map(|(k, g)| Entry::Check(MOVE + k, g.title(es), *g == group));
-        entries.push(Entry::More(tr("Mover al grupo", "Move to group"), groups.collect()));
-
-        let under = || p.surface.place_of(&Command::Pick(n)).map(|r| (r.x + 8, r.bottom()));
-        let chosen = tray::popup(p.surface.hwnd, &entries, at.or_else(under));
-        match chosen {
-            OPEN => return self.choose(n),
-            PIN | FIRST => {
-                if let Some(i) = pinned {
-                    pins.remove(i);
-                }
-                if chosen == FIRST {
-                    pins.insert(0, id);
-                } else if pinned.is_none() {
-                    pins.push(id);
+        let mut pins = h.saved.pins.clone().unwrap_or(bar);
+        let at = pins.iter().position(|p| p.eq_ignore_ascii_case(id));
+        match what {
+            Tweak::Open => {
+                let same = |a: &Act| matches!(a, Act::App(i) if index.apps.get(*i).is_some_and(|a| a.id == id));
+                return h.acts.iter().position(same).into_iter().for_each(|n| self.choose(n));
+            }
+            Tweak::Pin(_) | Tweak::First => {
+                at.map(|i| pins.remove(i));
+                match what {
+                    Tweak::First => pins.insert(0, id.into()),
+                    Tweak::Pin(true) => pins.push(id.into()),
+                    _ => {}
                 }
                 h.saved.pins = Some(pins);
             }
-            BAR => {
+            Tweak::Bar => {
                 // Lo fijado deja de seguir a la barra en cuanto las dos son distintas.
                 h.saved.pins = Some(pins);
-                self.toggle_pin(&id);
+                self.toggle_pin(id);
             }
-            _ => match Group::ALL.get(chosen.wrapping_sub(MOVE)) {
-                Some(to) => drop(h.saved.groups.insert(id, *to)),
-                None => return,
-            },
+            Tweak::Group(to) => drop(h.saved.groups.insert(id.into(), to)),
         }
         let saved = self.home().map(|h| paths::save(SAVED, &h.saved));
         self.report(saved.unwrap_or(Ok(())));
@@ -521,11 +509,6 @@ impl App {
             WM_LBUTTONUP => {
                 if let Some(c) = p.surface.hit(x, y).map(|h| h.command.clone()) {
                     self.panel_command(&c);
-                }
-            }
-            WM_RBUTTONUP => {
-                if let Some(Command::Pick(n)) = p.surface.hit(x, y).map(|h| h.command.clone()) {
-                    self.app_options(n, None);
                 }
             }
             WM_MOUSEWHEEL => {
@@ -577,7 +560,7 @@ impl App {
                     VK_HOME => Step::First,
                     VK_END => Step::Last,
                     VK_RETURN => return h.selected.into_iter().for_each(|i| self.choose(i)),
-                    VK_APPS => return h.selected.into_iter().for_each(|i| self.app_options(i, None)),
+                    VK_APPS => return h.selected.into_iter().for_each(|i| self.home_menu(i, None)),
                     _ => return,
                 };
                 if h.acts.is_empty() {

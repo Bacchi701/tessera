@@ -103,6 +103,13 @@ impl Motion {
     }
 }
 
+/// De 0 a 1 en pasos contados. Para lo que se enciende o se apaga en el sitio: entre un
+/// paso y otro no se ve la diferencia, y cada uno que se ahorra es un dibujo menos.
+pub fn steps(v: f32) -> f32 {
+    const STEPS: f32 = 20.0;
+    (v.clamp(0.0, 1.0) * STEPS).round() / STEPS
+}
+
 /// Un valor que persigue a su destino. Si cambia de idea a medio camino, sigue
 /// desde donde está y con la velocidad que llevaba. El tiempo va en segundos.
 #[derive(Clone, Copy, Debug, PartialEq)]

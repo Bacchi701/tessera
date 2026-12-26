@@ -2,7 +2,7 @@
 //! y la marca del escritorio deslizándose. El modelo cambia de golpe; esto lo
 //! sigue a la velocidad de la vista.
 
-use crate::anim::Track;
+use crate::anim::{Track, steps};
 use crate::ui::{AppCell, Data, WsCell};
 
 /// Un programa de la barra según el modelo.
@@ -144,8 +144,8 @@ impl Live {
             image: a.image,
             index: a.index,
             shown: seen(&a.shown),
-            open: seen(&a.open),
-            active: seen(&a.active),
+            open: steps(a.open.at(now)),
+            active: steps(a.active.at(now)),
         }));
         d.workspaces.clear();
         d.workspaces.extend(self.spaces.iter().map(|s| WsCell {

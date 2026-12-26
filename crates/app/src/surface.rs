@@ -3,11 +3,14 @@
 //! cambió. No se crea un dispositivo de GPU, que por sí solo ocuparía decenas de
 //! MB, y en reposo el coste es cero.
 
+use crate::glass::{Glass, Pane, Piece};
+use crate::log;
 use crate::win::{self, wide};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use tessera_core::anim::Track;
+use std::rc::Rc;
+use tessera_core::anim::{Track, steps};
 use tessera_core::command::Command;
 use tessera_core::geom::Rect;
 use tessera_core::ui::{self, Align, Color, Font, Glow, Measure, Op, RectF, Scene, Scroll};
@@ -226,6 +229,21 @@ impl Renderer {
                     t.FillRectangle(&r, &brush(color)?);
                 }
             }
+            Op::Edge { rect, radius, line, top, bottom } => {
+                let stop = |position, c: &Color| D2D1_GRADIENT_STOP { position, color: color(*c) };
+                let stops = [stop(0.0, top), stop(1.0, bottom)];
+                let stops = t.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+                let down = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { x: rect.x, y: rect.y },
+                    endPoint: Vector2 { x: rect.x, y: rect.bottom() },
+                };
+                let light = t.CreateLinearGradientBrush(&down, None, &stops)?;
+                // Se traza por el centro de la línea, que va entera por dentro.
+                let r = rect.inset(line / 2.0);
+                let radius = (radius - line / 2.0).clamp(0.0, r.w.min(r.h) / 2.0);
+                let shape = D2D1_ROUNDED_RECT { rect: rectf(r), radiusX: radius, radiusY: radius };
+                t.DrawRoundedRectangle(&shape, &light, *line, None);
+            }
             Op::Text { rect, text, font, color, align } => {
                 let l = self.layout(text, font, rect.w, rect.h)?;
                 l.SetTextAlignment(match align {
@@ -418,6 +436,13 @@ pub struct Surface {
     /// Opacidad y desplazamiento vertical, para aparecer y desaparecer.
     pub alpha: u8,
     pub offset: i32,
+    /// Con qué se hace el vidrio de detrás, si se puede.
+    pub glass: Option<Rc<Glass>>,
+    /// Está pegada al borde de la pantalla: lo que falta en las puntas hasta sus botones.
+    pub reach: Option<f32>,
+    /// Está encima de las ventanas y les da sombra.
+    floats: bool,
+    pane: Option<Pane>,
     /// Un panel cambia a menudo y dura poco: conserva su mapa de bits. La barra
     /// solo lo tiene mientras se mueve algo; Windows guarda lo último entregado.
     lasting: bool,
@@ -440,10 +465,11 @@ impl Surface {
         Self::create(monitor, scale, WS_EX_NOACTIVATE | top)
     }
 
-    /// Panel que recibe el teclado.
-    pub fn panel(monitor: isize, scale: f32) -> Result<Self> {
-        let mut s = Self::create(monitor, scale, WS_EX_TOPMOST)?;
-        s.lasting = true;
+    /// Panel o menú, encima de todo. `keyboard` si recibe el teclado.
+    pub fn panel(monitor: isize, scale: f32, keyboard: bool) -> Result<Self> {
+        let quiet = if keyboard { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE };
+        let mut s = Self::create(monitor, scale, WS_EX_TOPMOST | quiet)?;
+        (s.lasting, s.floats) = (true, true);
         Ok(s)
     }
 
@@ -475,6 +501,10 @@ impl Surface {
             animated: true,
             alpha: 255,
             offset: 0,
+            glass: None,
+            reach: None,
+            floats: false,
+            pane: None,
             lasting: false,
             pointer: None,
             sliding: false,
@@ -496,11 +526,34 @@ impl Surface {
             self.aim(now);
         }
         self.stale |= resized;
+        self.glaze();
         let drawn = self.draw(r, now)?;
         if moved && !drawn {
             self.place()?;
         }
         Ok(drawn)
+    }
+
+    /// Pone vidrio donde lo pide el dibujo.
+    fn glaze(&mut self) {
+        let Some(glass) = self.glass.as_ref().filter(|_| !self.scene.glass.is_empty()) else {
+            self.pane = None;
+            return;
+        };
+        let (scale, front) = (self.scale, self.hwnd);
+        let piece = |(r, radius): &(RectF, f32)| Piece {
+            rect: RectF::new(r.x * scale, r.y * scale, r.w * scale, r.h * scale),
+            radius: radius * scale,
+        };
+        let pieces: Vec<Piece> = self.scene.glass.iter().map(piece).collect();
+        let shaped = match self.pane.take().filter(|p| p.is_from(glass)) {
+            Some(p) => Ok(p),
+            None => Pane::new(glass, front, self.floats.then_some(scale)).inspect(|p| p.show(self.visible)),
+        };
+        match shaped.and_then(|mut p| p.shape(&pieces).map(|_| p)) {
+            Ok(p) => self.pane = Some(p),
+            Err(e) => log::line(&format!("vidrio: {}", e.message())),
+        }
     }
 
     /// Orden de un elemento y cuál es entre los que la comparten.
@@ -511,9 +564,8 @@ impl Surface {
 
     /// Enciende lo que hay bajo el puntero y va apagando lo demás.
     fn aim(&mut self, now: f64) {
-        let over =
-            |(x, y): (f32, f32)| self.scene.hits.iter().rposition(|h| h.seen().is_some_and(|r| r.contains(x, y)));
-        let lit = self.pointer.filter(|_| !self.sliding).and_then(over).map(|i| self.key(i));
+        let on = self.pointer.filter(|_| !self.sliding).and_then(|(x, y)| self.over(x, y));
+        let lit = on.map(|i| self.key(i));
         if lit == self.lit {
             return;
         }
@@ -561,6 +613,11 @@ impl Surface {
         }
     }
 
+    /// Lo que está bajo el puntero, si se puede pulsar.
+    pub fn under(&self) -> Option<&Command> {
+        self.lit.as_ref().map(|(c, _)| c)
+    }
+
     /// De puntos de la ventana a píxeles de la pantalla.
     pub fn on_screen(&self, r: RectF) -> Rect {
         let px = |v: f32| (v * self.scale).round() as i32;
@@ -572,8 +629,14 @@ impl Surface {
         self.scene.hits.iter().find(|h| h.command == *c).and_then(|h| Some(self.on_screen(h.seen()?)))
     }
 
+    /// Cuál de los elementos pulsables hay en un punto.
+    fn over(&self, x: f32, y: f32) -> Option<usize> {
+        let width = self.rect.w as f32 / self.scale;
+        self.scene.at(x, y).or_else(|| self.scene.along(x, width, self.reach?))
+    }
+
     pub fn hit(&self, x: i32, y: i32) -> Option<&ui::Hit> {
-        self.scene.hit(x as f32 / self.scale, y as f32 / self.scale)
+        self.over(x as f32 / self.scale, y as f32 / self.scale).map(|i| &self.scene.hits[i])
     }
 
     /// Algo sigue moviéndose: hay que dibujar también el próximo cuadro.
@@ -594,7 +657,7 @@ impl Surface {
             self.scene.lit(self.hover, |i| {
                 let key = self.key(i);
                 let t = self.touched.iter().find(|t| t.key == key)?;
-                Some(Glow { hover: t.hover.at(now).clamp(0.0, 1.0), press: t.press.at(now).clamp(0.0, 1.0) })
+                Some(Glow { hover: steps(t.hover.at(now)), press: steps(t.press.at(now)) })
             })
         };
         let moving = self.touched.iter().any(|t| t.moves(now));
@@ -715,19 +778,39 @@ impl Surface {
         }
         let done = unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info) }.ok();
         let _ = (size, dirty);
+        if let Some(p) = &self.pane {
+            p.place(Rect { x: at.x, y: at.y, ..self.rect }, self.alpha as f32 / 255.0)?;
+        }
         done
     }
 
     pub fn show(&mut self, on: bool) {
         if self.visible != on {
             self.visible = on;
+            // Lo que flota sale por encima de todo, también de una transición en marcha.
+            if on && self.floats {
+                self.stack(HWND_TOPMOST);
+            } else if let Some(p) = &self.pane {
+                p.under(self.hwnd);
+            }
+            if let Some(p) = &self.pane {
+                p.show(on);
+            }
             let _ = unsafe { ShowWindow(self.hwnd, if on { SW_SHOWNA } else { SW_HIDE }) };
         }
+    }
+
+    /// La más baja de sus ventanas: la del vidrio, si lo tiene.
+    pub fn lowest(&self) -> HWND {
+        self.pane.as_ref().map_or(self.hwnd, Pane::window)
     }
 
     pub fn stack(&self, after: HWND) {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         let _ = unsafe { SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, flags) };
+        if let Some(p) = &self.pane {
+            p.under(self.hwnd);
+        }
     }
 }
 

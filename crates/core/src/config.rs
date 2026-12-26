@@ -27,6 +27,7 @@ struct Raw {
     theme: Theme,
     tiling: Tiling,
     animations: Animations,
+    glass: Glass,
     borders: RawBorders,
     opacity: Opacity,
     performance: Performance,
@@ -90,6 +91,23 @@ pub struct Animations {
 impl Default for Animations {
     fn default() -> Self {
         Self { enabled: true, duration_ms: 320, easing: Easing::Spring }
+    }
+}
+
+/// Fondos que dejan ver, desenfocado, lo que hay detrás.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Glass {
+    pub enabled: bool,
+    /// Cuánto lo tapa el color del tema en la barra y en los paneles, de 0 a 1.
+    pub bar: f32,
+    pub panels: f32,
+    /// Viveza de los colores de detrás.
+    pub saturation: f32,
+}
+impl Default for Glass {
+    fn default() -> Self {
+        Self { enabled: true, bar: 0.3, panels: 0.4, saturation: 1.6 }
     }
 }
 
@@ -176,13 +194,22 @@ impl Default for Launcher {
 }
 
 /// Teclas que Windows no deja registrar como atajo.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Keyboard {
     /// La tecla Windows, sola, abre el inicio de Tessera.
     pub win: bool,
     /// Alt+Tab muestra las ventanas de todos los escritorios.
     pub alt_tab: bool,
+    /// Los atajos con la tecla Windows que en el Explorador son cosa de su barra.
+    pub win_shortcuts: bool,
+    /// Mantener pulsada la tecla Windows enseña los atajos.
+    pub hold_for_help: bool,
+}
+impl Default for Keyboard {
+    fn default() -> Self {
+        Self { win: false, alt_tab: false, win_shortcuts: true, hold_for_help: true }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -245,6 +272,8 @@ struct RawBar {
     gap: f32,
     /// Cada zona lleva su propio fondo en vez de uno de lado a lado.
     islands: bool,
+    /// Se esconde sola y vuelve al llevar el ratón a su borde.
+    autohide: bool,
     background: String,
     left: Vec<RawNode>,
     center: Vec<RawNode>,
@@ -261,6 +290,7 @@ impl Default for RawBar {
             padding: 10.0,
             gap: 12.0,
             islands: false,
+            autohide: false,
             background: "#11131AE6".into(),
             left: vec![],
             center: vec![],
@@ -404,6 +434,7 @@ pub struct Bar {
     pub radius: f32,
     pub padding: f32,
     pub islands: bool,
+    pub autohide: bool,
     pub background: Color,
     pub zones: [Node; 3],
 }
@@ -425,6 +456,7 @@ pub struct Settings {
     pub spanish: bool,
     pub tuning: Tuning,
     pub animations: Animations,
+    pub glass: Glass,
     pub borders: Borders,
     pub opacity: Opacity,
     pub performance: Performance,
@@ -432,13 +464,19 @@ pub struct Settings {
     pub launcher: Launcher,
     pub keyboard: Keyboard,
     pub look: Look,
+    /// Cómo se llama en el tema el color de acento.
+    pub accent_name: &'static str,
     /// Hay que saber qué programas están abiertos.
     pub apps: bool,
     pub system: System,
     pub bars: Vec<Bar>,
     pub widgets: Vec<Widget>,
+    /// Todos los widgets, también los apagados: su nombre y si está encendido.
+    pub widget_names: Vec<(String, bool)>,
     pub programs: Vec<Program>,
     pub keys: Vec<(Chord, Command)>,
+    /// Atajos con la tecla Windows que eran cosa de la barra del Explorador.
+    pub win_keys: Vec<(Chord, Command)>,
     pub rules: Vec<Rule>,
     /// Datos que necesitan las superficies activas.
     pub sources: BTreeSet<Source>,
@@ -559,6 +597,7 @@ impl Ctx<'_> {
             font: self.theme.font.clone(),
             size: self.theme.font_size,
             radius,
+            glass: false,
         }
     }
 
@@ -591,6 +630,7 @@ impl Ctx<'_> {
             radius: within("radius", b.radius, 0.0, 100.0)?,
             padding: within("padding", b.padding, 0.0, 500.0)?,
             islands: b.islands,
+            autohide: b.autohide,
             background: self.color(&b.background)?,
             zones,
         })
@@ -617,7 +657,49 @@ impl Ctx<'_> {
     }
 }
 
+/// Lo que hacen con la tecla Windows el Explorador y su barra, que Tessera esconde. Las
+/// flechas mueven ventanas por la pantalla; en un mosaico, de un hueco a otro.
+const WIN_KEYS: [(&str, &str); 13] = [
+    ("win+tab", "toggle overview"),
+    ("win+s", "toggle launcher"),
+    ("win+q", "toggle launcher"),
+    ("win+a", "toggle controls"),
+    ("win+b", "toggle tray"),
+    ("win+x", "toggle menu"),
+    ("win+f1", "toggle keys"),
+    ("win+left", "snap left"),
+    ("win+down", "snap down"),
+    ("win+up", "snap up"),
+    ("win+right", "snap right"),
+    ("win+ctrl+left", "workspace prev"),
+    ("win+ctrl+right", "workspace next"),
+];
+
+fn win_keys(own: &[(Chord, Command)]) -> Res<Vec<(Chord, Command)>> {
+    let fixed = WIN_KEYS.iter().map(|(k, c)| (k.to_string(), c.to_string()));
+    let apps = (1..=9)
+        .flat_map(|n| [(format!("win+{n}"), format!("app {n}")), (format!("win+shift+{n}"), format!("app new {n}"))]);
+    let all = fixed.chain(apps).map(|(k, c)| Ok((keys::parse(&k)?, Command::parse(&c)?)));
+    // Lo que cada uno haya puesto en esa combinación manda.
+    let free = |r: &Res<(Chord, Command)>| r.as_ref().is_ok_and(|(k, _)| !own.iter().any(|(o, _)| o == k));
+    all.filter(free).collect()
+}
+
 impl Settings {
+    /// Lo que decide cuántas barras y widgets hay y qué sitio ocupan. Si no cambia, basta
+    /// con volver a dibujarlos.
+    pub fn shape(&self) -> impl PartialEq + use<> {
+        let bar = |b: &Bar| (b.edge, b.screens, b.height.to_bits(), b.margin.to_bits(), b.autohide);
+        let widget = |w: &Widget| (w.screens, w.layer);
+        (self.bars.iter().map(bar).collect::<Vec<_>>(), self.widgets.iter().map(widget).collect::<Vec<_>>())
+    }
+
+    /// El atajo que da una orden, como se escribe en un menú.
+    pub fn shortcut(&self, c: &Command) -> String {
+        let mut all = self.keys.iter().chain(&self.win_keys);
+        all.find(|(_, k)| k == c).map(|(chord, _)| chord.label(self.spanish)).unwrap_or_default()
+    }
+
     pub fn parse(text: &str) -> Res<Settings> {
         let raw: Raw = toml::from_str(text).map_err(|e| e.to_string())?;
         let mut ctx = Ctx { theme: &raw.theme, nodes: 0, apps: false };
@@ -627,6 +709,9 @@ impl Settings {
         within("tiling.gap_outer", raw.tiling.gap_outer as f32, 0.0, 200.0)?;
         within("animations.duration_ms", raw.animations.duration_ms as f32, 0.0, 1000.0)?;
         within("opacity.inactive", raw.opacity.inactive, 0.2, 1.0)?;
+        within("glass.bar", raw.glass.bar, 0.0, 1.0)?;
+        within("glass.panels", raw.glass.panels, 0.0, 1.0)?;
+        within("glass.saturation", raw.glass.saturation, 0.0, 3.0)?;
         within("performance.sample_ms", raw.performance.sample_ms as f32, 250.0, 3_600_000.0)?;
         if raw.bar.len() + raw.widget.len() > MAX_SURFACES {
             return Err(format!("demasiadas barras y widgets (máximo {MAX_SURFACES})"));
@@ -660,6 +745,8 @@ impl Settings {
         }
         let look = ctx.look(16.0);
         let apps = ctx.apps;
+        let named = |n| raw.theme.colors.contains_key(n);
+        let accent_name = if named("accent") && !named("acento") { "accent" } else { "acento" };
 
         let mut keys = Vec::new();
         let mut seen = BTreeMap::new();
@@ -670,6 +757,7 @@ impl Settings {
             }
             keys.push((c, Command::parse(cmd).map_err(|e| format!("keys, «{chord}»: {e}"))?));
         }
+        let win_keys = if raw.keyboard.win_shortcuts { win_keys(&keys)? } else { vec![] };
         for (i, r) in raw.rule.iter().enumerate() {
             let at = |e: String| format!("rule {}: {e}", i + 1);
             if r.exe.is_none() && r.class.is_none() && r.title.is_none() {
@@ -715,6 +803,7 @@ impl Settings {
                 tiling: raw.tiling.enabled,
             },
             animations: raw.animations,
+            glass: raw.glass,
             borders,
             opacity: raw.opacity,
             performance: raw.performance,
@@ -722,12 +811,15 @@ impl Settings {
             launcher: raw.launcher,
             keyboard: raw.keyboard,
             look,
+            accent_name,
             apps,
             system: raw.system,
             bars,
             widgets,
+            widget_names: raw.widget.into_iter().map(|w| (w.name, w.enabled)).collect(),
             programs,
             keys,
+            win_keys,
             rules: raw.rule,
             sources,
             graphs,
@@ -747,6 +839,28 @@ mod tests {
         assert!(!s.sources.iter().any(Source::ticks_every_second), "de serie no debe despertar cada segundo");
         assert!(s.keys.len() > 30);
         assert!(s.apps && s.keyboard.win && s.keyboard.alt_tab && s.taskbar.hide && s.taskbar.icons);
+        assert_eq!(s.shortcut(&Command::Close), "Alt+Mayús+Q");
+        assert_eq!(s.shortcut(&Command::Quit), "");
+        assert_eq!(s.widget_names, [("sistema".to_string(), false)]);
+        assert_eq!(s.accent_name, "acento");
+        assert_eq!(Settings::parse("[theme]\ncolors = { accent = '#fff000' }").unwrap().accent_name, "accent");
+    }
+
+    #[test]
+    fn lo_nuevo_viene_encendido_en_una_configuracion_anterior() {
+        let s = Settings::parse("").unwrap();
+        assert!(s.glass.enabled && s.keyboard.win_shortcuts && s.keyboard.hold_for_help);
+        assert_eq!(s.win_keys.len(), WIN_KEYS.len() + 18);
+        assert_eq!(s.shortcut(&Command::App(2)), "Win+3");
+    }
+
+    #[test]
+    fn los_atajos_de_cada_uno_mandan() {
+        let s = Settings::parse("[keys]\n\"win+a\" = \"close\"").unwrap();
+        assert_eq!(s.win_keys.len(), WIN_KEYS.len() + 17);
+        assert_eq!(s.shortcut(&Command::Close), "Win+A");
+        assert_eq!(s.shortcut(&Command::Panel(crate::command::Panel::Controls)), "");
+        assert!(Settings::parse("[keyboard]\nwin_shortcuts = false").unwrap().win_keys.is_empty());
     }
 
     #[test]
@@ -769,6 +883,7 @@ mod tests {
             ("[theme]\nfont_size = nan", "font_size"),
             ("[[bar]]\nleft = [{type='icon', icon='nada'}]", "«nada»"),
             ("[launcher]\nweb = 'file:///c:/{}'", "launcher.web"),
+            ("[glass]\nbar = 1.5", "glass.bar"),
         ] {
             let e = Settings::parse(text).unwrap_err();
             assert!(e.contains(expect), "{text} -> {e}");

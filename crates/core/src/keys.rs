@@ -9,6 +9,49 @@ pub struct Chord {
     pub vk: u32,
 }
 
+impl Chord {
+    /// Como se escribe en un menú.
+    pub fn label(&self, spanish: bool) -> String {
+        self.caps(spanish).join("+")
+    }
+
+    /// El nombre de cada tecla, en el orden en que se dicen.
+    pub fn caps(&self, spanish: bool) -> Vec<String> {
+        let tr = |es: &str, en: &str| if spanish { es.to_string() } else { en.to_string() };
+        let mods = [
+            (MOD_WIN, "Win".to_string()),
+            (MOD_CTRL, "Ctrl".into()),
+            (MOD_ALT, "Alt".into()),
+            (MOD_SHIFT, tr("Mayús", "Shift")),
+        ];
+        let key = match self.vk {
+            0x08 => tr("Retroceso", "Backspace"),
+            0x09 => "Tab".into(),
+            0x0D => tr("Intro", "Enter"),
+            0x1B => "Esc".into(),
+            0x20 => tr("Espacio", "Space"),
+            0x21 => tr("RePág", "PgUp"),
+            0x22 => tr("AvPág", "PgDn"),
+            0x23 => tr("Fin", "End"),
+            0x24 => tr("Inicio", "Home"),
+            0x25 => "←".into(),
+            0x26 => "↑".into(),
+            0x27 => "→".into(),
+            0x28 => "↓".into(),
+            0x2D => "Insert".into(),
+            0x2E => tr("Supr", "Del"),
+            0x70..=0x87 => format!("F{}", self.vk - 0x6F),
+            0xBB => "+".into(),
+            0xBC => ",".into(),
+            0xBD => "-".into(),
+            0xBE => ".".into(),
+            vk => char::from_u32(vk).map(String::from).unwrap_or_default(),
+        };
+        let mods = mods.into_iter().filter(|(m, _)| self.mods & m != 0).map(|(_, name)| name);
+        mods.chain([key]).collect()
+    }
+}
+
 /// Interpreta combinaciones como `alt+shift+h`.
 pub fn parse(text: &str) -> Result<Chord, String> {
     let mut mods = 0;
@@ -83,5 +126,17 @@ mod tests {
         for s in ["h", "shift+a", "alt", "alt+h+j", "alt+ñ", "", "alt+f25"] {
             assert!(parse(s).is_err(), "{s}");
         }
+    }
+
+    #[test]
+    fn se_leen_como_en_el_teclado() {
+        let read = |s: &str, spanish| parse(s).unwrap().label(spanish);
+        assert_eq!(read("shift+alt+q", true), "Alt+Mayús+Q");
+        assert_eq!(read("shift+alt+q", false), "Alt+Shift+Q");
+        assert_eq!(read("ctrl+win+enter", true), "Win+Ctrl+Intro");
+        assert_eq!(read("alt+plus", true), "Alt++");
+        assert_eq!(read("f12", true), "F12");
+        assert_eq!(read("win+left", true), "Win+←");
+        assert_eq!(read("alt+1", true), "Alt+1");
     }
 }

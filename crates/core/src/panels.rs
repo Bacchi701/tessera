@@ -18,6 +18,8 @@ pub struct Look {
     pub font: String,
     pub size: f32,
     pub radius: f32,
+    /// El fondo deja ver el vidrio que lleva detrás.
+    pub glass: bool,
 }
 
 /// Letra de Windows 11 con sus símbolos.
@@ -56,6 +58,41 @@ pub fn symbol(name: &str) -> Option<char> {
         "bell" => '\u{EA8F}',
         "calendar" => '\u{E787}',
         "window" => '\u{E737}',
+        "check" => '\u{E73E}',
+        "forward" => '\u{E76C}',
+        "close" => '\u{E8BB}',
+        "minimize" => '\u{E921}',
+        "add" => '\u{E710}',
+        "shield" => '\u{EA18}',
+        "pin" => '\u{E718}',
+        "unpin" => '\u{E77A}',
+        "delete" => '\u{E74D}',
+        "terminal" => '\u{E756}',
+        "tasks" => '\u{E9D9}',
+        "run" => '\u{E945}',
+        "camera" => '\u{F7ED}',
+        "desktop" => '\u{E7F4}',
+        "keyboard" => '\u{EDA7}',
+        "brush" => '\u{E771}',
+        "hide" => '\u{ED1A}',
+        "pause" => '\u{E769}',
+        "edit" => '\u{E70F}',
+        "refresh" => '\u{E72C}',
+        "exit" => '\u{F3B1}',
+        "undo" => '\u{E7A7}',
+        "new" => '\u{E8A7}',
+        "move" => '\u{E7C2}',
+        "float" => '\u{E8A0}',
+        "stop" => '\u{E711}',
+        "first" => '\u{E898}',
+        "list" => '\u{E8FD}',
+        "clock" => '\u{E823}',
+        "mixer" => '\u{E9E9}',
+        "info" => '\u{E946}',
+        "devices" => '\u{E772}',
+        "disk" => '\u{EDA2}',
+        "report" => '\u{E9F9}',
+        "overview" => '\u{E7C4}',
         _ => return None,
     })
 }
@@ -74,11 +111,21 @@ impl Look {
     pub fn hover(&self) -> Color {
         self.text.faded(0.09)
     }
+    /// El mismo aspecto para ponerlo sobre vidrio, que se ve según lo que lo tape el fondo.
+    pub fn over_glass(&self, cover: f32) -> Look {
+        let background = Color { a: 255, ..self.background }.faded(cover);
+        // Lo tenue se perdería sobre algo claro.
+        Look { background, dim: self.dim.mix(self.text, 0.3), glass: true, ..self.clone() }
+    }
     pub(crate) fn frame(&self, w: f32, h: f32) -> Scene {
         let mut s = Scene::default();
         let all = RectF::new(0.0, 0.0, w, h);
-        s.rect(all, self.radius, self.text.faded(0.12));
-        s.rect(all.inset(1.0), self.radius - 1.0, self.background);
+        if self.glass {
+            s.glass(all, self.radius, self.background, self.text);
+        } else {
+            s.rect(all, self.radius, self.text.faded(0.12));
+            s.rect(all.inset(1.0), self.radius - 1.0, self.background);
+        }
         s
     }
 }
@@ -306,6 +353,74 @@ pub fn switcher(cards: &[Card], selected: usize, max: (f32, f32), k: &Look) -> (
     ((w, h), s, places)
 }
 
+/// Lo que mide como mucho la imagen de una ventana en la vista de su programa.
+const SHOT: (f32, f32) = (216.0, 126.0);
+
+/// Lo que sale al dejar el ratón sobre un programa de la barra: sus ventanas, con su imagen
+/// y un botón para cerrarlas, o solo su nombre si no tiene ninguna. `Pick(i)` elige la
+/// ventana i y `Pick(cuántas + i)` la cierra. `over` es la que está bajo el puntero.
+pub fn preview(
+    name: &str,
+    cards: &[Card],
+    over: Option<usize>,
+    max: f32,
+    k: &Look,
+    m: &dyn Measure,
+) -> ((f32, f32), Scene, Vec<RectF>) {
+    if cards.is_empty() {
+        let font = k.font(12.5, 500);
+        let (tw, th) = m.text(name, &font);
+        let (w, h) = (tw.min(max - 24.0) + 24.0, th + 14.0);
+        let mut s = k.frame(w, h);
+        s.text(RectF::new(12.0, 7.0, w - 24.0, th), name, &font, k.text, Align::Center);
+        return ((w, h), s, vec![]);
+    }
+    let (pad, inner, head) = (6.0, 8.0, 28.0);
+    // Con muchas ventanas se encogen hasta que entran.
+    let fits = (max - 2.0 * pad) / cards.len() as f32 - 2.0 * inner;
+    let (most, tall) = (SHOT.0.min(fits.max(40.0)), SHOT.1);
+    let shape = |c: &Card| {
+        let by = (most / c.size.0.max(1.0)).min(tall / c.size.1.max(1.0));
+        (c.size.0 * by, c.size.1 * by)
+    };
+    let row = cards.iter().map(|c| shape(c).1).fold(40.0, f32::max);
+    // Una ventana alta y estrecha necesita sitio para su título de todas formas.
+    let wide = |c: &Card| shape(c).0.max(most.min(120.0)) + 2.0 * inner;
+    let (w, h) = (cards.iter().map(wide).sum::<f32>() + 2.0 * pad, row + head + 2.0 * (pad + inner));
+    let mut s = k.frame(w, h);
+    let mut places = vec![];
+    let mut x = pad;
+    for (i, c) in cards.iter().enumerate() {
+        let cell = RectF::new(x, pad, wide(c), h - 2.0 * pad);
+        s.click(cell, (k.radius - pad).max(4.0), Command::Pick(i));
+        let icon = RectF::new(cell.x + inner, cell.y + inner, 16.0, 16.0);
+        if let Some(image) = c.image {
+            s.ops.push(Op::Image { rect: icon, image, alpha: 1.0 });
+        }
+        let close = RectF::new(cell.right() - inner - 20.0, cell.y + inner - 2.0, 20.0, 20.0);
+        let end = if over == Some(i) { close.x - 4.0 } else { cell.right() - inner };
+        let label = RectF::new(icon.right() + 8.0, icon.y - 1.0, end - icon.right() - 8.0, 18.0);
+        s.text(label, c.title.clone(), &k.font(12.0, 500), k.text, Align::Left);
+        let (tw, th) = shape(c);
+        let at = RectF::new(cell.x + (cell.w - tw) / 2.0, cell.y + inner + head + (row - th) / 2.0, tw, th);
+        if !c.live {
+            s.rect(at, 6.0, k.card);
+            if let Some(image) = c.image {
+                let side = 40.0f32.min(th * 0.6);
+                let rect = RectF::new(at.x + (tw - side) / 2.0, at.y + (th - side) / 2.0, side, side);
+                s.ops.push(Op::Image { rect, image, alpha: 1.0 });
+            }
+        }
+        if over == Some(i) {
+            s.click(close, 6.0, Command::Pick(cards.len() + i));
+            s.text(close, glyph("close"), &k.symbols(9.0), k.text, Align::Center);
+        }
+        places.push(at);
+        x += cell.w;
+    }
+    ((w, h), s, places)
+}
+
 /// Iconos de notificación de los programas abiertos.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tray {
@@ -398,6 +513,7 @@ pub(crate) mod tests {
             font: "x".into(),
             size: 13.0,
             radius: 14.0,
+            glass: false,
         }
     }
     /// Nada se sale del panel. Una lista puede ser más alta que él, no más ancha.
@@ -408,12 +524,38 @@ pub(crate) mod tests {
         for o in &s.ops {
             match o {
                 Op::Scroll(l) => high = if l.is_some() { f32::MAX } else { size.1 },
-                Op::Rect { rect, .. } | Op::Text { rect, .. } | Op::Image { rect, .. } => {
+                Op::Rect { rect, .. } | Op::Edge { rect, .. } | Op::Text { rect, .. } | Op::Image { rect, .. } => {
                     assert!(ok(rect, high), "{o:?}")
                 }
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn la_vista_previa_cabe_con_cualquier_ventana() {
+        let card = |w: f32, h: f32| Card { title: "Título".into(), image: Some(1), size: (w, h), live: true };
+        let sizes = [(1920.0, 1080.0), (300.0, 1000.0), (2000.0, 200.0), (1.0, 1.0)];
+        for n in [1, 2, 4, 12] {
+            let cards: Vec<Card> = sizes.iter().cycle().take(n).map(|(w, h)| card(*w, *h)).collect();
+            for over in [None, Some(0), Some(n - 1)] {
+                let ((w, h), s, places) = preview("Programa", &cards, over, 1000.0, &look(), &Mono);
+                inside((w, h), &s);
+                assert!(w <= 1000.0 || n == 12, "{n}: {w}");
+                assert_eq!(places.len(), n);
+                // La imagen cabe en el hueco de su ventana y conserva su forma.
+                for (i, (at, c)) in places.iter().zip(&cards).enumerate() {
+                    let cell = s.hits.iter().find(|h| h.command == Command::Pick(i)).unwrap().rect;
+                    assert!(at.x >= cell.x && at.right() <= cell.right() && at.bottom() <= cell.bottom());
+                    assert!((at.w / at.h - c.size.0 / c.size.1).abs() < 0.01 * at.w / at.h);
+                }
+                // Solo se puede cerrar la que está bajo el puntero.
+                assert_eq!(s.hits.len(), n + usize::from(over.is_some()));
+            }
+        }
+        let ((w, h), s, places) = preview("Un nombre", &[], None, 60.0, &look(), &Mono);
+        inside((w, h), &s);
+        assert!(w <= 60.0 && places.is_empty() && s.hits.is_empty());
     }
 
     #[test]

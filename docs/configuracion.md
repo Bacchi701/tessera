@@ -6,6 +6,9 @@ dónde está y conserva la configuración anterior. `tesserac check` lo valida s
 aplicarlo. Si nunca lo cambiaste, una versión nueva lo renueva y guarda el anterior
 al lado, con su número de versión.
 
+Lo que se cambia desde los menús se escribe en este mismo archivo, solo en el valor que toca:
+los comentarios y el resto se quedan como estén.
+
 Con `enabled = false` en `[animations]` todo cambia de golpe: ventanas, barra y paneles.
 Esa opción es la que manda; «Efectos de animación» de Windows no influye en Tessera.
 
@@ -17,11 +20,12 @@ Esa opción es la que manda; «Efectos de animación» de Windows no influye en 
 | `[theme]` | `font`, `font_size`, `colors`. Los colores se usan después como `$nombre` |
 | `[tiling]` | `enabled`, `layout`, `gap_inner`, `gap_outer`, `main_ratio` |
 | `[animations]` | `enabled`, `duration_ms` (0 a 1000), `easing` |
+| `[glass]` | `enabled`; `bar` y `panels`: cuánto tapa el color del tema lo que hay detrás, de 0 a 1; `saturation` (0 a 3). Sin efecto con el ahorro de energía, con «Efectos de transparencia» de Windows apagados o en un escritorio remoto |
 | `[borders]` | `enabled`, `active`, `inactive`, `corners`: `default`, `round`, `small`, `square` |
 | `[opacity]` | `enabled`, `inactive` (0.2 a 1) |
 | `[performance]` | `pause_fullscreen`, `sample_ms`: cada cuánto se leen CPU, RAM, etc. |
 | `[taskbar]` | `hide`: oculta la barra de Windows mientras Tessera esté abierto. `icons`: enseña los iconos de notificación en un panel propio; con `false`, la flecha muestra un momento la barra de Windows |
-| `[keyboard]` | `win`: la tecla Windows abre el inicio; `alt_tab`: Alt+Tab de Tessera |
+| `[keyboard]` | `win`: la tecla Windows abre el inicio; `alt_tab`: Alt+Tab de Tessera; `win_shortcuts`: los atajos de abajo con la tecla Windows; `hold_for_help`: mantenerla pulsada enseña todos los atajos |
 | `[launcher]` | `web`: dirección del buscador, con `{}` donde va el texto |
 | `[system]` | `dark_mode`, `transparency`, `taskbar_align`, `show_extensions`, `show_hidden_files`, `clock_seconds`, `wallpaper` |
 
@@ -43,7 +47,21 @@ Curvas: `spring` (de serie; conserva la velocidad si cambia el destino), `linear
 Teclas: letras, números, `f1`–`f24`, `enter`, `space`, `tab`, `esc`, flechas
 (`left`…), `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`, `backspace`,
 `plus`, `minus`, `comma`, `period`. Hace falta `alt`, `ctrl` o `win`, salvo en las
-teclas de función. Windows reserva muchas combinaciones con `win`.
+teclas de función.
+
+Con `win_shortcuts = true`, los que en Windows son cosa de su barra los hace Tessera. Si
+pones uno de ellos en `[keys]`, manda el tuyo:
+
+| Atajo | Comando |
+| --- | --- |
+| `win+tab` | `toggle overview` |
+| `win+s`, `win+q` | `toggle launcher` |
+| `win+a`, `win+b`, `win+x`, `win+f1` | `toggle controls`, `toggle tray`, `toggle menu`, `toggle keys` |
+| `win+1`…`9`, `win+shift+1`…`9` | `app 1`…`9`, `app new 1`…`9` |
+| `win+left\|right\|up\|down` | `snap left\|right\|up\|down` |
+| `win+ctrl+left\|right` | `workspace prev\|next` |
+
+El resto de combinaciones con la tecla Windows sigue igual.
 
 ## Comandos
 
@@ -54,14 +72,17 @@ Valen en atajos, en `on_click` y, salvo `exec`, `open`, `power` y `app`, en `tes
 | `focus left\|right\|up\|down\|next\|prev` | Cambia el foco |
 | `focus monitor next\|prev` | Pasa a otro monitor |
 | `move left\|right\|up\|down` | Mueve la ventana |
-| `workspace 1`…`9` | Va a un escritorio |
+| `snap left\|right\|up\|down` | La mueve y, si no queda sitio, la amplía hacia arriba o la minimiza hacia abajo |
+| `workspace 1`…`9`, `workspace next\|prev` | Va a un escritorio |
 | `send 1`…`9`, `send monitor next\|prev` | Envía la ventana |
 | `layout <nombre>\|next` | Cambia la disposición |
 | `toggle float\|monocle\|pause\|bar\|widgets` | Alterna |
-| `toggle launcher\|controls\|tray` | Abre o cierra el inicio, los ajustes rápidos o los iconos de notificación |
+| `toggle launcher\|controls\|tray\|keys` | Abre o cierra el inicio, el centro de control, los iconos de notificación o la hoja de atajos |
+| `toggle overview` | Todas las ventanas a la vista |
+| `toggle menu` | Menú con las herramientas de Windows |
 | `toggle taskbar` | Muestra un momento la barra de Windows |
 | `toggle dark` | Modo claro u oscuro de Windows |
-| `app 1`…`99` | Programa de la barra, por posición |
+| `app 1`…`99`, `app new 1`…`99` | Programa de la barra, por posición, u otra ventana suya |
 | `power lock\|sleep\|restart\|shutdown\|signout` | Equipo |
 | `resize <-50 a 50>`, `balance`, `swap main` | Ajusta el reparto |
 | `close`, `retile`, `reload`, `quit` | |
@@ -87,7 +108,9 @@ Si coinciden varias reglas, manda la última.
 
 `[[bar]]` admite `position`, `monitor`, `height`, `margin`, `radius`, `padding`,
 `gap`, `background` y las listas `left`, `center` y `right`. Puedes poner varias. Con
-`islands = true` cada lista lleva su propio fondo y entre ellas se ve el escritorio.
+`islands = true` cada lista lleva su propio fondo y entre ellas se ve el escritorio. Con
+`autohide = true` la barra se esconde sola, deja su sitio a las ventanas y vuelve al llevar el
+ratón a su borde.
 
 ## Widgets
 

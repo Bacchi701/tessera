@@ -20,14 +20,21 @@ pub fn state_dir() -> PathBuf {
     std::env::var_os("TESSERA_STATE_DIR").map_or_else(|| base("LOCALAPPDATA"), PathBuf::from)
 }
 
+/// Abierto desde el zip, Windows lo deja en una carpeta que después borra.
+pub fn is_temporary(exe: &Path) -> bool {
+    let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    real(exe.to_path_buf()).starts_with(real(std::env::temp_dir()))
+}
+
 /// Huellas de las configuraciones de serie anteriores. Quien nunca tocó la suya
 /// recibe la nueva; una modificada se respeta tal cual.
-const OLD_DEFAULTS: &[(&str, u64)] = &[("0.1", 0xd162_d6bc_9653_49d6), ("0.2", 0x0c58_3feb_2a5d_2917)];
+const OLD_DEFAULTS: &[(&str, u64)] =
+    &[("0.1", 0xd162_d6bc_9653_49d6), ("0.2", 0x0c58_3feb_2a5d_2917), ("0.3", 0xde25_6359_fb7a_940a)];
 
 /// El botón de los iconos ocultos de la 0.2, que devolvía la barra de Windows.
 const ARROW: &str = r#"icon = "up", size = 12, color = "$tenue", width = 28, on_click = "toggle taskbar""#;
 
-fn fingerprint(text: &str) -> u64 {
+pub fn fingerprint(text: &str) -> u64 {
     let bytes = text.bytes().filter(|b| *b != b'\r');
     bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
@@ -98,7 +105,9 @@ mod tests {
         let file = dir.join("tessera.toml");
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
         let v2 = include_str!("../tests/datos/tessera-0.2.toml").replace('\r', "");
-        for (version, old) in [("0.1", include_str!("../tests/datos/tessera-0.1.toml")), ("0.2", &v2)] {
+        let v1 = include_str!("../tests/datos/tessera-0.1.toml");
+        let v3 = include_str!("../tests/datos/tessera-0.3.toml");
+        for (version, old) in [("0.1", v1), ("0.2", &v2), ("0.3", v3)] {
             let old = old.replace('\r', "").replace('\n', "\r\n");
             std::fs::write(&file, &old).unwrap();
             renew(&file).unwrap();

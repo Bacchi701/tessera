@@ -4,7 +4,6 @@
 use super::{App, T_APPS, WM_INDEX};
 use crate::index::{self, Index};
 use crate::surface::Pixels;
-use crate::tray::{self, Entry::Item};
 use crate::win::{self, id};
 use crate::{helper, icons, log, paths, programs};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -32,7 +31,7 @@ pub(super) struct Entry {
 pub(super) struct Owner {
     pid: u32,
     key: String,
-    path: String,
+    pub path: String,
 }
 
 pub(super) fn image_id(key: &str) -> u64 {
@@ -188,6 +187,7 @@ impl App {
         });
         self.apps = list;
         self.load_images();
+        self.show_preview();
     }
 
     /// Icono de un programa: el de la lista de instalados o el de su ventana.
@@ -224,12 +224,12 @@ impl App {
             let target = a.launch.clone();
             return self.report(programs::open(&target));
         };
-        if !a.windows.contains(&self.foreground) {
+        // Desde la vista general se va a él, aunque sea el que se estaba usando.
+        if !a.windows.contains(&self.foreground) || self.overview.is_some() {
             return self.activate(first);
         }
         if a.windows.len() == 1 {
-            helper::show(first, SW_MINIMIZE);
-            return;
+            return self.show_window(first, SW_MINIMIZE);
         }
         // Varias ventanas: se va pasando por todas en un orden que no cambia.
         let mut all = a.windows.clone();
@@ -245,39 +245,27 @@ impl App {
         }
     }
 
+    /// Muestra, esconde o minimiza una ventana, también si es de administrador.
+    pub(super) fn show_window(&mut self, h: isize, how: SHOW_WINDOW_CMD) {
+        if !helper::show(h, how) {
+            self.elevated.insert(h);
+            self.ask_helper();
+        }
+    }
+
     /// Trae una ventana al frente, esté minimizada o en otro escritorio.
     pub(super) fn activate(&mut self, h: isize) {
+        self.leave_overview(Some(h));
         let w = win::hwnd(h);
         if unsafe { IsIconic(w) }.as_bool() {
-            helper::show(h, SW_RESTORE);
+            self.show_window(h, SW_RESTORE);
         }
         let switched = self.wm.on_focus(h);
         self.focus(Some(h));
         if switched {
             self.arrange(true);
         }
-    }
-
-    pub(super) fn app_menu(&mut self, i: usize) {
-        let Some(a) = self.apps.get(i) else { return };
-        let (key, name, open) = (a.key.clone(), a.name.clone(), a.windows.clone());
-        let is_pinned = self.pins.iter().flatten().any(|p| p.eq_ignore_ascii_case(&key));
-        let pin = if is_pinned { "Desanclar de la barra" } else { "Anclar a la barra" };
-        let close = if open.len() > 1 { "Cerrar todas las ventanas" } else { "Cerrar la ventana" };
-        let mut entries = vec![Item(1, name.as_str()), Item(2, pin)];
-        if !open.is_empty() {
-            entries.push(Item(3, close));
-        }
-        match tray::popup(self.main, &entries, None) {
-            1 => self.new_window(i),
-            2 => self.toggle_pin(&key),
-            3 => {
-                for h in open {
-                    let _ = unsafe { PostMessageW(Some(win::hwnd(h)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                }
-            }
-            _ => {}
-        }
+        self.land();
     }
 
     /// Ancla un programa en la barra o lo quita de ella.

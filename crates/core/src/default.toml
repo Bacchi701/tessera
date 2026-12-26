@@ -21,6 +21,14 @@ enabled = true
 duration_ms = 320
 easing = "spring"       # spring, linear, out-cubic, out-expo, in-out-cubic
 
+# Vidrio: la barra, los menús y los paneles dejan ver, desenfocado, lo que hay detrás.
+# Donde Windows no puede hacerlo sin gastar (escritorio remoto, ahorro de energía) son lisos.
+[glass]
+enabled = true
+bar = 0.3               # cuánto lo tapa el color del tema, de 0 a 1
+panels = 0.4
+saturation = 1.6        # viveza de los colores de detrás
+
 [borders]
 enabled = true
 active = "$acento"
@@ -43,6 +51,8 @@ icons = true            # la flecha enseña los iconos de notificación en un pa
 
 [keyboard]
 win = true              # la tecla Windows, sola, abre el inicio de Tessera
+win_shortcuts = true    # Win+Tab, Win+X, Win+A, Win+S, Win+1 a 9 y Win+flechas, en Tessera
+hold_for_help = true    # mantenerla pulsada enseña todos los atajos
 alt_tab = true          # Alt+Tab con vistas en vivo de todos los escritorios
 
 [launcher]
@@ -66,6 +76,7 @@ height = 48
 margin = 8
 radius = 14
 islands = true          # cada zona con su fondo; false: uno de lado a lado
+autohide = false        # se esconde sola y vuelve al llevar el ratón a su borde
 background = "$fondo"
 padding = 8
 gap = 8

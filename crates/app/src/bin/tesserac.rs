@@ -86,7 +86,6 @@ Uso: tesserac <orden>
         }
         recovery::rescue_from_disk();
         tweaks::revert_all()?;
-        autostart::set(false)?;
         println!("Listo. Windows quedó como estaba antes de Tessera.");
         Ok(())
     }
