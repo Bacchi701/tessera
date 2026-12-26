@@ -10,7 +10,7 @@ lo demás, en un archivo de texto que se aplica al guardar.
 | GlazeWM, komorebi | Mosaico automático, nueve escritorios, reglas, atajos y animaciones |
 | Rainmeter | Barra y widgets declarativos con datos del sistema o de tus programas |
 | Windhawk | Vidrio, bordes, esquinas, barra de tareas propia y ajustes de Windows |
-| Administrador de tareas | El suyo: procesos, rendimiento y programas de inicio. El de Windows sigue ahí y se vuelve a él con un clic |
+| Administrador de tareas | El suyo: procesos, rendimiento y programas de inicio. Si quieres, ocupa el lugar del de Windows, que sigue ahí y sale con Ctrl+Alt+Supr |
 
 ## Qué no hace
 
@@ -70,6 +70,8 @@ y, si no hay nada, busca en la web.
 4. Para actualizar, abre la versión nueva: cierra la que estaba y ocupa su lugar,
    también al arrancar con Windows. Si colocas programas de administrador y hay un ayudante
    nuevo, te ofrece cambiarlo; Windows pedirá confirmación.
+5. Tessera te pregunta una vez si su Administrador de tareas debe salir lo abras desde donde
+   lo abras. Se cambia en su menú, con «Ocupar el lugar de las herramientas de Windows».
 
 | Atajo | Acción |
 | --- | --- |
@@ -95,9 +97,10 @@ el tamaño con el ratón; las demás se van acomodando mientras tanto.
 
 En el menú de Tessera, «Salir y dejar Windows como estaba» muestra las ventanas ocultas,
 devuelve la barra de tareas y los ajustes de Windows a sus valores originales y quita el
-inicio automático, la tarea programada y, si lo activaste, el ayudante de administrador.
-Después solo queda borrar la carpeta. `tesserac restore` hace lo mismo desde una terminal,
-salvo quitar ese ayudante.
+inicio automático, la tarea programada y, si los activaste, el ayudante de administrador y el
+reemplazo de las herramientas de Windows. Después solo queda borrar la carpeta. `tesserac
+restore` hace lo mismo desde una terminal, salvo quitar esos dos, que piden permiso de
+administrador.
 
 Tessera es un único proceso; el Administrador de tareas es otro, solo mientras esté abierto. Si se cierra de forma inesperada, Windows lo nota y devuelve
 las ventanas y la barra por sí solo: de eso se ocupa una tarea del Programador de tareas,

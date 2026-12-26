@@ -26,7 +26,7 @@ Esa opción es la que manda; «Efectos de animación» de Windows no influye en 
 | `[performance]` | `pause_fullscreen`, `sample_ms`: cada cuánto se leen CPU, RAM, etc. |
 | `[taskbar]` | `hide`: oculta la barra de Windows mientras Tessera esté abierto. `icons`: enseña los iconos de notificación en un panel propio; con `false`, la flecha muestra un momento la barra de Windows |
 | `[keyboard]` | `win`: la tecla Windows abre el inicio; `alt_tab`: Alt+Tab de Tessera; `win_shortcuts`: los atajos de abajo con la tecla Windows; `hold_for_help`: mantenerla pulsada enseña todos los atajos |
-| `[tools]` | `task_manager`: Ctrl+Mayús+Esc, los menús y el inicio abren el Administrador de tareas de Tessera; con `false`, el de Windows |
+| `[tools]` | `task_manager`: Ctrl+Mayús+Esc, los menús y el inicio abren el Administrador de tareas de Tessera; con `false`, el de Windows. Vale también fuera de Tessera si has activado «Ocupar el lugar de las herramientas de Windows» en su menú |
 | `[launcher]` | `web`: dirección del buscador, con `{}` donde va el texto |
 | `[system]` | `dark_mode`, `transparency`, `taskbar_align`, `show_extensions`, `show_hidden_files`, `clock_seconds`, `wallpaper` |
 
@@ -36,6 +36,14 @@ vuelve el valor que tenía Windows antes.
 Disposiciones: `dwindle`, `master`, `columns`, `rows`, `grid`, `monocle`.
 
 Curvas: `spring` (de serie; conserva la velocidad si cambia el destino), `linear`, `out-cubic`, `out-expo`, `in-out-cubic`.
+
+### Quitar a mano el reemplazo de las herramientas de Windows
+
+Se quita en el menú de Tessera. Si no puedes abrirla, en una terminal de administrador:
+
+```
+reg delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe" /v Debugger /f
+```
 
 ## Atajos
 

@@ -29,6 +29,7 @@ termina:
 | Abrir un programa | Hasta que enseña su ventana, tres segundos como mucho. Windows carga para ello decenas de bibliotecas, que así no se quedan en Tessera ni detienen su dibujo |
 | Repaso | Un instante después de que Tessera termine, para devolver lo que hubiera quedado a medias |
 | Administrador de tareas | Mientras su ventana esté abierta. Es otro ejecutable, `tessera-tareas.exe` |
+| Puente a las herramientas de Windows | Opcional. Un instante, al abrir una |
 | Ayudante de administrador | Opcional. Lo que tarda en colocar una ventana de administrador, o mientras tenga alguna oculta |
 
 Del repaso se encarga el Programador de tareas de Windows (`guard.rs`). Al abrir
@@ -106,10 +107,10 @@ mitad. Lo que se fija, se pliega o se cambia de grupo se guarda en `inicio.json`
 
 Es un programa aparte para que Tessera no gaste más por tenerlo. Ocupa el lugar del de
 Windows cuando lo pides con Ctrl+Mayús+Esc, desde los menús, el inicio o su botón en la
-barra (`OWN` en `programs.rs`), y no cambia nada del sistema: el de Windows sigue entero y se
-abre si el propio falta, se cierra con un error o no contesta. También es el que sale con
-Ctrl+Alt+Supr, durante un juego y con un programa de administrador delante, donde el gancho
-del teclado no recibe teclas.
+barra (`OWN` en `programs.rs`). El de Windows sigue entero y se abre si el propio falta, se
+cierra con un error, no contesta o no enseña nada en cinco segundos. Durante un juego y con
+un programa de administrador delante, donde el gancho del teclado no recibe teclas, sale el
+de Tessera solo con el reemplazo puesto.
 
 - **Lectura.** Un hilo pide a Windows todos los procesos en una sola llamada, una vez por
   segundo y solo con la ventana a la vista. Minimizado, en otro escritorio o con la sesión
@@ -122,6 +123,25 @@ del teclado no recibe teclas.
   paneles y el mismo vidrio. Entra en el mosaico como cualquier otra.
 - **Límites comprobados** (`crates/tareas/tests/consumo.rs`): 20 MB y 3 % de un núcleo con
   la lista a la vista, 25 MB y 5 % con las gráficas, y 0,1 % sin verse.
+
+## En el lugar de las herramientas de Windows
+
+Con «Ocupar el lugar de las herramientas de Windows» en el menú de Tessera, su Administrador
+de tareas sale también desde el menú Inicio de Windows, Windows+R u otro programa. Es un
+cambio para todo el equipo y lo confirma un administrador (`replace.rs`).
+
+- **Cómo.** El valor `Debugger` en `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image
+  File Execution Options\taskmgr.exe`, lo mismo que hace «Replace Task Manager» en Process
+  Explorer. No apunta a un programa de Tessera, sino al puente (`bridge.rs`): una copia de
+  `tessera.exe` en Archivos de programa.
+- **El puente** pregunta a la Tessera abierta. Si no contesta que sí en 0,8 segundos, abre el
+  de Windows. No lo impiden Tessera cerrada, parada o borrada, otra cuenta ni el modo seguro.
+- **Ctrl+Alt+Supr** abre siempre el de Windows: es la salida de emergencia, y lo que sale ahí
+  tiene permisos que el de Tessera nunca tiene. Lo mismo «Ejecutar como administrador» y F12.
+- **Al ponerlo** se comprueba que se abren los dos. Si algo falla se deshace, y si ya lo
+  reemplazaba otro programa no se toca. Si un antivirus lo quita, no se vuelve a poner solo.
+- **El único caso malo** es que alguien borre `puente-1.exe` y deje el valor: el de Windows no
+  se abre. Tessera lo nota al abrirla y ofrece dejarlo como estaba.
 
 ## Iconos de notificación
 
@@ -140,12 +160,14 @@ programa dueño de cada icono igual que los manda Windows.
   registrarlas y se quita en los juegos. Con las cuatro opciones de `[keyboard]` y
   `task_manager` de `[tools]` en `false`, y sin atajos tuyos en teclas que Windows se reserva, no se instala.
 - **Sin privilegios.** Tessera no se ejecuta como administrador ni instala servicios o
-  controladores. El ayudante opcional (`helper.rs`) sí es de administrador, pero solo
+  controladores. Lo que pide esos permisos es opcional y Windows lo confirma cada vez: el
+  ayudante y el puente. El ayudante opcional (`helper.rs`) sí es de administrador, pero solo
   acepta dos mensajes numéricos: colocar una ventana y mostrarla u ocultarla. Vive en
   Archivos de programa, que un programa normal no puede modificar, no escribe nada en las
   carpetas del usuario y se quita desde el mismo menú. Tessera tampoco puede cambiarlo:
   cuando una versión trae uno distinto, lo ofrece una vez y Windows vuelve a pedir
-  confirmación.
+  confirmación. El puente está en la misma carpeta. Abierto como administrador solo abre el
+  programa de Windows: no pregunta a Tessera ni lee nada que otro programa pueda cambiar.
 - **DLL solo del sistema.** El ejecutable no busca bibliotecas en su propia carpeta,
   así que un archivo dejado en Descargas no puede colarse.
 - **Sin red.** No se conecta a internet ni envía datos: buscar en la web abre tu
@@ -156,7 +178,8 @@ programa dueño de cada icono igual que los manda Windows.
   discos del equipo; de las direcciones que haya en el menú Inicio solo se admiten las de
   sus juegos.
 - **Registro de Windows.** Solo escribe en una lista cerrada de valores del usuario
-  actual y guarda antes el original.
+  actual y guarda antes el original. La excepción es el reemplazo de las herramientas de
+  Windows, que es del equipo entero: un solo valor por herramienta, y solo si no había otro.
 - **Programas externos.** Solo se lanzan los de tu configuración, sin intérprete de
   comandos. Cualquiera que pueda editar ese archivo puede hacer que Tessera abra
   un programa, igual que con el inicio automático de Windows.
