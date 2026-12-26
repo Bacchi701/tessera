@@ -10,7 +10,7 @@ use tessera_core::catalog::is_steam_game;
 use tessera_core::config::Program;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Threading::GetProcessId;
+use windows::Win32::System::Threading::{GetProcessId, OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -60,14 +60,41 @@ fn system(name: &str, args: &[&str]) -> Command {
     c
 }
 
-/// Abre con la aplicación asociada, como un doble clic. Lo hace otro proceso que termina
+/// Cómo se abre algo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// Con la aplicación asociada, como un doble clic.
+    Normal,
+    /// Con permisos de administrador, si el usuario los concede.
+    Admin,
+    /// Su carpeta, con él elegido.
+    Folder,
+}
+
+impl How {
+    const ORDERS: [(How, &str); 3] =
+        [(How::Normal, "--abrir"), (How::Admin, "--abrir-admin"), (How::Folder, "--mostrar")];
+
+    pub fn parse(order: &str) -> Option<How> {
+        Self::ORDERS.into_iter().find(|(_, o)| *o == order).map(|(how, _)| how)
+    }
+    fn order(self) -> &'static str {
+        Self::ORDERS.into_iter().find(|(how, _)| *how == self).map_or("", |(_, o)| o)
+    }
+}
+
+pub fn open(target: &str) -> Result<(), String> {
+    open_as(How::Normal, target)
+}
+
+/// Abre algo. Lo hace otro proceso que termina
 /// enseguida: para abrir algo Windows carga unas cuarenta bibliotecas, a veces de otros
 /// programas, y puede tardar medio segundo. Aquí se quedarían en la memoria y pararían
 /// el dibujo.
-pub fn open(target: &str) -> Result<(), String> {
+pub fn open_as(how: How, target: &str) -> Result<(), String> {
     let run = || {
         let mut c = Command::new(std::env::current_exe()?);
-        c.args(["--abrir", target]).creation_flags(CREATE_NO_WINDOW);
+        c.args([how.order(), target]).creation_flags(CREATE_NO_WINDOW);
         if let Some(home) = std::env::var_os("USERPROFILE") {
             c.current_dir(home);
         }
@@ -80,16 +107,23 @@ pub fn open(target: &str) -> Result<(), String> {
 }
 
 /// Trabajo de ese proceso. Si algo falla, Windows enseña por qué.
-pub fn open_here(target: &str) -> windows::core::Result<()> {
+pub fn open_here(how: How, target: &str) -> windows::core::Result<()> {
     let file = win::wide(target);
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
         let owner = owner()?;
+        if how == How::Folder {
+            let item = ILCreateFromPathW(PCWSTR(file.as_ptr()));
+            let shown = SHOpenFolderAndSelectItems(item, None, 0);
+            ILFree(Some(item));
+            hand_over(owner, 0);
+            return shown;
+        }
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
             hwnd: owner,
-            lpVerb: w!("open"),
+            lpVerb: if how == How::Admin { w!("runas") } else { w!("open") },
             lpFile: PCWSTR(file.as_ptr()),
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
@@ -150,6 +184,18 @@ fn hand_over(owner: HWND, program: u32) {
             MsgWaitForMultipleObjectsEx(None, 15, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
     }
+}
+
+/// Termina un proceso sin preguntarle, como el Administrador de tareas.
+pub fn kill(pid: u32) -> Result<(), String> {
+    let done = unsafe {
+        OpenProcess(PROCESS_TERMINATE, false, pid).and_then(|p| {
+            let done = TerminateProcess(p, 1);
+            let _ = CloseHandle(p);
+            done
+        })
+    };
+    done.map_err(|e| format!("no se pudo finalizar la tarea: {}", e.message()))
 }
 
 /// Con qué se abre un programa de la lista de instalados.

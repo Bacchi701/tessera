@@ -7,27 +7,40 @@
 //! Se instala una vez, con la confirmación de administrador de Windows, en
 //! Archivos de programa, donde otros programas no pueden cambiarlo. Una tarea
 //! programada sin horario permite arrancarlo cuando aparece una ventana que lo
-//! necesita, y se cierra solo cuando ya no queda ninguna.
+//! necesita. En cuanto la deja en su sitio se cierra: solo sigue en marcha mientras
+//! tenga alguna oculta, porque nadie más podría volver a mostrarla.
+//!
+//! Con esos permisos no se escribe nada en las carpetas del usuario, donde cualquier
+//! programa podría poner en su lugar un enlace a un archivo de Windows.
+//!
+//! Tessera no puede cambiarlo por su cuenta. Cuando una versión trae uno distinto,
+//! ofrece actualizarlo al abrirla; mientras tanto, el anterior sigue sirviendo.
 
 use crate::win::{self, wide};
-use crate::{log, programs};
+use crate::{log, paths, programs};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
-use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{PCWSTR, w};
 
 const CLASS: PCWSTR = w!("TesseraHelper");
+const NAME: PCWSTR = w!("Tessera");
 const PLACE: u32 = WM_APP + 20;
 const SHOW: u32 = WM_APP + 21;
 const TASK: &str = r"Tessera\Ayudante";
-const FILE: &str = "ayudante.exe";
+/// El número sube cuando el ayudante cambia, y así se sabe si el instalado es de los de ahora.
+const FILE: &str = "ayudante-2.exe";
+/// El de la 0.3, que no se iba hasta que se cerraban las ventanas que había colocado.
+const OLD: &str = "ayudante.exe";
+
+/// Lo que espera otra orden antes de cerrarse. Cubre una transición y su repaso.
+const LINGER: Duration = Duration::from_millis(1500);
 
 pub const INSTALL: &str = "--instalar-ayudante";
 pub const REMOVE: &str = "--quitar-ayudante";
@@ -37,12 +50,16 @@ pub const REMOVE: &str = "--quitar-ayudante";
 /// Ventanas que se colocan a través del ayudante.
 static RAISED: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
 
+/// Lo que se pidió hacer con ellas cuando no estaba; la última orden es la que vale.
+static WAITING: Mutex<Vec<(isize, SHOW_WINDOW_CMD)>> = Mutex::new(Vec::new());
+
 fn raised<T>(f: impl FnOnce(&mut HashSet<isize>) -> T) -> T {
     f(RAISED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
 }
 
+/// El ayudante, si está y admite órdenes: al irse se quita antes el nombre.
 pub fn alive() -> Option<HWND> {
-    unsafe { FindWindowExW(Some(HWND_MESSAGE), None, CLASS, PCWSTR::null()) }.ok().filter(|h| !h.is_invalid())
+    unsafe { FindWindowExW(Some(HWND_MESSAGE), None, CLASS, NAME) }.ok().filter(|h| !h.is_invalid())
 }
 
 fn send(msg: u32, h: isize, lp: i64) -> bool {
@@ -58,16 +75,34 @@ pub fn place(h: isize, r: Rect) -> bool {
     ok
 }
 
-/// Como `ShowWindowAsync`, por la vía que haga falta.
-pub fn show(h: isize, how: SHOW_WINDOW_CMD) {
-    if raised(|s| s.contains(&h)) && send(SHOW, h, how.0 as i64) {
-        return;
+/// Como `ShowWindowAsync`, por la vía que haga falta. `false` si hay que llamar al
+/// ayudante: la orden queda apuntada para cuando llegue.
+pub fn show(h: isize, how: SHOW_WINDOW_CMD) -> bool {
+    if !raised(|s| s.contains(&h)) {
+        let _ = unsafe { ShowWindowAsync(win::hwnd(h), how) };
+        return true;
     }
-    let _ = unsafe { ShowWindowAsync(win::hwnd(h), how) };
+    if send(SHOW, h, how.0 as i64) {
+        return true;
+    }
+    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    waiting.retain(|(o, _)| *o != h);
+    waiting.push((h, how));
+    false
+}
+
+/// Lo que quedó apuntado mientras no estaba. Devuelve si había algo.
+pub fn catch_up() -> bool {
+    let waiting = std::mem::take(&mut *WAITING.lock().unwrap_or_else(|e| e.into_inner()));
+    for (h, how) in &waiting {
+        send(SHOW, *h, how.0 as i64);
+    }
+    !waiting.is_empty()
 }
 
 pub fn forget(h: isize) {
     raised(|s| s.remove(&h));
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(o, _)| *o != h);
 }
 
 fn dir() -> Option<PathBuf> {
@@ -79,7 +114,30 @@ fn dir() -> Option<PathBuf> {
 }
 
 pub fn installed() -> bool {
-    dir().is_some_and(|d| d.join(FILE).is_file())
+    dir().is_some_and(|d| [FILE, OLD].iter().any(|f| d.join(f).is_file()))
+}
+
+/// El que hay instalado es de una versión anterior.
+pub fn outdated() -> bool {
+    dir().is_some_and(|d| d.join(OLD).is_file() && !d.join(FILE).is_file())
+}
+
+/// Ofrece actualizar el instalado, si es de una versión anterior. Se pregunta una sola vez,
+/// al abrir la nueva; después queda en el menú de Tessera.
+pub fn offer() {
+    const ASKED: &str = "ayudante.json";
+    let asked = || paths::load::<String>(ASKED).is_some_and(|f| f == FILE);
+    // Si no se puede apuntar, tampoco se pregunta: se repetiría cada vez.
+    if !outdated() || asked() || paths::save(ASKED, &FILE).is_err() {
+        return;
+    }
+    let text = w!(
+        "El ayudante que coloca los programas de administrador es el de la versión anterior, que se queda abierto mientras los uses. El nuevo se cierra solo en cuanto termina.\n\n¿Quieres actualizarlo? Windows te pedirá confirmación. Si prefieres dejarlo para más tarde, está en el menú de Tessera."
+    );
+    let how = MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND;
+    if unsafe { MessageBoxW(None, text, w!("Tessera"), how) } == IDYES {
+        elevate(INSTALL, HWND::default());
+    }
 }
 
 pub fn start() -> Result<(), String> {
@@ -110,19 +168,21 @@ pub fn elevate(what: &str, owner: HWND) -> bool {
         let mut code = 1;
         let _ = GetExitCodeProcess(info.hProcess, &mut code);
         let _ = CloseHandle(info.hProcess);
+        if code != 0 {
+            log::line(&format!("ayudante de administrador: {}", std::io::Error::from_raw_os_error(code as i32)));
+        }
         code == 0
     }
 }
 
 // -------------------------------------------------- instalación, ya elevada
 
-pub fn install() -> Result<(), String> {
-    let dir = dir().ok_or("no se encontró Archivos de programa")?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+pub fn install() -> std::io::Result<()> {
+    let dir = dir().ok_or(std::io::ErrorKind::NotFound)?;
+    std::fs::create_dir_all(&dir)?;
     let file = dir.join(FILE);
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::fs::copy(me, &file).map_err(|e| e.to_string())?;
-    let sid = user_sid().ok_or("no se pudo identificar al usuario")?;
+    std::fs::copy(std::env::current_exe()?, &file)?;
+    let sid = win::user_sid()?;
     let path = file.display().to_string().replace('&', "&amp;").replace('<', "&lt;");
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -141,62 +201,56 @@ pub fn install() -> Result<(), String> {
     );
     let xml_file = dir.join("tarea.xml");
     let units: Vec<u8> = [0xFEFFu16].into_iter().chain(xml.encode_utf16()).flat_map(u16::to_le_bytes).collect();
-    std::fs::write(&xml_file, units).map_err(|e| e.to_string())?;
+    std::fs::write(&xml_file, units)?;
     let made =
         programs::system_wait("schtasks.exe", &["/create", "/f", "/tn", TASK, "/xml", &xml_file.display().to_string()]);
     let _ = std::fs::remove_file(&xml_file);
     if made.is_err() {
         let _ = std::fs::remove_file(&file);
+    } else {
+        // Desde ahora solo se abre el nuevo.
+        dismiss();
+        let _ = std::fs::remove_file(dir.join(OLD));
     }
-    made
+    made.map_err(std::io::Error::other)
 }
 
-pub fn remove() -> Result<(), String> {
-    if let Some(h) = alive() {
-        let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        std::thread::sleep(std::time::Duration::from_millis(500));
+/// Cierra el que esté en marcha y espera a que suelte su archivo.
+fn dismiss() {
+    let Some(h) = alive() else { return };
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, false, win::pid(h));
+        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        if let Ok(p) = process {
+            WaitForSingleObject(p, 3000);
+            let _ = CloseHandle(p);
+        }
     }
+}
+
+pub fn remove() -> std::io::Result<()> {
+    dismiss();
     let r = programs::system_wait("schtasks.exe", &["/delete", "/f", "/tn", TASK]);
     if let Some(d) = dir() {
-        let _ = std::fs::remove_file(d.join(FILE));
+        for f in [FILE, OLD] {
+            let _ = std::fs::remove_file(d.join(f));
+        }
         // Solo si quedó vacía.
         let _ = std::fs::remove_dir(d);
     }
-    r
-}
-
-fn user_sid() -> Option<String> {
-    unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
-        let mut buf = [0u64; 32];
-        let mut n = 0;
-        let size = size_of_val(&buf) as u32;
-        let ok = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr() as _), size, &mut n);
-        let _ = CloseHandle(token);
-        ok.ok()?;
-        let mut text = PWSTR::null();
-        ConvertSidToStringSidW((*(buf.as_ptr() as *const TOKEN_USER)).User.Sid, &mut text).ok()?;
-        let s = text.to_string().ok();
-        LocalFree(Some(HLOCAL(text.0 as _)));
-        s
-    }
+    r.map_err(std::io::Error::other)
 }
 
 // --------------------------------------------------------------- el ayudante
 
-/// Ventanas colocadas, y si las tiene ocultas.
-static PLACED: Mutex<Vec<(isize, bool)>> = Mutex::new(Vec::new());
+/// Las ventanas que tiene ocultas.
+static HIDDEN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
-fn note(h: isize, hidden: Option<bool>) {
-    let mut p = PLACED.lock().unwrap_or_else(|e| e.into_inner());
-    p.retain(|(o, _)| unsafe { IsWindow(Some(win::hwnd(*o))) }.as_bool());
-    let room = p.len() < 256;
-    match p.iter_mut().find(|(o, _)| *o == h) {
-        Some(e) => e.1 = hidden.unwrap_or(e.1),
-        None if room => p.push((h, hidden.unwrap_or(false))),
-        None => {}
-    }
+/// Las que siguen existiendo. Mientras quede alguna no se puede ir.
+fn hidden() -> std::sync::MutexGuard<'static, Vec<isize>> {
+    let mut list = HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|h| unsafe { IsWindow(Some(win::hwnd(*h))) }.as_bool());
+    list
 }
 
 unsafe extern "system" fn proc(me: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -214,14 +268,17 @@ unsafe extern "system" fn proc(me: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             if r.w > 0 && r.h > 0 {
                 let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
                 let _ = unsafe { SetWindowPos(h, None, r.x, r.y, r.w, r.h, flags) };
-                note(wp.0 as isize, None);
             }
         }
         SHOW if valid() => {
             let how = SHOW_WINDOW_CMD(lp.0 as i32);
-            if [SW_HIDE, SW_SHOWNA, SW_MINIMIZE, SW_RESTORE].contains(&how) {
+            let mut hidden = hidden();
+            if [SW_HIDE, SW_SHOWNA, SW_MINIMIZE, SW_RESTORE].contains(&how) && hidden.len() < 256 {
                 let _ = unsafe { ShowWindowAsync(h, how) };
-                note(wp.0 as isize, Some(how == SW_HIDE));
+                hidden.retain(|o| *o != wp.0 as isize);
+                if how == SW_HIDE {
+                    hidden.push(wp.0 as isize);
+                }
             }
         }
         PLACE | SHOW => {}
@@ -231,7 +288,7 @@ unsafe extern "system" fn proc(me: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     LRESULT(0)
 }
 
-/// Trabaja mientras Tessera esté abierto y tenga ventanas que colocar.
+/// Trabaja mientras Tessera esté abierto y le dé órdenes, o tenga ventanas ocultas.
 pub fn run() {
     unsafe {
         if alive().is_some() {
@@ -248,53 +305,59 @@ pub fn run() {
         });
         let none = WINDOW_EX_STYLE(0);
         let parent = Some(HWND_MESSAGE);
-        let Ok(me) = CreateWindowExW(
-            none,
-            CLASS,
-            w!("Tessera"),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            parent,
-            None,
-            Some(win::instance()),
-            None,
-        ) else {
+        let Ok(me) =
+            CreateWindowExW(none, CLASS, NAME, WS_POPUP, 0, 0, 0, 0, parent, None, Some(win::instance()), None)
+        else {
             return;
         };
         for m in [PLACE, SHOW] {
             let _ = ChangeWindowMessageFilterEx(me, m, MSGFLT_ALLOW, None);
         }
-        log::line("ayudante de administrador en marcha");
+        // Atiende lo que haya. Devuelve si había órdenes y si toca irse ya.
+        let attend = || {
+            let (mut m, mut orders, mut quit) = (MSG::default(), false, false);
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                quit |= m.message == WM_QUIT;
+                orders |= [PLACE, SHOW].contains(&m.message);
+                DispatchMessageW(&m);
+            }
+            (orders, quit)
+        };
+        let mut last = Instant::now();
         loop {
-            let r = MsgWaitForMultipleObjectsEx(Some(&[owner]), 60_000, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            // Con algo oculto solo despierta si lo llaman, o de tarde en tarde por si
+            // esas ventanas se han cerrado.
+            let busy = !hidden().is_empty();
+            let wait = if busy { Duration::from_secs(60) } else { LINGER.saturating_sub(last.elapsed()) };
+            let wait = wait.as_millis() as u32 + 1;
+            let r = MsgWaitForMultipleObjectsEx(Some(&[owner]), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if r == WAIT_OBJECT_0 || r == WAIT_FAILED {
                 break;
             }
-            let mut m = MSG::default();
-            let mut quit = false;
-            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                quit |= m.message == WM_QUIT;
-                DispatchMessageW(&m);
-            }
-            let idle = r == WAIT_TIMEOUT && {
-                let mut p = PLACED.lock().unwrap_or_else(|e| e.into_inner());
-                p.retain(|(h, _)| IsWindow(Some(win::hwnd(*h))).as_bool());
-                p.is_empty()
-            };
-            if quit || idle {
+            let (orders, quit) = attend();
+            if quit {
                 break;
             }
+            if orders {
+                last = Instant::now();
+            }
+            if last.elapsed() < LINGER || !hidden().is_empty() {
+                continue;
+            }
+            // Sin nombre ya no le llegan más. Lo que venía de camino, se atiende.
+            let _ = SetWindowTextW(me, w!(""));
+            std::thread::sleep(Duration::from_millis(20));
+            if attend() == (false, false) {
+                break;
+            }
+            let _ = SetWindowTextW(me, NAME);
+            last = Instant::now();
         }
         // Nada debe quedar oculto cuando nadie puede volver a mostrarlo.
-        for (h, hidden) in PLACED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            if *hidden {
-                let _ = ShowWindowAsync(win::hwnd(*h), SW_SHOWNA);
-            }
+        for h in hidden().iter() {
+            let _ = ShowWindowAsync(win::hwnd(*h), SW_SHOWNA);
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

@@ -4,6 +4,8 @@
 mod comun;
 
 use comun::*;
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 use tessera_app::win;
 use tessera_core::config::DEFAULT;
@@ -54,45 +56,80 @@ fn la_barra_se_anima_y_descansa() {
     wait(800);
     still();
 
-    // Al pasar el ratón se enciende poco a poco, y al salir se apaga igual.
+    // Al pasar el ratón se enciende poco a poco, y al salir se apaga igual. Para leer un punto
+    // de la pantalla hay que esperar al compositor, y mientras pasan uno o dos cuadros: los
+    // pasos que se escapan una vez se ven en otra.
     let r = button("App(0)").unwrap();
     let (x, y) = (r.x + r.w / 2, r.y + 3);
     let base = light(x, y);
-    let before = count("paints");
+    let (mut up, mut down) = (BTreeSet::new(), BTreeSet::new());
+    for _ in 0..6 {
+        let before = count("paints");
+        let _ = unsafe { SetCursorPos(x, y + 10) };
+        let on = follow(300, || light(x, y));
+        println!("encender {on:?} con {} dibujos", count("paints") - before);
+        assert!(on.is_sorted() && on[on.len() - 1] > base, "{base} {on:?}");
+        up.extend(on);
+        away();
+        let off = follow(600, || light(x, y));
+        println!("apagar {off:?}");
+        assert!(off.iter().rev().is_sorted() && off[off.len() - 1] == base, "{base} {off:?}");
+        down.extend(off);
+        still();
+    }
+    assert!(up.len() >= 4 && down.len() >= 4, "{up:?} {down:?}");
     let _ = unsafe { SetCursorPos(x, y + 10) };
-    let on = follow(500, || light(x, y));
-    println!("encender {on:?} con {} dibujos", count("paints") - before);
-    assert!(on.len() >= 4 && on.is_sorted() && on[on.len() - 1] > base, "{base} {on:?}");
-    still();
+    wait(300);
     capture("ratón");
     away();
-    let off = follow(700, || light(x, y));
-    println!("apagar {off:?}");
-    assert!(off.len() >= 4 && off.iter().rev().is_sorted() && off[off.len() - 1] == base, "{base} {off:?}");
+    wait(700);
     still();
 
-    // Un programa nuevo se hace sitio entre los demás en vez de aparecer de golpe.
-    let place = |does: &'static str| move || button(does).map(|r| r.x);
+    // Las dos ventanas son del mismo programa: su botón no se mueve, pero se marca.
+    let place = || button("App(0)").map(|r| r.x);
+    let home = place();
     let before = count("paints");
     let class = Shape { color: 0x2080E0, ..NORMAL };
     let b = open("segunda", class);
-    let moves = follow(1500, place("App(0)"));
+    let moves = follow(1500, place);
     println!("abrir: {moves:?} con {} dibujos", count("paints") - before);
-    // Las dos ventanas son del mismo programa: su botón no se mueve, pero se marca.
     assert!(count("paints") > before);
     still();
-    let _ = std::process::Command::new("charmap.exe").spawn();
-    let moves = follow(3000, place("App(0)"));
-    println!("abrir otro programa: {moves:?}");
-    assert!(moves.len() >= 5, "se aparta poco a poco: {moves:?}");
-    still();
-    capture("abierto");
-    let map = win::top_level().into_iter().find(|h| win::title(*h) == "Character Map").map(win::id).unwrap();
-    close(map);
-    let back = follow(2000, place("App(0)"));
-    println!("cerrar: {back:?}");
-    assert!(back.len() >= 5 && back.last() == moves.first(), "{back:?}");
-    still();
+
+    // Un programa nuevo se hace sitio entre los demás en vez de aparecer de golpe, y al irse
+    // vuelven igual. La barra sigue atendiendo mientras las ventanas se preparan para moverse.
+    let map = || win::top_level().into_iter().find(|h| win::title(*h) == "Character Map").map(win::id);
+    let (mut apart, mut back, mut waits) = (BTreeSet::new(), BTreeSet::new(), vec![]);
+    for i in 0..5 {
+        let slowest = Cell::new(Duration::ZERO);
+        let place = || {
+            let asked = Instant::now();
+            let x = place();
+            slowest.set(slowest.get().max(asked.elapsed()));
+            x
+        };
+        let _ = std::process::Command::new("charmap.exe").spawn();
+        let there = follow(2500, place);
+        println!("abrir otro programa: {there:?}, y contesta en {:?}", slowest.get());
+        waits.push(slowest.take());
+        until("otro programa", || map().is_some());
+        still();
+        if i == 0 {
+            capture("abierto");
+        }
+        close(map().unwrap());
+        let here = follow(1500, place);
+        println!("cerrarlo: {here:?}, y contesta en {:?}", slowest.get());
+        waits.push(slowest.take());
+        assert!(there.first() == Some(&home) && here.last() == Some(&home), "{home:?} {there:?} {here:?}");
+        apart.extend(there);
+        back.extend(here);
+        still();
+    }
+    assert!(apart.len() >= 5 && back.len() >= 5, "{apart:?} {back:?}");
+    // Entre un cuadro y el siguiente pasan aquí hasta 30 ms. Con la máquina ocupada alguna
+    // respuesta tarda más; si la barra esperase al compositor, tardarían todas.
+    assert!(waits.iter().min().unwrap() < &Duration::from_millis(50), "{waits:?}");
 
     // La marca del escritorio va de uno a otro.
     t.ask("send 2");

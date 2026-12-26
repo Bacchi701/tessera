@@ -38,7 +38,7 @@ impl Workspace {
     pub fn is_empty(&self) -> bool {
         self.tiled.is_empty() && self.floating.is_empty()
     }
-    fn all(&self) -> impl Iterator<Item = WinId> + '_ {
+    pub fn all(&self) -> impl Iterator<Item = WinId> + '_ {
         self.tiled.iter().chain(&self.floating).copied()
     }
     fn remove(&mut self, id: WinId) {
@@ -254,7 +254,8 @@ impl Wm {
         self.ws_mut(index).home = Some(id);
     }
 
-    fn send(&mut self, id: WinId, to: u8) {
+    /// Lleva una ventana a otro escritorio, sin cambiar el que se ve.
+    pub fn send(&mut self, id: WinId, to: u8) {
         let Some(from) = self.workspace_of(id) else { return };
         if from == to {
             return;
@@ -262,6 +263,18 @@ impl Wm {
         let float = self.is_floating(id);
         self.ws_mut(from).remove(id);
         self.add(id, None, float, Some(to));
+    }
+
+    /// Saca una ventana del mosaico o la devuelve a él.
+    pub fn float(&mut self, id: WinId, on: bool) {
+        if let Some(w) = self.workspace_of(id).filter(|_| self.is_floating(id) != on) {
+            self.ws_mut(w).remove(id);
+            self.add(id, None, on, Some(w));
+        }
+    }
+
+    pub fn set_layout(&mut self, ws: u8, layout: Layout) {
+        self.ws_mut(ws).layout = layout;
     }
 
     /// Huecos del reparto, uno por ventana en mosaico.
@@ -446,7 +459,7 @@ impl Wm {
             }
             Command::Workspace(n) => {
                 if n == active {
-                    return Outcome::default();
+                    return Outcome { relayout: false, focus: cur };
                 }
                 self.show(n);
                 Outcome { relayout: true, focus: self.focused() }
@@ -479,9 +492,7 @@ impl Wm {
             }
             Command::ToggleFloat => {
                 let Some(cur) = cur else { return Outcome::default() };
-                let float = !self.is_floating(cur);
-                self.ws_mut(active).remove(cur);
-                self.add(cur, None, float, Some(active));
+                self.float(cur, !self.is_floating(cur));
                 relayout
             }
             Command::Resize(delta) => {
@@ -564,6 +575,25 @@ mod tests {
         assert!(w.on_focus(1), "enfocar una ventana oculta trae su escritorio");
         assert_eq!(w.active(), 1);
         assert_eq!(w.plan().show, vec![1, 2]);
+        let same = w.run(&Command::Workspace(1));
+        assert_eq!(same, Outcome { relayout: false, focus: Some(1) }, "ir a donde ya se está no quita el teclado");
+    }
+
+    #[test]
+    fn tambien_se_ordena_una_ventana_que_no_es_la_activa() {
+        let mut w = wm(1);
+        for id in 1..=3 {
+            w.add(id, None, false, None);
+        }
+        w.send(1, 5);
+        assert_eq!((w.workspace_of(1), w.focused(), w.active()), (Some(5), Some(3), 1));
+        w.float(2, true);
+        assert!(w.is_floating(2) && w.ws(1).tiled == [3]);
+        w.float(2, true);
+        w.float(2, false);
+        assert!(!w.is_floating(2) && w.ws(1).tiled.len() == 2);
+        w.set_layout(5, Layout::Grid);
+        assert_eq!((w.ws(5).layout, w.ws(1).layout), (Layout::Grid, Layout::Dwindle));
     }
 
     #[test]

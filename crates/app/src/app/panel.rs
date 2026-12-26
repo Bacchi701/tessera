@@ -1,9 +1,11 @@
 //! Paneles abiertos: centro de control, iconos de notificación, cambio de ventana y lo
 //! que tiene en común con ellos el inicio.
 
+use super::bars::PATIENCE;
 use super::start::Home;
 use super::{App, T_PANEL, T_SWITCH, WM_MUSIC};
 use crate::surface::{self, Renderer, Surface};
+use crate::thumbs::Thumbs;
 use crate::win::{self, id};
 use crate::{icons, input, log, music, notify, sample, tweaks};
 use std::collections::BTreeSet;
@@ -14,10 +16,9 @@ use tessera_core::config::Edge;
 use tessera_core::geom::Rect;
 use tessera_core::notify::{Gesture, Key};
 use tessera_core::panels::{self, Card, Controls};
+use tessera_core::sheet;
 use tessera_core::template::{Snapshot, Source};
-use tessera_core::ui::RectF;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -44,7 +45,7 @@ pub(super) struct Dials {
 pub(super) struct Switch {
     windows: Vec<isize>,
     selected: usize,
-    thumbs: Vec<isize>,
+    thumbs: Thumbs,
 }
 
 /// Un icono de notificación en el panel.
@@ -70,6 +71,8 @@ pub(super) enum View {
     Controls(Box<Dials>),
     Tray(Notices),
     Switcher(Switch),
+    /// La hoja de atajos, y si solo dura lo que se mantenga pulsada la tecla Windows.
+    Keys(bool),
 }
 
 pub(super) struct Open {
@@ -84,18 +87,10 @@ pub(super) struct Open {
     back: isize,
 }
 
-impl Drop for Open {
-    fn drop(&mut self) {
-        if let View::Switcher(s) = &self.view {
-            for t in &s.thumbs {
-                let _ = unsafe { DwmUnregisterThumbnail(*t) };
-            }
-        }
-    }
-}
-
 impl App {
     pub(super) fn toggle_panel(&mut self, which: Panel) {
+        self.drop_preview();
+        self.close_menu(false);
         let same = self.panel.as_ref().is_some_and(|p| {
             !p.closing
                 && matches!(
@@ -103,11 +98,17 @@ impl App {
                     (View::Launcher(_), Panel::Launcher)
                         | (View::Controls(_), Panel::Controls)
                         | (View::Tray(_), Panel::Tray)
+                        | (View::Keys(_), Panel::Keys)
                 )
         });
         if same {
             return self.close_panel(true);
         }
+        self.open_panel(which, true);
+    }
+
+    /// `keyboard` si se lleva el teclado.
+    fn open_panel(&mut self, which: Panel, keyboard: bool) {
         self.leave_icons();
         self.panel = None;
         let view = match which {
@@ -117,18 +118,25 @@ impl App {
             }
             Panel::Controls => View::Controls(Box::default()),
             Panel::Tray => View::Tray(Notices::default()),
+            Panel::Keys => View::Keys(!keyboard),
         };
         let mut p = POINT::default();
         let _ = unsafe { GetCursorPos(&mut p) };
         let under = self.screens.iter().find(|s| s.full.contains(p.x, p.y)).or(self.screens.first());
         let Some((monitor, scale)) = under.map(|s| (s.id, s.scale)) else { return };
-        let (Ok(mut surface), Ok(renderer)) = (Surface::panel(monitor, scale), Renderer::new()) else { return };
-        surface.hover = self.settings.look.hover();
+        let (Ok(mut surface), Ok(renderer)) = (Surface::panel(monitor, scale, keyboard), Renderer::new()) else {
+            return;
+        };
+        surface.hover = self.look.hover();
+        surface.glass = self.glass.clone();
         surface.animated = self.pace() > 0.0;
         surface.alpha = 0;
         let hwnd = surface.hwnd;
         let back = self.foreground;
         let since = Instant::now();
+        if which != Panel::Keys {
+            self.reveal(monitor);
+        }
         self.panel = Some(Open { surface, renderer, view, since, closing: false, settled: false, back });
         match which {
             Panel::Launcher => self.fill_home(false),
@@ -152,19 +160,24 @@ impl App {
                 }
                 self.refresh_icons();
             }
+            Panel::Keys => {}
         }
         self.show_panel();
         if let Some(p) = &mut self.panel {
             p.since = Instant::now();
             p.surface.show(true);
         }
-        self.focus(Some(id(hwnd)));
+        if keyboard {
+            self.focus(Some(id(hwnd)));
+        }
     }
 
     /// `back` devuelve el teclado a la ventana que lo tenía.
     pub(super) fn close_panel(&mut self, back: bool) {
         self.stop_timer(T_PANEL);
         self.stop_timer(T_SWITCH);
+        let active = id(unsafe { GetForegroundWindow() });
+        let menu = self.panel.as_ref().is_some_and(|p| self.menu_over(id(p.surface.hwnd), active));
         let Some(p) = &mut self.panel else { return };
         if p.closing {
             return;
@@ -172,11 +185,21 @@ impl App {
         p.closing = true;
         p.settled = false;
         p.since = Instant::now();
-        let (to, had) = (p.back, unsafe { GetForegroundWindow() } == p.surface.hwnd);
+        let (to, had) = (p.back, menu || active == id(p.surface.hwnd));
+        if menu {
+            self.close_menu(false);
+        }
         self.leave_icons();
+        self.tuck_soon(PATIENCE);
         if back && had {
             self.focus((to != 0).then_some(to));
         }
+    }
+
+    /// Pantalla en la que hay un panel de los que salen de la barra.
+    pub(super) fn panel_on(&self) -> Option<isize> {
+        let p = self.panel.as_ref().filter(|p| !p.closing)?;
+        (!matches!(p.view, View::Switcher(_) | View::Keys(_))).then_some(p.surface.monitor)
     }
 
     /// Un panel con teclado no sobrevive a que se use otra ventana.
@@ -255,7 +278,7 @@ impl App {
 
     fn draw_panel(&mut self, p: &mut Open) -> windows::core::Result<()> {
         let Some(screen) = self.screens.iter().find(|s| s.id == p.surface.monitor).copied() else { return Ok(()) };
-        let (area, now) = (self.area(&screen), self.now());
+        let (area, now) = (self.panel_area(&screen), self.now());
         let (scale, renderer) = (p.surface.scale, &p.renderer);
         let px = |v: f32| (v * scale).round() as i32;
         let gap = px(8.0);
@@ -268,7 +291,8 @@ impl App {
         match &mut p.view {
             View::Launcher(h) => {
                 let room = (area.h - 2 * gap) as f32 / scale;
-                let ((w, h), scene) = h.draw(&self.index, &self.settings, renderer, room, scale, now);
+                let ((w, h), scene) =
+                    h.draw(&self.index, &self.look, self.settings.spanish, renderer, room, scale, now);
                 let rect = Rect::new(area.x + gap, along(px(h)), px(w), px(h));
                 p.surface.present(renderer, rect, scene, now)?;
             }
@@ -284,7 +308,7 @@ impl App {
                     ram: d.snap.ram_used as f32 * 100.0 / d.snap.ram_total.max(1) as f32,
                     own_mb: super::memory().0,
                 };
-                let ((w, h), scene) = panels::controls(&view, &self.settings.look, renderer);
+                let ((w, h), scene) = panels::controls(&view, &self.look, renderer);
                 let rect = Rect::new(area.right() - gap - px(w), along(px(h)), px(w), px(h));
                 p.surface.present(renderer, rect, scene, now)?;
             }
@@ -295,7 +319,7 @@ impl App {
                     text: t.over.or(t.selected).and_then(|i| t.icons.get(i)).map_or(String::new(), |i| i.name.clone()),
                     spanish: self.settings.spanish,
                 };
-                let ((w, h), scene) = panels::tray(&view, &self.settings.look);
+                let ((w, h), scene) = panels::tray(&view, &self.look);
                 let (w, h) = (px(w), px(h));
                 // Centrado sobre la flecha que lo abre.
                 let bars = self.placed.iter().filter(|b| b.surface.monitor == screen.id);
@@ -307,12 +331,19 @@ impl App {
                 let spots = t.icons.iter().enumerate().filter_map(|(i, n)| Some((n.key, at(i)?))).collect();
                 notify::spots(|s| s.icons = spots);
             }
+            View::Keys(_) => {
+                let room = ((area.w - 2 * gap) as f32 / scale, (area.h - 2 * gap) as f32 / scale);
+                let ((w, h), scene) = sheet::draw(&sheet::groups(&self.settings), room, &self.look, renderer);
+                let (w, h) = (px(w), px(h));
+                let rect = Rect::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h);
+                p.surface.present(renderer, rect, scene, now)?;
+            }
             View::Switcher(s) => {
                 let mut cards = vec![];
                 for h in &s.windows {
                     let w = win::hwnd(*h);
                     let live = unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() };
-                    let size = win::window_rect(w)
+                    let size = win::visible_rect(w)
                         .filter(|r| r.w > 200 && r.h > 100)
                         .map_or((16.0, 10.0), |r| (r.w as f32, r.h as f32));
                     let app = self.apps.iter().find(|a| a.windows.contains(h));
@@ -325,12 +356,13 @@ impl App {
                     cards.push(Card { title: win::title(w), image: Some(image), size, live });
                 }
                 let max = (area.w as f32 / scale * 0.9, area.h as f32 / scale * 0.9);
-                let ((w, h), scene, places) = panels::switcher(&cards, s.selected, max, &self.settings.look);
+                let ((w, h), scene, places) = panels::switcher(&cards, s.selected, max, &self.look);
                 let (w, h) = (px(w), px(h));
                 let rect = Rect::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h);
                 p.surface.present(renderer, rect, scene, now)?;
                 if s.thumbs.is_empty() {
-                    s.thumbs = live(p.surface.hwnd, &s.windows, &cards, &places, scale);
+                    let live = s.windows.iter().zip(&cards).zip(places).filter(|((_, c), _)| c.live);
+                    s.thumbs = Thumbs::new(p.surface.hwnd, live.map(|((h, _), at)| (*h, at)), scale, 255);
                 }
             }
         }
@@ -375,11 +407,14 @@ impl App {
     pub(super) fn on_panel(&mut self, msg: u32, wp: usize, lp: isize) {
         let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
         let now = self.now();
+        let over = self.panel.as_ref().is_some_and(|p| self.menu_over(id(p.surface.hwnd), lp));
         let Some(p) = self.panel.as_mut().filter(|p| !p.closing) else { return };
         match msg {
+            WM_ACTIVATE if over => {}
             WM_ACTIVATE if wp & 0xFFFF == WA_INACTIVE as usize && !matches!(p.view, View::Switcher(_)) => {
                 self.close_panel(false);
             }
+            WM_RBUTTONUP if !matches!(p.view, View::Tray(_)) => self.panel_menu(x, y),
             WM_CLOSE => self.close_panel(true),
             WM_KEYDOWN if wp as u16 == VK_ESCAPE.0 => self.close_panel(true),
             _ if matches!(p.view, View::Launcher(_)) => {
@@ -492,6 +527,7 @@ impl App {
         match self.panel.as_ref().map(|p| &p.view) {
             Some(View::Controls(d)) => serde_json::json!({"cpu": d.sampler.cpu.shown(), "volume": d.volume}),
             Some(View::Launcher(h)) => h.describe(self.now()),
+            Some(View::Keys(held)) => serde_json::json!({"keys": held}),
             _ => serde_json::Value::Null,
         }
     }
@@ -566,9 +602,8 @@ impl App {
             what
         };
         if notify::window(&key) == id(self.main) {
-            // El menú de Tessera ocupa este hilo: el panel no se cerraría hasta el final.
+            // El menú de Tessera ocupa el lugar del panel.
             self.close_panel(false);
-            self.panel = None;
         }
         let mut at = POINT::default();
         let _ = unsafe { GetCursorPos(&mut at) };
@@ -587,6 +622,15 @@ impl App {
             input::LAUNCHER => self.toggle_panel(Panel::Launcher),
             input::NEXT | input::PREVIOUS => self.switch(what == input::NEXT),
             input::ACCEPT => self.switch_accept(),
+            input::HELP if self.panel.is_none() && self.menu.is_none() => self.open_panel(Panel::Keys, false),
+            input::HELPED if matches!(self.panel.as_ref().map(|p| &p.view), Some(View::Keys(true))) => {
+                self.close_panel(false);
+            }
+            _ if what >= input::SHORTCUT => {
+                if let Some((_, c)) = self.hooked.get(what - input::SHORTCUT).cloned() {
+                    self.run_command(&c);
+                }
+            }
             input::CANCEL if matches!(self.panel.as_ref().map(|p| &p.view), Some(View::Switcher(_))) => {
                 self.close_panel(false);
             }
@@ -601,11 +645,8 @@ impl App {
             return self.refresh_panel();
         }
         // Las usadas hace poco, primero.
-        let mut windows: Vec<isize> = win::top_level()
-            .into_iter()
-            .filter(|w| win::in_taskbar(*w, self.hidden.contains(&id(*w))))
-            .map(id)
-            .collect();
+        let mut windows: Vec<isize> =
+            win::top_level().into_iter().filter(|w| win::in_taskbar(*w, self.is_away(id(*w)))).map(id).collect();
         windows.sort_by_key(|h| self.recent.iter().position(|r| r == h).unwrap_or(usize::MAX));
         windows.truncate(MAX_CARDS);
         if windows.is_empty() {
@@ -616,12 +657,13 @@ impl App {
         let fg = win::monitor_of(unsafe { GetForegroundWindow() });
         let screen = self.screens.iter().find(|s| s.id == fg).or(self.screens.first());
         let Some((monitor, scale)) = screen.map(|s| (s.id, s.scale)) else { return };
-        let (Ok(mut surface), Ok(renderer)) = (Surface::new(monitor, scale, true), Renderer::new()) else { return };
-        surface.hover = self.settings.look.hover();
+        let (Ok(mut surface), Ok(renderer)) = (Surface::panel(monitor, scale, false), Renderer::new()) else { return };
+        surface.hover = self.look.hover();
+        surface.glass = self.glass.clone();
         surface.animated = self.pace() > 0.0;
         surface.alpha = 0;
         self.leave_icons();
-        let view = View::Switcher(Switch { windows, selected, thumbs: vec![] });
+        let view = View::Switcher(Switch { windows, selected, thumbs: Thumbs::default() });
         let (since, back) = (Instant::now(), self.foreground);
         self.panel = Some(Open { surface, renderer, view, since, closing: false, settled: true, back });
         // Con un toque rápido se cambia sin llegar a enseñar nada.
@@ -648,26 +690,4 @@ impl App {
         }
         self.close_panel(false);
     }
-}
-
-/// Imágenes en vivo sobre las tarjetas; las compone Windows sin copiar nada.
-fn live(to: HWND, windows: &[isize], cards: &[Card], places: &[RectF], scale: f32) -> Vec<isize> {
-    let mut out = vec![];
-    for ((h, c), at) in windows.iter().zip(cards).zip(places) {
-        if !c.live {
-            continue;
-        }
-        let Ok(thumb) = (unsafe { DwmRegisterThumbnail(to, win::hwnd(*h)) }) else { continue };
-        let px = |v: f32| (v * scale).round() as i32;
-        let props = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-            rcDestination: RECT { left: px(at.x), top: px(at.y), right: px(at.x + at.w), bottom: px(at.y + at.h) },
-            opacity: 255,
-            fVisible: TRUE,
-            ..Default::default()
-        };
-        let _ = unsafe { DwmUpdateThumbnailProperties(thumb, &props) };
-        out.push(thumb);
-    }
-    out
 }

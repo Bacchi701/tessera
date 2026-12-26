@@ -1,13 +1,15 @@
-//! Tecla Windows y Alt+Tab. Windows no deja registrarlas como atajos, así que hace
-//! falta un gancho de teclado. Se limita a esas teclas: las demás pasan sin
-//! mirarse, no se guarda nada y vive en un hilo propio para no retrasar a nadie.
-//! Se puede desactivar en `[keyboard]` y se retira durante los juegos.
+//! Tecla Windows, sus combinaciones y Alt+Tab. Windows no deja registrarlas como
+//! atajos, así que hace falta un gancho de teclado. Se limita a ellas: las demás teclas
+//! pasan sin mirarse, no se guarda nada y vive en un hilo propio para no retrasar a
+//! nadie. Se puede desactivar en `[keyboard]` y se retira durante los juegos.
 
 use crate::app::WM_KEYS;
 use crate::win;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::channel;
 use std::thread::JoinHandle;
+use tessera_core::keys::{self, Chord};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -18,17 +20,50 @@ pub const NEXT: usize = 2;
 pub const PREVIOUS: usize = 3;
 pub const ACCEPT: usize = 4;
 pub const CANCEL: usize = 5;
+/// La tecla Windows lleva un rato pulsada, y se soltó o se usó con otra.
+pub const HELP: usize = 6;
+pub const HELPED: usize = 7;
+/// Desde aquí, el atajo que ocupa esa posición en [`Watch::shortcuts`].
+pub const SHORTCUT: usize = 16;
+
+/// Lo que hay que mantener la tecla Windows para que salga la hoja de atajos, en
+/// milisegundos.
+const HOLD: u32 = 900;
 
 /// Código sin asignar. Al llegar entre medias, Windows no abre su menú Inicio al
 /// soltar la tecla ni la aplicación activa el suyo al soltar Alt.
 const NEUTRAL: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
+/// Un atajo con la tecla Windows.
+#[derive(Clone, Copy)]
+pub struct Shortcut {
+    pub chord: Chord,
+    /// Solo con la ventana activa en el mosaico; si no, es cosa de Windows.
+    pub tiled: bool,
+}
+
+/// Qué teclas se vigilan.
+#[derive(Clone, Default)]
+pub struct Watch {
+    pub win: bool,
+    pub alt_tab: bool,
+    pub help: bool,
+    pub shortcuts: Vec<Shortcut>,
+}
+
 static NOTIFY: AtomicIsize = AtomicIsize::new(0);
-static WIN: AtomicBool = AtomicBool::new(false);
-static ALT_TAB: AtomicBool = AtomicBool::new(false);
+static WATCH: RwLock<Watch> = RwLock::new(Watch { win: false, alt_tab: false, help: false, shortcuts: Vec::new() });
+/// La ventana activa está en el mosaico.
+pub static TILED: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
-/// Se pulsó otra tecla con la de Windows: es un atajo del sistema.
+static WIN_SINCE: AtomicU32 = AtomicU32::new(0);
+/// Se pulsó otra tecla con la de Windows: es un atajo.
 static WIN_USED: AtomicBool = AtomicBool::new(false);
+/// Windows ya sabe que esta vez no tiene que abrir su menú Inicio.
+static HUSHED: AtomicBool = AtomicBool::new(false);
+static HELPING: AtomicBool = AtomicBool::new(false);
+/// Tecla de un atajo que sigue pulsada.
+static HELD: AtomicU32 = AtomicU32::new(0);
 static SWITCHING: AtomicBool = AtomicBool::new(false);
 
 pub struct Keys {
@@ -37,13 +72,13 @@ pub struct Keys {
 }
 
 impl Keys {
-    pub fn new(notify: isize, win_key: bool, alt_tab: bool) -> Option<Keys> {
+    pub fn new(notify: isize, watch: Watch) -> Option<Keys> {
         NOTIFY.store(notify, Relaxed);
-        WIN.store(win_key, Relaxed);
-        ALT_TAB.store(alt_tab, Relaxed);
-        for flag in [&WIN_DOWN, &WIN_USED, &SWITCHING] {
+        *WATCH.write().ok()? = watch;
+        for flag in [&WIN_DOWN, &WIN_USED, &HUSHED, &HELPING, &SWITCHING] {
             flag.store(false, Relaxed);
         }
+        HELD.store(0, Relaxed);
         let (tx, rx) = channel();
         let body = move || unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -80,11 +115,39 @@ fn tell(what: usize) {
 }
 
 pub fn tap(key: VIRTUAL_KEY) {
-    let input = |flags| INPUT {
+    press(&[key]);
+}
+
+/// Pulsa varias teclas a la vez y las suelta en el orden contrario.
+pub fn press(keys: &[VIRTUAL_KEY]) {
+    let input = |key: &VIRTUAL_KEY, flags| INPUT {
         r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() } },
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: *key, dwFlags: flags, ..Default::default() } },
     };
-    unsafe { SendInput(&[input(KEYBD_EVENT_FLAGS(0)), input(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32) };
+    let down = keys.iter().map(|k| input(k, KEYBD_EVENT_FLAGS(0)));
+    let up = keys.iter().rev().map(|k| input(k, KEYEVENTF_KEYUP));
+    unsafe { SendInput(&down.chain(up).collect::<Vec<_>>(), size_of::<INPUT>() as i32) };
+}
+
+fn is_down(key: VIRTUAL_KEY) -> bool {
+    (unsafe { GetAsyncKeyState(key.0 as i32) }) < 0
+}
+
+/// Entre medias, para que al soltar la tecla Windows no se abra su menú Inicio.
+fn hush() {
+    if !HUSHED.swap(true, Relaxed) {
+        tap(NEUTRAL);
+    }
+}
+
+/// El atajo que hace esta tecla con la de Windows.
+fn shortcut(key: VIRTUAL_KEY) -> Option<usize> {
+    let held = |k, m| if is_down(k) { m } else { 0 };
+    let mods = held(VK_SHIFT, keys::MOD_SHIFT) | held(VK_CONTROL, keys::MOD_CTRL) | held(VK_MENU, keys::MOD_ALT);
+    let chord = Chord { mods: keys::MOD_WIN | mods, vk: key.0 as u32 };
+    let watch = WATCH.read().ok()?;
+    let useful = |s: &Shortcut| s.chord == chord && (!s.tiled || TILED.load(Relaxed));
+    watch.shortcuts.iter().position(useful)
 }
 
 unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -98,21 +161,55 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if key == NEUTRAL {
         return next();
     }
+    // Hasta que no se vuelve de aquí, Windows no da por pulsada la tecla que llega.
+    let win = || is_down(VK_LWIN) || is_down(VK_RWIN);
+    let wanted = |what: fn(&Watch) -> bool| WATCH.read().is_ok_and(|w| what(&w));
     if key == VK_LWIN || key == VK_RWIN {
-        if WIN.load(Relaxed) {
-            if down && !WIN_DOWN.swap(true, Relaxed) {
-                WIN_USED.store(false, Relaxed);
-            } else if !down && WIN_DOWN.swap(false, Relaxed) && !WIN_USED.load(Relaxed) {
+        if down && !(WIN_DOWN.swap(true, Relaxed) && win()) {
+            WIN_SINCE.store(k.time, Relaxed);
+            for flag in [&WIN_USED, &HUSHED, &HELPING] {
+                flag.store(false, Relaxed);
+            }
+        } else if down {
+            // Mientras sigue pulsada se repite sola: no hace falta ningún reloj. Pero cada vez
+            // que se repite, Windows vuelve a estar dispuesto a abrir su menú.
+            HUSHED.store(false, Relaxed);
+            let long = k.time.wrapping_sub(WIN_SINCE.load(Relaxed)) >= HOLD;
+            if long && !WIN_USED.load(Relaxed) && wanted(|w| w.help) {
+                WIN_USED.store(true, Relaxed);
+                HELPING.store(true, Relaxed);
+                tell(HELP);
+            }
+        } else if WIN_DOWN.swap(false, Relaxed) {
+            let helped = HELPING.swap(false, Relaxed);
+            if helped || !WIN_USED.load(Relaxed) && wanted(|w| w.win) {
                 // Llega antes de que se suelte la de Windows, que sigue en espera.
-                tap(NEUTRAL);
-                tell(LAUNCHER);
+                hush();
+                tell(if helped { HELPED } else { LAUNCHER });
             }
         }
         return next();
     }
+    if HELD.load(Relaxed) == k.vkCode {
+        if !down {
+            HELD.store(0, Relaxed);
+        }
+        return LRESULT(1);
+    }
     if down && WIN_DOWN.load(Relaxed) {
-        WIN_USED.store(true, Relaxed);
-        return next();
+        if win() {
+            WIN_USED.store(true, Relaxed);
+            if HELPING.swap(false, Relaxed) {
+                tell(HELPED);
+            }
+            let Some(i) = shortcut(key) else { return next() };
+            HELD.store(k.vkCode, Relaxed);
+            hush();
+            tell(SHORTCUT + i);
+            return LRESULT(1);
+        }
+        // Se soltó sin que llegara el aviso, por ejemplo al bloquear el equipo.
+        WIN_DOWN.store(false, Relaxed);
     }
     let alt = k.flags.contains(LLKHF_ALTDOWN);
     if SWITCHING.load(Relaxed) && down && !alt {
@@ -142,13 +239,11 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             return LRESULT(1);
         }
     }
-    let ctrl = || unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
-    if key == VK_TAB && down && alt && ALT_TAB.load(Relaxed) && !ctrl() {
+    if key == VK_TAB && down && alt && !is_down(VK_CONTROL) && wanted(|w| w.alt_tab) {
         if !SWITCHING.swap(true, Relaxed) {
             tap(NEUTRAL);
         }
-        let back = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
-        tell(if back { PREVIOUS } else { NEXT });
+        tell(if is_down(VK_SHIFT) { PREVIOUS } else { NEXT });
         return LRESULT(1);
     }
     next()

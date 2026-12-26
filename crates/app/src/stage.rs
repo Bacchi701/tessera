@@ -10,6 +10,7 @@
 
 use crate::win;
 use std::ffi::c_void;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tessera_core::anim::{Easing, Motion};
 use tessera_core::geom::Rect;
@@ -45,19 +46,63 @@ fn shared_thumbnail() -> Option<SharedThumbnail> {
     }
 }
 
+/// Lo que se espera, como mucho, a que se vea un escenario.
+const LATE: Duration = Duration::from_secs(1);
+
+/// Un escenario que ya está listo y se verá en el siguiente cuadro. Hasta entonces nada tapa
+/// las ventanas de verdad: quien vaya a moverlas espera antes, en su propio hilo.
+#[must_use]
+pub struct Curtain {
+    device: IDCompositionDesktopDevice,
+    /// Cuándo empezó a verse. Se anota al soltar el telón, se haya esperado o no.
+    up: Arc<OnceLock<Instant>>,
+}
+
+// SAFETY: los objetos de DirectComposition no pertenecen a ningún hilo y admiten llamadas de
+// varios a la vez (learn.microsoft.com/windows/win32/directcomp/basic-concepts).
+unsafe impl Send for Curtain {}
+
+impl Curtain {
+    /// Vuelve cuando el escenario está en la pantalla, uno o dos cuadros después.
+    pub fn wait(self) {
+        unsafe {
+            let _ = self.device.WaitForCommitCompletion();
+            let _ = DwmFlush();
+        }
+    }
+}
+
+impl Drop for Curtain {
+    fn drop(&mut self) {
+        let _ = self.up.set(Instant::now());
+    }
+}
+
 /// Una ventana y el recorrido que hará, en píxeles de pantalla.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Actor {
     pub window: isize,
     pub from: Rect,
     pub to: Rect,
-    /// Aparece de la nada en vez de venir de otro sitio.
+    /// Aparece de la nada en vez de venir de otro sitio, o se desvanece por el camino.
     pub enters: bool,
+    pub leaves: bool,
+    /// Tamaño al que se pide su imagen: el que tendrá cuando se vea entera.
+    pub full: (i32, i32),
+}
+
+impl Actor {
+    /// De un sitio a otro, donde se queda.
+    pub fn new(window: isize, from: Rect, to: Rect) -> Self {
+        Self { window, from, to, enters: false, leaves: false, full: (to.w, to.h) }
+    }
 }
 
 struct Cast {
     window: isize,
     thumbnail: isize,
+    /// La imagen que asoma por debajo, si la ventana crece.
+    spare: Option<isize>,
     page: IDCompositionVisual3,
     /// Tamaño al que se pidió la imagen; el resto es escala.
     base: (f32, f32),
@@ -76,8 +121,12 @@ pub struct Stage {
     /// Fondo del escritorio; tapa las ventanas reales.
     backdrop: Option<isize>,
     cast: Vec<Cast>,
+    /// Está a la vista.
+    on: bool,
     started: Instant,
-    ends: Instant,
+    /// Lo que dura el recorrido, y desde cuándo se ve.
+    lasts: Duration,
+    up: Arc<OnceLock<Instant>>,
 }
 
 impl Stage {
@@ -115,7 +164,6 @@ impl Stage {
             let (device, _target, root) = build().inspect_err(|_| {
                 let _ = DestroyWindow(hwnd);
             })?;
-            let now = Instant::now();
             Ok(Stage {
                 hwnd,
                 device,
@@ -125,18 +173,35 @@ impl Stage {
                 area: Rect::default(),
                 backdrop: None,
                 cast: vec![],
-                started: now,
-                ends: now,
+                on: false,
+                started: Instant::now(),
+                lasts: Duration::ZERO,
+                up: Arc::default(),
             })
         }
     }
 
     pub fn playing(&self) -> bool {
-        !self.cast.is_empty()
+        self.on
     }
 
+    /// Enseña justo esas ventanas, y van o están ya en su sitio.
+    pub fn leads_to(&self, actors: &[Actor]) -> bool {
+        let there = |a: &Actor| {
+            let to = [a.to.x, a.to.y, a.to.w, a.to.h].map(|v| v as f32);
+            !a.leaves && self.cast.iter().any(|c| c.window == a.window && c.path.map(|m| m.to) == to)
+        };
+        self.on && self.cast.len() == actors.len() && actors.iter().all(there)
+    }
+
+    /// Lo que falta para que termine. Cuenta desde que se ve: hasta entonces no se han colocado
+    /// debajo las ventanas de verdad.
     pub fn remaining(&self) -> Duration {
-        self.ends.saturating_duration_since(Instant::now())
+        match self.up.get() {
+            Some(up) => (*up + self.lasts).saturating_duration_since(Instant::now()),
+            None if self.on && self.started.elapsed() < LATE => self.lasts.max(Duration::from_millis(10)),
+            None => Duration::ZERO,
+        }
     }
 
     /// Dónde se está viendo ahora mismo una ventana.
@@ -147,16 +212,23 @@ impl Stage {
         Some(Rect::new(x, y, w, h))
     }
 
-    /// Muestra el recorrido. Al volver, el escenario ya está en pantalla y las
-    /// ventanas reales pueden cambiar debajo sin que se note.
-    pub fn play(&mut self, area: Rect, actors: &[Actor], seconds: f32, easing: Easing) -> Result<()> {
+    /// Muestra el recorrido, por debajo de `under` o encima de todo. Pasado el telón que
+    /// devuelve, las ventanas reales pueden cambiar debajo sin que se note.
+    pub fn play(
+        &mut self,
+        area: Rect,
+        actors: &[Actor],
+        seconds: f32,
+        easing: Easing,
+        under: Option<HWND>,
+    ) -> Result<Curtain> {
         let elapsed = self.started.elapsed().as_secs_f32();
         let was = self.playing() && self.area == area;
         if !was {
             self.clear();
         }
         let mut old = std::mem::take(&mut self.cast);
-        let result = self.stage(area, was, actors, seconds, easing, elapsed, &mut old);
+        let result = self.stage(area, was, actors, seconds, easing, elapsed, under, &mut old);
         for c in old {
             self.drop_cast(&c);
         }
@@ -164,7 +236,7 @@ impl Stage {
             self.clear();
             return Err(e);
         }
-        Ok(())
+        Ok(Curtain { device: self.device.clone(), up: self.up.clone() })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -176,6 +248,7 @@ impl Stage {
         seconds: f32,
         easing: Easing,
         elapsed: f32,
+        under: Option<HWND>,
         old: &mut Vec<Cast>,
     ) -> Result<()> {
         unsafe {
@@ -196,10 +269,15 @@ impl Stage {
                     Motion { from, to: to[i], speed, seconds, easing }
                 });
                 let opacity = kept.as_ref().map_or(if a.enters { 0.0 } else { 1.0 }, |c| c.fade.at(elapsed).0);
+                let shown = if a.leaves { 0.0 } else { 1.0 };
                 let fade =
-                    Motion { from: opacity, to: 1.0, speed: 0.0, seconds: seconds * 0.45, easing: Easing::OutCubic };
+                    Motion { from: opacity, to: shown, speed: 0.0, seconds: seconds * 0.45, easing: Easing::OutCubic };
                 let made = match kept {
-                    Some(c) => Ok(Cast { path, fade, ..c }),
+                    Some(c) => {
+                        self.to_front(&c)?;
+                        let spare = c.spare.or_else(|| self.spare(a, &c.page, c.base));
+                        Ok(Cast { path, fade, spare, ..c })
+                    }
                     None => self.enter(a, path, fade),
                 };
                 // Una ventana que se acaba de cerrar no tiene imagen; el resto sigue.
@@ -209,14 +287,44 @@ impl Stage {
             }
             self.device.Commit()?;
             self.started = Instant::now();
-            self.ends = self.started + Duration::from_secs_f32(seconds);
+            (self.lasts, self.up) = (Duration::from_secs_f32(seconds), Arc::default());
             let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
-            SetWindowPos(self.hwnd, Some(HWND_TOPMOST), area.x, area.y, area.w, area.h, flags)?;
-            // Hasta el siguiente cuadro no hay nada que tape a las ventanas.
-            let _ = self.device.WaitForCommitCompletion();
-            let _ = DwmFlush();
+            let after = under.unwrap_or(HWND_TOPMOST);
+            SetWindowPos(self.hwnd, Some(after), area.x, area.y, area.w, area.h, flags)?;
+            self.on = true;
         }
         Ok(())
+    }
+
+    /// Por delante de las demás: sin referencia y «detrás de nada».
+    unsafe fn to_front(&self, c: &Cast) -> Result<()> {
+        self.root.RemoveVisual(&c.page)?;
+        self.root.AddVisual(&c.page, false, None::<&IDCompositionVisual>)
+    }
+
+    /// Se queda solo con esas ventanas: las demás ya se han ido.
+    pub fn keep(&mut self, windows: &[isize]) {
+        let (stay, gone): (Vec<Cast>, _) =
+            std::mem::take(&mut self.cast).into_iter().partition(|c| windows.contains(&c.window));
+        self.cast = stay;
+        if !gone.is_empty() {
+            gone.iter().for_each(|c| self.drop_cast(c));
+            let _ = unsafe { self.device.Commit() };
+        }
+    }
+
+    /// Lleva una ventana a un sitio sin recorrido, por delante de las demás: va con el ratón.
+    pub fn hold(&mut self, window: isize, at: Rect) -> Result<()> {
+        let Some(i) = self.cast.iter().position(|c| c.window == window) else { return Ok(()) };
+        let mut c = self.cast.remove(i);
+        c.path = [at.x, at.y, at.w, at.h].map(|v| Motion::still(v as f32));
+        let last = i == self.cast.len();
+        let done = unsafe {
+            let first = if last { Ok(()) } else { self.to_front(&c) };
+            first.and_then(|_| self.animate(&c)).and_then(|_| self.device.Commit())
+        };
+        self.cast.push(c);
+        done
     }
 
     unsafe fn picture(&self, source: HWND, from: Option<Rect>, size: (i32, i32)) -> Result<(isize, IUnknown)> {
@@ -251,12 +359,14 @@ impl Stage {
     }
 
     unsafe fn enter(&self, a: &Actor, path: [Motion; 4], fade: Motion) -> Result<Cast> {
-        let (id, visual) = self.picture(win::hwnd(a.window), None, (a.to.w, a.to.h))?;
-        let base = (a.to.w.max(1) as f32, a.to.h.max(1) as f32);
+        let (id, visual) = self.picture(win::hwnd(a.window), None, a.full)?;
+        let base = (a.full.0.max(1) as f32, a.full.1.max(1) as f32);
         let build = || -> Result<IDCompositionVisual3> {
             let picture: IDCompositionVisual2 = visual.cast()?;
             let page: IDCompositionVisual3 = self.device.CreateVisual()?.cast()?;
             let clip = self.device.CreateRectangleClip()?;
+            clip.SetLeft2(0.0)?;
+            clip.SetTop2(0.0)?;
             clip.SetRight2(base.0)?;
             clip.SetBottom2(base.1)?;
             let r = corner(win::hwnd(a.window));
@@ -275,12 +385,35 @@ impl Stage {
             Ok(page)
         };
         match build() {
-            Ok(page) => Ok(Cast { window: a.window, thumbnail: id, page, base, path, fade }),
+            Ok(page) => {
+                let spare = self.spare(a, &page, base);
+                Ok(Cast { window: a.window, thumbnail: id, spare, page, base, path, fade })
+            }
             Err(e) => {
                 let _ = DwmUnregisterThumbnail(id);
                 Err(e)
             }
         }
+    }
+
+    /// A una ventana que crece le falta un trozo hasta que su programa pinta con el tamaño
+    /// nuevo, y por ahí se vería el escritorio. Debajo se pone otra imagen suya, solo de lo
+    /// que ya tiene pintado, estirada como un momento antes.
+    unsafe fn spare(&self, a: &Actor, page: &IDCompositionVisual3, base: (f32, f32)) -> Option<isize> {
+        let window = win::hwnd(a.window);
+        let now = win::visible_rect(window).filter(|_| !a.enters)?;
+        let painted = Rect::new(0, 0, now.w.min(a.full.0), now.h.min(a.full.1));
+        if (painted.w, painted.h) == a.full {
+            return None;
+        }
+        let (id, visual) = self.picture(window, Some(painted), (base.0 as i32, base.1 as i32)).ok()?;
+        // Sin referencia y «delante de nada» queda por detrás de las demás.
+        let put = |v: IDCompositionVisual2| page.AddVisual(&v, true, None::<&IDCompositionVisual>);
+        if visual.cast().and_then(put).is_err() {
+            let _ = DwmUnregisterThumbnail(id);
+            return None;
+        }
+        Some(id)
     }
 
     /// Entrega la curva completa al compositor.
@@ -322,15 +455,18 @@ impl Stage {
     fn drop_cast(&self, c: &Cast) {
         unsafe {
             let _ = self.root.RemoveVisual(&c.page);
-            let _ = DwmUnregisterThumbnail(c.thumbnail);
+            for id in c.spare.into_iter().chain([c.thumbnail]) {
+                let _ = DwmUnregisterThumbnail(id);
+            }
         }
     }
 
     /// Retira el escenario y deja ver las ventanas reales.
     pub fn clear(&mut self) {
-        if self.cast.is_empty() && self.backdrop.is_none() {
+        if !self.on && self.cast.is_empty() && self.backdrop.is_none() {
             return;
         }
+        self.on = false;
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             for c in std::mem::take(&mut self.cast) {

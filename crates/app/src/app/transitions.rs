@@ -1,16 +1,18 @@
 //! Qué se ve mientras las ventanas cambian de sitio.
 
+use super::menu::Menu;
 use super::{App, T_STAGE, T_VERIFY, WM_ANSWER};
 use crate::animator::{Batch, Msg, STATS};
 use crate::log;
-use crate::stage::{Actor, Stage};
+use crate::stage::{Actor, Curtain, Stage};
+use crate::surface::Surface;
 use crate::win::{self, id};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use tessera_core::anim::Easing;
 use tessera_core::geom::Rect;
-use tessera_core::wm::Limit;
+use tessera_core::wm::{Limit, Monitor};
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -30,8 +32,9 @@ pub(super) struct Question {
 }
 
 impl App {
-    /// Prepara la transición hacia `goals`. Devuelve `false` si no se puede y hay
-    /// que mover las ventanas de otra forma.
+    /// Prepara la transición hacia `goals` y devuelve lo que tiene que verse antes de colocar
+    /// las ventanas, o `None` si no se puede y hay que moverlas de otra forma. Sin tiempo solo
+    /// pone al día la vista general.
     pub(super) fn transition(
         &mut self,
         goals: &[(isize, Rect)],
@@ -39,21 +42,34 @@ impl App {
         hide: &[isize],
         ms: u32,
         easing: Easing,
-    ) -> bool {
+    ) -> Option<Vec<Curtain>> {
         if self.no_stage {
-            return false;
+            return None;
         }
         let goals: HashMap<isize, Rect> = goals.iter().copied().collect();
         let order = win::top_level();
-        let mut played = false;
-        for m in self.wm.monitors.clone() {
-            let area = m.area;
-            let Some(actors) = self.actors(m.id, area, m.active, &order, &goals, show, hide) else { return false };
+        let view = self.overview_on();
+        let mut monitors = self.wm.monitors.clone();
+        // La vista general, primero: lo que pase en otra pantalla no puede dejarla a medias.
+        monitors.sort_by_key(|m| view != Some(m.id));
+        let (mut played, mut curtains) = (false, vec![]);
+        for m in monitors.iter().filter(|m| ms > 0 || view == Some(m.id)) {
+            let actors = if view == Some(m.id) {
+                self.spread_out(m, &order, &goals, show, hide)
+            } else {
+                self.actors(m, &order, &goals, show, hide)?
+            };
             let still = actors.iter().all(|a| a.from == a.to && !a.enters);
-            let playing = self.stages.get(&m.id).is_some_and(Stage::playing);
-            if still && !playing {
-                continue;
+            let playing = self.stages.get(&m.id).filter(|s| s.playing());
+            match playing {
+                Some(s) if s.leads_to(&actors) => {
+                    played = true;
+                    continue;
+                }
+                None if still && view != Some(m.id) => continue,
+                _ => {}
             }
+            let under = self.lift(m.id);
             let stage = match self.stages.entry(m.id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => match Stage::new() {
@@ -61,15 +77,19 @@ impl App {
                     Err(err) => {
                         log::line(&format!("sin transiciones completas: {}", err.message()));
                         self.no_stage = true;
-                        return false;
+                        return None;
                     }
                 },
             };
-            match stage.play(area, &actors, ms as f32 / 1000.0, easing) {
-                Ok(()) => played = true,
+            match stage.play(m.area, &actors, ms as f32 / 1000.0, easing, under) {
+                Ok(curtain) => {
+                    played = true;
+                    curtains.push(curtain);
+                    self.returned(m.id);
+                }
                 Err(e) => {
                     log::line(&format!("transición: {}", e.message()));
-                    return false;
+                    return None;
                 }
             }
         }
@@ -78,39 +98,34 @@ impl App {
             self.patient = true;
             self.timer(T_STAGE, ms);
         }
-        played
+        played.then_some(curtains)
     }
 
     /// Todo lo que se ve en un monitor, de atrás adelante. `None` si algo a la
     /// vista no admite el escenario.
-    #[allow(clippy::too_many_arguments)]
     fn actors(
         &self,
-        monitor: isize,
-        area: Rect,
-        workspace: u8,
-        order: &[windows::Win32::Foundation::HWND],
+        m: &Monitor,
+        order: &[HWND],
         goals: &HashMap<isize, Rect>,
         show: &[isize],
         hide: &[isize],
     ) -> Option<Vec<Actor>> {
-        let stage = self.stages.get(&monitor).filter(|s| s.playing());
-        // Los escritorios están en fila: el siguiente entra por la derecha.
-        let here = |r: &Rect| {
-            let (x, y) = r.center();
-            area.contains(x, y)
-        };
-        let previous = hide.iter().filter(|h| win::visible_rect(win::hwnd(**h)).is_some_and(|r| here(&r)));
-        let previous = previous.filter_map(|h| self.wm.workspace_of(*h)).next();
-        let forward = previous.is_none_or(|p| p < workspace);
-        let step = if forward { area.w } else { -area.w };
-        let shift = |r: Rect, by: i32| Rect::new(r.x + by, r.y, r.w, r.h);
+        let area = m.area;
+        let stage = self.stages.get(&m.id).filter(|s| s.playing());
+        // De vuelta de la vista general, y la que se eligió en ella.
+        let (back, chosen) = self.coming_back(m.id);
+        let here = |r: &Rect| is_here(&area, r);
+        let step = self.side(m, hide);
 
         let mut out = Vec::new();
         for w in order.iter().rev() {
             let h = id(*w);
-            let entering = show.contains(&h) && self.wm.workspace_of(h) == Some(workspace);
-            if !entering && (!unsafe { IsWindowVisible(*w) }.as_bool() || unsafe { IsIconic(*w) }.as_bool()) {
+            if self.is_above(m.id, *w) {
+                continue;
+            }
+            let entering = self.is_entering(m, h, show);
+            if !entering && !unsafe { IsWindowVisible(*w).as_bool() && !IsIconic(*w).as_bool() } {
                 continue;
             }
             let Some(real) = win::visible_rect(*w).filter(|r| r.w > 1 && r.h > 1) else { continue };
@@ -118,14 +133,14 @@ impl App {
             let goal = goals.get(&h).copied();
             if entering {
                 let to = goal.unwrap_or(real);
-                out.push(Actor { window: h, from: seen.unwrap_or(shift(to, step)), to, enters: false });
+                out.push(Actor::new(h, seen.unwrap_or(shift(to, step)), to));
                 continue;
             }
             if let Some(to) = goal.filter(here) {
                 let enters = self.fresh.contains(&h) && seen.is_none();
                 let small = (to.w.min(to.h) as f32 * 0.04) as i32;
                 let from = if enters { to.inset(small) } else { seen.unwrap_or(real) };
-                out.push(Actor { window: h, from, to, enters });
+                out.push(Actor { enters, ..Actor::new(h, from, to) });
                 continue;
             }
             let (_, ex) = win::style(*w);
@@ -134,18 +149,59 @@ impl App {
             if ex.contains(WS_EX_TRANSPARENT) || win::is_cloaked(*w) || win::is_shell(*w) || !overlaps(&real, &area) {
                 continue;
             }
-            // Una ventana maximizada o a pantalla completa lo tapa todo.
-            if unsafe { IsZoomed(*w) }.as_bool() && !hide.contains(&h) {
+            // Una ventana maximizada o a pantalla completa lo tapa todo, salvo que venga de
+            // la vista general, donde se veía encogida.
+            if unsafe { IsZoomed(*w) }.as_bool() && !hide.contains(&h) && seen.is_none() {
                 return None;
             }
-            let from = seen.unwrap_or(real);
             let to = if hide.contains(&h) { shift(real, -step) } else { real };
-            out.push(Actor { window: h, from, to, enters: false });
+            // Lo que no salía en la vista vuelve poco a poco.
+            out.push(Actor { enters: back && seen.is_none(), ..Actor::new(h, seen.unwrap_or(real), to) });
         }
-        if out.len() > MAX_ACTORS {
+        if out.len() > MAX_ACTORS && !back {
             return None;
         }
+        // Windows tarda un poco en ponerla delante.
+        if let Some(i) = chosen.and_then(|h| out.iter().position(|a| a.window == h)) {
+            let a = out.remove(i);
+            out.push(a);
+        }
         Some(out)
+    }
+
+    /// Vuelve a su escritorio con este cambio, o ya se le mandó volver y aún no ha salido.
+    pub(super) fn is_entering(&self, m: &Monitor, h: isize, show: &[isize]) -> bool {
+        let coming = || self.is_turning(h) && !unsafe { IsWindowVisible(win::hwnd(h)) }.as_bool();
+        self.wm.workspace_of(h) == Some(m.active) && (show.contains(&h) || coming())
+    }
+
+    /// Hacia dónde queda, en píxeles, lo que entra: los escritorios están en fila, y el
+    /// siguiente viene por la derecha.
+    pub(super) fn side(&self, m: &Monitor, hide: &[isize]) -> i32 {
+        let gone = hide.iter().filter(|h| win::visible_rect(win::hwnd(**h)).is_some_and(|r| is_here(&m.area, &r)));
+        let previous = gone.filter_map(|h| self.wm.workspace_of(*h)).next();
+        if previous.is_none_or(|p| p < m.active) { m.area.w } else { -m.area.w }
+    }
+
+    /// Las superficies propias que van por encima de las ventanas en una pantalla, de abajo
+    /// arriba.
+    fn above(&self, monitor: isize) -> impl Iterator<Item = &Surface> {
+        let bars = self.placed.iter().filter(|p| p.over_windows(&self.settings)).map(|p| &p.surface);
+        let panels = self.overview.iter().map(|o| &o.surface).chain(self.preview.iter().map(|p| &p.surface));
+        let panels =
+            panels.chain(self.panel.iter().map(|p| &p.surface)).chain(self.menu.iter().flat_map(Menu::surfaces));
+        bars.chain(panels).filter(move |s| s.monitor == monitor && s.visible)
+    }
+
+    fn is_above(&self, monitor: isize, h: HWND) -> bool {
+        self.above(monitor).any(|s| s.hwnd == h)
+    }
+
+    /// Sube lo propio por encima de cualquier ventana de las que están siempre visibles, y
+    /// devuelve lo que queda más abajo: el escenario va justo detrás.
+    fn lift(&self, monitor: isize) -> Option<HWND> {
+        self.above(monitor).for_each(|s| s.stack(HWND_TOPMOST));
+        self.above(monitor).next().map(Surface::lowest)
     }
 
     /// Fin del recorrido: primero se oculta lo que se iba y después se retira el
@@ -160,7 +216,7 @@ impl App {
         if !self.leaving.is_empty() {
             let hide = std::mem::take(&mut self.leaving);
             if let Some(tx) = &self.animator {
-                let _ = tx.send(Msg::Place(Batch { moves: vec![], animate: None, show: vec![], hide }));
+                let _ = tx.send(Msg::Place(Batch { hide, ..Default::default() }));
             }
             self.timer(T_STAGE, 40);
             return;
@@ -173,7 +229,14 @@ impl App {
             self.timer(T_STAGE, wait);
             return;
         }
-        self.stages.values_mut().for_each(Stage::clear);
+        // En la vista general se quedan las que están en ella.
+        let shown = self.overview.as_ref().filter(|o| !o.closing()).map(|o| (o.surface.monitor, o.shown()));
+        for (monitor, stage) in &mut self.stages {
+            match &shown {
+                Some((m, windows)) if m == monitor => stage.keep(windows),
+                _ => stage.clear(),
+            }
+        }
     }
 
     /// El usuario pasó a otra cosa: lo que haga tiene que verse, así que no se espera más.
@@ -269,6 +332,16 @@ impl App {
             self.arrange(learned);
         }
     }
+}
+
+pub(super) fn shift(r: Rect, by: i32) -> Rect {
+    Rect::new(r.x + by, r.y, r.w, r.h)
+}
+
+/// Una ventana está en la pantalla en la que cae su centro.
+pub(super) fn is_here(area: &Rect, r: &Rect) -> bool {
+    let (x, y) = r.center();
+    area.contains(x, y)
 }
 
 fn overlaps(a: &Rect, b: &Rect) -> bool {

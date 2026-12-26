@@ -10,6 +10,7 @@ use tessera_app::tweaks;
 use tessera_app::win::{self, hwnd};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::BOOL;
 
 const CONFIG: &str = r##"
 [theme]
@@ -83,30 +84,52 @@ fn recorrido_completo() {
     let widget = t.ask("query state")["surfaces"][1]["window"].as_i64().unwrap() as isize;
     until("widget detrás de las ventanas", || below(widget, a) && below(widget, b));
 
-    // Arrastrar una ventana sobre otra las intercambia.
-    let (ra, rb) = (t.tile(a).unwrap(), t.tile(b).unwrap());
-    drag((ra.x + ra.w / 2, ra.y + 15), rb.center());
-    until("intercambio al arrastrar", || t.tile(a) == Some(rb) && settled(&t, a) && settled(&t, b));
-    drag((rb.x + rb.w / 2, rb.y + 15), ra.center());
-    until("intercambio de vuelta", || t.tile(a) == Some(ra) && settled(&t, a) && settled(&t, b));
+    // Los huecos que hay, sin mirar de quién es cada uno.
+    let gaps = || {
+        let s = t.ask("query state");
+        let all = s["tiles"].as_array().unwrap().iter().map(|t| rect(&t["rect"]));
+        let mut all: Vec<_> = all.map(|r| (r.x, r.y, r.w, r.h)).collect();
+        all.sort();
+        all
+    };
+    // Con Windows enseñando la ventana mientras se arrastra, y solo su contorno.
+    let usual = whole_while_dragging(None);
+    for whole in [true, false] {
+        whole_while_dragging(Some(whole));
+        // Arrastrar una ventana sobre otra las intercambia.
+        let swap = || {
+            let (had, ra, rb) = (gaps(), t.tile(a).unwrap(), t.tile(b).unwrap());
+            let done = |to| t.tile(a) == Some(to) && gaps() == had && settled(&t, a) && settled(&t, b);
+            println!("{ra:?} sobre {rb:?}, viéndose entera: {whole}");
+            drag((ra.x + ra.w / 2, ra.y + 15), rb.center());
+            until("intercambio al arrastrar", || done(rb));
+            drag((rb.x + rb.w / 2, rb.y + 15), ra.center());
+            until("intercambio de vuelta", || done(ra));
+        };
+        swap();
 
-    // Arrastrar el borde de la principal cambia el reparto. `a` tiene el foco.
-    t.ask("layout master");
-    until("principal", || settled(&t, a) && settled(&t, b));
-    if t.tile(a).unwrap().x > 10 {
-        t.ask("swap main");
-        until("a es la principal", || t.tile(a).unwrap().x == 10 && settled(&t, a));
+        // Arrastrar el borde de la principal cambia el reparto. `a` tiene el foco.
+        t.ask("layout master");
+        until("principal", || settled(&t, a) && settled(&t, b));
+        if t.tile(a).unwrap().x > 10 {
+            t.ask("swap main");
+            until("a es la principal", || t.tile(a).unwrap().x == 10 && settled(&t, a));
+        }
+        let main = t.tile(a).unwrap();
+        // Abajo, donde la ventana flotante no tapa el borde.
+        let edge = (main.right() + 2, main.bottom() - 40);
+        drag(edge, (edge.0 - 100, edge.1));
+        until("reparto al cambiar el tamaño", || {
+            t.tile(a).is_some_and(|r| (r.w - (main.w - 100)).abs() < 12) && settled(&t, a) && settled(&t, b)
+        });
+        t.ask("balance");
+        t.ask("layout dwindle");
+        until("reparto uniforme", || settled(&t, a) && settled(&t, b));
+
+        // Aunque la otra sea más pequeña, los huecos siguen como estaban.
+        swap();
     }
-    let main = t.tile(a).unwrap();
-    // Abajo, donde la ventana flotante no tapa el borde.
-    let edge = (main.right() + 2, main.bottom() - 40);
-    drag(edge, (edge.0 - 100, edge.1));
-    until("reparto al cambiar el tamaño", || {
-        t.tile(a).is_some_and(|r| (r.w - (main.w - 100)).abs() < 12) && settled(&t, a) && settled(&t, b)
-    });
-    t.ask("balance");
-    t.ask("layout dwindle");
-    until("reparto uniforme", || settled(&t, a) && settled(&t, b));
+    whole_while_dragging(Some(usual));
 
     // El canal de control no lanza programas.
     assert!(t.try_ask("exec cmd.exe").unwrap()["error"].is_string());
@@ -169,6 +192,9 @@ fn recorrido_completo() {
     assert_eq!(t.ask("query stats")["paints"], paints, "no debe dibujar durante un juego");
     close(game);
     until("reanudación", || t.ask("query stats")["activity"]["fullscreen"] == false);
+    // El widget vuelve a verse donde estaba, y no por encima de las ventanas.
+    until("widget a la vista", || visible(widget));
+    assert!(below(widget, a) && below(widget, b));
 
     // Al cerrar una ventana, la otra ocupa el hueco.
     close(b);
@@ -184,6 +210,10 @@ fn recorrido_completo() {
     drop(t);
     let t = Tessera::start(CONFIG);
     until("a gestionada", || settled(&t, a));
+    // Con ventanas ya abiertas, el widget también sale detrás de ellas.
+    let widget = t.ask("query state")["surfaces"][1]["window"].as_i64().unwrap() as isize;
+    until("widget al empezar", || visible(widget));
+    assert!(below(widget, a));
     t.ask("workspace 3");
     until("a oculta otra vez", || !visible(a));
     let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &t.pid.to_string()]).status();
@@ -215,6 +245,20 @@ fn below(h: isize, other: isize) -> bool {
         w = next;
     }
     false
+}
+
+/// Si Windows enseña la ventana entera mientras se arrastra, que es lo normal en un equipo
+/// con los efectos encendidos. Lo cambia hasta que se cierre la sesión.
+fn whole_while_dragging(set: Option<bool>) -> bool {
+    let none = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    let mut had = BOOL(0);
+    unsafe {
+        SystemParametersInfoW(SPI_GETDRAGFULLWINDOWS, 0, Some(&mut had as *mut _ as _), none).unwrap();
+        if let Some(on) = set {
+            SystemParametersInfoW(SPI_SETDRAGFULLWINDOWS, on as u32, None, none).unwrap();
+        }
+    }
+    had.as_bool()
 }
 
 /// Arrastre real con el ratón, paso a paso para que Windows lo reconozca.

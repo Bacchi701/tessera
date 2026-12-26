@@ -3,11 +3,15 @@
 //! cambió. No se crea un dispositivo de GPU, que por sí solo ocuparía decenas de
 //! MB, y en reposo el coste es cero.
 
+use crate::glass::{Glass, Pane, Piece};
+use crate::log;
 use crate::win::{self, wide};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use tessera_core::anim::Track;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tessera_core::anim::{Track, steps};
 use tessera_core::command::Command;
 use tessera_core::geom::Rect;
 use tessera_core::ui::{self, Align, Color, Font, Glow, Measure, Op, RectF, Scene, Scroll};
@@ -37,6 +41,8 @@ pub struct Renderer {
     dwrite: IDWriteFactory,
     fonts: Option<IDWriteFontCollection>,
     target: ID2D1DCRenderTarget,
+    /// El lienzo al que sigue atado el destino; cero si a ninguno entero.
+    bound: Cell<u64>,
     formats: RefCell<HashMap<(String, u32, u16), IDWriteTextFormat>>,
     images: RefCell<HashMap<u64, ID2D1Bitmap>>,
     sizes: RefCell<HashMap<u64, (f32, f32)>>,
@@ -60,6 +66,7 @@ impl Renderer {
                 dwrite,
                 fonts,
                 target,
+                bound: Cell::new(0),
                 formats: RefCell::default(),
                 images: RefCell::default(),
                 sizes: RefCell::default(),
@@ -170,36 +177,73 @@ impl Renderer {
         unsafe { self.dwrite.CreateTextLayout(&units, &self.format(f)?, w, h) }
     }
 
-    /// Vuelve a pintar una zona del mapa de bits, en píxeles.
-    unsafe fn draw(&self, dc: HDC, ops: &[Op], scale: f32, zone: Rect) -> Result<()> {
+    /// Vuelve a pintar unas zonas del lienzo, en píxeles.
+    ///
+    /// Atar el destino a un lienzo cuesta más que casi todo lo que se pinta. Con `stay` se
+    /// ata entero y ahí sigue para los próximos cuadros, a cambio de otro tanto de memoria.
+    unsafe fn draw(&self, canvas: &Canvas, ops: &[Op], scale: f32, zones: &[Rect], stay: bool) -> Result<()> {
         let t = &self.target;
-        t.BindDC(dc, &win::to_rect(zone))?;
-        t.BeginDraw();
-        let (x, y) = (zone.x as f32, zone.y as f32);
-        let place = |by: f32| {
-            t.SetTransform(&Matrix3x2 { m11: scale, m12: 0.0, m21: 0.0, m22: scale, m31: -x, m32: -y - by * scale });
+        let pass = |zones: &[Rect], from: Rect| {
+            t.BeginDraw();
+            let painted = zones.iter().try_for_each(|z| self.zone(ops, scale, *z, from));
+            // EndDraw debe llamarse siempre para dejar el destino utilizable.
+            t.EndDraw(None, None).and(painted)
         };
-        place(0.0);
+        if !stay {
+            self.bound.set(0);
+            return zones.iter().try_for_each(|z| {
+                t.BindDC(canvas.dc, &win::to_rect(*z))?;
+                pass(&[*z], *z)
+            });
+        }
+        let all = Rect::new(0, 0, canvas.size.0, canvas.size.1);
+        if self.bound.replace(0) != canvas.id {
+            t.BindDC(canvas.dc, &win::to_rect(all))?;
+        }
+        pass(zones, all)?;
+        self.bound.set(canvas.id);
+        Ok(())
+    }
+
+    /// Suelta la memoria del destino antes que el lienzo al que siga atado.
+    fn leave(&self, canvas: &Canvas) {
+        if self.bound.get() == canvas.id {
+            self.bound.set(0);
+            let _ = unsafe { self.draw(canvas, &[], 1.0, &[Rect::new(0, 0, 1, 1)], false) };
+        }
+    }
+
+    /// Pinta una zona en un destino que empieza en `from`.
+    unsafe fn zone(&self, ops: &[Op], scale: f32, zone: Rect, from: Rect) -> Result<()> {
+        let t = &self.target;
+        let place = |scale: f32, by: f32| {
+            let (x, y) = (-from.x as f32, -from.y as f32 - by * scale);
+            t.SetTransform(&Matrix3x2 { m11: scale, m12: 0.0, m21: 0.0, m22: scale, m31: x, m32: y });
+        };
+        place(1.0, 0.0);
+        let (x, y, w, h) = (zone.x as f32, zone.y as f32, zone.w as f32, zone.h as f32);
+        t.PushAxisAlignedClip(&rectf(RectF::new(x, y, w, h)), D2D1_ANTIALIAS_MODE_ALIASED);
         t.Clear(Some(&D2D1_COLOR_F::default()));
-        let zone = RectF::new(x / scale, y / scale, zone.w as f32 / scale, zone.h as f32 / scale);
+        place(scale, 0.0);
+        let zone = RectF::new(x / scale, y / scale, w / scale, h / scale);
         let mut result = Ok(());
         let mut within: Option<Scroll> = None;
         for op in ops {
             if let Op::Scroll(next) = op {
                 if within.is_some() {
                     t.PopAxisAlignedClip();
-                    place(0.0);
+                    place(scale, 0.0);
                 }
                 if let Some(s) = next {
                     t.PushAxisAlignedClip(&rectf(s.clip), D2D1_ANTIALIAS_MODE_ALIASED);
-                    place(s.by);
+                    place(scale, s.by);
                 }
                 within = *next;
                 continue;
             }
             let all = op.bounds();
             if within.map_or(Some(all), |s| s.seen(&all)).is_some_and(|r| r.meets(&zone)) {
-                result = self.op(op);
+                result = self.op(op, &RectF { y: zone.y + within.map_or(0.0, |s| s.by), ..zone });
                 if result.is_err() {
                     break;
                 }
@@ -208,23 +252,41 @@ impl Renderer {
         if within.is_some() {
             t.PopAxisAlignedClip();
         }
-        // EndDraw debe llamarse siempre para dejar el destino utilizable.
-        t.EndDraw(None, None).and(result)
+        t.PopAxisAlignedClip();
+        result
     }
 
-    unsafe fn op(&self, op: &Op) -> Result<()> {
+    /// `zone` es lo que se está pintando. Un cambio suele estar en medio de un fondo grande: si
+    /// no llega a su borde, trazarlo o redondearlo no pondría nada y es casi todo el gasto.
+    unsafe fn op(&self, op: &Op, zone: &RectF) -> Result<()> {
         let t = &self.target;
         let brush = |c: &Color| t.CreateSolidColorBrush(&color(*c), None);
         match op {
+            Op::Edge { rect, radius, line, .. } if zone.inside(&rect.inset(*line), radius - line) => {}
             Op::Rect { rect, radius, color } => {
                 let r = rectf(*rect);
                 let radius = radius.min(rect.w / 2.0).min(rect.h / 2.0);
-                if radius > 0.0 {
+                if radius > 0.0 && !zone.inside(rect, radius) {
                     let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
                     t.FillRoundedRectangle(&rr, &brush(color)?);
                 } else {
                     t.FillRectangle(&r, &brush(color)?);
                 }
+            }
+            Op::Edge { rect, radius, line, top, bottom } => {
+                let stop = |position, c: &Color| D2D1_GRADIENT_STOP { position, color: color(*c) };
+                let stops = [stop(0.0, top), stop(1.0, bottom)];
+                let stops = t.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+                let down = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { x: rect.x, y: rect.y },
+                    endPoint: Vector2 { x: rect.x, y: rect.bottom() },
+                };
+                let light = t.CreateLinearGradientBrush(&down, None, &stops)?;
+                // Se traza por el centro de la línea, que va entera por dentro.
+                let r = rect.inset(line / 2.0);
+                let radius = (radius - line / 2.0).clamp(0.0, r.w.min(r.h) / 2.0);
+                let shape = D2D1_ROUNDED_RECT { rect: rectf(r), radiusX: radius, radiusY: radius };
+                t.DrawRoundedRectangle(&shape, &light, *line, None);
             }
             Op::Text { rect, text, font, color, align } => {
                 let l = self.layout(text, font, rect.w, rect.h)?;
@@ -339,6 +401,8 @@ fn rectf(r: RectF) -> D2D_RECT_F {
 
 /// Mapa de bits del tamaño exacto de la superficie.
 struct Canvas {
+    /// Distinto en cada uno, aunque Windows vuelva a dar el mismo `dc`.
+    id: u64,
     dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
@@ -347,6 +411,8 @@ struct Canvas {
 
 impl Canvas {
     fn new(w: i32, h: i32) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         unsafe {
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() {
@@ -366,7 +432,7 @@ impl Canvas {
             };
             let mut bits = std::ptr::null_mut();
             match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(bitmap) => Ok(Self { dc, bitmap, old: SelectObject(dc, bitmap.into()), size: (w, h) }),
+                Ok(bitmap) => Ok(Self { id, dc, bitmap, old: SelectObject(dc, bitmap.into()), size: (w, h) }),
                 Err(e) => {
                     let _ = DeleteDC(dc);
                     Err(e)
@@ -418,8 +484,17 @@ pub struct Surface {
     /// Opacidad y desplazamiento vertical, para aparecer y desaparecer.
     pub alpha: u8,
     pub offset: i32,
+    /// Con qué se hace el vidrio de detrás, si se puede.
+    pub glass: Option<Rc<Glass>>,
+    /// Está pegada al borde de la pantalla: lo que falta en las puntas hasta sus botones.
+    pub reach: Option<f32>,
+    /// Lo que enseña está cambiando poco a poco: enseguida habrá otro dibujo.
+    pub lively: bool,
+    /// Está encima de las ventanas y les da sombra.
+    floats: bool,
+    pane: Option<Pane>,
     /// Un panel cambia a menudo y dura poco: conserva su mapa de bits. La barra
-    /// solo lo tiene mientras se mueve algo; Windows guarda lo último entregado.
+    /// solo lo tiene mientras se mueve algo.
     lasting: bool,
     /// Dónde está el puntero, sobre qué elemento y cuáles siguen respondiendo.
     pointer: Option<(f32, f32)>,
@@ -429,8 +504,9 @@ pub struct Surface {
     touched: Vec<Touched>,
     /// Queda algo por dibujar.
     stale: bool,
-    /// Lo que hay pintado en `canvas`.
+    /// Lo que tiene Windows, que lo conserva, y de qué tamaño. Aún nada si es cero.
     drawn: Vec<Op>,
+    given: (i32, i32),
     canvas: Option<Canvas>,
 }
 
@@ -440,10 +516,11 @@ impl Surface {
         Self::create(monitor, scale, WS_EX_NOACTIVATE | top)
     }
 
-    /// Panel que recibe el teclado.
-    pub fn panel(monitor: isize, scale: f32) -> Result<Self> {
-        let mut s = Self::create(monitor, scale, WS_EX_TOPMOST)?;
-        s.lasting = true;
+    /// Panel o menú, encima de todo. `keyboard` si recibe el teclado.
+    pub fn panel(monitor: isize, scale: f32, keyboard: bool) -> Result<Self> {
+        let quiet = if keyboard { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE };
+        let mut s = Self::create(monitor, scale, WS_EX_TOPMOST | quiet)?;
+        (s.lasting, s.floats) = (true, true);
         Ok(s)
     }
 
@@ -475,13 +552,19 @@ impl Surface {
             animated: true,
             alpha: 255,
             offset: 0,
+            glass: None,
+            reach: None,
+            floats: false,
+            pane: None,
             lasting: false,
+            lively: false,
             pointer: None,
             sliding: false,
             lit: None,
             touched: vec![],
             stale: false,
             drawn: vec![],
+            given: (0, 0),
             canvas: None,
         })
     }
@@ -496,11 +579,34 @@ impl Surface {
             self.aim(now);
         }
         self.stale |= resized;
+        self.glaze();
         let drawn = self.draw(r, now)?;
         if moved && !drawn {
             self.place()?;
         }
         Ok(drawn)
+    }
+
+    /// Pone vidrio donde lo pide el dibujo.
+    fn glaze(&mut self) {
+        let Some(glass) = self.glass.as_ref().filter(|_| !self.scene.glass.is_empty()) else {
+            self.pane = None;
+            return;
+        };
+        let (scale, front) = (self.scale, self.hwnd);
+        let piece = |(r, radius): &(RectF, f32)| Piece {
+            rect: RectF::new(r.x * scale, r.y * scale, r.w * scale, r.h * scale),
+            radius: radius * scale,
+        };
+        let pieces: Vec<Piece> = self.scene.glass.iter().map(piece).collect();
+        let shaped = match self.pane.take().filter(|p| p.is_from(glass)) {
+            Some(p) => Ok(p),
+            None => Pane::new(glass, front, self.floats.then_some(scale)).inspect(|p| p.show(self.visible)),
+        };
+        match shaped.and_then(|mut p| p.shape(&pieces).map(|_| p)) {
+            Ok(p) => self.pane = Some(p),
+            Err(e) => log::line(&format!("vidrio: {}", e.message())),
+        }
     }
 
     /// Orden de un elemento y cuál es entre los que la comparten.
@@ -511,9 +617,8 @@ impl Surface {
 
     /// Enciende lo que hay bajo el puntero y va apagando lo demás.
     fn aim(&mut self, now: f64) {
-        let over =
-            |(x, y): (f32, f32)| self.scene.hits.iter().rposition(|h| h.seen().is_some_and(|r| r.contains(x, y)));
-        let lit = self.pointer.filter(|_| !self.sliding).and_then(over).map(|i| self.key(i));
+        let on = self.pointer.filter(|_| !self.sliding).and_then(|(x, y)| self.over(x, y));
+        let lit = on.map(|i| self.key(i));
         if lit == self.lit {
             return;
         }
@@ -561,6 +666,11 @@ impl Surface {
         }
     }
 
+    /// Lo que está bajo el puntero, si se puede pulsar.
+    pub fn under(&self) -> Option<&Command> {
+        self.lit.as_ref().map(|(c, _)| c)
+    }
+
     /// De puntos de la ventana a píxeles de la pantalla.
     pub fn on_screen(&self, r: RectF) -> Rect {
         let px = |v: f32| (v * self.scale).round() as i32;
@@ -572,8 +682,14 @@ impl Surface {
         self.scene.hits.iter().find(|h| h.command == *c).and_then(|h| Some(self.on_screen(h.seen()?)))
     }
 
+    /// Cuál de los elementos pulsables hay en un punto.
+    fn over(&self, x: f32, y: f32) -> Option<usize> {
+        let width = self.rect.w as f32 / self.scale;
+        self.scene.at(x, y).or_else(|| self.scene.along(x, width, self.reach?))
+    }
+
     pub fn hit(&self, x: i32, y: i32) -> Option<&ui::Hit> {
-        self.scene.hit(x as f32 / self.scale, y as f32 / self.scale)
+        self.over(x as f32 / self.scale, y as f32 / self.scale).map(|i| &self.scene.hits[i])
     }
 
     /// Algo sigue moviéndose: hay que dibujar también el próximo cuadro.
@@ -584,6 +700,7 @@ impl Surface {
     /// Dibuja lo que haya cambiado hasta este instante. Devuelve si hubo trabajo.
     pub fn draw(&mut self, r: &Renderer, now: f64) -> Result<bool> {
         if !self.stale {
+            self.rest(r);
             return Ok(false);
         }
         // Si algo falla no se insiste en cada cuadro: se espera al próximo cambio.
@@ -594,43 +711,71 @@ impl Surface {
             self.scene.lit(self.hover, |i| {
                 let key = self.key(i);
                 let t = self.touched.iter().find(|t| t.key == key)?;
-                Some(Glow { hover: t.hover.at(now).clamp(0.0, 1.0), press: t.press.at(now).clamp(0.0, 1.0) })
+                Some(Glow { hover: steps(t.hover.at(now)), press: steps(t.press.at(now)) })
             })
         };
         let moving = self.touched.iter().any(|t| t.moves(now));
         self.touched.retain(|t| t.moves(now) || t.hover.goal() > 0.0);
 
-        let all = Rect::new(0, 0, self.rect.w.clamp(1, 16384), self.rect.h.clamp(1, 16384));
-        let whole = self.canvas.as_ref().is_none_or(|c| c.size != (all.w, all.h));
-        // Lo que hay que pintar y lo que hay que entregar, que incluye lo que solo se movió.
-        let (zones, given) = if whole {
-            self.canvas = None;
-            self.canvas = Some(Canvas::new(all.w, all.h)?);
-            (vec![all], Some(all))
+        let size = (self.rect.w.clamp(1, 16384), self.rect.h.clamp(1, 16384));
+        let all = Rect::new(0, 0, size.0, size.1);
+        let kept = self.canvas.as_ref().is_some_and(|c| c.size == size);
+        // Lo que hay que pintar y lo que hay que entregar, que incluye lo que solo se movió;
+        // ninguna zona es entero. En un lienzo recién hecho solo vale lo que se pinte ahora,
+        // así que cada parte se entrega por su cuenta.
+        let (zones, give) = if self.given != size {
+            (vec![all], vec![None])
         } else {
-            let (list, mut parts) = self.shift(&ops);
+            // Solo los paneles tienen pintado el lienzo entero, que es lo que se puede mover.
+            let (list, mut parts) = if kept && self.lasting { self.shift(&ops) } else { (None, vec![]) };
             ui::changed(&self.drawn, &ops).into_iter().for_each(|z| ui::add_zone(&mut parts, z));
-            let given = parts.iter().copied().chain(list).reduce(|a, b| a.union(&b));
             let px = |z: RectF| self.pixels(z, all);
-            (parts.into_iter().filter_map(px).collect(), given.and_then(px))
+            let zones: Vec<Rect> = parts.iter().copied().filter_map(px).collect();
+            let give = match list {
+                Some(list) => vec![px(parts.into_iter().fold(list, |a, b| a.union(&b)))],
+                None => zones.iter().copied().map(Some).collect(),
+            };
+            (zones, give)
         };
-        let dc = self.canvas.as_ref().map(|c| c.dc).unwrap_or_default();
-        for zone in zones {
-            if let Err(e) = unsafe { r.draw(dc, &ops, self.scale, zone) } {
-                self.canvas = None;
+        if !kept && !zones.is_empty() {
+            self.drop_canvas(r);
+            self.canvas = Some(Canvas::new(all.w, all.h)?);
+        }
+        if let Some(c) = self.canvas.as_ref().filter(|_| !zones.is_empty()) {
+            // La barra solo conserva el lienzo mientras se mueve: si ya lo tenía, va a pintar
+            // más veces. Un panel lo tiene siempre, y ahí importa más la memoria.
+            if let Err(e) = unsafe { r.draw(c, &ops, self.scale, &zones, kept && !self.lasting) } {
+                self.drop_canvas(r);
+                self.given = (0, 0);
                 return Err(e);
             }
         }
-        if let Some(given) = given {
-            self.deliver(Some((!whole).then_some(given)))?;
+        let drawn = !give.is_empty();
+        for zone in give {
+            self.deliver(Some(zone))?;
         }
-        self.drawn = ops;
+        (self.drawn, self.given) = (ops, size);
         self.stale = moving;
-        if !moving && !self.lasting {
-            self.canvas = None;
-            self.drawn = vec![];
+        self.rest(r);
+        Ok(drawn)
+    }
+
+    /// La próxima vez se entrega entera, por si Windows ha perdido lo que tenía.
+    pub fn renew(&mut self) {
+        (self.given, self.stale) = ((0, 0), true);
+    }
+
+    /// Suelta el lienzo si no va a hacer falta enseguida.
+    fn rest(&mut self, r: &Renderer) {
+        if !self.stale && !self.lasting && !self.lively {
+            self.drop_canvas(r);
         }
-        Ok(given.is_some())
+    }
+
+    fn drop_canvas(&mut self, r: &Renderer) {
+        if let Some(c) = self.canvas.take() {
+            r.leave(&c);
+        }
     }
 
     /// Si una lista se ha desplazado, mueve lo que ya estaba pintado en vez de volver
@@ -715,19 +860,38 @@ impl Surface {
         }
         let done = unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info) }.ok();
         let _ = (size, dirty);
+        if let Some(p) = &self.pane {
+            p.place(Rect { x: at.x, y: at.y, ..self.rect }, self.alpha as f32 / 255.0)?;
+        }
         done
     }
 
     pub fn show(&mut self, on: bool) {
         if self.visible != on {
             self.visible = on;
-            let _ = unsafe { ShowWindow(self.hwnd, if on { SW_SHOWNA } else { SW_HIDE }) };
+            // Lo que va por encima de las ventanas sale delante de todo, también de una
+            // transición en marcha. Lo que va detrás sale donde estaba.
+            if on && win::style(self.hwnd).1.contains(WS_EX_TOPMOST) {
+                self.stack(HWND_TOPMOST);
+            }
+            if let Some(p) = &self.pane {
+                p.show(on);
+            }
+            win::set_visible(self.hwnd, on);
         }
+    }
+
+    /// La más baja de sus ventanas: la del vidrio, si lo tiene.
+    pub fn lowest(&self) -> HWND {
+        self.pane.as_ref().map_or(self.hwnd, Pane::window)
     }
 
     pub fn stack(&self, after: HWND) {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         let _ = unsafe { SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, flags) };
+        if let Some(p) = &self.pane {
+            p.under(self.hwnd);
+        }
     }
 }
 
@@ -740,6 +904,54 @@ impl Drop for Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pixels(c: &Canvas) -> Vec<[u8; 4]> {
+        let mut d = DIBSECTION::default();
+        unsafe {
+            let _ = GdiFlush();
+            GetObjectW(c.bitmap.into(), size_of::<DIBSECTION>() as i32, Some(&mut d as *mut _ as _));
+            std::slice::from_raw_parts(d.dsBm.bmBits as *const [u8; 4], (c.size.0 * c.size.1) as usize).to_vec()
+        }
+    }
+
+    /// Pintar por trozos lo que cambia tiene que dar lo mismo que pintarlo todo.
+    #[test]
+    fn por_zonas_queda_igual_que_entero() {
+        let r = Renderer::new().unwrap();
+        r.add_image(7, &Pixels { side: 24, data: (0..24 * 24 * 4).map(|i| (i % 97) as u8).collect() });
+        let c = |r, g, b, a| Color { r, g, b, a };
+        let (tint, light) = (c(16, 20, 30, 77), c(235, 238, 245, 255));
+        let mut s = Scene::default();
+        s.solid(RectF::new(0.0, 0.0, 300.0, 56.0));
+        s.glass(RectF::new(8.0, 0.0, 284.0, 48.0), 14.0, tint, light);
+        s.rect(RectF::new(20.5, 6.0, 38.0, 36.0), 8.0, light.faded(0.2));
+        s.ops.push(Op::Image { rect: RectF::new(27.0, 12.0, 24.0, 24.0), image: 7, alpha: 0.8 });
+        s.rect(RectF::new(32.3, 39.5, 14.0, 3.0), 1.5, light);
+        let f = Font { family: "Segoe UI Variable Text".into(), size: 13.0, weight: 500 };
+        s.text(RectF::new(80.0, 14.0, 200.0, 20.0), "sáb 26 dic, 04:19", &f, light, Align::Right);
+        for scale in [1.0, 1.25, 1.5] {
+            let (w, h) = ((300.0 * scale) as i32, (56.0 * scale) as i32);
+            let whole = Canvas::new(w, h).unwrap();
+            unsafe { r.draw(&whole, &s.ops, scale, &[Rect::new(0, 0, w, h)], false) }.unwrap();
+            let a = pixels(&whole);
+            assert!(a.iter().any(|p| p[3] > 200), "se pintó algo");
+            let cell = |x, y| Rect::new(x, y, 37.min(w - x), 11.min(h - y));
+            let row = |y| (0..w).step_by(37).map(|x| cell(x, y)).collect::<Vec<_>>();
+            for stay in [false, true] {
+                let parts = Canvas::new(w, h).unwrap();
+                for y in (0..h).step_by(11) {
+                    unsafe { r.draw(&parts, &s.ops, scale, &row(y), stay) }.unwrap();
+                }
+                r.leave(&parts);
+                let b = pixels(&parts);
+                let off = |i: &usize| a[*i].iter().zip(b[*i]).any(|(p, q)| p.abs_diff(q) > 1);
+                let show = |i: usize| (i as i32 % w, i as i32 / w, a[i], b[i]);
+                let wrong: Vec<_> = (0..a.len()).filter(off).map(show).collect();
+                let some = &wrong[..wrong.len().min(8)];
+                assert!(wrong.is_empty(), "a {scale}, {stay}: {} puntos, {some:?}", wrong.len());
+            }
+        }
+    }
 
     #[test]
     fn las_letras_propias_miden_como_las_de_windows() {

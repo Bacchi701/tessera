@@ -4,7 +4,7 @@
 mod comun;
 
 use comun::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tessera_app::stage::{Actor, Stage};
 use tessera_app::win::{self, hwnd};
 use tessera_core::anim::Easing;
@@ -51,9 +51,13 @@ fn las_ventanas_viajan() {
     let before = private_mb();
     let mut s = Stage::new().expect("escenario");
     let ready = private_mb();
+    let corners = [(0, 0), (left.w - 1, 0), (0, left.h - 1), (left.w - 1, left.h - 1)];
+    let corners = corners.map(|(x, y)| (left.x + x, left.y + y));
+    s.play(area, &[], 0.1, Easing::Linear, None).unwrap().wait();
+    let empty = corners.map(|(x, y)| pixel(x, y));
     let shot = |name: &str| capture(name);
-    let t = std::time::Instant::now();
-    s.play(area, &[Actor { window: a, from: left, to: right, enters: false }], 2.0, Easing::Linear).unwrap();
+    let t = Instant::now();
+    s.play(area, &[Actor::new(a, left, right)], 2.0, Easing::Linear, None).unwrap().wait();
     println!("play tarda {:?}", t.elapsed());
     place(a, right);
     std::thread::sleep(Duration::from_millis(900));
@@ -67,8 +71,8 @@ fn las_ventanas_viajan() {
     );
     shot("medio");
     // Cambio de destino a medio camino.
-    let t = std::time::Instant::now();
-    s.play(area, &[Actor { window: a, from: right, to: left, enters: false }], 2.0, Easing::Spring).unwrap();
+    let t = Instant::now();
+    s.play(area, &[Actor::new(a, right, left)], 2.0, Easing::Spring, None).unwrap().wait();
     println!("segundo play tarda {:?}", t.elapsed());
     std::thread::sleep(Duration::from_millis(2100));
     println!(
@@ -77,10 +81,32 @@ fn las_ventanas_viajan() {
         pixel(right.right() - 20, right.bottom() - 30)
     );
     shot("final");
+    let round = std::array::from_fn(|i| looks(corners[i], empty[i]));
+    assert_eq!(round, [true; 4], "las cuatro esquinas son redondas");
     println!("memoria: antes {before:.1}, con escenario {ready:.1}, tras animar {:.1} MB", private_mb());
     s.clear();
     std::thread::sleep(Duration::from_millis(100));
     println!("retirado: destino real {:06x}", pixel(right.right() - 20, right.bottom() - 30));
     println!("memoria al retirar {:.1} MB", private_mb());
     close(a);
+
+    // Cuando una ventana crece, Windows se queda un momento sin parte de su imagen. Debajo hay
+    // otra, así que por ahí no asoma el escritorio. Al encoger no le falta nada.
+    let b = open("elástica", Shape { color: 0xC08040, ..NORMAL });
+    place(b, left);
+    let mut bare = [0, 0];
+    for i in 0..16 {
+        let (from, to) = if i % 2 == 0 { (left, right) } else { (right, left) };
+        std::thread::sleep(Duration::from_millis(300));
+        s.play(area, &[Actor::new(b, from, to)], 1.0, Easing::Linear, None).unwrap().wait();
+        place(b, to);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(300) {
+            let now = s.seen_at(b).unwrap();
+            bare[i % 2] += !looks((now.x + now.w / 2, now.y + now.h * 17 / 20), 0xC08040) as i32;
+        }
+        s.clear();
+    }
+    close(b);
+    assert_eq!(bare, [0, 0], "veces que se vio el escritorio al crecer y al encoger");
 }

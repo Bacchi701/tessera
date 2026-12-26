@@ -4,6 +4,7 @@ use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Security::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -66,6 +67,27 @@ pub unsafe fn optional<T: Copy>(module: PCWSTR, name: PCSTR) -> Option<T> {
     Some(unsafe { std::mem::transmute_copy(&f) })
 }
 
+/// Identificador del usuario en Windows.
+pub fn user_sid() -> windows::core::Result<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+        let mut len = 0;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        // u64 para garantizar la alineación de TOKEN_USER.
+        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        let r = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr() as _), len, &mut len);
+        let _ = CloseHandle(token);
+        r?;
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut s = PWSTR::null();
+        Authorization::ConvertSidToStringSidW(user.User.Sid, &mut s)?;
+        let out = s.to_string().unwrap_or_default();
+        LocalFree(Some(HLOCAL(s.0 as _)));
+        Ok(out)
+    }
+}
+
 pub fn class(h: HWND) -> String {
     let mut buf = [0u16; 256];
     let n = unsafe { GetClassNameW(h, &mut buf) };
@@ -98,6 +120,19 @@ pub fn exe_path(h: HWND) -> String {
 
 pub fn exe(h: HWND) -> String {
     exe_path(h).rsplit('\\').next().unwrap_or_default().to_string()
+}
+
+/// Proceso del programa de una ventana, si terminarlo no se lleva por delante el
+/// escritorio. Las aplicaciones de la Tienda viven dentro de una ventana ajena.
+pub fn app_pid(h: HWND) -> Option<u32> {
+    match exe(h).to_lowercase().as_str() {
+        "" | "explorer.exe" => None,
+        "applicationframehost.exe" => {
+            let inner = unsafe { FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None) };
+            inner.ok().map(pid)
+        }
+        _ => Some(pid(h)),
+    }
 }
 
 /// Identificador con el que Windows agrupa la ventana en su barra, si lo declara.
@@ -222,8 +257,8 @@ pub fn taskbar() -> Option<HWND> {
     let shell = pid(unsafe { GetShellWindow() });
     let mut after = None;
     while let Ok(h) = unsafe { FindWindowExW(None, after, w!("Shell_TrayWnd"), None) } {
-        let owner = pid(h);
-        if owner == shell || (shell == 0 && owner != std::process::id()) {
+        // Recién abierto, el Explorador tiene su barra antes que su escritorio.
+        if pid(h) == shell || (shell == 0 && exe(h).eq_ignore_ascii_case("explorer.exe")) {
             return Some(h);
         }
         after = Some(h);
@@ -328,6 +363,14 @@ pub fn to_front(h: HWND) {
     }
 }
 
+/// Enseña u oculta una ventana propia sin cambiar cuál tapa a cuál. `ShowWindow`, además de
+/// enseñarla, la pone delante de las demás.
+pub fn set_visible(h: HWND, on: bool) {
+    let what = if on { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | what;
+    let _ = unsafe { SetWindowPos(h, None, 0, 0, 0, 0, flags) };
+}
+
 /// De arriba abajo en el orden de apilado.
 pub fn top_level() -> Vec<HWND> {
     unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
@@ -403,10 +446,15 @@ pub fn is_fullscreen(h: HWND) -> bool {
         if ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_TRANSPARENT) {
             return false;
         }
-        if IsZoomed(h).as_bool() && st.contains(WS_CAPTION) {
+        let zoomed = IsZoomed(h).as_bool();
+        if zoomed && st.contains(WS_CAPTION) {
             return false;
         }
         let Some(s) = screen(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)) else { return false };
+        // Sin nada reservado en los bordes, cualquier maximizada lo ocupa todo.
+        if zoomed && s.work == s.full && st.contains(WS_THICKFRAME) {
+            return false;
+        }
         window_rect(h).is_some_and(|r| r.covers(&s.full))
     }
 }

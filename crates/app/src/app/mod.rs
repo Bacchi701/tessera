@@ -1,35 +1,46 @@
 //! Hilo principal: recibe eventos, actualiza el modelo y aplica el resultado.
 
 mod apps;
+mod bars;
+mod menu;
+mod overview;
 mod panel;
+mod preview;
 mod start;
 mod transitions;
 
 use crate::animator::{self, Batch, Msg, STATS};
+use crate::glass::{self, Glass, Style};
 use crate::index::Index;
-use crate::input::{self, Keys};
+use crate::input::{self, Keys, Shortcut, TILED};
 use crate::recovery::{self, Mark};
 use crate::sample::{self, Sampler};
 use crate::stage::Stage;
 use crate::surface::{self, Renderer, Surface};
-use crate::tray::{self, Tray};
+use crate::tray::Tray;
 use crate::win::{self, Kind, Screen, id, wide};
 use crate::{autostart, guard, helper, ipc, log, notify, paths, programs, tweaks};
+use bars::{PATIENCE, Placed, What};
+use menu::{About, At};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::sync::Weak;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+use tessera_core::anim::Easing;
 use tessera_core::command::{Command, Media, Panel, Power};
-use tessera_core::config::{self, Corners, Edge, Layer, Screens, Settings};
-use tessera_core::geom::Rect;
-use tessera_core::live::{Live, WsInfo};
+use tessera_core::config::{self, Corners, Layer, Settings};
+use tessera_core::geom::{Dir, Rect};
+use tessera_core::keys::{self, Chord};
+use tessera_core::layout::Layout;
+use tessera_core::panels::Look;
 use tessera_core::policy::Activity;
 use tessera_core::rules;
 use tessera_core::template::Source;
-use tessera_core::ui::{self, Color, Data, Island, Op, RectF, Scene};
+use tessera_core::ui::{Color, Data};
 use tessera_core::wm::{Limit, Outcome, Wm};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -79,11 +90,22 @@ const T_APPS: usize = 10;
 const T_PANEL: usize = 11;
 const T_SWITCH: usize = 12;
 const T_HELPER: usize = 13;
+const T_FOLLOW: usize = 14;
+const T_MENU: usize = 15;
+const T_TUCK: usize = 16;
+const T_PREVIEW: usize = 17;
+
+/// Lo que se da a un programa ocupado para enseñar u ocultar su ventana.
+const TURN: Duration = Duration::from_secs(5);
+/// Veces que se mira si ya llegó el ayudante, cada 80 ms.
+const HELPER_TRIES: u8 = 40;
 
 enum Event {
     Message(HWND, u32, usize, isize),
     Power(GUID, u32),
     Window(u32, isize),
+    /// Algo se mueve en la ventana activa, y no es ella.
+    Noise,
 }
 
 /// Resultados de los programas externos: nombre y valor.
@@ -127,6 +149,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, event: u32, h: HWND, object: i32, child: i32, _: u32, _: u32) {
     if object == OBJID_WINDOW.0 && child == 0 && !h.is_invalid() {
         push(Event::Window(event, id(h)));
+    } else if event == EVENT_OBJECT_LOCATIONCHANGE {
+        push(Event::Noise);
     }
 }
 
@@ -179,14 +203,15 @@ pub fn run() -> i32 {
 /// Con otra copia en marcha, la recién abierta ocupa su lugar: para actualizar basta con
 /// abrir la versión nueva. Si es la misma, no hay nada que hacer.
 fn take_over(only: HANDLE) -> bool {
-    let Ok(other) = (unsafe { FindWindowW(CLASS_MAIN, None) }) else { return false };
+    let wait = |h: HANDLE| [WAIT_OBJECT_0, WAIT_ABANDONED].contains(&unsafe { WaitForSingleObject(h, 15_000) });
+    // Sin ventana no es otra copia, sino el repaso de una que acaba de cerrarse.
+    let Ok(other) = (unsafe { FindWindowW(CLASS_MAIN, None) }) else { return wait(only) };
     let (running, me) = (win::exe_path(other), std::env::current_exe().unwrap_or_default());
     if running.is_empty() || running.eq_ignore_ascii_case(&me.display().to_string()) {
         return false;
     }
     log::line("se abrió otra copia de Tessera y ocupa el lugar de esta");
     let free = unsafe {
-        let wait = |h: HANDLE| [WAIT_OBJECT_0, WAIT_ABANDONED].contains(&WaitForSingleObject(h, 15_000));
         let process = OpenProcess(PROCESS_SYNCHRONIZE, false, win::pid(other));
         let _ = ipc::request("quit");
         // Hasta que no termina del todo, el canal de control sigue siendo suyo.
@@ -209,22 +234,6 @@ fn fatal(text: &str) {
     unsafe { MessageBoxW(None, PCWSTR(wide(text).as_ptr()), w!("Tessera"), MB_ICONERROR | MB_OK) };
 }
 
-#[derive(Clone, Copy)]
-enum What {
-    Bar(usize),
-    Widget(usize),
-}
-
-struct Placed {
-    what: What,
-    surface: Surface,
-    /// Espacio que ocupa la barra, en píxeles.
-    bar: Rect,
-    appbar: bool,
-    /// Programas y escritorios a medio aparecer, irse o cambiar.
-    live: Live,
-}
-
 struct App {
     main: HWND,
     settings: Settings,
@@ -236,6 +245,11 @@ struct App {
     data: Data,
     sampler: Sampler,
     renderer: Renderer,
+    /// Lo que hace el vidrio, si está puesto, y el aspecto de los paneles que le toca.
+    glass: Option<Rc<Glass>>,
+    /// Cuándo dejó de poder ponerse.
+    glass_lost: Option<Instant>,
+    look: Look,
     placed: Vec<Placed>,
     tray: Tray,
     animator: Option<Sender<Msg>>,
@@ -244,10 +258,18 @@ struct App {
     /// Ventana que ocupa toda la pantalla ahora mismo.
     fullscreen: Option<isize>,
     hooks: Vec<HWINEVENTHOOK>,
-    foreground_hook: Option<HWINEVENTHOOK>,
+    /// Avisos de la ventana activa: su título y si se mueve.
+    title_hook: Option<HWINEVENTHOOK>,
+    moves_hook: Option<HWINEVENTHOOK>,
+    /// Dónde estaba al dejar de escuchar si se mueve.
+    seen_at: Option<Rect>,
     foreground: isize,
     hotkeys: Vec<Command>,
+    /// Los que atiende el gancho del teclado, porque Windows no deja registrarlos.
+    hooked: Vec<(Chord, Command)>,
     hidden: HashSet<isize>,
+    /// Las que se ha mandado enseñar u ocultar y aún no lo han hecho, y desde cuándo.
+    turning: HashMap<isize, Instant>,
     /// Monitor en el que se midió y bordes invisibles de cada ventana.
     shadows: HashMap<isize, (isize, [i32; 4])>,
     /// Ventanas recién añadidas: se colocan aunque sigan maximizadas.
@@ -272,6 +294,9 @@ struct App {
     /// Ventana que el usuario tiene agarrada con el ratón.
     dragging: Option<isize>,
     dragged_at: Instant,
+    /// Cómo era al agarrarla, y si lo que se mueve es solo uno de sus bordes.
+    grabbed: Option<Rect>,
+    pulling: bool,
     /// Ventanas que no quedaron donde se les pidió y cuántas veces.
     stubborn: HashMap<isize, u8>,
     /// Lo preguntado al programa de cada ventana desde que se colocó.
@@ -292,6 +317,10 @@ struct App {
     program_runs: Vec<Option<(Instant, Weak<()>)>>,
     program_out: Channel,
     taskbar_created: u32,
+    /// Con lo que Windows avisa a las barras de tareas.
+    shell_hook: u32,
+    /// Ventanas que piden atención: cuándo avisaron por última vez y cuántas van.
+    calls: HashMap<isize, (Instant, u32)>,
     /// Proceso del Explorador, para notar que se reinició.
     explorer: u32,
     /// Quien recibe los iconos de notificación.
@@ -305,6 +334,12 @@ struct App {
     /// Ventanas por uso, la última primero.
     recent: Vec<isize>,
     panel: Option<panel::Open>,
+    menu: Option<menu::Menu>,
+    /// Las ventanas de un programa, sobre su botón, y el programa bajo el puntero.
+    preview: Option<preview::Preview>,
+    hovered: Option<usize>,
+    /// Todas las ventanas a la vista.
+    overview: Option<overview::Overview>,
     clock: Option<animator::Clock>,
     /// Lo que cambió desde la última vez que se dibujó.
     stale: bool,
@@ -316,6 +351,8 @@ struct App {
     paints: u64,
     wakeups: u64,
     quit: bool,
+    /// Además de salir, quitar lo que se puso en Windows.
+    traceless: bool,
 }
 
 impl App {
@@ -367,6 +404,9 @@ impl App {
                 data: Data::default(),
                 sampler,
                 renderer,
+                glass: None,
+                glass_lost: None,
+                look: settings.look.clone(),
                 placed: vec![],
                 tray: Tray::new(main, settings.borders.active),
                 animator: Some(animator),
@@ -374,10 +414,14 @@ impl App {
                 activity: Activity { battery_saver: sample::battery_saver(), ..Default::default() },
                 fullscreen: None,
                 hooks: vec![],
-                foreground_hook: None,
+                title_hook: None,
+                moves_hook: None,
+                seen_at: None,
                 foreground: 0,
                 hotkeys: vec![],
+                hooked: vec![],
                 hidden: HashSet::new(),
+                turning: HashMap::new(),
                 shadows: HashMap::new(),
                 fresh: HashSet::new(),
                 denied: HashSet::new(),
@@ -392,6 +436,8 @@ impl App {
                 leaving: vec![],
                 dragging: None,
                 dragged_at: Instant::now(),
+                grabbed: None,
+                pulling: false,
                 stubborn: HashMap::new(),
                 asked: HashMap::new(),
                 patient: false,
@@ -404,6 +450,8 @@ impl App {
                 program_runs: vec![None; settings.programs.len()],
                 program_out: channel(),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+                shell_hook: RegisterWindowMessageW(w!("SHELLHOOK")),
+                calls: HashMap::new(),
                 explorer: win::taskbar().map_or(0, win::pid),
                 icons: None,
                 index: Index::default(),
@@ -413,6 +461,10 @@ impl App {
                 owners: HashMap::new(),
                 recent: vec![],
                 panel: None,
+                menu: None,
+                preview: None,
+                hovered: None,
+                overview: None,
                 clock: None,
                 stale: false,
                 panel_stale: false,
@@ -422,6 +474,7 @@ impl App {
                 paints: 0,
                 wakeups: 0,
                 quit: false,
+                traceless: false,
                 watch: FindFirstChangeNotificationW(PCWSTR(dir.as_ptr()), false, changes).ok(),
                 settings,
                 config_text,
@@ -437,6 +490,8 @@ impl App {
         }
         unsafe {
             let _ = WTSRegisterSessionNotification(self.main, NOTIFY_FOR_THIS_SESSION);
+            // Para saber qué programas piden atención.
+            let _ = RegisterShellHookWindow(self.main);
             for g in [GUID_CONSOLE_DISPLAY_STATE, GUID_POWER_SAVING_STATUS] {
                 let _ = RegisterPowerSettingNotification(HANDLE(self.main.0), &g, DEVICE_NOTIFY_WINDOW_HANDLE);
             }
@@ -462,6 +517,7 @@ impl App {
         if self.settings.taskbar.hide {
             self.hide_taskbar();
         }
+        self.refresh_glass();
         self.refresh_screens(true);
         for h in win::top_level().into_iter().rev() {
             self.try_add(id(h));
@@ -485,7 +541,7 @@ impl App {
     fn stop(&mut self) {
         log::line("cierre");
         self.keys = None;
-        self.panel = None;
+        (self.panel, self.menu, self.preview, self.overview) = (None, None, None, None);
         // Lo primero, para que lo demás hable directamente con el Explorador.
         self.icons = None;
         self.stages.clear();
@@ -496,11 +552,20 @@ impl App {
             let _ = t.join();
         }
         self.unregister_keys();
-        for h in self.hooks.drain(..).chain(self.foreground_hook.take()) {
+        for h in self.hooks.drain(..).chain(self.title_hook.take()).chain(self.moves_hook.take()) {
             let _ = unsafe { UnhookWinEvent(h) };
         }
         self.clear_surfaces();
         recovery::rescue();
+        if self.traceless {
+            if let Err(e) = tweaks::revert_all() {
+                log::line(&e);
+            }
+            // Está en una carpeta de administrador: lo confirma el usuario.
+            if helper::installed() {
+                helper::elevate(helper::REMOVE, self.main);
+            }
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 
@@ -563,14 +628,22 @@ impl App {
 
     /// Hay algo en marcha: el hilo principal sigue el ritmo del monitor.
     fn moving(&self) -> bool {
-        self.panel_moving() || self.activity.sampling() && self.placed.iter().any(|p| p.live.busy() || p.surface.busy())
+        self.panel_moving()
+            || self.menu_moving()
+            || self.preview_moving()
+            || self.overview_moving()
+            || self.activity.sampling() && self.placed.iter().any(Placed::busy)
     }
 
     /// Un cuadro de todo lo que se esté moviendo.
     fn step(&mut self) {
         self.step_panel();
+        self.step_menu();
+        self.step_preview();
+        self.step_overview();
         if self.activity.sampling() {
             let now = self.now();
+            self.step_bars(now);
             for i in 0..self.placed.len() {
                 if self.placed[i].live.busy() {
                     self.show_placed(i, now);
@@ -588,7 +661,11 @@ impl App {
             self.show_panel();
         }
         if std::mem::take(&mut self.stale) {
+            let f = self.foreground;
+            let tiled = self.activity.tiling() && self.wm.is_managed(f) && !self.wm.is_floating(f);
+            TILED.store(tiled, Relaxed);
             self.follow();
+            self.show_overview();
         }
     }
 
@@ -612,6 +689,7 @@ impl App {
     fn handle(&mut self, e: Event) {
         match e {
             Event::Window(event, h) => self.on_window(event, h),
+            Event::Noise => self.rest_from_moves(),
             Event::Power(g, v) => {
                 if g == GUID_CONSOLE_DISPLAY_STATE {
                     self.activity.display_off = v == 0;
@@ -621,25 +699,47 @@ impl App {
                 self.activity_changed();
             }
             Event::Message(h, msg, wp, lp) if h == self.main => self.on_main(msg, wp, lp),
+            Event::Message(h, WM_MOUSEMOVE | WM_LBUTTONDOWN, ..) if self.touch_edge(h) => {}
             Event::Message(h, msg @ (WM_MOUSEMOVE | WM_MOUSELEAVE), wp, lp) => {
                 let at = (msg == WM_MOUSEMOVE).then_some((lp as i16 as i32, (lp >> 16) as i16 as i32));
                 self.on_pointer(h, at);
-                if self.panel.as_ref().is_some_and(|p| p.surface.hwnd == h) {
+                self.on_menu(h, msg, wp, lp);
+                if self.is_preview(h) {
+                    self.on_preview(msg, lp);
+                } else if self.is_overview(h) {
+                    self.on_overview(msg, wp, lp);
+                } else if self.panel.as_ref().is_some_and(|p| p.surface.hwnd == h) {
                     self.on_panel(msg, wp, lp);
                 }
             }
+            Event::Message(h, msg, _, lp) if self.is_preview(h) => self.on_preview(msg, lp),
+            Event::Message(h, msg, wp, lp) if self.is_overview(h) => self.on_overview(msg, wp, lp),
             Event::Message(h, msg, wp, lp) if self.panel.as_ref().is_some_and(|p| p.surface.hwnd == h) => {
                 self.on_panel(msg, wp, lp);
             }
-            Event::Message(h, WM_LBUTTONDOWN, ..) => self.on_press(h, true),
+            Event::Message(h, msg, wp, lp) if self.menu.as_ref().is_some_and(|m| m.level(h).is_some()) => {
+                self.on_menu(h, msg, wp, lp);
+            }
+            Event::Message(h, msg @ (WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN), ..) => {
+                // Pulsar en la barra no activa nada: el menú abierto se cierra aquí.
+                self.close_menu(true);
+                self.drop_preview();
+                if msg == WM_LBUTTONDOWN {
+                    self.on_press(h, true);
+                }
+            }
             Event::Message(h, msg @ (WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP), _, lp) => {
                 let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
                 self.on_press(h, false);
                 let from = self.placed.iter().find(|p| p.surface.hwnd == h);
                 match (msg, from.and_then(|p| p.surface.hit(x, y)).map(|h| h.command.clone())) {
+                    // En el escritorio en el que ya se está, todas sus ventanas.
+                    (WM_LBUTTONUP, Some(Command::Workspace(n))) if n == self.wm.active() => {
+                        self.run_command(&Command::Overview);
+                    }
                     (WM_LBUTTONUP, Some(cmd)) => self.run_command(&cmd),
                     (WM_MBUTTONUP, Some(Command::App(i))) => self.new_window(i),
-                    (WM_RBUTTONUP, Some(Command::App(i))) => self.app_menu(i),
+                    (WM_RBUTTONUP, _) => self.surface_menu(h, x, y),
                     _ => {}
                 }
             }
@@ -651,14 +751,7 @@ impl App {
                 let up = (wp >> 16) as i16 > 0;
                 // Sobre los escritorios, la rueda pasa de uno a otro; en el resto, volumen.
                 match on {
-                    Some(Command::Workspace(_)) => {
-                        let used: Vec<u8> = self.spaces(0).iter().map(|w| w.index).collect();
-                        let at = used.iter().position(|w| *w == self.wm.active()).unwrap_or(0);
-                        let to = if up { at.checked_sub(1) } else { Some(at + 1) };
-                        if let Some(to) = to.and_then(|i| used.get(i)).copied() {
-                            self.run_command(&Command::Workspace(to));
-                        }
-                    }
+                    Some(Command::Workspace(_)) => self.step_workspace(if up { -1 } else { 1 }),
                     Some(Command::Panel(Panel::Controls)) => {
                         self.run_command(&Command::Volume(if up { 2 } else { -2 }));
                     }
@@ -720,24 +813,9 @@ impl App {
                 self.ask_helper();
             }
             WM_TRAY if matches!(lp as u32, WM_RBUTTONUP | WM_LBUTTONUP) => {
-                match self.tray.menu(self.activity.paused, autostart::enabled(), helper::installed()) {
-                    tray::EDIT => self.report(programs::open(&paths::config().display().to_string())),
-                    tray::RELOAD => self.reload(true),
-                    tray::PAUSE => self.run_command(&Command::TogglePause),
-                    tray::AUTOSTART => self.report(autostart::set(!autostart::enabled())),
-                    tray::HELPER => {
-                        let what = if helper::installed() { helper::REMOVE } else { helper::INSTALL };
-                        let main = id(self.main);
-                        // La confirmación de Windows espera al usuario; Tessera, no.
-                        std::thread::spawn(move || {
-                            let main = win::hwnd(main);
-                            let ok = helper::elevate(what, main);
-                            let _ = unsafe { PostMessageW(Some(main), WM_ELEVATED, WPARAM(ok as usize), LPARAM(0)) };
-                        });
-                    }
-                    tray::QUIT => self.quit = true,
-                    _ => {}
-                }
+                let mut p = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut p) };
+                self.open_menu(About::Tessera, At::Point(p.x, p.y));
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => self.timer(T_SCREENS, 200),
             WM_WTSSESSION_CHANGE => {
@@ -750,6 +828,11 @@ impl App {
             }
             WM_ICONS => self.refresh_icons(),
             WM_ANSWER => self.answered(wp as isize, (lp >= 0).then_some((lp as u16 as i32, (lp >> 16) as i32))),
+            m if m == self.shell_hook => {
+                if wp as u32 == HSHELL_REDRAW | HSHELL_HIGHBIT {
+                    self.on_call(lp);
+                }
+            }
             m if m == self.taskbar_created => {
                 self.tray.add();
                 let explorer = win::taskbar().map_or(0, win::pid);
@@ -815,11 +898,15 @@ impl App {
                     self.refresh_volume();
                 }
             }
+            T_FOLLOW => self.follow_moves(),
             T_HELPER => {
                 self.stop_timer(T_HELPER);
                 self.ask_helper();
             }
             T_SWITCH => self.show_switcher(),
+            T_MENU => self.menu_waited(),
+            T_TUCK => self.tuck_bars(),
+            T_PREVIEW => self.preview_due(),
             T_STAGE => self.end_transition(),
             T_VERIFY => {
                 self.stop_timer(T_VERIFY);
@@ -827,6 +914,7 @@ impl App {
             }
             T_SCREENS => {
                 self.stop_timer(T_SCREENS);
+                self.refresh_glass();
                 self.refresh_screens(false);
             }
             _ => {}
@@ -836,13 +924,27 @@ impl App {
     // ---------------------------------------------------------------- ventanas
 
     fn on_window(&mut self, event: u32, h: isize) {
-        if !matches!(event, EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_NAMECHANGE) {
-            self.app_window_changed(h);
+        match event {
+            // Pasar a una ventana que ya se conoce no cambia cuáles hay.
+            EVENT_SYSTEM_FOREGROUND if self.owners.contains_key(&h) => {}
+            EVENT_SYSTEM_FOREGROUND
+            | EVENT_OBJECT_DESTROY
+            | EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_CLOAKED
+            | EVENT_OBJECT_UNCLOAKED => self.app_window_changed(h),
+            _ => {}
+        }
+        // Ya ha hecho lo que se le mandó.
+        if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE)
+            && self.hidden.contains(&h) == (event == EVENT_OBJECT_HIDE)
+        {
+            self.turning.remove(&h);
         }
         match event {
             EVENT_SYSTEM_FOREGROUND => self.on_foreground(),
             EVENT_OBJECT_DESTROY => {
-                if self.forget(h) {
+                if self.forget(h) || self.overview_shows(h) {
                     self.arrange(true);
                 }
                 if self.fullscreen == Some(h) {
@@ -867,6 +969,8 @@ impl App {
             EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_SYSTEM_MINIMIZESTART => {
                 if self.wm.is_managed(h) {
                     self.check_later(h, 0);
+                } else if self.overview_shows(h) {
+                    self.arrange(true);
                 }
                 if self.fullscreen == Some(h) {
                     self.timer(T_FULLSCREEN, 50);
@@ -874,8 +978,13 @@ impl App {
             }
             EVENT_SYSTEM_MOVESIZESTART => {
                 self.hurry();
+                self.follow_moves();
                 if self.wm.tile_of(h).is_some() && !self.activity.paused {
+                    let w = win::hwnd(h);
                     self.dragging = Some(h);
+                    // De una maximizada no se tira: se encoge ella sola al empezar a moverla.
+                    self.grabbed = win::visible_rect(w).filter(|_| !unsafe { IsZoomed(w) }.as_bool());
+                    self.pulling = false;
                 }
             }
             EVENT_SYSTEM_MOVESIZEEND => self.on_drag_end(h),
@@ -910,6 +1019,17 @@ impl App {
         self.timer(T_CHECK, 60);
     }
 
+    /// Se le mandó enseñarse u ocultarse y todavía no ha tenido tiempo: primero sale el
+    /// escenario y después lo hace su programa. Hasta entonces, que se vea o no no dice nada.
+    fn is_turning(&self, h: isize) -> bool {
+        self.turning.get(&h).is_some_and(|t| t.elapsed() < TURN)
+    }
+
+    /// No se ve porque la ocultó Tessera o porque aún no ha vuelto, pero sigue abierta.
+    fn is_away(&self, h: isize) -> bool {
+        self.hidden.contains(&h) || self.is_turning(h)
+    }
+
     /// Compara una ventana con lo que sabemos de ella. Se hace con un pequeño
     /// retraso porque ocultar y mostrar es asíncrono y los avisos llegan tarde.
     fn check(&mut self, h: isize, tries: u8) -> bool {
@@ -917,16 +1037,21 @@ impl App {
         if !unsafe { IsWindow(Some(w)) }.as_bool() {
             return self.forget(h);
         }
-        if self.hidden.contains(&h) {
-            if self.leaving.contains(&h) {
-                return false;
-            }
-            let visible = unsafe { IsWindowVisible(w).as_bool() && !IsHungAppWindow(w).as_bool() };
+        let visible = unsafe { IsWindowVisible(w) }.as_bool();
+        let hidden = self.hidden.contains(&h);
+        if visible == hidden && self.is_turning(h) {
+            self.check_later(h, tries);
+            return false;
+        }
+        if hidden {
             // El programa se mostró por su cuenta: se va a su escritorio.
-            return visible && self.wm.on_focus(h);
+            return visible && !unsafe { IsHungAppWindow(w) }.as_bool() && self.wm.on_focus(h);
         }
         match (win::classify(w), self.wm.is_managed(h)) {
-            (Kind::Skip, true) => self.forget(h),
+            (Kind::Skip, true) => {
+                self.app_window_changed(h);
+                self.forget(h)
+            }
             (Kind::Tile | Kind::Fixed | Kind::Float, false) => self.try_add(h),
             (Kind::Untitled, false) if tries < 5 => {
                 self.check_later(h, tries + 1);
@@ -993,17 +1118,18 @@ impl App {
         if helper::alive().is_some() {
             self.elevated.clear();
             self.helper_tries = 0;
+            helper::catch_up();
             return self.arrange(false);
         }
         let installed = helper::installed();
-        if installed && self.helper_tries < 12 {
+        if installed && self.helper_tries < HELPER_TRIES {
             if self.helper_tries == 0
                 && let Err(e) = helper::start()
             {
                 log::line(&format!("ayudante de administrador: {e}"));
             }
             self.helper_tries += 1;
-            return self.timer(T_HELPER, 250);
+            return self.timer(T_HELPER, 80);
         }
         let mut removed = false;
         for h in std::mem::take(&mut self.elevated) {
@@ -1031,6 +1157,7 @@ impl App {
         self.pending.remove(&h);
         self.stubborn.remove(&h);
         self.asked.remove(&h);
+        self.turning.remove(&h);
         self.leaving.retain(|l| *l != h);
         if let Some(a) = &self.animator {
             let _ = a.send(Msg::Forget(h));
@@ -1060,19 +1187,21 @@ impl App {
         }
     }
 
-    /// Con cambio de tamaño se ajusta el reparto; si solo se movió, se intercambia
-    /// con la ventana sobre la que está el puntero. Devuelve si cambió algo.
+    /// Si se tira de un borde se ajusta el reparto; si se mueve entera, se intercambia con la
+    /// ventana sobre la que está el puntero. Devuelve si cambió algo.
     fn follow_drag(&mut self, h: isize) -> bool {
         let (Some(old), Some(new)) = (self.wm.tile_of(h), win::visible_rect(win::hwnd(h))) else { return false };
-        if (old.w - new.w).abs() > 4 || (old.h - new.h).abs() > 4 {
+        // Comparar con su hueco no basta: al cruzarse con otra recibe el de esa, que puede ser
+        // de otro tamaño, y ella conserva el suyo hasta que se suelta.
+        let far = |a: i32, b: i32| (a - b).abs() > 4;
+        self.pulling =
+            self.grabbed.is_some_and(|g| g.keeps_corner(&new) && (self.pulling || far(g.w, new.w) || far(g.h, new.h)));
+        if self.pulling {
             let snap = |a: i32, b: i32| if (a - b).abs() <= 4 { a } else { b };
             let (l, t) = (snap(old.x, new.x), snap(old.y, new.y));
             let (r, b) = (snap(old.right(), new.right()), snap(old.bottom(), new.bottom()));
-            // Al soltar una ventana maximizada cambia de tamaño y también de sitio.
-            if l == old.x || r == old.right() || t == old.y || b == old.bottom() {
-                self.wm.resized(h, Rect::new(l, t, r - l, b - t));
-                return self.wm.tile_of(h) != Some(old);
-            }
+            self.wm.resized(h, Rect::new(l, t, r - l, b - t));
+            return self.wm.tile_of(h) != Some(old);
         }
         let mut p = POINT::default();
         let _ = unsafe { GetCursorPos(&mut p) };
@@ -1094,6 +1223,7 @@ impl App {
         }
         let h = id(w);
         self.leave_panel();
+        self.leave_overview(Some(h));
         if let Some(i) = &self.icons {
             i.keep_first();
         }
@@ -1104,20 +1234,18 @@ impl App {
             self.recent.retain(|r| *r != h);
             self.recent.insert(0, h);
             self.recent.truncate(64);
+            self.calls.remove(&h);
+            // La última usada de cada programa es la que sale al pulsarlo.
+            if let Some(a) = self.apps.iter_mut().find(|a| a.windows.contains(&h)) {
+                a.windows.retain(|w| *w != h);
+                a.windows.insert(0, h);
+            }
             let previous = std::mem::replace(&mut self.foreground, h);
             if !self.asked.contains_key(&h) {
                 self.hurry();
             }
-            if let Some(old) = self.foreground_hook.take() {
-                let _ = unsafe { UnhookWinEvent(old) };
-            }
-            unsafe {
-                let mut pid = 0;
-                let thread = GetWindowThreadProcessId(w, Some(&mut pid));
-                let (a, b) = (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE);
-                let hook = SetWinEventHook(a, b, None, Some(on_win_event), pid, thread, WINEVENT_OUTOFCONTEXT);
-                self.foreground_hook = (!hook.is_invalid()).then_some(hook);
-            }
+            listen(&mut self.title_hook, EVENT_OBJECT_NAMECHANGE, w);
+            listen(&mut self.moves_hook, EVENT_OBJECT_LOCATIONCHANGE, w);
             if self.wm.is_managed(previous) {
                 self.style(previous, false);
             }
@@ -1138,6 +1266,32 @@ impl App {
             self.arrange(true);
         } else {
             self.paint();
+        }
+        self.land();
+    }
+
+    /// Windows avisa de la ventana activa con lo mismo que del puntero que pasa por
+    /// ella, hasta mil veces por segundo. Al primer aviso que no es suyo se deja de
+    /// escuchar un momento, y después se mira si se ha movido.
+    fn rest_from_moves(&mut self) {
+        if self.dragging.is_some() {
+            return;
+        }
+        if let Some(hook) = self.moves_hook.take() {
+            let _ = unsafe { UnhookWinEvent(hook) };
+            self.seen_at = win::window_rect(win::hwnd(self.foreground));
+            self.timer(T_FOLLOW, 250);
+        }
+    }
+
+    fn follow_moves(&mut self) {
+        self.stop_timer(T_FOLLOW);
+        let (h, w) = (self.foreground, win::hwnd(self.foreground));
+        if self.moves_hook.is_none() && unsafe { IsWindow(Some(w)) }.as_bool() {
+            listen(&mut self.moves_hook, EVENT_OBJECT_LOCATIONCHANGE, w);
+            if win::window_rect(w) != self.seen_at.take() {
+                self.on_window(EVENT_OBJECT_LOCATIONCHANGE, h);
+            }
         }
     }
 
@@ -1167,15 +1321,23 @@ impl App {
         }
     }
 
+    /// Ocupa la pantalla porque quiere, y no porque la colocamos así: sin barra que respetar
+    /// ni separación, a una ventana normal que esté sola le toca todo.
+    fn takes_screen(&self, w: HWND) -> bool {
+        let placed = || self.wm.tile_of(id(w)).is_some_and(|t| win::visible_rect(w) == Some(t));
+        let own = win::pid(w) == std::process::id();
+        !own && win::is_fullscreen(w) && !(win::style(w).0.contains(WS_CAPTION | WS_THICKFRAME) && placed())
+    }
+
     fn check_fullscreen(&mut self) {
         let fg = unsafe { GetForegroundWindow() };
-        let now = if win::is_fullscreen(fg) {
+        let now = if self.takes_screen(fg) {
             Some(id(fg))
         } else {
             // Sigue contando mientras el foco esté en otro monitor.
             self.fullscreen.filter(|f| {
                 let w = win::hwnd(*f);
-                win::is_fullscreen(w) && (fg.is_invalid() || win::monitor_of(fg) != win::monitor_of(w))
+                self.takes_screen(w) && (fg.is_invalid() || win::monitor_of(fg) != win::monitor_of(w))
             })
         };
         if now == self.fullscreen {
@@ -1198,9 +1360,15 @@ impl App {
     }
 
     fn activity_changed(&mut self) {
+        self.drop_preview();
+        if self.fullscreen.is_some() || self.activity.locked || self.activity.display_off {
+            self.drop_overview();
+        }
+        self.refresh_glass();
         self.update_visibility();
         self.watch_keys();
         if self.activity.sampling() {
+            self.placed.iter_mut().for_each(|p| p.surface.renew());
             self.sampler.forget();
             self.sample();
             self.schedule();
@@ -1256,6 +1424,10 @@ impl App {
             }
             self.hidden.retain(|h| !show.contains(h));
             self.hidden.extend(&hide);
+            // Las que aún se estaban yendo no llegaron a ocultarse: ya están a la vista.
+            self.turning.retain(|h, _| !show.contains(h));
+            let back = show.iter().filter(|h| !self.leaving.contains(h));
+            self.turning.extend(back.chain(&hide).map(|h| (*h, Instant::now())));
         }
 
         let mut moves = Vec::with_capacity(plan.place.len());
@@ -1287,11 +1459,14 @@ impl App {
         // Lo que ya se iba y sigue fuera se oculta con el resto.
         self.leaving.retain(|h| !show.contains(h));
         hide.extend(std::mem::take(&mut self.leaving));
-        if let Some((ms, easing)) = animate
+        // La vista general se pone al día aunque no haya animaciones.
+        let travel = animate.or(self.overview_on().map(|_| (0, Easing::Linear)));
+        let mut after = vec![];
+        if let Some((ms, easing)) = travel
             && self.dragging.is_none()
-            && self.transition(&goals, &show, &hide, ms, easing)
+            && let Some(curtains) = self.transition(&goals, &show, &hide, ms, easing)
         {
-            animate = None;
+            (animate, after) = (None, curtains);
             self.leaving = std::mem::take(&mut hide);
         }
         if !self.retile_soon {
@@ -1305,7 +1480,7 @@ impl App {
             self.timer(T_VERIFY, ms);
         }
         if let Some(tx) = &self.animator {
-            let _ = tx.send(Msg::Place(Batch { moves, animate, show, hide }));
+            let _ = tx.send(Msg::Place(Batch { after, moves, animate, show, hide }));
         }
         self.paint();
     }
@@ -1404,6 +1579,39 @@ impl App {
         });
     }
 
+    /// Pone o quita el vidrio, según lo que se pida y lo que Windows permita ahora.
+    fn refresh_glass(&mut self) {
+        let g = self.settings.glass;
+        let style = Style { tone: self.settings.look.background, saturation: g.saturation };
+        let wanted = g.enabled && !self.activity.battery_saver && tweaks::is_transparent() && glass::is_fast();
+        let had = self.glass.is_some();
+        if !wanted {
+            self.glass = None;
+        } else if self.glass.as_ref().is_none_or(|g| g.style != style) {
+            self.glass = Glass::new(style).map(Rc::new).inspect_err(|e| log::line(&format!("sin vidrio: {e}"))).ok();
+        }
+        if had && self.glass.is_none() {
+            self.glass_lost = Some(Instant::now());
+        }
+        // Mientras el compositor se reinicia dice que no puede: se le pregunta un rato más.
+        let recent = self.glass_lost.is_some_and(|t| t.elapsed() < Duration::from_secs(20));
+        if g.enabled && self.glass.is_none() && recent {
+            self.timer(T_SCREENS, 5000);
+        }
+        let solid = &self.settings.look;
+        let look = if self.glass.is_some() { solid.over_glass(g.panels) } else { solid.clone() };
+        let old = std::mem::replace(&mut self.look, look);
+        self.dress();
+        for s in self.panel.iter_mut().map(|p| &mut p.surface).chain(self.overview.iter_mut().map(|o| &mut o.surface)) {
+            (s.glass, s.hover) = (self.glass.clone(), self.look.hover());
+        }
+        if old != self.look {
+            self.paint();
+            self.refresh_panel();
+            self.refresh_menu();
+        }
+    }
+
     // --------------------------------------------------------- barra y widgets
 
     fn hide_taskbar(&self) {
@@ -1423,239 +1631,6 @@ impl App {
         }
     }
 
-    fn refresh_screens(&mut self, force: bool) {
-        let found = win::screens();
-        if found.is_empty() {
-            return;
-        }
-        let key = |s: &[Screen]| s.iter().map(|s| (s.id, s.full, s.scale.to_bits(), s.primary)).collect::<Vec<_>>();
-        let rebuild = force || key(&found) != key(&self.screens);
-        let moved = rebuild || found != self.screens;
-        self.screens = found;
-        if rebuild {
-            self.shadows.clear();
-            self.retile_tries = 0;
-            self.build_surfaces();
-            // Registrar la barra cambia el área de trabajo.
-            self.screens = win::screens();
-        }
-        if !moved {
-            return;
-        }
-        let areas: Vec<_> = self.screens.iter().map(|s| (s.id, self.area(s), s.scale)).collect();
-        self.wm.set_monitors(&areas);
-        self.arrange(false);
-    }
-
-    /// Área útil: la de Windows menos nuestras barras, por si el Explorador no
-    /// atendió la reserva de espacio.
-    fn area(&self, s: &Screen) -> Rect {
-        let (mut top, mut bottom) = (s.work.y, s.work.bottom());
-        if self.bars_on {
-            for p in self.placed.iter().filter(|p| p.surface.monitor == s.id) {
-                if let What::Bar(i) = p.what {
-                    match self.settings.bars[i].edge {
-                        Edge::Top => top = top.max(p.bar.bottom()),
-                        Edge::Bottom => bottom = bottom.min(p.bar.y),
-                    }
-                }
-            }
-        }
-        Rect::new(s.work.x, top, s.work.w, (bottom - top).max(1))
-    }
-
-    fn clear_surfaces(&mut self) {
-        for p in self.placed.drain(..) {
-            if p.appbar {
-                let mut d = appbar(p.surface.hwnd);
-                unsafe { SHAppBarMessage(ABM_REMOVE, &mut d) };
-            }
-        }
-    }
-
-    fn build_surfaces(&mut self) {
-        self.clear_surfaces();
-        let on = |s: &Screen, which: Screens| which == Screens::All || s.primary;
-        for s in self.screens.clone() {
-            for i in 0..self.settings.bars.len() {
-                if self.bars_on
-                    && on(&s, self.settings.bars[i].screens)
-                    && let Ok(mut surface) = Surface::new(s.id, s.scale, true)
-                {
-                    surface.hover = self.settings.look.hover();
-                    let (bar, appbar) = reserve(&surface, &s, &self.settings.bars[i]);
-                    if s.primary {
-                        notify::place(bar);
-                    }
-                    self.placed.push(Placed { what: What::Bar(i), surface, bar, appbar, live: Live::default() });
-                }
-            }
-            for i in 0..self.settings.widgets.len() {
-                let w = &self.settings.widgets[i];
-                if self.widgets_on
-                    && on(&s, w.screens)
-                    && let Ok(mut surface) = Surface::new(s.id, s.scale, w.layer == Layer::Top)
-                {
-                    surface.hover = self.settings.look.hover();
-                    if w.layer == Layer::Desktop {
-                        surface.stack(HWND_BOTTOM);
-                    }
-                    let live = Live::default();
-                    self.placed.push(Placed { what: What::Widget(i), surface, bar: s.work, appbar: false, live });
-                }
-            }
-        }
-        self.data.snap.time = sample::now();
-        self.sample();
-        self.paint();
-        self.flush();
-        self.update_visibility();
-        self.schedule();
-    }
-
-    fn update_visibility(&mut self) {
-        let covered = self.fullscreen.map(|h| win::monitor_of(win::hwnd(h)));
-        for p in &mut self.placed {
-            // La barra de Windows sale en el borde de abajo.
-            let below = matches!(p.what, What::Bar(i) if self.settings.bars[i].edge == Edge::Bottom);
-            p.surface.show(Some(p.surface.monitor) != covered && !(below && self.peeking));
-        }
-    }
-
-    fn schedule(&self) {
-        self.stop_timer(T_CLOCK);
-        self.stop_timer(T_SAMPLE);
-        if self.placed.is_empty() || !self.activity.sampling() {
-            return;
-        }
-        self.schedule_clock();
-        // El volumen no hace falta mirarlo si Windows avisa de sus cambios.
-        let told = self.sampler.audio.tells();
-        let polled = |s: &Source| s.is_sampled() && !(told && *s == Source::Volume);
-        if self.settings.sources.iter().any(polled) || !self.settings.programs.is_empty() {
-            self.timer(T_SAMPLE, self.settings.performance.sample_ms);
-        }
-    }
-
-    fn schedule_clock(&self) {
-        if self.settings.sources.iter().any(|s| matches!(s, Source::Time(_))) {
-            let every_second = self.settings.sources.iter().any(Source::ticks_every_second);
-            let ms = sample::until_next(every_second);
-            unsafe { SetCoalescableTimer(Some(self.main), T_CLOCK, ms, None, TIMERV_DEFAULT_COALESCING) };
-        }
-    }
-
-    fn sample(&mut self) {
-        if self.placed.is_empty() || !self.activity.sampling() {
-            return;
-        }
-        self.sampler.read(&self.settings.sources, &mut self.data.snap);
-        self.data.record(&self.settings.graphs);
-        for (p, last) in self.settings.programs.iter().zip(&mut self.program_runs) {
-            // Un programa atascado no se vuelve a lanzar, para no acumular copias.
-            let due = last.as_ref().is_none_or(|(t, running)| {
-                t.elapsed() >= Duration::from_secs(p.interval_s as u64) && running.strong_count() == 0
-            });
-            if due {
-                let running = Arc::new(());
-                *last = Some((Instant::now(), Arc::downgrade(&running)));
-                let (name, tx, main) = (p.name.clone(), self.program_out.0.clone(), id(self.main));
-                programs::collect(p, running, move |value| {
-                    let _ = tx.send((name, value));
-                    let _ = unsafe { PostMessageW(Some(win::hwnd(main)), WM_PROGRAM, WPARAM(0), LPARAM(0)) };
-                });
-            }
-        }
-    }
-
-    /// La barra y los widgets se ponen al día al acabar con los avisos pendientes.
-    fn paint(&mut self) {
-        self.stale = true;
-    }
-
-    /// Escritorios que se ven en la barra de un monitor.
-    fn spaces(&self, monitor: isize) -> Vec<WsInfo> {
-        let monitor = self.wm.monitors.iter().find(|m| m.id == monitor);
-        self.wm
-            .workspaces
-            .iter()
-            .filter(|w| !w.is_empty() || self.wm.monitor_showing(w.index).is_some())
-            .map(|w| WsInfo { index: w.index, active: monitor.is_some_and(|m| m.active == w.index) })
-            .collect()
-    }
-
-    /// Lleva el estado actual a la barra y los widgets, animando lo que cambió.
-    fn follow(&mut self) {
-        if !self.activity.sampling() || self.placed.is_empty() {
-            return;
-        }
-        let snap = &mut self.data.snap;
-        snap.spanish = self.settings.spanish;
-        snap.workspace = self.wm.active();
-        snap.layout = self.wm.ws(self.wm.active()).layout.name();
-        let (now, pace, apps) = (self.now(), self.pace(), self.app_infos());
-        for i in 0..self.placed.len() {
-            let spaces = self.spaces(self.placed[i].surface.monitor);
-            self.placed[i].live.follow(&apps, &spaces, now, pace);
-            self.placed[i].surface.animated = pace > 0.0;
-            self.show_placed(i, now);
-        }
-    }
-
-    /// Dibuja una barra o un widget tal como está en este instante.
-    fn show_placed(&mut self, i: usize, now: f64) {
-        let p = &mut self.placed[i];
-        p.live.frame(now, &mut self.data);
-        let scale = p.surface.scale;
-        let (rect, scene) = match p.what {
-            What::Bar(i) => {
-                let b = &self.settings.bars[i];
-                let m = (b.margin * scale).round() as i32;
-                let r = Rect::new(p.bar.x + m, p.bar.y, p.bar.w - 2 * m, p.bar.h);
-                let r = match b.edge {
-                    Edge::Top => Rect::new(r.x, r.y + m, r.w, r.h - m),
-                    Edge::Bottom => Rect::new(r.x, r.y, r.w, r.h - m),
-                };
-                let all = RectF::new(0.0, 0.0, r.w as f32 / scale, r.h as f32 / scale);
-                if b.islands {
-                    let island = Island { color: b.background, radius: b.radius, padding: b.padding };
-                    (r, ui::bar(&b.zones, all, Some(island), &self.data, &self.renderer))
-                } else {
-                    let inner = RectF::new(b.padding, 0.0, all.w - 2.0 * b.padding, all.h);
-                    let mut s = ui::bar(&b.zones, inner, None, &self.data, &self.renderer);
-                    s.ops.insert(0, Op::Rect { rect: all, radius: b.radius, color: b.background });
-                    s.hits.iter_mut().for_each(|h| h.at += 1);
-                    (r, s)
-                }
-            }
-            What::Widget(i) => {
-                let w = &self.settings.widgets[i];
-                let area = self.screens.iter().find(|s| s.id == p.surface.monitor).map_or(p.bar, |s| s.work);
-                let (cw, ch) = w.root.size(&self.data, &self.renderer);
-                let px = |v: f32| (v * scale).ceil() as i32;
-                let (width, height) = (px(cw), px(ch));
-                let (fx, fy) = w.anchor.factors();
-                let at = |start: i32, len: i32, size: i32, f: f32, off: f32| {
-                    let dir = if f > 0.9 { -1.0 } else { 1.0 };
-                    start + ((len - size) as f32 * f + off * scale * dir).round() as i32
-                };
-                let r =
-                    Rect::new(at(area.x, area.w, width, fx, w.x), at(area.y, area.h, height, fy, w.y), width, height);
-                let mut s = Scene::default();
-                w.root.draw(RectF::new(0.0, 0.0, cw, ch), &self.data, &self.renderer, &mut s);
-                (r, s)
-            }
-        };
-        let drawn = p.surface.present(&self.renderer, rect, scene, now);
-        if matches!(p.what, What::Bar(_)) {
-            let main = self.screens.iter().any(|s| s.primary && s.id == p.surface.monitor);
-            if main && let Some(r) = p.surface.place_of(&Command::Panel(Panel::Tray)) {
-                notify::spots(|s| s.arrow = Some(r));
-            }
-        }
-        self.count(drawn);
-    }
-
     // ---------------------------------------------------------------- comandos
 
     fn report(&self, r: Result<(), String>) {
@@ -1666,6 +1641,18 @@ impl App {
     }
 
     fn run_command(&mut self, cmd: &Command) {
+        // Con la vista general abierta, lo que no sea cosa del sonido sale antes de ella.
+        let stays = matches!(cmd, Command::Overview | Command::Volume(_) | Command::Mute | Command::Media(_));
+        if !stays {
+            self.leave_overview(None);
+        }
+        self.obey(cmd);
+        if !stays {
+            self.land();
+        }
+    }
+
+    fn obey(&mut self, cmd: &Command) {
         match cmd {
             Command::Exec(argv) => self.report(programs::launch(argv)),
             Command::Open(t) => self.report(programs::open(t)),
@@ -1711,6 +1698,11 @@ impl App {
             }
             Command::Power(p) => self.power(*p),
             Command::App(i) => self.click_app(*i),
+            Command::NewWindow(i) => self.new_window(*i),
+            Command::QuickMenu => self.windows_menu(),
+            Command::Snap(to) => self.snap(*to),
+            Command::WorkspaceStep(by) => self.step_workspace(*by),
+            Command::Overview => self.toggle_overview(),
             Command::Pick(_) | Command::Fold(_) | Command::VolumeSlider | Command::Scrollbar => {}
             _ => {
                 let Outcome { relayout, focus } = self.wm.run(cmd);
@@ -1733,6 +1725,34 @@ impl App {
         }
     }
 
+    /// Pasa al escritorio con ventanas de al lado. Detrás del último hay siempre uno vacío.
+    fn step_workspace(&mut self, by: i32) {
+        let used: Vec<u8> = self.offered(0).iter().map(|w| w.index).collect();
+        let at = used.iter().position(|w| *w == self.wm.active()).unwrap_or(0);
+        if let Some(to) = at.checked_add_signed(by as isize).and_then(|i| used.get(i)).copied() {
+            self.run_command(&Command::Workspace(to));
+        }
+    }
+
+    /// Mueve la ventana por el mosaico y, si no queda sitio, la amplía o la minimiza.
+    fn snap(&mut self, to: Dir) {
+        let one = self.wm.ws(self.wm.active()).layout == Layout::Monocle;
+        if one && to == Dir::Up {
+            return;
+        }
+        if one {
+            self.wm.run(&Command::ToggleMonocle);
+        }
+        let moved = !(one && to == Dir::Down) && self.wm.run(&Command::Move(to)).relayout;
+        match to {
+            Dir::Up if !moved && !one => self.wm.run(&Command::ToggleMonocle),
+            Dir::Down if !moved && !one => return self.show_window(self.foreground, SW_MINIMIZE),
+            _ => Outcome::default(),
+        };
+        self.retile_tries = 0;
+        self.arrange(true);
+    }
+
     /// Resalta lo que hay bajo el puntero.
     fn on_pointer(&mut self, h: HWND, at: Option<(i32, i32)>) {
         if at.is_some() && self.pointer_in != Some(id(h)) {
@@ -1744,10 +1764,19 @@ impl App {
             };
             let _ = unsafe { TrackMouseEvent(&mut t) };
         }
-        self.pointer_in = at.map(|_| id(h));
+        match at {
+            Some(_) => self.pointer_in = Some(id(h)),
+            None => {
+                // El aviso de salir de una llega cuando ya se está en otra.
+                self.pointer_in = self.pointer_in.filter(|p| *p != id(h));
+                self.tuck_soon(PATIENCE);
+            }
+        }
         let now = self.now();
         if let Some(s) = self.surface(h) {
             s.point(at, now);
+            let app = if let Some(Command::App(i)) = s.under() { Some(*i) } else { None };
+            self.hover_app(app);
         }
     }
 
@@ -1760,21 +1789,24 @@ impl App {
     }
 
     fn surface(&mut self, h: HWND) -> Option<&mut Surface> {
-        match &mut self.panel {
-            Some(p) if p.surface.hwnd == h => Some(&mut p.surface),
-            _ => self.placed.iter_mut().map(|p| &mut p.surface).find(|s| s.hwnd == h),
-        }
+        let panel = self.panel.iter_mut().map(|p| &mut p.surface);
+        let preview = self.preview.iter_mut().map(|p| &mut p.surface);
+        let overview = self.overview.iter_mut().map(|o| &mut o.surface);
+        panel.chain(preview).chain(overview).chain(self.placed.iter_mut().map(|p| &mut p.surface)).find(|s| s.hwnd == h)
     }
 
     /// Pone o quita la vigilancia de las teclas especiales. En un juego no hay
     /// ninguna, para no añadir ni un microsegundo a sus pulsaciones.
     fn watch_keys(&mut self) {
         let k = &self.settings.keyboard;
-        let wanted = (k.win || k.alt_tab) && self.fullscreen.is_none() && !self.activity.locked;
-        if !wanted {
+        let some = k.win || k.alt_tab || k.hold_for_help || !self.hooked.is_empty();
+        if !some || self.fullscreen.is_some() || self.activity.locked {
             self.keys = None;
         } else if self.keys.is_none() {
-            self.keys = Keys::new(id(self.main), k.win, k.alt_tab);
+            let one = |(chord, c): &(Chord, Command)| Shortcut { chord: *chord, tiled: matches!(c, Command::Snap(_)) };
+            let shortcuts = self.hooked.iter().map(one).collect();
+            let watch = input::Watch { win: k.win, alt_tab: k.alt_tab, help: k.hold_for_help, shortcuts };
+            self.keys = Keys::new(id(self.main), watch);
             if self.keys.is_none() {
                 log::line("no se pudieron vigilar la tecla Windows y Alt+Tab");
             }
@@ -1824,6 +1856,17 @@ impl App {
         }
     }
 
+    /// Instala, actualiza o quita el ayudante de administrador.
+    fn change_helper(&self, what: &'static str) {
+        let main = id(self.main);
+        // La confirmación de Windows espera al usuario; Tessera, no.
+        std::thread::spawn(move || {
+            let main = win::hwnd(main);
+            let ok = helper::elevate(what, main);
+            let _ = unsafe { PostMessageW(Some(main), WM_ELEVATED, WPARAM(ok as usize), LPARAM(0)) };
+        });
+    }
+
     fn unregister_keys(&mut self) {
         for i in 0..self.hotkeys.len() {
             let _ = unsafe { UnregisterHotKey(Some(self.main), i as i32) };
@@ -1833,13 +1876,17 @@ impl App {
 
     fn register_keys(&mut self) {
         self.unregister_keys();
+        self.hooked.clone_from(&self.settings.win_keys);
         let mut taken = 0;
         for (chord, cmd) in &self.settings.keys {
             let i = self.hotkeys.len() as i32;
             // Al redimensionar o subir el volumen sí interesa la repetición.
             let repeat = matches!(cmd, Command::Resize(_) | Command::Volume(_));
             let mods = HOT_KEY_MODIFIERS(chord.mods) | if repeat { HOT_KEY_MODIFIERS(0) } else { MOD_NOREPEAT };
-            if unsafe { RegisterHotKey(Some(self.main), i, mods, chord.vk) }.is_err() {
+            let free = unsafe { RegisterHotKey(Some(self.main), i, mods, chord.vk) }.is_ok();
+            if !free && chord.mods & keys::MOD_WIN != 0 {
+                self.hooked.push((*chord, cmd.clone()));
+            } else if !free {
                 taken += 1;
                 log::line(&format!(
                     "atajo ocupado por otro programa: modificadores {} tecla {:#x}",
@@ -1875,24 +1922,32 @@ impl App {
             }
         };
         self.config_error = None;
-        self.settings = new;
+        let old = std::mem::replace(&mut self.settings, new);
         self.program_runs = vec![None; self.settings.programs.len()];
         self.data.snap.custom.clear();
         self.wm.retune(self.settings.tuning);
         self.renderer.clear_cache();
         self.register_keys();
         self.apply_system();
-        if self.settings.taskbar.hide {
-            self.hide_taskbar()
-        } else {
-            recovery::restore_taskbar()
+        match self.settings.taskbar.hide {
+            hide if hide == old.taskbar.hide => {}
+            true => self.hide_taskbar(),
+            false => recovery::restore_taskbar(),
         }
         self.host_icons();
         self.restyle();
+        self.refresh_glass();
         self.keys = None;
         self.watch_keys();
         self.refresh_apps();
-        self.refresh_screens(true);
+        if self.settings.shape() == old.shape() {
+            // Mismas ventanas en los mismos sitios: basta con volver a dibujarlas.
+            self.sample();
+            self.schedule();
+            self.arrange(true);
+        } else {
+            self.refresh_screens(true);
+        }
         log::line("configuración aplicada");
     }
 
@@ -1947,10 +2002,15 @@ impl App {
             .iter()
             .map(|p| json!({"window": id(p.surface.hwnd), "visible": p.surface.visible, "appbar": p.appbar}))
             .collect();
-        let apps: Vec<_> =
-            self.apps.iter().map(|a| json!({"name": a.name, "key": a.key, "windows": a.windows})).collect();
+        let apps: Vec<_> = self
+            .apps
+            .iter()
+            .map(|a| json!({"name": a.name, "key": a.key, "windows": a.windows, "calls": self.calls_of(a)}))
+            .collect();
         // Dónde está cada botón, en píxeles de pantalla.
-        let own = self.panel.iter().map(|p| &p.surface).chain(self.placed.iter().map(|p| &p.surface));
+        let above = self.panel.iter().map(|p| &p.surface).chain(self.preview.iter().map(|p| &p.surface));
+        let above = above.chain(self.overview.iter().map(|o| &o.surface));
+        let own = above.chain(self.placed.iter().map(|p| &p.surface));
         let buttons: Vec<_> = own
             .flat_map(|s| s.scene.hits.iter().filter_map(|h| Some((&h.command, s.on_screen(h.seen()?)))))
             .map(|(c, r)| json!({"does": format!("{c:?}"), "rect": r}))
@@ -1964,6 +2024,9 @@ impl App {
             "installed": self.index.apps.len(),
             "panel": self.panel.as_ref().map(|p| id(p.surface.hwnd)),
             "shows": self.describe_panel(),
+            "menu": self.describe_menu(),
+            "preview": self.describe_preview(),
+            "overview": self.describe_overview(),
             "icons": self.icon_names(),
             "hosting": self.icons.as_ref().is_some_and(notify::Host::ready),
             "buttons": buttons,
@@ -1991,44 +2054,26 @@ impl App {
             "frames": STATS.frames.load(Relaxed),
             "last_frame_us": STATS.last_interval_us.load(Relaxed),
             "activity": self.activity,
+            "glass": self.glass.is_some(),
         })
+    }
+}
+
+/// Escucha un tipo de aviso de la ventana `w`, y deja de escuchar el que hubiera.
+fn listen(hook: &mut Option<HWINEVENTHOOK>, event: u32, w: HWND) {
+    unsafe {
+        if let Some(old) = hook.take() {
+            let _ = UnhookWinEvent(old);
+        }
+        let mut pid = 0;
+        let thread = GetWindowThreadProcessId(w, Some(&mut pid));
+        let new = SetWinEventHook(event, event, None, Some(on_win_event), pid, thread, WINEVENT_OUTOFCONTEXT);
+        *hook = (!new.is_invalid()).then_some(new);
     }
 }
 
 fn colorref(c: Color) -> u32 {
     (c.b as u32) << 16 | (c.g as u32) << 8 | c.r as u32
-}
-
-fn appbar(h: HWND) -> APPBARDATA {
-    APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: h, uCallbackMessage: WM_APPBAR, ..Default::default() }
-}
-
-/// Reserva espacio en el borde para que las ventanas maximizadas no tapen la barra.
-fn reserve(s: &Surface, screen: &Screen, b: &config::Bar) -> (Rect, bool) {
-    let h = ((b.height + b.margin) * screen.scale).round() as i32;
-    let f = screen.full;
-    let mut d = appbar(s.hwnd);
-    let (edge, want) = match b.edge {
-        Edge::Top => (ABE_TOP, Rect::new(f.x, f.y, f.w, h)),
-        Edge::Bottom => (ABE_BOTTOM, Rect::new(f.x, f.bottom() - h, f.w, h)),
-    };
-    unsafe {
-        if SHAppBarMessage(ABM_NEW, &mut d) == 0 {
-            let y = if b.edge == Edge::Top { screen.work.y } else { screen.work.bottom() - h };
-            return (Rect::new(screen.work.x, y, screen.work.w, h), false);
-        }
-        d.uEdge = edge;
-        d.rc = win::to_rect(want);
-        SHAppBarMessage(ABM_QUERYPOS, &mut d);
-        // Windows ajusta solo el lado ocupado; se vuelve a fijar el alto.
-        if b.edge == Edge::Top {
-            d.rc.bottom = d.rc.top + h;
-        } else {
-            d.rc.top = d.rc.bottom - h;
-        }
-        SHAppBarMessage(ABM_SETPOS, &mut d);
-    }
-    (win::from_rect(d.rc), true)
 }
 
 /// Conjunto privado, conjunto de trabajo y memoria privada propios, en MB.

@@ -2,7 +2,7 @@
 //! y la marca del escritorio deslizándose. El modelo cambia de golpe; esto lo
 //! sigue a la velocidad de la vista.
 
-use crate::anim::Track;
+use crate::anim::{Track, steps};
 use crate::ui::{AppCell, Data, WsCell};
 
 /// Un programa de la barra según el modelo.
@@ -12,6 +12,25 @@ pub struct AppInfo {
     pub image: u64,
     pub windows: usize,
     pub active: bool,
+    /// Veces que ha pedido atención desde que se le hizo caso.
+    pub calls: u32,
+}
+
+/// Botes que da un icono al pedir atención: altura, en puntos, y duración, en segundos.
+/// Cada uno dura lo que le toca por su altura, como algo que cae de verdad.
+const HOPS: [(f32, f32); 3] = [(7.0, 0.36), (4.0, 0.27), (1.5, 0.17)];
+
+/// Altura a la que va el icono `t` segundos después de pedir atención, en medios puntos.
+/// Nada si ya se posó.
+fn hop(mut t: f32) -> Option<f32> {
+    for (height, long) in HOPS {
+        if t < long {
+            let x = (t / long).max(0.0);
+            return Some((8.0 * height * x * (1.0 - x)).round() / 2.0);
+        }
+        t -= long;
+    }
+    None
 }
 
 /// Un escritorio según el modelo.
@@ -28,6 +47,17 @@ struct AppTrack {
     shown: Track,
     open: Track,
     active: Track,
+    call: Track,
+    calls: u32,
+    /// Cuándo empezó a dar botes.
+    hop: Option<f64>,
+}
+
+impl AppTrack {
+    fn moves(&self, now: f64) -> bool {
+        [self.shown, self.open, self.active, self.call].iter().any(|t| t.moves(now))
+            || self.hop.is_some_and(|since| hop((now - since) as f32).is_some())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -79,12 +109,20 @@ impl Live {
                 shown: Track::new(0.0),
                 open: Track::new(0.0),
                 active: Track::new(0.0),
+                call: Track::new(0.0),
+                calls: 0,
+                hop: None,
             };
             let mut t = known.unwrap_or(new);
             t.index = Some(i);
             t.shown.go(1.0, now, seconds);
             t.open.go(on(a.windows > 0), now, quick);
             t.active.go(on(a.active && a.windows > 0), now, quick);
+            t.call.go(on(a.calls > 0), now, quick);
+            if a.calls > t.calls && seconds > 0.0 {
+                t.hop = Some(now);
+            }
+            t.calls = a.calls;
             t
         });
         let mut list = merge(&self.apps, fresh.collect(), |a, b| a.image == b.image);
@@ -129,7 +167,7 @@ impl Live {
     }
 
     fn moves(&self, now: f64) -> bool {
-        self.apps.iter().any(|a| a.shown.moves(now) || a.open.moves(now) || a.active.moves(now))
+        self.apps.iter().any(|a| a.moves(now))
             || self.spaces.iter().any(|s| s.shown.moves(now))
             || self.at.is_some_and(|t| t.moves(now))
     }
@@ -144,8 +182,10 @@ impl Live {
             image: a.image,
             index: a.index,
             shown: seen(&a.shown),
-            open: seen(&a.open),
-            active: seen(&a.active),
+            open: steps(a.open.at(now)),
+            active: steps(a.active.at(now)),
+            call: steps(a.call.at(now)),
+            lift: a.hop.and_then(|since| hop((now - since) as f32)).unwrap_or(0.0),
         }));
         d.workspaces.clear();
         d.workspaces.extend(self.spaces.iter().map(|s| WsCell {
@@ -163,7 +203,7 @@ mod tests {
     use super::*;
 
     fn app(image: u64, windows: usize) -> AppInfo {
-        AppInfo { image, windows, active: false }
+        AppInfo { image, windows, ..Default::default() }
     }
     fn spaces(all: &[u8], active: u8) -> Vec<WsInfo> {
         all.iter().map(|i| WsInfo { index: *i, active: *i == active }).collect()
@@ -212,6 +252,32 @@ mod tests {
         l.follow(&[app(1, 1), app(3, 1)], &ws, 3.04, 0.2);
         let again = look(&mut l, 3.04).apps[1];
         assert!((again.shown - half).abs() < 1e-5 && again.index == Some(1));
+    }
+
+    #[test]
+    fn un_programa_que_pide_atencion_da_unos_botes_y_queda_marcado() {
+        let mut l = Live::default();
+        let call = |calls| [app(1, 1), AppInfo { calls, ..app(2, 1) }];
+        l.follow(&call(0), &[], 0.0, 0.2);
+        l.follow(&call(1), &[], 1.0, 0.2);
+        let heights: Vec<f32> = (0..85).map(|i| look(&mut l, 1.0 + i as f64 / 100.0).apps[1].lift).collect();
+        assert_eq!(heights.iter().copied().fold(0.0, f32::max), 7.0);
+        let lands = |w: &&[f32]| w[0] > 0.0 && w[1] == 0.0;
+        assert_eq!(heights.windows(2).filter(lands).count(), 3, "{heights:?}");
+        let d = look(&mut l, 1.9);
+        assert_eq!((d.apps[1].lift, d.apps[1].call, d.apps[0].call), (0.0, 1.0, 0.0));
+        assert!(!l.moves(1.9), "marcado y quieto");
+        // Otro aviso, más botes; al hacerle caso se apaga sin ninguno.
+        l.follow(&call(2), &[], 3.0, 0.2);
+        assert!(look(&mut l, 3.18).apps[1].lift > 0.0);
+        l.follow(&call(0), &[], 5.0, 0.2);
+        let d = look(&mut l, 5.05);
+        assert!(d.apps[1].lift == 0.0 && d.apps[1].call < 1.0);
+        assert_eq!(look(&mut l, 5.3).apps[1].call, 0.0);
+        // Sin animaciones solo queda la marca.
+        l.follow(&call(1), &[], 6.0, 0.0);
+        assert!(!l.moves(6.0));
+        assert_eq!(look(&mut l, 6.1).apps[1].call, 1.0);
     }
 
     #[test]

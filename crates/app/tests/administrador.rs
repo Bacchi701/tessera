@@ -6,6 +6,7 @@ mod comun;
 
 use comun::*;
 use std::time::Duration;
+use tessera_app::{helper, win};
 use tessera_core::config::DEFAULT;
 
 #[test]
@@ -21,36 +22,54 @@ fn ventanas_de_administrador() {
     }
     println!("vista {seen}, sigue en el mosaico: {}", t.tile(a).is_some());
     close(a);
+    drop(t);
 
-    // Con el ayudante se colocan, se ocultan y vuelven como las demás.
-    let mut helper = std::process::Command::new(env!("CARGO_BIN_EXE_tessera")).arg("--ayudante").spawn().unwrap();
-    until("ayudante", || tessera_app::helper::alive().is_some());
+    // Con el ayudante instalado se colocan como las demás. Arranca solo cuando hace falta y
+    // se va en cuanto termina.
+    let run = |arg: &str| std::process::Command::new(env!("CARGO_BIN_EXE_tessera")).arg(arg).status().unwrap();
+    assert!(run(helper::INSTALL).success());
+    assert!(helper::installed());
+    let t = Tessera::start_limited(DEFAULT);
+    let working = || helper::alive().is_some();
     let b = open("azul", Shape { color: 0xC08040, ..NORMAL });
     until("una colocada", || settled(&t, b));
     let c = open("roja", Shape { color: 0x4060D0, ..NORMAL });
     until("dos colocadas", || settled(&t, b) && settled(&t, c));
+    until("el ayudante se va", || !working());
+    // Mientras tenga alguna oculta se queda: nadie más podría volver a enseñarla.
     t.ask("workspace 2");
     until("ocultas", || !visible(b) && !visible(c));
+    wait(3000);
+    assert!(working());
     t.ask("workspace 1");
-    until("de vuelta", || visible(b) && visible(c) && settled(&t, b));
+    until("de vuelta", || visible(b) && visible(c) && settled(&t, b) && settled(&t, c));
+    until("se va otra vez", || !working());
+    // La que no es la principal pasa a serlo.
+    let main = |h: isize| t.tile(h).is_some_and(|r| (r.x, r.y) == (8, 8));
+    let other = if main(b) { c } else { b };
+    until("la otra delante", || {
+        win::to_front(win::hwnd(other));
+        front() == other
+    });
+    wait(300);
+    t.ask("swap main");
+    until("cambian de sitio", || main(other) && settled(&t, b) && settled(&t, c));
+    // Si Tessera desaparece, lo devuelve todo y se va.
     t.ask("workspace 2");
     until("ocultas otra vez", || !visible(b) && !visible(c));
-    std::thread::sleep(Duration::from_millis(800));
-    // Si Tessera desaparece, el ayudante lo devuelve todo y se va.
+    wait(800);
     let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &t.pid.to_string()]).status();
     until("recuperadas", || visible(b) && visible(c));
-    until("ayudante cerrado", || helper.try_wait().unwrap().is_some());
+    until("ayudante cerrado", || !working());
     drop(t);
-
-    // Instalado, arranca solo en cuanto hace falta.
-    let run = |arg: &str| std::process::Command::new(env!("CARGO_BIN_EXE_tessera")).arg(arg).status().unwrap();
-    assert!(run(tessera_app::helper::INSTALL).success());
-    assert!(tessera_app::helper::installed());
-    let t = Tessera::start_limited(DEFAULT);
-    until("arranca solo", || tessera_app::helper::alive().is_some());
-    until("colocadas con la tarea", || settled(&t, b) && settled(&t, c));
-    t.ask("quit");
-    until("se cierra con Tessera", || tessera_app::helper::alive().is_none());
-    assert!(run(tessera_app::helper::REMOVE).success());
-    assert!(!tessera_app::helper::installed());
+    close(b);
+    close(c);
+    // Uno de la 0.3 se cambia por el nuevo sin dejar restos.
+    let dir = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join("Tessera");
+    std::fs::rename(dir.join("ayudante-2.exe"), dir.join("ayudante.exe")).unwrap();
+    assert!(helper::installed() && helper::outdated());
+    assert!(run(helper::INSTALL).success());
+    assert!(helper::installed() && !helper::outdated() && !dir.join("ayudante.exe").exists());
+    assert!(run(helper::REMOVE).success());
+    assert!(!helper::installed() && !dir.exists());
 }

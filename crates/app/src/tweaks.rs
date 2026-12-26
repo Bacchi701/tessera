@@ -1,7 +1,8 @@
 //! Ajustes de Windows del usuario actual. Lista cerrada: la configuración no
 //! puede escribir en claves arbitrarias del registro.
 
-use crate::{log, recovery, win::wide};
+use crate::win::wide;
+use crate::{autostart, guard, log, recovery};
 use tessera_core::config::{System, TaskbarAlign};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
@@ -77,6 +78,11 @@ pub fn is_dark() -> bool {
     read(THEMES, "AppsUseLightTheme") == Some(0)
 }
 
+/// Windows deja que las ventanas sean translúcidas («Efectos de transparencia»).
+pub fn is_transparent() -> bool {
+    read(THEMES, "EnableTransparency") != Some(0)
+}
+
 /// Cambio pedido con un clic. Como en la Configuración de Windows, es definitivo:
 /// no se anota para deshacerlo.
 pub fn set_dark(on: bool) -> Result<(), String> {
@@ -132,8 +138,12 @@ pub fn apply(s: &System) -> Result<(), String> {
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
+/// Quita todo lo que Tessera dejó en Windows: sus ajustes, el inicio con la sesión y la
+/// tarea programada.
 pub fn revert_all() -> Result<(), String> {
-    apply(&System::default())
+    let all = [apply(&System::default()), autostart::set(false), guard::remove_task()];
+    let errors: Vec<String> = all.into_iter().filter_map(Result::err).collect();
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
 fn current_wallpaper() -> String {

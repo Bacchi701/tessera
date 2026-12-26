@@ -1,14 +1,15 @@
 # Tessera
 
 Un escritorio completo para Windows 11 en un solo programa nativo: mosaico de
-ventanas, escritorios, barra con tus programas, inicio, ajustes rápidos, Alt+Tab,
-widgets y apariencia. Todo se define en un archivo de texto que se aplica al guardar.
+ventanas, escritorios, barra con tus programas, inicio, centro de control, vista general
+de las ventanas, widgets y apariencia. Lo corriente se cambia con el botón derecho; todo
+lo demás, en un archivo de texto que se aplica al guardar.
 
 | Antes | En Tessera |
 | --- | --- |
 | GlazeWM, komorebi | Mosaico automático, nueve escritorios, reglas, atajos y animaciones |
 | Rainmeter | Barra y widgets declarativos con datos del sistema o de tus programas |
-| Windhawk | Bordes, esquinas, transparencia, barra de tareas propia y ajustes de Windows |
+| Windhawk | Vidrio, bordes, esquinas, barra de tareas propia y ajustes de Windows |
 
 ## Qué no hace
 
@@ -26,11 +27,27 @@ administrador» en el menú del icono de Tessera; Windows pedirá confirmación 
 Tessera sustituye a la barra de tareas:
 
 - **Izquierda:** inicio y escritorios. La rueda del ratón sobre los números cambia de
-  escritorio.
+  escritorio, y un clic en el que ya estás enseña todas sus ventanas.
 - **Centro:** programas anclados y abiertos. Clic para abrir, traer al frente o
-  minimizar; botón central para otra ventana; botón derecho para anclar o cerrar.
+  minimizar; botón central para otra ventana. Al dejar el ratón encima se ven sus
+  ventanas en vivo, para elegir una o cerrarla. El que pide atención, por ejemplo por un
+  mensaje nuevo, da unos botes y queda marcado hasta que vas a él.
 - **Derecha:** la flecha abre los iconos de notificación, con sus clics y sus menús de
   siempre. El reloj abre volumen, música, modo oscuro y calendario.
+
+El **botón derecho** da acciones rápidas en cada cosa:
+
+- En un hueco de la barra: Administrador de tareas, configuración, capturas, el mosaico
+  y **Personalizar**: vidrio, animaciones, colores, tamaño de la barra o que se esconda
+  sola y vuelva al llevar el ratón al borde.
+- En un programa: sus ventanas, abrirlo como administrador, abrir su carpeta, llevarlo a
+  otro escritorio, sacarlo del mosaico, cerrarlo o terminarlo.
+- En el inicio, las herramientas de Windows, como `Windows` + `X`. En el reloj, sonido, red
+  y fecha. En un escritorio, su disposición y sus ventanas.
+
+La **vista general** (`Windows` + `Tab`) enseña todas las ventanas a la vez, en vivo y sin
+taparse. Un clic va a una; arrastrándola a un escritorio de arriba se la lleva allí, y sobre
+otra ventana, le cambia el sitio. La rueda pasa de un escritorio a otro.
 
 El inicio tiene arriba lo que fijas y lo que más usas, y debajo todos los programas por
 grupos: juegos (también los de Steam), internet, oficina, programación… Las
@@ -44,35 +61,43 @@ y, si no hay nada, busca en la web.
 1. Descarga el zip de [Releases](https://github.com/Bacchi701/tessera/releases), extráelo
    en una carpeta fija y abre `tessera.exe`. Aparece un icono junto al reloj. El
    ejecutable no está firmado, así que Windows puede pedir confirmación la primera vez.
-2. Clic en el icono y «Editar configuración». Los cambios se aplican al guardar.
-3. Para que arranque con Windows, marca «Iniciar con Windows» en ese menú.
+2. Para que arranque con Windows, marca «Iniciar con Windows» en el menú de ese icono.
+3. Lo que no está en los menús se cambia con «Editar la configuración», en el mismo sitio.
+   Se aplica al guardar.
 4. Para actualizar, abre la versión nueva: cierra la que estaba y ocupa su lugar,
-   también al arrancar con Windows.
+   también al arrancar con Windows. Si colocas programas de administrador y hay un ayudante
+   nuevo, te ofrece cambiarlo; Windows pedirá confirmación.
 
 | Atajo | Acción |
 | --- | --- |
-| `Windows` | Inicio |
+| `Windows` | Inicio. Mantenida, enseña todos los atajos (también `Windows` + `F1`) |
+| `Windows` + `Tab` | Todas las ventanas a la vista |
 | `Alt` + `Tab` | Cambiar de ventana, con vistas en vivo |
-| `Alt` + `Mayús` + `C` | Ajustes rápidos |
-| `Alt` + `H` `J` `K` `L` | Mover el foco |
-| `Alt` + `Mayús` + `H` `J` `K` `L` | Mover la ventana |
-| `Alt` + `1`…`9` | Ir a un escritorio |
-| `Alt` + `Mayús` + `1`…`9` | Enviar la ventana a un escritorio |
+| `Windows` + `A` | Centro de control |
+| `Windows` + `X` | Herramientas de Windows |
+| `Windows` + `1`…`9` | Abrir un programa de la barra; con `Mayús`, otra ventana suya |
+| `Windows` + flechas | Mover la ventana por el mosaico; hacia arriba, hasta que ocupa todo |
+| `Windows` + `Ctrl` + `←` `→` | Escritorio anterior o siguiente |
+| `Alt` + `H` `J` `K` `L` | Ir a la ventana de al lado; con `Mayús`, mover la activa |
+| `Alt` + `1`…`9` | Ir a un escritorio; con `Mayús`, llevar allí la ventana |
 | `Alt` + `N` | Cambiar la disposición |
-| `Alt` + `M` | Ventana a pantalla completa dentro del escritorio |
-| `Alt` + `Mayús` + `Espacio` | Alternar flotante |
-| `Alt` + `Mayús` + `P` | Pausar el mosaico |
+| `Alt` + `Mayús` + `Espacio` | Dentro o fuera del mosaico |
+| `Alt` + `Mayús` + `P` | Mosaico sí o no |
 
 También se puede arrastrar una ventana sobre otra para intercambiarlas y cambiar
 el tamaño con el ratón; las demás se van acomodando mientras tanto.
 
 ## Dejar todo como estaba
 
-`tesserac restore` cierra Tessera, muestra las ventanas ocultas, devuelve la barra
-de tareas y los ajustes de Windows a sus valores originales y quita el inicio
-automático. Si Tessera se cierra de forma inesperada, un pequeño proceso guardián
-devuelve las ventanas y la barra por sí solo. Es el otro «Tessera» que aparece en el
-Administrador de tareas y ocupa menos de 1 MB.
+En el menú de Tessera, «Salir y dejar Windows como estaba» muestra las ventanas ocultas,
+devuelve la barra de tareas y los ajustes de Windows a sus valores originales y quita el
+inicio automático, la tarea programada y, si lo activaste, el ayudante de administrador.
+Después solo queda borrar la carpeta. `tesserac restore` hace lo mismo desde una terminal,
+salvo quitar ese ayudante.
+
+Tessera es un único proceso. Si se cierra de forma inesperada, Windows lo nota y devuelve
+las ventanas y la barra por sí solo: de eso se ocupa una tarea del Programador de tareas,
+sin horario ni permisos de administrador, que Tessera crea la primera vez que se abre.
 
 ## Documentación
 
@@ -81,7 +106,7 @@ Administrador de tareas y ocupa menos de 1 MB.
 
 ## Créditos
 
-- Las transiciones de ventanas siguen la técnica de
+- Las transiciones de ventanas y el vidrio siguen la técnica de
   [smooth](https://github.com/fursonek/smooth), en concreto de sus componentes con
   licencia MIT/Apache-2.0.
 - Recibir los iconos de notificación y separar las herramientas de Windows se aprendió de

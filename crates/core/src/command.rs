@@ -10,7 +10,12 @@ pub enum Command {
     FocusStep(i32),
     FocusMonitor(i32),
     Move(Dir),
+    /// Como [`Command::Move`], y sin sitio al que ir hace lo que Win+flecha en Windows:
+    /// arriba ocupa todo y abajo vuelve o se minimiza.
+    Snap(Dir),
     Workspace(u8),
+    /// El escritorio con ventanas que va después o antes.
+    WorkspaceStep(i32),
     /// Envía la ventana enfocada a otro escritorio.
     Send(u8),
     SendMonitor(i32),
@@ -44,6 +49,12 @@ pub enum Command {
     DarkMode,
     /// Programa de la barra, por posición.
     App(usize),
+    /// Otra ventana de un programa de la barra.
+    NewWindow(usize),
+    /// Las herramientas de Windows, como Win+X.
+    QuickMenu,
+    /// Todas las ventanas a la vista, sin taparse.
+    Overview,
     /// Elemento del panel abierto, por posición. Solo lo generan los clics.
     Pick(usize),
     /// Pliega o despliega un grupo del inicio. Solo lo generan los clics.
@@ -60,6 +71,8 @@ pub enum Panel {
     Controls,
     /// Iconos de notificación de los programas.
     Tray,
+    /// Los atajos de teclado.
+    Keys,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,19 +95,30 @@ impl Command {
     /// Lanzar programas solo se permite desde la configuración del usuario, no
     /// desde el canal de control.
     pub fn allowed_over_ipc(&self) -> bool {
-        !matches!(self, Command::Exec(_) | Command::Open(_) | Command::Power(_) | Command::App(_) | Command::Pick(_))
+        !matches!(
+            self,
+            Command::Exec(_)
+                | Command::Open(_)
+                | Command::Power(_)
+                | Command::App(_)
+                | Command::NewWindow(_)
+                | Command::Pick(_)
+        )
     }
 
     pub fn parse(text: &str) -> Result<Command, String> {
         let words = split_words(text)?;
         let w: Vec<&str> = words.iter().map(String::as_str).collect();
         let bad = || format!("comando no reconocido: «{text}»");
+        let place = |n: &str| n.parse::<usize>().ok().filter(|n| (1..=99).contains(n)).map(|n| n - 1).ok_or_else(bad);
         Ok(match w.as_slice() {
             ["focus", "next"] => Command::FocusStep(1),
             ["focus", "prev"] => Command::FocusStep(-1),
             ["focus", "monitor", s] => Command::FocusMonitor(step(s).ok_or_else(bad)?),
             ["focus", d] => Command::Focus(dir(d).ok_or_else(bad)?),
             ["move", d] => Command::Move(dir(d).ok_or_else(bad)?),
+            ["snap", d] => Command::Snap(dir(d).ok_or_else(bad)?),
+            ["workspace", s @ ("next" | "prev")] => Command::WorkspaceStep(step(s).ok_or_else(bad)?),
             ["workspace", n] => Command::Workspace(workspace(n)?),
             ["send", "monitor", s] => Command::SendMonitor(step(s).ok_or_else(bad)?),
             ["send", n] => Command::Send(workspace(n)?),
@@ -132,7 +156,11 @@ impl Command {
             ["power", "restart"] => Command::Power(Power::Restart),
             ["power", "shutdown"] => Command::Power(Power::ShutDown),
             ["power", "signout"] => Command::Power(Power::SignOut),
-            ["app", n] => Command::App(n.parse::<usize>().ok().filter(|n| (1..=99).contains(n)).ok_or_else(bad)? - 1),
+            ["app", n] => Command::App(place(n)?),
+            ["app", "new", n] => Command::NewWindow(place(n)?),
+            ["toggle", "menu"] => Command::QuickMenu,
+            ["toggle", "overview"] => Command::Overview,
+            ["toggle", "keys"] => Command::Panel(Panel::Keys),
             ["quit"] => Command::Quit,
             ["exec", rest @ ..] if !rest.is_empty() => Command::Exec(rest.iter().map(|s| s.to_string()).collect()),
             ["open", target] => Command::Open(target.to_string()),
@@ -208,6 +236,9 @@ mod tests {
         assert_eq!(Command::parse("focus left"), Ok(Command::Focus(Dir::Left)));
         assert_eq!(Command::parse("  send   3 "), Ok(Command::Send(3)));
         assert_eq!(Command::parse("resize -5"), Ok(Command::Resize(-0.05)));
+        assert_eq!(Command::parse("workspace prev"), Ok(Command::WorkspaceStep(-1)));
+        assert_eq!(Command::parse("app new 3"), Ok(Command::NewWindow(2)));
+        assert_eq!(Command::parse("snap up"), Ok(Command::Snap(Dir::Up)));
         assert_eq!(
             Command::parse(r#"exec "C:\Program Files\a.exe" --x "a b""#),
             Ok(Command::Exec(vec![r"C:\Program Files\a.exe".into(), "--x".into(), "a b".into()]))
@@ -216,9 +247,18 @@ mod tests {
 
     #[test]
     fn comandos_invalidos() {
-        for s in
-            ["", "workspace 0", "workspace 10", "resize NaN", "resize 900", "focus", "exec", "exec \"a", "layout x"]
-        {
+        for s in [
+            "",
+            "workspace 0",
+            "workspace 10",
+            "resize NaN",
+            "resize 900",
+            "focus",
+            "exec",
+            "exec \"a",
+            "layout x",
+            "app 0",
+        ] {
             assert!(Command::parse(s).is_err(), "{s}");
         }
     }
@@ -227,6 +267,7 @@ mod tests {
     fn el_canal_de_control_no_lanza_programas() {
         assert!(!Command::parse("power shutdown").unwrap().allowed_over_ipc());
         assert!(!Command::parse("app 1").unwrap().allowed_over_ipc());
+        assert!(!Command::parse("app new 1").unwrap().allowed_over_ipc());
         assert!(!Command::parse("exec cmd").unwrap().allowed_over_ipc());
         assert!(!Command::parse("open https://example.com").unwrap().allowed_over_ipc());
         assert!(Command::parse("focus left").unwrap().allowed_over_ipc());

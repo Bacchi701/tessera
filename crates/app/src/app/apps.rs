@@ -4,16 +4,18 @@
 use super::{App, T_APPS, WM_INDEX};
 use crate::index::{self, Index};
 use crate::surface::Pixels;
-use crate::tray::{self, Entry::Item};
 use crate::win::{self, id};
 use crate::{helper, icons, log, paths, programs};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use tessera_core::live::AppInfo;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const PINS: &str = "anclados.json";
+/// Lo que tiene que pasar sin avisar para que el siguiente aviso sea otro distinto.
+const QUIET: Duration = Duration::from_secs(3);
 /// Lo que distingue una ruta de un identificador.
 const PATH: &str = r":\";
 
@@ -32,7 +34,7 @@ pub(super) struct Entry {
 pub(super) struct Owner {
     pid: u32,
     key: String,
-    path: String,
+    pub path: String,
 }
 
 pub(super) fn image_id(key: &str) -> u64 {
@@ -132,12 +134,10 @@ impl App {
             self.apps.clear();
             return;
         }
-        let shown: Vec<isize> = win::top_level()
-            .into_iter()
-            .filter(|w| win::in_taskbar(*w, self.hidden.contains(&id(*w))))
-            .map(id)
-            .collect();
+        let shown: Vec<isize> =
+            win::top_level().into_iter().filter(|w| win::in_taskbar(*w, self.is_away(id(*w)))).map(id).collect();
         self.owners.retain(|h, _| shown.contains(h));
+        self.calls.retain(|h, _| shown.contains(h));
 
         let entry = |index: &Index, key: String| {
             // Lo que no está en la lista se abre por su ruta, si es eso lo que se sabe.
@@ -188,6 +188,7 @@ impl App {
         });
         self.apps = list;
         self.load_images();
+        self.show_preview();
     }
 
     /// Icono de un programa: el de la lista de instalados o el de su ventana.
@@ -211,10 +212,38 @@ impl App {
     }
 
     pub(super) fn app_infos(&self) -> Vec<AppInfo> {
-        self.apps
-            .iter()
-            .map(|a| AppInfo { image: a.image, windows: a.windows.len(), active: a.windows.contains(&self.foreground) })
-            .collect()
+        let one = |a: &Entry| AppInfo {
+            image: a.image,
+            windows: a.windows.len(),
+            active: a.windows.contains(&self.foreground),
+            calls: self.calls_of(a),
+        };
+        self.apps.iter().map(one).collect()
+    }
+
+    /// Veces que han pedido atención sus ventanas sin que se les haga caso.
+    pub(super) fn calls_of(&self, a: &Entry) -> u32 {
+        a.windows.iter().filter_map(|h| self.calls.get(h)).map(|c| c.1).sum()
+    }
+
+    /// Una ventana pide atención, como cuando llega un mensaje. La barra de Windows la hace
+    /// parpadear; aquí su icono da unos botes y queda marcado hasta que se va a ella.
+    pub(super) fn on_call(&mut self, h: isize) {
+        if h == self.foreground || !self.apps.iter().any(|a| a.windows.contains(&h)) {
+            return;
+        }
+        let now = Instant::now();
+        let (last, times) = self.calls.entry(h).or_insert((now, 0));
+        // Mientras parpadea, Windows lo repite un par de veces por segundo.
+        let new = *times == 0 || now - *last > QUIET;
+        *last = now;
+        if new {
+            *times += 1;
+            if self.fullscreen.is_none() {
+                self.screens.iter().map(|s| s.id).collect::<Vec<_>>().into_iter().for_each(|m| self.reveal(m));
+            }
+            self.paint();
+        }
     }
 
     /// Clic en un programa, como en la barra de Windows.
@@ -224,12 +253,12 @@ impl App {
             let target = a.launch.clone();
             return self.report(programs::open(&target));
         };
-        if !a.windows.contains(&self.foreground) {
+        // Desde la vista general se va a él, aunque sea el que se estaba usando.
+        if !a.windows.contains(&self.foreground) || self.overview.is_some() {
             return self.activate(first);
         }
         if a.windows.len() == 1 {
-            helper::show(first, SW_MINIMIZE);
-            return;
+            return self.show_window(first, SW_MINIMIZE);
         }
         // Varias ventanas: se va pasando por todas en un orden que no cambia.
         let mut all = a.windows.clone();
@@ -245,39 +274,27 @@ impl App {
         }
     }
 
+    /// Muestra, esconde o minimiza una ventana, también si es de administrador.
+    pub(super) fn show_window(&mut self, h: isize, how: SHOW_WINDOW_CMD) {
+        if !helper::show(h, how) {
+            self.elevated.insert(h);
+            self.ask_helper();
+        }
+    }
+
     /// Trae una ventana al frente, esté minimizada o en otro escritorio.
     pub(super) fn activate(&mut self, h: isize) {
+        self.leave_overview(Some(h));
         let w = win::hwnd(h);
         if unsafe { IsIconic(w) }.as_bool() {
-            helper::show(h, SW_RESTORE);
+            self.show_window(h, SW_RESTORE);
         }
         let switched = self.wm.on_focus(h);
         self.focus(Some(h));
         if switched {
             self.arrange(true);
         }
-    }
-
-    pub(super) fn app_menu(&mut self, i: usize) {
-        let Some(a) = self.apps.get(i) else { return };
-        let (key, name, open) = (a.key.clone(), a.name.clone(), a.windows.clone());
-        let is_pinned = self.pins.iter().flatten().any(|p| p.eq_ignore_ascii_case(&key));
-        let pin = if is_pinned { "Desanclar de la barra" } else { "Anclar a la barra" };
-        let close = if open.len() > 1 { "Cerrar todas las ventanas" } else { "Cerrar la ventana" };
-        let mut entries = vec![Item(1, name.as_str()), Item(2, pin)];
-        if !open.is_empty() {
-            entries.push(Item(3, close));
-        }
-        match tray::popup(self.main, &entries, None) {
-            1 => self.new_window(i),
-            2 => self.toggle_pin(&key),
-            3 => {
-                for h in open {
-                    let _ = unsafe { PostMessageW(Some(win::hwnd(h)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                }
-            }
-            _ => {}
-        }
+        self.land();
     }
 
     /// Ancla un programa en la barra o lo quita de ella.

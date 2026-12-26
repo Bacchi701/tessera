@@ -73,6 +73,16 @@ impl RectF {
         let (x, y) = (self.x.min(o.x), self.y.min(o.y));
         Self::new(x, y, self.right().max(o.right()) - x, self.bottom().max(o.bottom()) - y)
     }
+    /// Cabe entero en otro de esquinas redondeadas, sin llegar a su borde.
+    pub fn inside(&self, o: &RectF, radius: f32) -> bool {
+        let o = o.inset(1.0);
+        let r = (radius - 1.0).clamp(0.0, o.w.min(o.h) / 2.0);
+        // Lo que se sale de la cruz del centro, que es lo que queda al quitar las esquinas.
+        let past = |v: f32, from: f32, to: f32| (from + r - v).max(v - to + r).max(0.0);
+        let holds = |x: f32, y: f32| past(x, o.x, o.right()).hypot(past(y, o.y, o.bottom())) <= r;
+        // Es una forma convexa: basta con que estén dentro las cuatro esquinas.
+        [self.x, self.right()].iter().all(|x| [self.y, self.bottom()].iter().all(|y| holds(*x, *y)))
+    }
     /// De este rectángulo a otro, con `t` de 0 a 1.
     pub fn mix(&self, to: &RectF, t: f32) -> Self {
         let f = |a: f32, b: f32| a + (b - a) * t;
@@ -166,6 +176,14 @@ pub enum Op {
         fraction: f32,
         color: Color,
     },
+    /// Borde que recibe la luz desde arriba. La línea va por dentro de `rect`.
+    Edge {
+        rect: RectF,
+        radius: f32,
+        line: f32,
+        top: Color,
+        bottom: Color,
+    },
     /// Imagen guardada por quien dibuja; si no la tiene, no pinta nada.
     Image {
         rect: RectF,
@@ -210,7 +228,9 @@ impl Op {
     /// Lo que puede llegar a pintar, con el suavizado de los bordes incluido.
     pub fn bounds(&self) -> RectF {
         match self {
-            Op::Rect { rect, .. } | Op::Ring { rect, .. } | Op::Image { rect, .. } => rect.inset(-1.0),
+            Op::Rect { rect, .. } | Op::Edge { rect, .. } | Op::Ring { rect, .. } | Op::Image { rect, .. } => {
+                rect.inset(-1.0)
+            }
             // Algunas letras se salen un poco de su caja.
             Op::Text { rect, .. } => rect.inset(-4.0),
             Op::Graph { points, base, .. } => {
@@ -288,6 +308,8 @@ pub struct Hit {
     /// Cuántas operaciones había al añadirla: el resalte va justo detrás.
     pub at: usize,
     pub within: Option<Scroll>,
+    /// Se enciende con el puntero encima.
+    pub glows: bool,
 }
 
 impl Hit {
@@ -301,6 +323,8 @@ impl Hit {
 pub struct Scene {
     pub ops: Vec<Op>,
     pub hits: Vec<Hit>,
+    /// Fondos translúcidos y su radio: detrás de ellos va el vidrio.
+    pub glass: Vec<(RectF, f32)>,
     /// La lista que se está escribiendo.
     within: Option<Scroll>,
     /// Cuál de las operaciones es la marca de por dónde va la lista.
@@ -308,8 +332,19 @@ pub struct Scene {
 }
 
 impl Scene {
-    pub fn hit(&self, x: f32, y: f32) -> Option<&Hit> {
-        self.hits.iter().rev().find(|h| h.seen().is_some_and(|r| r.contains(x, y)))
+    /// Cuál de los elementos pulsables hay en un punto.
+    pub fn at(&self, x: f32, y: f32) -> Option<usize> {
+        self.hits.iter().rposition(|h| h.seen().is_some_and(|r| r.contains(x, y)))
+    }
+
+    /// En una barra pegada al borde vale toda su altura y, en las puntas, lo que falte
+    /// hasta la orilla: basta con lanzar el ratón contra el borde o la esquina.
+    pub fn along(&self, x: f32, width: f32, reach: f32) -> Option<usize> {
+        let apart = |h: &Hit| (h.rect.x - x).max(x - h.rect.right()).max(0.0);
+        let list = self.hits.iter().enumerate().rev();
+        let (i, h) = list.min_by(|a, b| apart(a.1).total_cmp(&apart(b.1)))?;
+        let end = x < reach || x >= width - reach;
+        (apart(h) <= if end { 2.0 * reach } else { 2.5 }).then_some(i)
     }
 
     /// Lo que se añada a partir de aquí va en una lista que se desplaza.
@@ -359,13 +394,36 @@ impl Scene {
         self.ops.push(Op::Rect { rect, radius, color });
     }
 
+    /// Hace que también los huecos reciban el ratón: Windows se lo da a lo que haya
+    /// debajo donde una ventana es del todo transparente.
+    pub fn solid(&mut self, rect: RectF) {
+        self.rect(rect, 0.0, Color { a: 1, ..Color::default() });
+    }
+
+    /// Un borde de `line` de grueso que pasa de un color a otro de arriba abajo.
+    pub fn edge(&mut self, rect: RectF, radius: f32, line: f32, (top, bottom): (Color, Color)) {
+        self.ops.push(Op::Edge { rect, radius, line, top, bottom });
+    }
+
+    /// Un fondo de vidrio: el tinte y el borde en el que da la luz.
+    pub fn glass(&mut self, rect: RectF, radius: f32, tint: Color, light: Color) {
+        self.glass.push((rect, radius));
+        self.rect(rect, radius, tint);
+        self.edge(rect, radius, 1.0, (light.faded(0.26), light.faded(0.08)));
+    }
+
     pub fn text(&mut self, rect: RectF, text: impl Into<String>, font: &Font, color: Color, align: Align) {
         self.ops.push(Op::Text { rect, text: text.into(), font: font.clone(), color, align });
     }
 
     /// Hace pulsable lo que se dibuje a continuación.
     pub fn click(&mut self, rect: RectF, radius: f32, command: Command) {
-        self.hits.push(Hit { rect, command, radius, at: self.ops.len(), within: self.within });
+        self.hits.push(Hit { rect, command, radius, at: self.ops.len(), within: self.within, glows: true });
+    }
+
+    /// Un hueco que se puede pulsar y que no se enciende: lo que se ve en él no se dibuja aquí.
+    pub fn area(&mut self, rect: RectF, command: Command) {
+        self.hits.push(Hit { rect, command, radius: 0.0, at: self.ops.len(), within: self.within, glows: false });
     }
 
     /// La lista de dibujo con los elementos que responden al ratón: fondo que se
@@ -374,7 +432,7 @@ impl Scene {
         let mut out = self.ops.clone();
         // De atrás adelante, para que insertar no mueva lo que falta por mirar.
         for (i, h) in self.hits.iter().enumerate().rev() {
-            let Some(g) = glow(i).filter(|g| g.hover > 0.0 || g.press > 0.0) else { continue };
+            let Some(g) = glow(i).filter(|g| h.glows && (g.hover > 0.0 || g.press > 0.0)) else { continue };
             let at = h.at.min(self.ops.len());
             let end = self.hits.get(i + 1).map_or(self.ops.len(), |n| n.at.clamp(at, self.ops.len()));
             for op in &mut out[at..end] {
@@ -418,10 +476,14 @@ pub struct AppCell {
     pub image: u64,
     /// Su sitio en la lista de programas; ninguno si se está yendo.
     pub index: Option<usize>,
-    /// Cuánto ha aparecido, si tiene ventanas y si es el que se usa, de 0 a 1.
+    /// Cuánto ha aparecido, si tiene ventanas, si es el que se usa y si pide atención, de
+    /// 0 a 1.
     pub shown: f32,
     pub open: f32,
     pub active: f32,
+    pub call: f32,
+    /// Lo que se levanta de su sitio mientras da un bote.
+    pub lift: f32,
 }
 
 pub const HISTORY: usize = 60;
@@ -453,6 +515,8 @@ const DEFAULT_GRAPH: (f32, f32) = (120.0, 40.0);
 const WS_PAD: f32 = 9.0;
 /// Aire a cada lado de un icono de programa.
 const APP_PAD: f32 = 8.0;
+/// La marca de un programa que pide atención.
+const CALL: Color = Color { r: 0xFF, g: 0xB4, b: 0x54, a: 0xFF };
 
 impl Node {
     pub fn sources(&self, all: &mut BTreeSet<Source>, graphs: &mut BTreeSet<Source>) {
@@ -504,6 +568,11 @@ impl Node {
         if let Some(color) = self.background {
             out.ops.push(Op::Rect { rect, radius: self.radius, color });
         }
+        self.fill(rect, d, m, out);
+    }
+
+    /// Lo mismo, con el fondo ya puesto.
+    pub fn fill(&self, rect: RectF, d: &Data, m: &dyn Measure, out: &mut Scene) {
         if let Some(command) = &self.on_click {
             // Algo de aire alrededor, para que el resalte no quede pegado al texto.
             let grown = RectF::new(rect.x - 6.0, rect.y - 4.0, rect.w + 12.0, rect.h + 8.0);
@@ -603,12 +672,14 @@ impl Node {
                         out.click(cell.inset(2.0), 8.0, Command::App(i));
                     }
                     // Al aparecer crece desde el centro de su hueco.
-                    let rect = cell.inset(APP_PAD + size * 0.25 * (1.0 - app.shown));
+                    let mut rect = cell.inset(APP_PAD + size * 0.25 * (1.0 - app.shown));
+                    rect.y -= app.lift;
                     out.ops.push(Op::Image { rect, image: app.image, alpha: app.shown });
-                    let w = (5.0 + 9.0 * app.active) * app.open;
+                    let w = (5.0 + 9.0 * app.active.max(app.call)) * app.open;
                     if w > 0.5 {
                         let mark = RectF::new(cell.x + (side - w) / 2.0, cell.y + side - 4.5, w, 3.0);
-                        out.rect(mark, 1.5, self.color.mix(*accent, app.active).faded(app.shown * app.open));
+                        let color = self.color.mix(*accent, app.active).mix(CALL, app.call);
+                        out.rect(mark, 1.5, color.faded(app.shown * app.open));
                     }
                 }
             }
@@ -693,12 +764,22 @@ pub struct Island {
     pub color: Color,
     pub radius: f32,
     pub padding: f32,
+    /// De vidrio, con la luz de este color en el borde.
+    pub glass: Option<Color>,
+}
+
+impl Island {
+    pub fn draw(&self, rect: RectF, out: &mut Scene) {
+        match self.glass {
+            Some(light) => out.glass(rect, self.radius, self.color, light),
+            None => out.rect(rect, self.radius, self.color),
+        }
+    }
 }
 
 /// Barra con tres zonas. La central queda centrada en el monitor y cede espacio
 /// si las laterales crecen.
-pub fn bar(zones: &[Node; 3], area: RectF, island: Option<Island>, d: &Data, m: &dyn Measure) -> Scene {
-    let mut out = Scene::default();
+pub fn bar(zones: &[Node; 3], area: RectF, island: Option<Island>, d: &Data, m: &dyn Measure, out: &mut Scene) {
     let pad = island.map_or(0.0, |i| i.padding);
     let width = |z: &Node| {
         let w = z.size(d, m).0;
@@ -714,11 +795,10 @@ pub fn bar(zones: &[Node; 3], area: RectF, island: Option<Island>, d: &Data, m: 
             continue;
         }
         if let Some(i) = island {
-            out.rect(RectF::new(x, area.y, w, area.h), i.radius, i.color);
+            i.draw(RectF::new(x, area.y, w, area.h), out);
         }
-        zone.draw(RectF::new(x + pad, area.y, w - 2.0 * pad, area.h), d, m, &mut out);
+        zone.draw(RectF::new(x + pad, area.y, w - 2.0 * pad, area.h), d, m, out);
     }
-    out
 }
 
 #[cfg(test)]
@@ -750,14 +830,14 @@ mod tests {
         node(Kind::Text { text: Template::parse(t).unwrap(), font, align: Align::Left })
     }
     fn app(i: usize) -> AppCell {
-        AppCell { image: i as u64, index: Some(i), shown: 1.0, open: 1.0, active: 0.0 }
+        AppCell { image: i as u64, index: Some(i), shown: 1.0, open: 1.0, active: 0.0, call: 0.0, lift: 0.0 }
     }
     fn rects(s: &Scene) -> Vec<RectF> {
         s.ops
             .iter()
             .map(|o| match o {
                 Op::Text { rect, .. } | Op::Rect { rect, .. } | Op::Ring { rect, .. } | Op::Image { rect, .. } => *rect,
-                Op::Graph { .. } | Op::Scroll(_) => RectF::default(),
+                Op::Edge { .. } | Op::Graph { .. } | Op::Scroll(_) => RectF::default(),
             })
             .collect()
     }
@@ -770,7 +850,8 @@ mod tests {
             node(Kind::Row(vec![text(&"t".repeat(500))])),
             node(Kind::Row(vec![text("der")])),
         ];
-        let s = bar(&zones, RectF::new(0.0, 0.0, 400.0, 30.0), None, &d, &Mono);
+        let mut s = Scene::default();
+        bar(&zones, RectF::new(0.0, 0.0, 400.0, 30.0), None, &d, &Mono, &mut s);
         let r = rects(&s);
         assert!(r[0].x + r[0].w <= r[1].x && r[1].x + r[1].w <= r[2].x, "{r:?}");
         assert!((r[1].x + r[1].w / 2.0 - 200.0).abs() < 0.01);
@@ -786,13 +867,30 @@ mod tests {
     }
 
     #[test]
+    fn basta_con_llevar_el_raton_al_borde() {
+        let mut s = Scene::default();
+        for x in [20.0, 100.0, 140.0] {
+            s.click(RectF::new(x, 4.0, 36.0, 30.0), 6.0, Command::App(x as usize));
+        }
+        let on = |x: f32| s.along(x, 200.0, 16.0).map(|i| s.hits[i].command.clone());
+        // Encima o debajo de un botón, y en el hueco entre dos que van juntos.
+        assert_eq!(on(110.0), Some(Command::App(100)));
+        assert_eq!(on(137.0), Some(Command::App(100)));
+        assert_eq!(on(139.0), Some(Command::App(140)));
+        // Las esquinas de la pantalla son de los botones de las puntas.
+        assert_eq!((on(0.0), on(199.0)), (Some(Command::App(20)), Some(Command::App(140))));
+        // Entre dos islas no hay nada que pulsar.
+        assert_eq!((on(70.0), on(181.0)), (None, None));
+    }
+
+    #[test]
     fn clic_y_colores() {
         let mut n = text("x");
         n.on_click = Some(Command::Reload);
         let mut s = Scene::default();
         n.draw(RectF::new(10.0, 10.0, 20.0, 20.0), &Data::default(), &Mono, &mut s);
-        assert_eq!(s.hit(15.0, 15.0).map(|h| &h.command), Some(&Command::Reload));
-        assert_eq!(s.hit(1.0, 1.0), None);
+        assert_eq!(s.at(15.0, 15.0).map(|i| &s.hits[i].command), Some(&Command::Reload));
+        assert_eq!(s.at(1.0, 1.0), None);
         let lit = s.lit(Color::default(), |_| Some(Glow { hover: 1.0, press: 0.0 }));
         assert!(matches!(lit[0], Op::Rect { .. }) && lit.len() == s.ops.len() + 1, "el resalte va detrás");
         assert_eq!(s.lit(Color::default(), |_| Some(Glow::default())), s.ops);
@@ -807,11 +905,20 @@ mod tests {
         let d = Data { apps: (0..3).map(app).collect(), ..Default::default() };
         let apps = node(Kind::Apps { size: 24.0, accent: Color::default() });
         let zones = [node(Kind::Row(vec![text("izq")])), node(Kind::Row(vec![apps])), node(Kind::Row(vec![]))];
-        let island = Island { color: Color::default(), radius: 12.0, padding: 6.0 };
-        let s = bar(&zones, RectF::new(0.0, 0.0, 800.0, 48.0), Some(island), &d, &Mono);
+        let mut island = Island { color: Color::default(), radius: 12.0, padding: 6.0, glass: None };
+        let look = |island| {
+            let mut s = Scene::default();
+            bar(&zones, RectF::new(0.0, 0.0, 800.0, 48.0), Some(island), &d, &Mono, &mut s);
+            s
+        };
+        let s = look(island);
         assert_eq!(s.hits.iter().filter(|h| matches!(h.command, Command::App(_))).count(), 3);
         let islands = s.ops.iter().filter(|o| matches!(o, Op::Rect { radius: 12.0, .. })).count();
         assert_eq!(islands, 2, "una zona vacía no deja un hueco pintado");
+        assert!(s.glass.is_empty());
+        island.glass = Some(Color::default());
+        let s = look(island);
+        assert_eq!(s.glass.len(), 2, "cada isla con su vidrio");
     }
 
     #[test]
@@ -875,6 +982,24 @@ mod tests {
     }
 
     #[test]
+    fn se_sabe_que_queda_lejos_del_borde() {
+        let island = RectF::new(100.0, 0.0, 200.0, 48.0);
+        let inside = |x, y, w, h| RectF::new(x, y, w, h).inside(&island, 14.0);
+        assert!(inside(150.0, 39.0, 60.0, 5.0));
+        assert!(inside(115.0, 2.0, 170.0, 44.0));
+        // Toca un lado, o llega justo a él.
+        assert!(!inside(150.0, 43.0, 60.0, 5.0) && !inside(150.0, 42.5, 60.0, 5.0));
+        // Está dentro del rectángulo, pero en una esquina redondeada.
+        assert!(!inside(102.0, 2.0, 20.0, 20.0) && inside(102.0, 14.0, 20.0, 20.0));
+        assert!(inside(106.0, 6.0, 20.0, 20.0));
+        assert!(!inside(0.0, 10.0, 60.0, 5.0));
+        // Un círculo.
+        let round = RectF::new(0.0, 0.0, 20.0, 20.0);
+        assert!(RectF::new(5.0, 5.0, 10.0, 10.0).inside(&round, 10.0));
+        assert!(!RectF::new(3.0, 3.0, 14.0, 14.0).inside(&round, 10.0));
+    }
+
+    #[test]
     fn una_lista_se_desplaza_sin_rehacerla() {
         let mut s = Scene::default();
         let c = Color::default();
@@ -888,7 +1013,7 @@ mod tests {
         s.end_list(c);
         s.click(RectF::new(0.0, 70.0, 100.0, 20.0), 0.0, Command::Quit);
         s.rect(RectF::new(0.0, 70.0, 100.0, 20.0), 0.0, c);
-        let pick = |s: &Scene, y: f32| s.hit(5.0, y).map(|h| h.command.clone());
+        let pick = |s: &Scene, y: f32| s.at(5.0, y).map(|i| s.hits[i].command.clone());
         assert_eq!(pick(&s, 25.0), Some(Command::Pick(0)));
         assert_eq!(pick(&s, 65.0), Some(Command::Pick(2)));
         // Lo que queda por debajo del hueco no tapa lo de fuera.
@@ -905,7 +1030,7 @@ mod tests {
         let moved = changed(&before.ops, &s.ops).into_iter().reduce(|a, b| a.union(&b)).unwrap();
         assert_eq!((moved.x, moved.y, moved.h), (0.0, 19.0, 51.0));
         assert_eq!(pick(&s, 65.0), Some(Command::Pick(3)));
-        assert_eq!(s.hit(95.0, 40.0).map(|h| &h.command), Some(&Command::Scrollbar));
+        assert_eq!(s.at(95.0, 40.0).map(|i| &s.hits[i].command), Some(&Command::Scrollbar));
         assert_eq!((s.scrolled_to(-9.0), s.scrolled_to(999.0)), (Some(0.0), Some(150.0)));
         // Cambiar algo que no se ve no repinta nada, y lo que se ve, solo donde se ve.
         let lit = |i: usize| s.lit(c, |h| (h == i).then_some(Glow { hover: 1.0, press: 0.0 }));

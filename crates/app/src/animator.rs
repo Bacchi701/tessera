@@ -1,6 +1,7 @@
 //! Hilo que mueve ventanas al ritmo del compositor. Sin animaciones pendientes
 //! está dormido en un canal y no consume nada.
 
+use crate::stage::Curtain;
 use crate::{helper, win};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -14,7 +15,10 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HRESULT, s, w};
 
+#[derive(Default)]
 pub struct Batch {
+    /// Lo que tiene que verse antes de empezar, para que tape lo que cambia.
+    pub after: Vec<Curtain>,
     /// Rectángulos de ventana completos, con los bordes invisibles incluidos.
     pub moves: Vec<(isize, Rect)>,
     /// `None` coloca de inmediato.
@@ -159,6 +163,11 @@ fn accept(msg: Msg, slides: &mut HashMap<isize, Slide>, now: f64, notify: isize)
             return;
         }
     };
+    batch.after.into_iter().for_each(Curtain::wait);
+    // Hace falta el ayudante y no está: que lo llame quien puede.
+    let denied = |h: isize| {
+        let _ = unsafe { PostMessageW(Some(win::hwnd(notify)), crate::app::WM_DENIED, WPARAM(h as usize), LPARAM(0)) };
+    };
     for (h, to) in batch.moves {
         let Some(cur) = win::window_rect(win::hwnd(h)) else {
             slides.remove(&h);
@@ -175,9 +184,7 @@ fn accept(msg: Msg, slides: &mut HashMap<isize, Slide>, now: f64, notify: isize)
             slides.remove(&h);
             // Ventana de un programa elevado: Windows solo deja moverla al ayudante.
             if e.code() == E_ACCESSDENIED && !helper::place(h, to) {
-                let _ = unsafe {
-                    PostMessageW(Some(win::hwnd(notify)), crate::app::WM_DENIED, WPARAM(h as usize), LPARAM(0))
-                };
+                denied(h);
             }
             continue;
         }
@@ -190,10 +197,14 @@ fn accept(msg: Msg, slides: &mut HashMap<isize, Slide>, now: f64, notify: isize)
         }
     }
     for h in batch.show {
-        helper::show(h, SW_SHOWNA);
+        if !helper::show(h, SW_SHOWNA) {
+            denied(h);
+        }
     }
     for h in batch.hide {
         slides.remove(&h);
-        helper::show(h, SW_HIDE);
+        if !helper::show(h, SW_HIDE) {
+            denied(h);
+        }
     }
 }
