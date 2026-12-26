@@ -70,6 +70,19 @@ pub struct Mods {
     pub alt: bool,
 }
 
+impl Mods {
+    fn held() -> Self {
+        let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+        Self { ctrl: down(VK_CONTROL), shift: down(VK_SHIFT), alt: down(VK_MENU) }
+    }
+    fn pack(self) -> isize {
+        self.ctrl as isize | (self.shift as isize) << 1 | (self.alt as isize) << 2
+    }
+    fn unpack(v: isize) -> Self {
+        Self { ctrl: v & 1 != 0, shift: v & 2 != 0, alt: v & 4 != 0 }
+    }
+}
+
 /// Lo que pasa en la ventana, ya traducido.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
@@ -570,8 +583,7 @@ impl Window {
                 self.slide(self.scroll.goal() + by, seconds);
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
-                let mods = Mods { ctrl: down(VK_CONTROL), shift: down(VK_SHIFT), alt: down(VK_MENU) };
+                let mods = Mods::unpack(lp);
                 let key = VIRTUAL_KEY(wp as u16);
                 if self.menu.is_some() {
                     return self.menu_key(key, p);
@@ -774,7 +786,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             _ if msg == come() => out = LRESULT(1),
             _ => out = DefWindowProcW(h, msg, wp, lp),
         }
-        QUEUE.with(|q| q.borrow_mut().push_back((h.0 as isize, msg, wp.0, lp.0)));
+        // Cuando se atienda, Ctrl o Mayús pueden estar ya sueltas: se apunta cómo están ahora.
+        let extra = if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) { Mods::held().pack() } else { lp.0 };
+        QUEUE.with(|q| q.borrow_mut().push_back((h.0 as isize, msg, wp.0, extra)));
         if MODAL.get() {
             attend();
         }
