@@ -872,6 +872,7 @@ impl App {
             return;
         }
         self.drop_preview();
+        self.recheck_foreground();
         let (px, py) = match at {
             At::Bar(r) => r.center(),
             At::Point(x, y) => (x, y),

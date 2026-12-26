@@ -95,6 +95,7 @@ const T_MENU: usize = 15;
 const T_TUCK: usize = 16;
 const T_PREVIEW: usize = 17;
 const T_GLASS: usize = 18;
+const T_FRONT: usize = 19;
 
 /// Lo que se da a un programa ocupado para enseñar u ocultar su ventana.
 const TURN: Duration = Duration::from_secs(5);
@@ -526,7 +527,7 @@ impl App {
         for h in win::top_level().into_iter().rev() {
             self.try_add(id(h));
         }
-        self.on_foreground();
+        self.on_foreground(unsafe { GetForegroundWindow() });
         self.arrange(false);
         self.load_index();
         self.update_index();
@@ -923,7 +924,12 @@ impl App {
             T_VERIFY => {
                 self.stop_timer(T_VERIFY);
                 self.verify();
+                self.recheck_foreground();
                 self.follow_glass();
+            }
+            T_FRONT => {
+                self.stop_timer(T_FRONT);
+                self.recheck_foreground();
             }
             T_SCREENS => {
                 self.stop_timer(T_SCREENS);
@@ -962,7 +968,14 @@ impl App {
             self.turning.remove(&h);
         }
         match event {
-            EVENT_SYSTEM_FOREGROUND => self.on_foreground(),
+            EVENT_SYSTEM_FOREGROUND => {
+                let now = unsafe { GetForegroundWindow() };
+                // A veces avisa antes de que la ventana esté delante, y no lo repite.
+                if id(now) != h {
+                    self.timer(T_FRONT, 60);
+                }
+                self.on_foreground(if now.is_invalid() { win::hwnd(h) } else { now });
+            }
             EVENT_OBJECT_DESTROY => {
                 if self.forget(h) || self.overview_shows(h) {
                     self.arrange(true);
@@ -974,7 +987,7 @@ impl App {
             EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZEEND => {
                 if !self.wm.is_managed(h) && self.try_add(h) {
                     if id(unsafe { GetForegroundWindow() }) == h {
-                        self.on_foreground();
+                        self.on_foreground(win::hwnd(h));
                     }
                     self.arrange(true);
                 } else if self.hidden.contains(&h) {
@@ -1115,7 +1128,7 @@ impl App {
         if let Some(o) = v.opacity {
             self.opacity.insert(h, o);
         }
-        self.style(h, false);
+        self.style(h, h == self.foreground);
         if !float && self.settings.tuning.tiling && unsafe { IsZoomed(w) }.as_bool() {
             unsafe {
                 let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -1235,13 +1248,30 @@ impl App {
         }
     }
 
-    fn on_foreground(&mut self) {
+    /// Mira cuál es la ventana activa, por si su aviso aún no ha llegado o llegó antes de tiempo.
+    /// Hace falta antes de actuar sobre ella y antes de anotar a cuál devolver el teclado.
+    pub(super) fn recheck_foreground(&mut self) {
         let w = unsafe { GetForegroundWindow() };
-        // Sin primer plano (transición) o una ventana propia: nada que cambiar.
-        if w.is_invalid() || win::pid(w) == std::process::id() || win::class(w) == programs::OWNER {
+        // Una que se acaba de ocultar puede seguir siendo la activa un momento. Atenderla ahora
+        // desharía el cambio de escritorio que la ocultó.
+        if id(w) != self.foreground && !self.hidden.contains(&id(w)) {
+            self.on_foreground(w);
+        }
+    }
+
+    /// `w` es la ventana activa.
+    fn on_foreground(&mut self, w: HWND) {
+        let pid = win::pid(w);
+        // Ninguna o una propia: nada que cambiar.
+        if pid == 0 || pid == std::process::id() || win::class(w) == programs::OWNER {
             return;
         }
         let h = id(w);
+        // Al ocultar la activa, Windows elige otra, que puede ser la siguiente por ocultar. No
+        // la ha pedido nadie, y volver a su escritorio desharía el cambio.
+        if self.hidden.contains(&h) && self.is_turning(h) {
+            return;
+        }
         self.leave_panel();
         self.leave_overview(Some(h));
         if let Some(i) = &self.icons {
@@ -1691,6 +1721,7 @@ impl App {
     }
 
     fn run_command(&mut self, cmd: &Command) {
+        self.recheck_foreground();
         // Con la vista general abierta, lo que no sea cosa del sonido sale antes de ella.
         let stays = matches!(cmd, Command::Overview | Command::Volume(_) | Command::Mute | Command::Media(_));
         if !stays {
@@ -2119,6 +2150,10 @@ fn listen(hook: &mut Option<HWINEVENTHOOK>, event: u32, w: HWND) {
         }
         let mut pid = 0;
         let thread = GetWindowThreadProcessId(w, Some(&mut pid));
+        if thread == 0 {
+            // Ya no existe. Sin decir de quién, avisarían todas.
+            return;
+        }
         let new = SetWinEventHook(event, event, None, Some(on_win_event), pid, thread, WINEVENT_OUTOFCONTEXT);
         *hook = (!new.is_invalid()).then_some(new);
     }
