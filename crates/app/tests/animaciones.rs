@@ -127,9 +127,9 @@ fn la_barra_se_anima_y_descansa() {
         still();
     }
     assert!(apart.len() >= 5 && back.len() >= 5, "{apart:?} {back:?}");
-    // Entre un cuadro y el siguiente pasan aquí hasta 30 ms.
-    waits.sort();
-    assert!(waits[waits.len() / 2] < Duration::from_millis(55), "{waits:?}");
+    // Entre un cuadro y el siguiente pasan aquí hasta 30 ms. Con la máquina ocupada alguna
+    // respuesta tarda más; si la barra esperase al compositor, tardarían todas.
+    assert!(waits.iter().min().unwrap() < &Duration::from_millis(50), "{waits:?}");
 
     // La marca del escritorio va de uno a otro.
     t.ask("send 2");

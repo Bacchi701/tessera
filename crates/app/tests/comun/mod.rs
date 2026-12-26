@@ -208,6 +208,9 @@ pub fn open(title: &str, shape: Shape) -> isize {
         .unwrap();
         let data = shape.min.0 as isize | (shape.min.1 as isize) << 16 | (shape.secret as isize) << 32;
         SetWindowLongPtrW(h, GWLP_USERDATA, data);
+        // Quien abre un programa acaba de pulsar algo. Sin eso, Windows puede dejar la ventana
+        // detrás y solo hacerla parpadear, según lo que hiciera la prueba anterior.
+        press(MOUSE_EVENT_FLAGS(0));
         let _ = ShowWindow(h, SW_SHOW);
         let _ = SetForegroundWindow(h);
         tx.send(id(h)).unwrap();
