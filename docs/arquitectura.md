@@ -45,8 +45,10 @@ uno dormido, de menos de 1 MB.
   el compositor de Windows mueve por su cuenta a la frecuencia del monitor. Mover o
   redimensionar las ventanas de verdad en cada cuadro obligaría a cada programa a
   redibujarse. El escenario tarda uno o dos cuadros en verse, y quien lo espera antes de
-  colocarlas es el animador: la barra no se detiene. Si el sistema no lo permite, se
-  anima solo la posición.
+  colocarlas es el animador: la barra no se detiene. A la ventana que crece le falta un
+  trozo hasta que su programa vuelve a pintar; por debajo lleva otra imagen suya, estirada,
+  para que por ahí no se vea el escritorio. Si el sistema no permite nada de esto, se anima
+  solo la posición.
 - **Vista general.** Usa el mismo escenario: las ventanas de verdad no se mueven ni cambian
   de tamaño, lo que encoge son sus imágenes. Abierta y quieta no gasta nada.
 - **Vidrio.** Detrás de la barra y de los paneles va una ventana que solo enseña lo que hay

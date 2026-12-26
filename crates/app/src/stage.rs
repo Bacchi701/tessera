@@ -101,6 +101,8 @@ impl Actor {
 struct Cast {
     window: isize,
     thumbnail: isize,
+    /// La imagen que asoma por debajo, si la ventana crece.
+    spare: Option<isize>,
     page: IDCompositionVisual3,
     /// Tamaño al que se pidió la imagen; el resto es escala.
     base: (f32, f32),
@@ -273,7 +275,8 @@ impl Stage {
                 let made = match kept {
                     Some(c) => {
                         self.to_front(&c)?;
-                        Ok(Cast { path, fade, ..c })
+                        let spare = c.spare.or_else(|| self.spare(a, &c.page, c.base));
+                        Ok(Cast { path, fade, spare, ..c })
                     }
                     None => self.enter(a, path, fade),
                 };
@@ -362,6 +365,8 @@ impl Stage {
             let picture: IDCompositionVisual2 = visual.cast()?;
             let page: IDCompositionVisual3 = self.device.CreateVisual()?.cast()?;
             let clip = self.device.CreateRectangleClip()?;
+            clip.SetLeft2(0.0)?;
+            clip.SetTop2(0.0)?;
             clip.SetRight2(base.0)?;
             clip.SetBottom2(base.1)?;
             let r = corner(win::hwnd(a.window));
@@ -380,12 +385,35 @@ impl Stage {
             Ok(page)
         };
         match build() {
-            Ok(page) => Ok(Cast { window: a.window, thumbnail: id, page, base, path, fade }),
+            Ok(page) => {
+                let spare = self.spare(a, &page, base);
+                Ok(Cast { window: a.window, thumbnail: id, spare, page, base, path, fade })
+            }
             Err(e) => {
                 let _ = DwmUnregisterThumbnail(id);
                 Err(e)
             }
         }
+    }
+
+    /// A una ventana que crece le falta un trozo hasta que su programa pinta con el tamaño
+    /// nuevo, y por ahí se vería el escritorio. Debajo se pone otra imagen suya, solo de lo
+    /// que ya tiene pintado, estirada como un momento antes.
+    unsafe fn spare(&self, a: &Actor, page: &IDCompositionVisual3, base: (f32, f32)) -> Option<isize> {
+        let window = win::hwnd(a.window);
+        let now = win::visible_rect(window).filter(|_| !a.enters)?;
+        let painted = Rect::new(0, 0, now.w.min(a.full.0), now.h.min(a.full.1));
+        if (painted.w, painted.h) == a.full {
+            return None;
+        }
+        let (id, visual) = self.picture(window, Some(painted), (base.0 as i32, base.1 as i32)).ok()?;
+        // Sin referencia y «delante de nada» queda por detrás de las demás.
+        let put = |v: IDCompositionVisual2| page.AddVisual(&v, true, None::<&IDCompositionVisual>);
+        if visual.cast().and_then(put).is_err() {
+            let _ = DwmUnregisterThumbnail(id);
+            return None;
+        }
+        Some(id)
     }
 
     /// Entrega la curva completa al compositor.
@@ -427,7 +455,9 @@ impl Stage {
     fn drop_cast(&self, c: &Cast) {
         unsafe {
             let _ = self.root.RemoveVisual(&c.page);
-            let _ = DwmUnregisterThumbnail(c.thumbnail);
+            for id in c.spare.into_iter().chain([c.thumbnail]) {
+                let _ = DwmUnregisterThumbnail(id);
+            }
         }
     }
 
