@@ -33,7 +33,7 @@ fn used(pid: u32) -> (f64, f64) {
 #[test]
 fn cumple_las_metas() {
     // Uno que gasta procesador, para que la lista cambie de orden.
-    let script = "$t=Get-Date; while(((Get-Date)-$t).TotalSeconds -lt 180){ 1..20000 | % {$_*2} | Out-Null; Start-Sleep -m 300 }";
+    let script = "$t=Get-Date; while(((Get-Date)-$t).TotalSeconds -lt 240){ 1..20000 | % {$_*2} | Out-Null; Start-Sleep -m 300 }";
     let mut noise = Command::new("powershell").args(["-NoProfile", "-Command", script]).spawn().unwrap();
     let mut best = u128::MAX;
     for _ in 0..5 {
@@ -45,15 +45,29 @@ fn cumple_las_metas() {
     let t = Tareas::start(DEFAULT);
     let pid = t.child.id();
     let _ = unsafe { SetCursorPos(2, 2) };
-    let over = |secs: f64| {
+    let over_of = |pid: u32, secs: f64| {
         wait(3000);
         let before = used(pid).0;
         wait((secs * 1000.0) as u64);
         let (cpu, ram) = used(pid);
         ((cpu - before) / (secs * 10.0), ram)
     };
+    let over = |secs: f64| over_of(pid, secs);
     let list = over(30.0);
     println!("lista: {:.2} % de un núcleo y {:.1} MB; {} filas", list.0, list.1, t.rows().len());
+    // El de Windows en las mismas condiciones, con el de Tessera sin leer nada.
+    let _ = unsafe { ShowWindow(hwnd(t.hwnd), SW_MINIMIZE) };
+    drop(Command::new("taskmgr.exe").spawn().unwrap());
+    until("el de Windows", || find(WINDOWS).is_some());
+    let h = find(WINDOWS).unwrap();
+    let theirs = over_of(tessera_app::win::pid(hwnd(h)), 30.0);
+    println!("el de Windows: {:.2} % de un núcleo y {:.1} MB", theirs.0, theirs.1);
+    gone(WINDOWS);
+    let _ = unsafe { ShowWindow(hwnd(t.hwnd), SW_RESTORE) };
+    until("de vuelta", || {
+        tessera_app::win::to_front(hwnd(t.hwnd));
+        front() == t.hwnd
+    });
     chord(&[VK_CONTROL, VK_2]);
     until("rendimiento", || t.view()["page"] == "performance");
     let meters = over(30.0);
@@ -70,6 +84,8 @@ fn cumple_las_metas() {
     let _ = noise.kill();
     let _ = noise.wait();
     assert_eq!(read, 0, "lee aunque no se vea");
+    // Solo tiene sentido que ocupe su lugar si gasta menos.
+    assert!(list.0 < theirs.0 && list.1 < theirs.1, "{list:?} frente a {theirs:?}");
     assert!(list.1 < 20.0 && meters.1 < 25.0, "{list:?} {meters:?}");
     assert!(list.0 < 3.0 && meters.0 < 5.0 && away.0 < 0.1, "{list:?} {meters:?} {away:?}");
     assert!(best < 1000, "{best} ms");

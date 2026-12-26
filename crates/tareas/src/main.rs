@@ -38,11 +38,14 @@ fn main() {
         size: (980.0, 680.0),
         min: (360.0, 280.0),
         memory: "tareas.json",
+        ask: if args.iter().any(|a| a == "--inicio") { pages::STARTUP } else { 0 },
     };
     let code = frame::run(options, |waker, kept| Box::new(pages::Tasks::new(waker, kept)));
     if code == frame::STUCK {
-        // El que hay abierto no contesta: que al menos salga uno.
-        let _ = programs::open(&programs::task_manager());
+        // El que hay abierto no contesta: que al menos salga uno. Quien lo pidió ya no tiene
+        // que hacer nada.
+        let done = programs::open_windows(&programs::task_manager());
+        std::process::exit(done.is_err() as i32);
     }
     std::process::exit(code);
 }

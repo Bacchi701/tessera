@@ -8,7 +8,8 @@ use super::{App, NoGlass, T_MENU};
 use crate::programs::How;
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, Screen, id};
-use crate::{autostart, helper, input, paths, programs, tweaks};
+use crate::{autostart, helper, input, paths, programs, replace, tweaks};
+use tessera_core::bridge::State;
 use tessera_core::catalog::Group;
 use tessera_core::command::{Command, Panel, Power, WORKSPACES};
 use tessera_core::config::{Edge, GlassStyle, Settings};
@@ -60,6 +61,8 @@ pub(super) enum Act {
     Autostart(bool),
     /// Instala, actualiza o quita el ayudante de administrador.
     Helper(&'static str),
+    /// Pone o quita el reemplazo de las herramientas de Windows.
+    Tools(bool),
     /// Salir sin dejar nada en Windows.
     Leave,
 }
@@ -443,6 +446,24 @@ impl App {
             let text = tr("Actualizar el ayudante de administrador", "Update the administrator helper");
             v.push(Item::new("shield", text, Act::Helper(helper::INSTALL)));
         }
+        let tools = replace::state();
+        let on = tools != State::Off;
+        let text = tr("Ocupar el lugar de las herramientas de Windows", "Take the place of Windows' own tools");
+        v.push(Item::switch("shield", text, on, Act::Tools(!on)));
+        match tools {
+            State::Old => {
+                let text = tr(
+                    "Actualizar el reemplazo de las herramientas de Windows",
+                    "Update the replacement of Windows' own tools",
+                );
+                v.push(Item::new("shield", text, Act::Tools(true)));
+            }
+            State::Broken => {
+                let text = tr("Dejar las herramientas de Windows como estaban", "Put Windows' own tools back");
+                v.push(Item::new("undo", text, Act::Tools(false)));
+            }
+            _ => {}
+        }
         v.extend([
             Item::line(),
             open(
@@ -809,6 +830,7 @@ impl App {
             }
             Act::Autostart(on) => self.report(autostart::set(on)),
             Act::Helper(what) => self.change_helper(what),
+            Act::Tools(on) => self.change_tools(on),
             Act::Leave => (self.quit, self.traceless) = (true, true),
         }
     }

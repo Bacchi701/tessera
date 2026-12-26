@@ -61,6 +61,8 @@ pub struct Options {
     pub min: (f32, f32),
     /// Dónde se recuerda, en la carpeta de estado.
     pub memory: &'static str,
+    /// Lo que se pide al abrirla, para [`Input::Asked`]. Cero, nada.
+    pub ask: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -101,6 +103,8 @@ pub enum Input {
     /// Empieza o deja de verse.
     Seen(bool),
     Woken,
+    /// Se abrió, o se volvió a abrir, para algo concreto: [`Options::ask`].
+    Asked(usize),
 }
 
 pub trait Program {
@@ -637,6 +641,9 @@ impl Window {
                     let _ = ShowWindow(self.surface.hwnd, SW_RESTORE);
                 }
                 win::to_front(self.surface.hwnd);
+                if wp != 0 {
+                    p.on(Input::Asked(wp), self);
+                }
             },
             _ => {}
         }
@@ -800,7 +807,7 @@ fn stamp() -> Option<SystemTime> {
     std::fs::metadata(paths::config()).and_then(|m| m.modified()).ok()
 }
 
-fn settings() -> Settings {
+pub(crate) fn settings() -> Settings {
     let own = paths::read_config(&paths::config()).and_then(|t| Settings::parse(&t));
     own.or_else(|_| Settings::parse(DEFAULT)).expect("la configuración de serie es válida")
 }
@@ -813,8 +820,8 @@ enum Other {
     Stuck,
 }
 
-/// Le pide a la copia abierta, que es la que tiene `only`, que se ponga delante.
-fn call(class: PCWSTR, only: HANDLE) -> Other {
+/// Le pide a la copia abierta, que es la que tiene `only`, que se ponga delante y haga `ask`.
+fn call(class: PCWSTR, ask: usize, only: HANDLE) -> Other {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(2) {
         if matches!(unsafe { WaitForSingleObject(only, 50) }, WAIT_OBJECT_0 | WAIT_ABANDONED) {
@@ -825,7 +832,7 @@ fn call(class: PCWSTR, only: HANDLE) -> Other {
                 let _ = AllowSetForegroundWindow(win::pid(h));
                 let mut answer = 0;
                 let flags = SMTO_ABORTIFHUNG;
-                SendMessageTimeoutW(h, come(), WPARAM(0), LPARAM(0), flags, 2000, Some(&mut answer));
+                SendMessageTimeoutW(h, come(), WPARAM(ask), LPARAM(0), flags, 2000, Some(&mut answer));
                 if answer == 1 {
                     return Other::Answered;
                 }
@@ -864,7 +871,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         let only = wide(&format!(r"Local\Tessera.{}", o.memory));
         let Ok(only) = CreateMutexW(None, true, PCWSTR(only.as_ptr())) else { return 1 };
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            match call(o.class, only) {
+            match call(o.class, o.ask, only) {
                 Other::Answered => return 0,
                 Other::Stuck => return STUCK,
                 Other::Gone => {}
@@ -928,6 +935,9 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         let (own, zoomed) = kept.map_or((Value::Null, false), |m| (m.own, m.zoomed));
         let mut program = make(Waker(hwnd.0 as isize), own);
         program.on(Input::Seen(true), &mut window);
+        if window.options.ask != 0 {
+            program.on(Input::Asked(window.options.ask), &mut window);
+        }
         window.draw(program.as_mut());
         FRAME.with(|f| *f.borrow_mut() = Some(Frame { window, program }));
         let _ = ShowWindow(hwnd, if zoomed { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });

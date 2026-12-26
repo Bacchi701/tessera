@@ -7,48 +7,10 @@ use comun::*;
 use std::process::Command;
 use tessera_app::win;
 use tessera_core::config::DEFAULT;
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
-use windows::core::w;
-
-const WINDOWS: &str = "TaskManagerWindow";
 
 fn esc() {
     chord(&[VK_CONTROL, VK_SHIFT, VK_ESCAPE]);
-}
-
-/// La cierra. Su proceso tiene que terminar con ella: si no, la siguiente no saldría.
-fn gone(class: &str) {
-    if let Some(h) = find(class) {
-        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, win::pid(win::hwnd(h))) };
-        close(h);
-        until("cerrado", || find(class).is_none());
-        if let Ok(p) = process {
-            let start = std::time::Instant::now();
-            let end = unsafe { WaitForSingleObject(p, 3000) };
-            println!("{class}: proceso fuera en {:?}", start.elapsed());
-            assert_eq!(end, WAIT_OBJECT_0, "{class}: sigue el proceso");
-            let _ = unsafe { CloseHandle(p) };
-        }
-    }
-    wait(500);
-}
-
-/// El hilo de la ventana de Tessera, parado o en marcha.
-fn main_thread(stop: bool) {
-    unsafe {
-        let main = FindWindowW(w!("TesseraMain"), None).unwrap();
-        let id = GetWindowThreadProcessId(main, None);
-        let t = OpenThread(THREAD_SUSPEND_RESUME, false, id).unwrap();
-        if stop {
-            SuspendThread(t)
-        } else {
-            ResumeThread(t)
-        };
-        let _ = CloseHandle(t);
-    }
 }
 
 #[test]

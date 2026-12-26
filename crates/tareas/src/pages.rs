@@ -25,6 +25,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 /// Lo que se le da a un programa para cerrarse antes de decir que no se pudo.
 const PATIENCE: Duration = Duration::from_secs(3);
 
+/// Se abre en los programas de inicio.
+pub const STARTUP: usize = 1;
+
 /// Lo que ofrece el menú de una fila.
 #[derive(Clone, Copy, PartialEq)]
 enum Do {
@@ -438,7 +441,7 @@ impl Tasks {
     }
 
     fn windows_own(&mut self, w: &mut Window) {
-        if let Err(e) = programs::open(&programs::task_manager()) {
+        if let Err(e) = programs::open_windows(&programs::task_manager()) {
             self.note = e;
             w.refresh();
         }
@@ -603,6 +606,8 @@ impl Program for Tasks {
                 }
             }
             Input::Woken => self.news(w),
+            Input::Asked(STARTUP) => self.turn(Tab::Startup, w),
+            Input::Asked(_) => {}
             Input::Press { on, .. } => match on.and_then(|c| self.act_of(&c)) {
                 Some(Act::Row(k) | Act::Fold(k)) => {
                     let n = rows(&self.list).position(|r| r.key == k);

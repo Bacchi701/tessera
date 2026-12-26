@@ -79,6 +79,13 @@ fn un_solo_proceso_que_windows_vigila() {
     let _ = guard::remove_task();
     spawn_limited(exe.to_str().unwrap());
     until("en marcha", || request("query state").is_ok());
+    // Ofrece una vez ocupar el lugar de las herramientas de Windows.
+    let question = || find("#32770").filter(|h| win::title(win::hwnd(*h)) == "Tessera");
+    until("la pregunta", || question().is_some());
+    capture("t-pregunta");
+    let no = WPARAM(IDNO.0 as usize);
+    let _ = unsafe { PostMessageW(question().map(win::hwnd), WM_COMMAND, no, LPARAM(0)) };
+    until("contestada", || question().is_none());
     wait(3000);
     let all = processes();
     println!("{all:?} {}", request("query stats").unwrap()["data"]);

@@ -6,7 +6,8 @@ mod comun;
 
 use comun::*;
 use std::time::Duration;
-use tessera_app::{helper, win};
+use tessera_app::{helper, replace, win};
+use tessera_core::bridge::State;
 use tessera_core::config::DEFAULT;
 
 #[test]
@@ -70,6 +71,12 @@ fn ventanas_de_administrador() {
     assert!(helper::installed() && helper::outdated());
     assert!(run(helper::INSTALL).success());
     assert!(helper::installed() && !helper::outdated() && !dir.join("ayudante.exe").exists());
-    assert!(run(helper::REMOVE).success());
-    assert!(!helper::installed() && !dir.exists());
+    // Con el reemplazo de las herramientas de Windows puesto, cada uno se quita sin tocar al
+    // otro, y hay una orden que se lleva los dos.
+    assert!(run(replace::PUT).success() && run(helper::REMOVE).success());
+    assert!(!helper::installed() && replace::state() == State::On);
+    assert!(run(helper::INSTALL).success() && run(replace::LEAVE).success());
+    assert!(!helper::installed() && replace::state() == State::Off && !dir.exists());
+    // Sin nada que quitar tampoco falla.
+    assert!(run(replace::LEAVE).success());
 }

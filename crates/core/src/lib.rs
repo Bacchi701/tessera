@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anim;
+pub mod bridge;
 pub mod catalog;
 pub mod command;
 pub mod config;

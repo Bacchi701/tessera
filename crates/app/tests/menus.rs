@@ -128,6 +128,15 @@ fn clic_derecho_y_atajos() {
     tap(VK_ESCAPE);
     tap(VK_ESCAPE);
     until("cerrado también", || menu() == 0);
+    // El reemplazo de las herramientas de Windows, apagado: aquí nadie lo ha puesto.
+    right_click(empty, y);
+    t.choose("Tessera");
+    until("el interruptor", || t.item("Ocupar el lugar de las").is_some_and(|i| i["on"] == false));
+    wait(400);
+    capture("m-tessera");
+    tap(VK_ESCAPE);
+    tap(VK_ESCAPE);
+    until("cerrado el de Tessera", || menu() == 0);
     right_click(space.0, space.1);
     t.choose("Ir a este escritorio");
     until("en el tercero", || visible(gone));

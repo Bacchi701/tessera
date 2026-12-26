@@ -10,10 +10,11 @@ use tessera_app::win::{self, hwnd, id};
 use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 pub struct Tessera {
     pub child: Option<Child>,
@@ -130,9 +131,43 @@ pub struct Tareas {
 }
 
 pub const TAREAS: &str = "TesseraTareas";
+/// El Administrador de tareas de Windows.
+pub const WINDOWS: &str = "TaskManagerWindow";
 
 pub fn find(class: &str) -> Option<isize> {
     win::top_level().into_iter().find(|h| win::class(*h) == class && win::in_taskbar(*h, false)).map(id)
+}
+
+/// La cierra. Su proceso tiene que terminar con ella: si no, la siguiente no saldría.
+pub fn gone(class: &str) {
+    if let Some(h) = find(class) {
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, win::pid(win::hwnd(h))) };
+        close(h);
+        until("cerrado", || find(class).is_none());
+        if let Ok(p) = process {
+            let start = Instant::now();
+            let end = unsafe { WaitForSingleObject(p, 3000) };
+            println!("{class}: proceso fuera en {:?}", start.elapsed());
+            assert_eq!(end, WAIT_OBJECT_0, "{class}: sigue el proceso");
+            let _ = unsafe { CloseHandle(p) };
+        }
+    }
+    wait(500);
+}
+
+/// El hilo de la ventana de Tessera, parado o en marcha.
+pub fn main_thread(stop: bool) {
+    unsafe {
+        let main = FindWindowW(w!("TesseraMain"), None).unwrap();
+        let id = GetWindowThreadProcessId(main, None);
+        let t = OpenThread(THREAD_SUSPEND_RESUME, false, id).unwrap();
+        if stop {
+            SuspendThread(t)
+        } else {
+            ResumeThread(t)
+        };
+        let _ = CloseHandle(t);
+    }
 }
 
 impl Tareas {
@@ -171,18 +206,7 @@ impl Tareas {
     }
     /// Lo que enseña ahora mismo.
     pub fn view(&self) -> Value {
-        let file = self.dir.join("tareas-vista.json");
-        let _ = std::fs::remove_file(&file);
-        let _ = unsafe { PostMessageW(Some(hwnd(self.hwnd)), tessera_app::frame::WM_DESCRIBE, WPARAM(0), LPARAM(0)) };
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
-            if let Some(v) = std::fs::read(&file).ok().and_then(|d| serde_json::from_slice(&d).ok()) {
-                return v;
-            }
-            wait(5);
-        }
-        capture("fallo");
-        panic!("el Administrador de tareas no contesta");
+        view_of(self.hwnd, &self.dir)
     }
     pub fn rows(&self) -> Vec<Value> {
         self.view()["rows"].as_array().cloned().unwrap_or_default()
@@ -197,6 +221,22 @@ impl Tareas {
         let (x, y) = rect(&find().unwrap()["rect"]).center();
         click(x, y);
     }
+}
+
+/// Lo que enseña el Administrador de tareas que usa esa carpeta.
+pub fn view_of(h: isize, dir: &Path) -> Value {
+    let file = dir.join("tareas-vista.json");
+    let _ = std::fs::remove_file(&file);
+    let _ = unsafe { PostMessageW(Some(hwnd(h)), tessera_app::frame::WM_DESCRIBE, WPARAM(0), LPARAM(0)) };
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if let Some(v) = std::fs::read(&file).ok().and_then(|d| serde_json::from_slice(&d).ok()) {
+            return v;
+        }
+        wait(5);
+    }
+    capture("fallo");
+    panic!("el Administrador de tareas no contesta");
 }
 
 impl Drop for Tareas {
@@ -219,8 +259,7 @@ impl Drop for Tareas {
 
 pub fn spawn_limited(exe: &str) -> u32 {
     use windows::Win32::Security::*;
-    use windows::Win32::System::Threading::*;
-    use windows::core::{PWSTR, w};
+    use windows::core::PWSTR;
     unsafe {
         let (mut own, mut token) = (HANDLE::default(), HANDLE::default());
         OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own).unwrap();

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tessera_core::bridge;
 use tessera_core::catalog::is_steam_game;
 use tessera_core::config::Program;
 use windows::Win32::Foundation::*;
@@ -16,7 +17,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use crate::{log, win};
+use crate::{log, replace, win};
 
 /// Clase de la ventana desde la que se abren los programas: Tessera no la toma por uno.
 pub const OWNER: &str = "TesseraAbrir";
@@ -26,6 +27,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OUTPUT: u64 = 4096;
 /// Lo que se espera a que un programa enseñe su ventana.
 const SHOWN: Duration = Duration::from_secs(3);
+/// Lo que se le da a uno de Tessera antes de abrir el de Windows.
+const OPENING: Duration = Duration::from_secs(5);
 
 fn command(argv: &[String]) -> Command {
     let mut c = Command::new(&argv[0]);
@@ -109,15 +112,17 @@ pub fn open_as(how: How, target: &str) -> Result<(), String> {
 
 /// Un programa de Tessera que ocupa el lugar de uno de Windows.
 pub struct Own {
+    /// Cómo se le nombra al pedirlo desde fuera.
+    pub key: &'static str,
     pub exe: &'static str,
     /// Dentro de la carpeta de Windows.
     pub replaces: &'static str,
 }
 
-pub const OWN: &[Own] = &[Own { exe: "tessera-tareas.exe", replaces: r"System32\Taskmgr.exe" }];
+pub const OWN: &[Own] = &[Own { key: "taskmgr", exe: "tessera-tareas.exe", replaces: r"System32\Taskmgr.exe" }];
 
 impl Own {
-    fn original(&self) -> String {
+    pub fn original(&self) -> String {
         win::windows_dir().join(self.replaces).display().to_string()
     }
 }
@@ -149,10 +154,11 @@ pub fn task_manager() -> String {
 }
 
 /// Abre uno de los de Tessera, desde un hilo corto para no parar a nadie. Si no se puede,
-/// o se cierra con un error nada más empezar, abre `instead`.
-pub fn open_own(exe: PathBuf, instead: String) {
+/// se cierra con un error o no enseña nada, abre `instead`, que es el de Windows.
+pub fn open_own(exe: PathBuf, args: &'static [&'static str], instead: String) {
     let body = move || {
         let mut c = Command::new(&exe);
+        c.args(args);
         if let Some(home) = std::env::var_os("USERPROFILE") {
             c.current_dir(home);
         }
@@ -163,10 +169,16 @@ pub fn open_own(exe: PathBuf, instead: String) {
             Ok(mut child) => {
                 let _ = unsafe { AllowSetForegroundWindow(child.id()) };
                 loop {
-                    match child.try_wait() {
-                        Ok(Some(s)) => break (!s.success()).then(|| s.to_string()),
-                        Ok(None) if start.elapsed() < SHOWN => std::thread::sleep(Duration::from_millis(50)),
-                        _ => break None,
+                    let ended = child.try_wait().ok().flatten();
+                    let shown = ended.is_none() && win::top_level().into_iter().any(|h| win::pid(h) == child.id());
+                    match verdict(ended.map(|s| s.success()), shown, start.elapsed()) {
+                        Some(true) => break None,
+                        Some(false) => {
+                            // Si apareciera ahora habría dos.
+                            let _ = child.kill();
+                            break Some(ended.map_or_else(|| "no enseña nada".into(), |s| s.to_string()));
+                        }
+                        None => std::thread::sleep(Duration::from_millis(50)),
                     }
                 }
             }
@@ -174,12 +186,27 @@ pub fn open_own(exe: PathBuf, instead: String) {
         };
         if let Some(why) = failed {
             log::line(&format!("{} no se pudo abrir ({why}): va el de Windows", exe.display()));
-            if let Err(e) = open(&instead) {
+            if let Err(e) = open_windows(&instead) {
                 log::line(&e);
             }
         }
     };
     let _ = std::thread::Builder::new().name("propio".into()).stack_size(128 * 1024).spawn(body);
+}
+
+/// Si ya se sabe cómo acabó lo de abrirlo: `Some(false)`, hay que abrir el de Windows.
+fn verdict(ended: Option<bool>, shown: bool, waited: Duration) -> Option<bool> {
+    // Terminar bien es que lo atendió la copia que ya estaba abierta.
+    ended.or(shown.then_some(true)).or((waited >= OPENING).then_some(false))
+}
+
+/// Abre el de Windows de verdad, aunque se haya puesto otro en su lugar.
+pub fn open_windows(path: &str) -> Result<(), String> {
+    let Some((own, bridge)) = replace::bridge_for(path) else { return open(path) };
+    let child = Command::new(&bridge).args([bridge::ORDER, own.key, path, bridge::ORIGINAL]).spawn();
+    let child = child.map_err(|e| format!("no se pudo abrir {path}: {e}"))?;
+    let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+    Ok(())
 }
 
 /// Trabajo de ese proceso. Si algo falla, Windows enseña por qué.
@@ -213,7 +240,7 @@ pub fn open_here(how: How, target: &str) -> windows::core::Result<()> {
 /// Ventana sin tamaño desde la que se abren los programas. Windows solo enseña delante
 /// su confirmación de administrador si se pide desde una ventana activa; si no, la deja
 /// parpadeando en su barra de tareas, que Tessera esconde.
-fn owner() -> windows::core::Result<HWND> {
+pub fn owner() -> windows::core::Result<HWND> {
     unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         unsafe { DefWindowProcW(h, msg, wp, lp) }
     }
@@ -318,6 +345,15 @@ fn output(argv: &[String], running: Arc<()>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cuando_se_da_por_abierto() {
+        let at = Duration::from_secs;
+        assert_eq!(verdict(Some(true), false, at(0)), Some(true)); // otra copia lo atendió
+        assert_eq!(verdict(Some(false), false, at(0)), Some(false));
+        assert_eq!(verdict(None, true, at(1)), Some(true));
+        assert_eq!([verdict(None, false, at(4)), verdict(None, false, at(5))], [None, Some(false)]);
+    }
 
     #[test]
     fn solo_reemplaza_si_el_ejecutable_esta() {

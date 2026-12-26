@@ -220,7 +220,7 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let windows = programs::task_manager();
         if let Some(own) = programs::stand_in(&windows) {
             HELD.store(k.vkCode, Relaxed);
-            programs::open_own(own, windows);
+            programs::open_own(own, &[], windows);
             return LRESULT(1);
         }
     }

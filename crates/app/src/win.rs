@@ -93,6 +93,30 @@ pub fn shared_thumbnail() -> Option<SharedThumbnail> {
     unsafe { dwm_numbered(147) }
 }
 
+/// Un dato de los permisos de este proceso.
+fn token<T: Default>(what: TOKEN_INFORMATION_CLASS) -> Option<T> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let (mut v, mut n) = (T::default(), 0);
+        let r = GetTokenInformation(token, what, Some(&mut v as *mut T as _), size_of::<T>() as u32, &mut n);
+        let _ = CloseHandle(token);
+        r.is_ok().then_some(v)
+    }
+}
+
+/// Se abrió como administrador. Hacen falta las dos cosas: con el control de cuentas apagado
+/// todo está elevado, y hay permisos recortados que dicen ser completos.
+pub fn elevated() -> bool {
+    let full = token::<TOKEN_ELEVATION_TYPE>(TokenElevationType) == Some(TokenElevationTypeFull);
+    full && token::<TOKEN_ELEVATION>(TokenElevation).is_some_and(|e| e.TokenIsElevated != 0)
+}
+
+/// La cuenta es de administrador, y este proceso va con los permisos corrientes.
+pub fn split() -> bool {
+    token::<TOKEN_ELEVATION_TYPE>(TokenElevationType) == Some(TokenElevationTypeLimited)
+}
+
 /// Identificador del usuario en Windows.
 pub fn user_sid() -> windows::core::Result<String> {
     unsafe {

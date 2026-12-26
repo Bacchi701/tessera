@@ -19,7 +19,7 @@ use crate::stage::Stage;
 use crate::surface::{self, Renderer, Surface};
 use crate::tray::Tray;
 use crate::win::{self, Kind, Screen, id, wide};
-use crate::{autostart, guard, helper, ipc, log, notify, paths, programs, tweaks};
+use crate::{autostart, bridge, guard, helper, ipc, log, notify, paths, programs, replace, tweaks};
 use bars::{PATIENCE, Placed, What};
 use menu::{About, At};
 use serde_json::json;
@@ -31,6 +31,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use tessera_core::anim::Easing;
+use tessera_core::bridge::State;
 use tessera_core::command::{Command, Media, Panel, Power};
 use tessera_core::config::{self, Corners, GlassStyle, Layer, Settings};
 use tessera_core::geom::{Dir, Rect};
@@ -74,6 +75,8 @@ const WM_VOLUME: u32 = WM_APP + 10;
 const WM_ICONS: u32 = WM_APP + 11;
 /// Contestó un programa al que se preguntó por el tamaño mínimo de su ventana.
 const WM_ANSWER: u32 = WM_APP + 12;
+/// Terminó de ponerse o quitarse el reemplazo de las herramientas de Windows.
+const WM_REPLACED: u32 = WM_APP + 13;
 
 pub(crate) const CLASS_MAIN: PCWSTR = w!("TesseraMain");
 
@@ -143,6 +146,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         _ => {}
+    }
+    // Lo que pide el puente se contesta ya: quien lo abrió está esperando.
+    if let Some(r) = bridge::answer(msg, wp.0, lp.0) {
+        return r;
     }
     push(Event::Message(h, msg, wp.0, lp.0));
     unsafe { DefWindowProcW(h, msg, wp, lp) }
@@ -568,9 +575,9 @@ impl App {
             if let Err(e) = tweaks::revert_all() {
                 log::line(&e);
             }
-            // Está en una carpeta de administrador: lo confirma el usuario.
-            if helper::installed() {
-                helper::elevate(helper::REMOVE, self.main);
+            // Está en sitios de administrador: lo confirma el usuario, una sola vez.
+            if helper::installed() || replace::state() != State::Off {
+                helper::elevate(replace::LEAVE, self.main);
             }
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -814,6 +821,11 @@ impl App {
                     self.try_add(id(h));
                 }
                 self.arrange(true);
+            }
+            WM_REPLACED => {
+                if let Some(o) = replace::Outcome::ALL.get(wp) {
+                    self.tray.notify("Herramientas de Windows", &o.text());
+                }
             }
             WM_DENIED => {
                 self.elevated.insert(wp as isize);
@@ -1726,7 +1738,7 @@ impl App {
         let exe = self.index.exe_of(target);
         let own = programs::stand_in(exe).filter(|_| how == programs::How::Normal && self.settings.tools.task_manager);
         match own {
-            Some(own) => programs::open_own(own, exe.into()),
+            Some(own) => programs::open_own(own, &[], exe.into()),
             None => programs::open_as(how, target)?,
         }
         Ok(())
@@ -1960,6 +1972,16 @@ impl App {
         });
     }
 
+    /// Pone o quita el reemplazo de las herramientas de Windows.
+    fn change_tools(&self, on: bool) {
+        let main = id(self.main);
+        std::thread::spawn(move || {
+            let main = win::hwnd(main);
+            let done = replace::change(on, main) as usize;
+            let _ = unsafe { PostMessageW(Some(main), WM_REPLACED, WPARAM(done), LPARAM(0)) };
+        });
+    }
+
     fn unregister_keys(&mut self) {
         for i in 0..self.hotkeys.len() {
             let _ = unsafe { UnregisterHotKey(Some(self.main), i as i32) };
@@ -1970,6 +1992,7 @@ impl App {
     fn register_keys(&mut self) {
         self.unregister_keys();
         self.hooked.clone_from(&self.settings.win_keys);
+        bridge::allow(&self.settings.tools);
         let mut taken = 0;
         for (chord, cmd) in &self.settings.keys {
             let i = self.hotkeys.len() as i32;
