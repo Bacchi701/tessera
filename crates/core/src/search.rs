@@ -55,6 +55,23 @@ pub fn score(query: &str, name: &str) -> Option<i32> {
     None
 }
 
+/// La dirección con la que se busca un texto en la web: `web` lleva «{}» en su sitio.
+pub fn address(web: &str, text: &str) -> String {
+    web.replacen("{}", &encode(text), 1)
+}
+
+fn encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 /// Resultado de una cuenta, si el texto lo es. Un número suelto no cuenta.
 pub fn calculate(text: &str) -> Option<String> {
     let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();

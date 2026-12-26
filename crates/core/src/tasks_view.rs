@@ -5,7 +5,7 @@ use std::ops::Range;
 use crate::command::Command;
 use crate::panels::{Look, glyph};
 use crate::tasks::{Key, List, Load, Row, Sort, View, bytes, percent};
-use crate::ui::{Align, Measure, Op, RectF, Scene, Scroll};
+use crate::ui::{Align, HISTORY, Measure, Op, RectF, Scene, Scroll};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -323,6 +323,129 @@ fn heat(l: &Load, sort: Sort) -> f32 {
     if seen { (part.min(1.0).sqrt() * 10.0).ceil() / 10.0 } else { 0.0 }
 }
 
+/// Un medidor de la página Rendimiento.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Meter {
+    pub title: String,
+    /// Lo que marca ahora.
+    pub value: String,
+    pub detail: String,
+    /// El último minuto, de 0 a 1.
+    pub history: Vec<f32>,
+    /// Quién lo está usando y cuánto.
+    pub lines: Vec<(String, String)>,
+}
+
+pub fn performance(meters: &[Meter], room: (f32, f32), by: f32, spanish: bool, k: &Look) -> (Scene, Vec<Act>) {
+    let mut acts = Vec::new();
+    let mut s = pages(Tab::Performance, room, spanish, k, &mut acts);
+    let x = side(room.0) + PAD;
+    let area = RectF::new(x, PAD, room.0 - x - MARGIN, room.1 - 2.0 * PAD);
+    let columns = if area.w >= 640.0 { 2 } else { 1 };
+    let gap = 10.0;
+    let w = (area.w - gap * (columns - 1) as f32) / columns as f32;
+    let height = |m: &Meter| 158.0 + 22.0 * m.lines.len() as f32;
+    let row_height = |row: &[Meter]| row.iter().map(height).fold(0.0, f32::max);
+    let long: f32 = meters.chunks(columns).map(|r| row_height(r) + gap).sum();
+    s.list(Scroll { clip: area, by, long });
+    let mut y = area.y;
+    for row in meters.chunks(columns) {
+        let h = row_height(row);
+        for (i, m) in row.iter().enumerate() {
+            let r = RectF::new(area.x + (w + gap) * i as f32, y, w, h);
+            s.rect(r, 10.0, k.card);
+            let line = |dy: f32, h: f32| RectF::new(r.x + 14.0, r.y + dy, r.w - 28.0, h);
+            let left = RectF { w: (r.w - 28.0) * 0.6, ..line(10.0, 22.0) };
+            s.text(left, m.title.as_str(), &k.font(13.5, 600), k.text, Align::Left);
+            let right = RectF::new(left.right(), left.y, r.right() - 14.0 - left.right(), left.h);
+            s.text(right, m.value.as_str(), &k.font(13.5, 600), k.accent, Align::Right);
+            s.text(line(32.0, 18.0), m.detail.as_str(), &k.font(12.0, 400), k.dim, Align::Left);
+            let g = line(60.0, 84.0);
+            s.rect(g, 6.0, k.text.faded(0.05));
+            if m.history.len() > 1 {
+                let step = g.w / (HISTORY - 1) as f32;
+                let from = g.right() - step * (m.history.len() - 1) as f32;
+                let point = |(i, v): (usize, &f32)| {
+                    (from + step * i as f32, g.bottom() - 1.0 - (g.h - 2.0) * v.clamp(0.0, 1.0))
+                };
+                let points = m.history.iter().enumerate().map(point).collect();
+                s.ops.push(Op::Graph { points, base: g.bottom(), color: k.accent });
+            }
+            for (n, (who, what)) in m.lines.iter().enumerate() {
+                let l = line(150.0 + 22.0 * n as f32, 22.0);
+                s.text(RectF { w: l.w * 0.7, ..l }, who.as_str(), &k.font(12.0, 400), k.text, Align::Left);
+                let at = RectF::new(l.x + l.w * 0.7, l.y, l.w * 0.3, l.h);
+                s.text(at, what.as_str(), &k.font(12.0, 400), k.dim, Align::Right);
+            }
+        }
+        y += h + gap;
+    }
+    s.end_list(k.text.faded(0.25));
+    (s, acts)
+}
+
+/// Un programa de la página Inicio.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub command: String,
+    pub on: bool,
+    /// Lo pone un administrador, o Windows lo guarda de una forma que no se conoce.
+    pub fixed: bool,
+}
+
+const ENTRY: f32 = 54.0;
+
+pub fn startup(all: &[Entry], note: &str, room: (f32, f32), by: f32, spanish: bool, k: &Look) -> (Scene, Vec<Act>) {
+    let mut acts = Vec::new();
+    let mut s = pages(Tab::Startup, room, spanish, k, &mut acts);
+    let tr = |es: &'static str, en: &'static str| if spanish { es } else { en };
+    let x = side(room.0) + PAD;
+    let area = RectF::new(x, 44.0, room.0 - x - MARGIN, room.1 - 44.0 - FOOT);
+    let head = RectF::new(area.x + 4.0, 10.0, area.w - 8.0, 28.0);
+    s.text(
+        head,
+        tr("Programas que se abren con Windows", "Apps that open with Windows"),
+        &k.font(14.0, 600),
+        k.text,
+        Align::Left,
+    );
+    s.list(Scroll { clip: area, by, long: ENTRY * (all.len() + 1) as f32 });
+    for (i, e) in all.iter().enumerate() {
+        let r = RectF::new(area.x, area.y + ENTRY * i as f32, area.w, ENTRY - 6.0);
+        s.rect(r, 8.0, k.card);
+        let end = 76.0;
+        let line = |dy: f32| RectF::new(r.x + 14.0, r.y + dy, r.w - 28.0 - end, 20.0);
+        s.text(line(5.0), e.name.as_str(), &k.font(13.0, 500), k.text, Align::Left);
+        let below = if e.fixed {
+            tr("Para todo el equipo: lo cambia un administrador", "For the whole computer: an administrator changes it")
+        } else {
+            e.command.as_str()
+        };
+        s.text(line(24.0), below, &k.font(11.5, 400), k.dim, Align::Left);
+        let at = RectF::new(r.right() - 58.0, r.y + (r.h - 22.0) / 2.0, 44.0, 22.0);
+        if !e.fixed {
+            pick(&mut s, &mut acts, at, 11.0, Act::Switch(i));
+        }
+        let strength = if e.fixed { 0.4 } else { 1.0 };
+        s.rect(at, 11.0, if e.on { k.accent.faded(strength) } else { k.text.faded(0.18 * strength) });
+        let knob = if e.on { at.right() - 19.0 } else { at.x + 3.0 };
+        s.rect(RectF::new(knob, at.y + 3.0, 16.0, 16.0), 8.0, if e.on { k.background } else { k.text.faded(strength) });
+    }
+    let r = RectF::new(area.x, area.y + ENTRY * all.len() as f32, area.w, ENTRY - 6.0);
+    pick(&mut s, &mut acts, r, 8.0, Act::Link("ms-settings:startupapps"));
+    let text = tr(
+        "Las aplicaciones de la Tienda y las del equipo, en Configuración",
+        "Store apps and computer-wide ones, in Settings",
+    );
+    s.text(RectF::new(r.x + 14.0, r.y, r.w - 50.0, r.h), text, &k.font(12.5, 400), k.accent, Align::Left);
+    s.text(RectF::new(r.right() - 34.0, r.y, 24.0, r.h), glyph("forward"), &k.symbols(11.0), k.dim, Align::Center);
+    s.end_list(k.text.faded(0.25));
+    let foot = RectF::new(area.x + 8.0, room.1 - FOOT, area.w - 16.0, FOOT);
+    s.text(foot, note, &k.font(12.0, 400), k.dim, Align::Left);
+    (s, acts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,5 +522,26 @@ mod tests {
         // Sin nada elegido, «Finalizar tarea» no responde.
         assert!(!acts.contains(&Act::End));
         assert!(draw(&l, &View::default(), Some(&key), room).1.contains(&Act::End));
+    }
+
+    #[test]
+    fn las_otras_paginas_caben() {
+        let m = Meter {
+            title: "Un disco con un nombre muy largo que no cabe".into(),
+            value: "1.234,5 MB/s".into(),
+            history: vec![0.0, 2.0, -1.0],
+            lines: vec![("Programa".into(), "3 %".into()); 5],
+            ..Meter::default()
+        };
+        let e = |fixed| Entry { name: "Programa".into(), command: r"C:\x.exe".repeat(40), on: fixed, fixed };
+        for w in [360.0, 700.0, 1200.0] {
+            for n in [0, 1, 4] {
+                inside((w, 400.0), &performance(&vec![m.clone(); n], (w, 400.0), 0.0, true, &look()).0);
+            }
+            let (s, acts) = startup(&[e(false), e(true)], "", (w, 400.0), 0.0, true, &look());
+            inside((w, 400.0), &s);
+            // Lo que es del equipo no se puede tocar.
+            assert!(acts.contains(&Act::Switch(0)) && !acts.contains(&Act::Switch(1)));
+        }
     }
 }

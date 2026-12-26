@@ -40,7 +40,7 @@ use tessera_core::panels::Look;
 use tessera_core::policy::Activity;
 use tessera_core::rules;
 use tessera_core::template::Source;
-use tessera_core::ui::{Color, Data};
+use tessera_core::ui::Data;
 use tessera_core::wm::{Limit, Outcome, Wm};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -1624,7 +1624,7 @@ impl App {
                 win::set_dwm(w, DWMWA_WINDOW_CORNER_PREFERENCE, c.0 as u32);
             }
             if b.enabled {
-                win::set_dwm(w, DWMWA_BORDER_COLOR, colorref(if active { b.active } else { b.inactive }));
+                win::set_dwm(w, DWMWA_BORDER_COLOR, win::colorref(if active { b.active } else { b.inactive }));
             }
         }
         let o = &self.settings.opacity;
@@ -2226,10 +2226,6 @@ fn listen(hook: &mut Option<HWINEVENTHOOK>, event: u32, w: HWND) {
         let new = SetWinEventHook(event, event, None, Some(on_win_event), pid, thread, WINEVENT_OUTOFCONTEXT);
         *hook = (!new.is_invalid()).then_some(new);
     }
-}
-
-fn colorref(c: Color) -> u32 {
-    (c.b as u32) << 16 | (c.g as u32) << 8 | c.r as u32
 }
 
 /// Conjunto privado, conjunto de trabajo y memoria privada propios, en MB.

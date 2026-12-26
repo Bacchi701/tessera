@@ -12,6 +12,8 @@ pub mod animator;
 pub mod app;
 pub mod audio;
 pub mod autostart;
+pub mod clipboard;
+pub mod frame;
 pub mod glass;
 pub mod guard;
 pub mod helper;

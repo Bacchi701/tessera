@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use tessera_core::geom::Rect;
+use tessera_core::ui::Color;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -482,4 +483,16 @@ pub fn is_fullscreen(h: HWND) -> bool {
         }
         window_rect(h).is_some_and(|r| r.covers(&s.full))
     }
+}
+
+/// Renglones que avanza la rueda, según la Configuración de Windows.
+pub fn wheel_lines() -> f32 {
+    let mut n = 3u32;
+    let to = Some(&mut n as *mut u32 as _);
+    let _ = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, to, Default::default()) };
+    n.clamp(1, 30) as f32
+}
+
+pub fn colorref(c: Color) -> u32 {
+    (c.b as u32) << 16 | (c.g as u32) << 8 | c.r as u32
 }

@@ -8,8 +8,8 @@ use super::panel::View;
 use crate::index::{self, Index, Pictures};
 use crate::surface::{Renderer, Surface};
 use crate::usage::Usage;
-use crate::win::wide;
-use crate::{paths, programs};
+use crate::win::wheel_lines;
+use crate::{clipboard, paths, programs};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,10 +20,6 @@ use tessera_core::panels::Look;
 use tessera_core::search;
 use tessera_core::start::{self, Fold, Item, Layout, Section, Shape, Start, Step};
 use tessera_core::ui::Scene;
-use windows::Win32::Foundation::*;
-use windows::Win32::System::DataExchange::*;
-use windows::Win32::System::Memory::*;
-use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -371,7 +367,7 @@ impl App {
             out.push((Act::Copy(r.clone()), item(format!("= {r}"), how, "calculator")));
         }
         out.extend(ranked.into_iter().take(40).map(|r| (r.1, r.2)));
-        let address = self.settings.launcher.web.replacen("{}", &encode(h.query.trim()), 1);
+        let address = search::address(&self.settings.launcher.web, h.query.trim());
         let title = format!("{} «{}»", tr("Buscar en la web", "Search the web for"), h.query.trim());
         out.push((Act::Open(address), item(title, tr("Navegador", "Browser"), "web")));
         let (acts, items) = out.into_iter().unzip();
@@ -399,7 +395,7 @@ impl App {
                 self.report(programs::open(&target));
             }
             Some(Act::Copy(text)) => {
-                copy(self.main, &text);
+                clipboard::copy(self.main, &text);
                 self.close_panel(true);
             }
             Some(Act::Run(c)) => self.panel_command(&c),
@@ -514,7 +510,7 @@ impl App {
             WM_MOUSEWHEEL => {
                 // Un giro rápido llega como un solo aviso de varias muescas: cuentan todas.
                 let turns = -((wp >> 16) as i16 as f32) / WHEEL_DELTA as f32;
-                let by = turns * (lines() * LINE).min(h.height);
+                let by = turns * (wheel_lines() * LINE).min(h.height);
                 // Un panel táctil ya manda pasos pequeños y seguidos: se le sigue de cerca.
                 let seconds = if turns.abs() < 1.0 { quick / 4.0 } else { quick };
                 h.slide(h.scroll.goal() + by, now, seconds);
@@ -529,7 +525,7 @@ impl App {
                         true
                     }
                     0x16 => {
-                        let text = paste(main);
+                        let text = clipboard::paste(main);
                         h.query.extend(text.chars().filter(|c| !c.is_control()).take(200));
                         true
                     }
@@ -576,65 +572,4 @@ impl App {
             _ => {}
         }
     }
-}
-
-/// Renglones que avanza la rueda, según la Configuración de Windows.
-fn lines() -> f32 {
-    let mut n = 3u32;
-    let to = Some(&mut n as *mut u32 as _);
-    let _ = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, to, Default::default()) };
-    n.clamp(1, 30) as f32
-}
-
-fn encode(text: &str) -> String {
-    let mut out = String::new();
-    for b in text.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-fn copy(owner: HWND, text: &str) {
-    let units = wide(text);
-    unsafe {
-        if OpenClipboard(Some(owner)).is_err() {
-            return;
-        }
-        let _ = EmptyClipboard();
-        if let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) {
-            let at = GlobalLock(m) as *mut u16;
-            if !at.is_null() {
-                std::ptr::copy_nonoverlapping(units.as_ptr(), at, units.len());
-                let _ = GlobalUnlock(m);
-                let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(m.0)));
-            }
-        }
-        let _ = CloseClipboard();
-    }
-}
-
-fn paste(owner: HWND) -> String {
-    let mut out = String::new();
-    unsafe {
-        if OpenClipboard(Some(owner)).is_err() {
-            return out;
-        }
-        if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
-            let m = HGLOBAL(h.0);
-            let at = GlobalLock(m) as *const u16;
-            if !at.is_null() {
-                let max = (GlobalSize(m) / 2).min(4096);
-                let units = std::slice::from_raw_parts(at, max);
-                let n = units.iter().position(|c| *c == 0).unwrap_or(max);
-                out = String::from_utf16_lossy(&units[..n]);
-                let _ = GlobalUnlock(m);
-            }
-        }
-        let _ = CloseClipboard();
-    }
-    out
 }

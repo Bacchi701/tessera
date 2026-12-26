@@ -21,6 +21,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -508,6 +509,8 @@ pub struct Surface {
     drawn: Vec<Op>,
     given: (i32, i32),
     canvas: Option<Canvas>,
+    /// Es una ventana corriente, con el marco de Windows, y no una capa.
+    framed: bool,
 }
 
 impl Surface {
@@ -521,6 +524,23 @@ impl Surface {
         let quiet = if keyboard { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE };
         let mut s = Self::create(monitor, scale, WS_EX_TOPMOST | quiet)?;
         (s.lasting, s.floats) = (true, true);
+        Ok(s)
+    }
+
+    /// Ventana corriente, con el marco de Windows. `at` es su zona de dibujo en la
+    /// pantalla. Se crea oculta.
+    pub fn framed(class: PCWSTR, title: &str, at: Rect, scale: f32) -> Result<Self> {
+        let title = wide(title);
+        let mut all = win::to_rect(at);
+        let hwnd = unsafe {
+            let (style, dpi) = (WS_OVERLAPPEDWINDOW, (scale * 96.0).round() as u32);
+            AdjustWindowRectExForDpi(&mut all, style, false, WINDOW_EX_STYLE(0), dpi)?;
+            let r = win::from_rect(all);
+            let (title, me) = (PCWSTR(title.as_ptr()), Some(win::instance()));
+            CreateWindowExW(WINDOW_EX_STYLE(0), class, title, style, r.x, r.y, r.w, r.h, None, None, me, None)?
+        };
+        let mut s = Self::around(hwnd, win::monitor_of(hwnd), scale);
+        (s.lasting, s.framed, s.rect) = (true, true, at);
         Ok(s)
     }
 
@@ -541,7 +561,11 @@ impl Surface {
                 None,
             )?
         };
-        Ok(Self {
+        Ok(Self::around(hwnd, monitor, scale))
+    }
+
+    fn around(hwnd: HWND, monitor: isize, scale: f32) -> Self {
+        Self {
             hwnd,
             monitor,
             scale,
@@ -566,7 +590,8 @@ impl Surface {
             drawn: vec![],
             given: (0, 0),
             canvas: None,
-        })
+            framed: false,
+        }
     }
 
     /// Cambia lo que se enseña y pinta solo lo distinto. Devuelve si hubo trabajo.
@@ -836,6 +861,15 @@ impl Surface {
     /// Entrega a Windows el dibujo, entero o solo una zona, o nada más que su
     /// sitio y su opacidad.
     fn deliver(&self, picture: Option<Option<Rect>>) -> Result<()> {
+        if self.framed {
+            if let (Some(zone), Some(c)) = (picture, &self.canvas) {
+                let zone = zone.unwrap_or(Rect::new(0, 0, c.size.0, c.size.1));
+                let dc = unsafe { GetDC(Some(self.hwnd)) };
+                self.expose(dc, zone);
+                unsafe { ReleaseDC(Some(self.hwnd), dc) };
+            }
+            return Ok(());
+        }
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             SourceConstantAlpha: self.alpha,
@@ -867,6 +901,19 @@ impl Surface {
             p.place(Rect { x: at.x, y: at.y, ..self.rect }, self.alpha as f32 / 255.0)?;
         }
         done
+    }
+
+    /// Repone una zona desde el lienzo. Lo pide `WM_PAINT`. Devuelve si había de dónde.
+    pub fn expose(&self, dc: HDC, zone: Rect) -> bool {
+        let Some(c) = &self.canvas else { return false };
+        let (from, at) = (Some(c.dc), (zone.x, zone.y));
+        unsafe { BitBlt(dc, at.0, at.1, zone.w, zone.h, from, at.0, at.1, SRCCOPY) }.is_ok()
+    }
+
+    /// Suelta el lienzo mientras no se ve.
+    pub fn sleep(&mut self, r: &Renderer) {
+        self.drop_canvas(r);
+        self.renew();
     }
 
     pub fn show(&mut self, on: bool) {
