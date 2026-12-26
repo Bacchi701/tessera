@@ -120,11 +120,6 @@ pub fn set_efficiency(id: Id, on: bool) -> Result<(), String> {
     }
 }
 
-/// El Administrador de tareas de Windows.
-pub fn windows_own() -> String {
-    win::windows_dir().join(r"System32\Taskmgr.exe").display().to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

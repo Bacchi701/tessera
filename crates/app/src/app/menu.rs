@@ -404,6 +404,10 @@ impl App {
         if !widgets.is_empty() {
             v.push(Item::more("", "Widgets", widgets));
         }
+        if programs::stand_in(&programs::task_manager()).is_some() {
+            let text = tr("Administrador de tareas de Tessera", "Tessera's Task Manager");
+            v.push(flag("", text, s.tools.task_manager, one("tools", "task_manager")));
+        }
         v.extend([
             Item::line(),
             open("", tr("Fondo de pantalla", "Wallpaper"), "ms-settings:personalization-background"),
@@ -754,7 +758,7 @@ impl App {
         }
         match a {
             Act::Run(c) => self.run_command(&c),
-            Act::Open(how, target) => self.report(programs::open_as(how, &target)),
+            Act::Open(how, target) => self.report(self.open(how, &target)),
             Act::Press(keys) => input::press(keys),
             Act::Front(h) => self.activate(h),
             Act::Minimize(all) => all.into_iter().for_each(|h| self.show_window(h, SW_MINIMIZE)),

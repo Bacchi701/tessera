@@ -11,10 +11,6 @@ use tessera_core::geom::Rect;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-fn find(class: &str) -> Option<isize> {
-    win::top_level().into_iter().find(|h| win::class(*h) == class && win::in_taskbar(*h, false)).map(id)
-}
-
 #[test]
 fn clic_derecho_y_atajos() {
     force_effects();
@@ -49,9 +45,9 @@ fn clic_derecho_y_atajos() {
     until("el teclado vuelve", || front() == b);
     right_click(empty, y);
     t.choose("Administrador de tareas");
-    until("administrador de tareas", || find("TaskManagerWindow").is_some());
+    until("administrador de tareas", || find(TAREAS).is_some());
     assert_eq!(menu(), 0);
-    let tasks = find("TaskManagerWindow").unwrap();
+    let tasks = find(TAREAS).unwrap();
     until("delante", || front() == tasks);
     wait(900);
 

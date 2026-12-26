@@ -3,6 +3,7 @@
 
 use std::io::Read;
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use crate::win;
+use crate::{log, win};
 
 /// Clase de la ventana desde la que se abren los programas: Tessera no la toma por uno.
 pub const OWNER: &str = "TesseraAbrir";
@@ -104,6 +105,81 @@ pub fn open_as(how: How, target: &str) -> Result<(), String> {
     // Quien recibió el clic es Tessera, y así lo que se abra puede ponerse delante.
     let _ = unsafe { AllowSetForegroundWindow(child.id()) };
     Ok(())
+}
+
+/// Un programa de Tessera que ocupa el lugar de uno de Windows.
+pub struct Own {
+    pub exe: &'static str,
+    /// Dentro de la carpeta de Windows.
+    pub replaces: &'static str,
+}
+
+pub const OWN: &[Own] = &[Own { exe: "tessera-tareas.exe", replaces: r"System32\Taskmgr.exe" }];
+
+impl Own {
+    fn original(&self) -> String {
+        win::windows_dir().join(self.replaces).display().to_string()
+    }
+}
+
+fn own_dir() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.to_path_buf())
+}
+
+/// El de Tessera que ocupa el lugar de este ejecutable, si está junto a `tessera.exe`.
+pub fn stand_in(path: &str) -> Option<PathBuf> {
+    stand_in_at(&own_dir()?, path)
+}
+
+fn stand_in_at(dir: &Path, path: &str) -> Option<PathBuf> {
+    let own = OWN.iter().find(|o| o.original().eq_ignore_ascii_case(path))?;
+    Some(dir.join(own.exe)).filter(|p| p.is_file())
+}
+
+/// Al revés: a cuál de Windows reemplaza, si es uno de los de Tessera.
+pub fn stands_for(path: &str) -> Option<String> {
+    let dir = own_dir()?;
+    let same = |o: &&Own| dir.join(o.exe).display().to_string().eq_ignore_ascii_case(path);
+    OWN.iter().find(same).map(Own::original)
+}
+
+/// El Administrador de tareas de Windows.
+pub fn task_manager() -> String {
+    win::windows_dir().join(r"System32\Taskmgr.exe").display().to_string()
+}
+
+/// Abre uno de los de Tessera, desde un hilo corto para no parar a nadie. Si no se puede,
+/// o se cierra con un error nada más empezar, abre `instead`.
+pub fn open_own(exe: PathBuf, instead: String) {
+    let body = move || {
+        let mut c = Command::new(&exe);
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            c.current_dir(home);
+        }
+        // Lo que diga por la consola no es de nadie.
+        let quiet = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+        let start = Instant::now();
+        let failed = match quiet.spawn() {
+            Ok(mut child) => {
+                let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(s)) => break !s.success(),
+                        Ok(None) if start.elapsed() < SHOWN => std::thread::sleep(Duration::from_millis(50)),
+                        _ => break false,
+                    }
+                }
+            }
+            Err(_) => true,
+        };
+        if failed {
+            log::line(&format!("{} no se pudo abrir: va el de Windows", exe.display()));
+            if let Err(e) = open(&instead) {
+                log::line(&e);
+            }
+        }
+    };
+    let _ = std::thread::Builder::new().name("propio".into()).stack_size(128 * 1024).spawn(body);
 }
 
 /// Trabajo de ese proceso. Si algo falla, Windows enseña por qué.
@@ -198,9 +274,12 @@ pub fn kill(pid: u32) -> Result<(), String> {
     done.map_err(|e| format!("no se pudo finalizar la tarea: {}", e.message()))
 }
 
+/// Por dónde empieza la dirección de un programa de la lista de instalados.
+pub const LISTED: &str = r"shell:AppsFolder\";
+
 /// Con qué se abre un programa de la lista de instalados.
 pub fn address(id: &str) -> String {
-    if is_steam_game(id) { id.into() } else { format!(r"shell:AppsFolder\{id}") }
+    if is_steam_game(id) { id.into() } else { format!("{LISTED}{id}") }
 }
 
 /// Ejecuta en segundo plano y entrega la primera línea de la salida. `running`
@@ -234,4 +313,25 @@ fn output(argv: &[String], running: Arc<()>) -> Option<String> {
     }
     let buf = reader.join().ok()?;
     String::from_utf8_lossy(&buf).lines().next().map(|l| l.trim().chars().take(200).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solo_reemplaza_si_el_ejecutable_esta() {
+        let dir = std::env::temp_dir().join(format!("tessera-propios-{}", std::process::id()));
+        let (with, empty) = (dir.join("con"), dir.join("sin"));
+        std::fs::create_dir_all(&with).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(with.join("tessera-tareas.exe"), "").unwrap();
+        let windows = win::windows_dir().join(r"system32\TASKMGR.EXE").display().to_string();
+        assert_eq!(stand_in_at(&with, &windows), Some(with.join("tessera-tareas.exe")));
+        assert_eq!(stand_in_at(&empty, &windows), None);
+        for other in [r"C:\Windows\System32\notepad.exe", r"D:\otro\taskmgr.exe", ""] {
+            assert_eq!(stand_in_at(&with, other), None);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

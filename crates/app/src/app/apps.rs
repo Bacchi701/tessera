@@ -3,6 +3,7 @@
 
 use super::{App, T_APPS, WM_INDEX};
 use crate::index::{self, Index};
+use crate::programs::How;
 use crate::surface::Pixels;
 use crate::win::{self, id};
 use crate::{helper, icons, log, paths, programs};
@@ -251,7 +252,7 @@ impl App {
         let Some(a) = self.apps.get(i) else { return };
         let Some(first) = a.windows.first().copied() else {
             let target = a.launch.clone();
-            return self.report(programs::open(&target));
+            return self.report(self.open(How::Normal, &target));
         };
         // Desde la vista general se va a él, aunque sea el que se estaba usando.
         if !a.windows.contains(&self.foreground) || self.overview.is_some() {
@@ -270,7 +271,7 @@ impl App {
     pub(super) fn new_window(&mut self, i: usize) {
         if let Some(a) = self.apps.get(i) {
             let target = a.launch.clone();
-            self.report(programs::open(&target));
+            self.report(self.open(How::Normal, &target));
         }
     }
 

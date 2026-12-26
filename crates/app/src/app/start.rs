@@ -6,6 +6,7 @@ use super::apps::image_id;
 use super::menu::{About, At, Tweak};
 use super::panel::View;
 use crate::index::{self, Index, Pictures};
+use crate::programs::How;
 use crate::surface::{Renderer, Surface};
 use crate::usage::Usage;
 use crate::win::wheel_lines;
@@ -388,11 +389,11 @@ impl App {
                     self.report(saved);
                 }
                 self.close_panel(false);
-                self.report(programs::open(&programs::address(&id)));
+                self.report(self.open(How::Normal, &programs::address(&id)));
             }
             Some(Act::Open(target)) => {
                 self.close_panel(false);
-                self.report(programs::open(&target));
+                self.report(self.open(How::Normal, &target));
             }
             Some(Act::Copy(text)) => {
                 clipboard::copy(self.main, &text);

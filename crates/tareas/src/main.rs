@@ -42,7 +42,7 @@ fn main() {
     let code = frame::run(options, |waker, kept| Box::new(pages::Tasks::new(waker, kept)));
     if code == frame::STUCK {
         // El que hay abierto no contesta: que al menos salga uno.
-        let _ = programs::open(&act::windows_own());
+        let _ = programs::open(&programs::task_manager());
     }
     std::process::exit(code);
 }

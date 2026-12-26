@@ -1794,6 +1794,18 @@ impl App {
         }
     }
 
+    /// Abre algo elegido en la barra, el inicio o un menú: con el programa de Tessera que
+    /// ocupa su lugar, si lo hay.
+    fn open(&self, how: programs::How, target: &str) -> Result<(), String> {
+        let exe = self.index.exe_of(target);
+        let own = programs::stand_in(exe).filter(|_| how == programs::How::Normal && self.settings.tools.task_manager);
+        match own {
+            Some(own) => programs::open_own(own, exe.into()),
+            None => programs::open_as(how, target)?,
+        }
+        Ok(())
+    }
+
     fn run_command(&mut self, cmd: &Command) {
         // Con la vista general abierta, lo que no sea cosa del sonido sale antes de ella.
         let stays = matches!(cmd, Command::Overview | Command::Volume(_) | Command::Mute | Command::Media(_));
@@ -1953,13 +1965,14 @@ impl App {
     /// ninguna, para no añadir ni un microsegundo a sus pulsaciones.
     fn watch_keys(&mut self) {
         let k = &self.settings.keyboard;
-        let some = k.win || k.alt_tab || k.hold_for_help || !self.hooked.is_empty();
+        let tasks = self.settings.tools.task_manager && programs::stand_in(&programs::task_manager()).is_some();
+        let some = k.win || k.alt_tab || k.hold_for_help || tasks || !self.hooked.is_empty();
         if !some || self.fullscreen.is_some() || self.activity.locked {
             self.keys = None;
         } else if self.keys.is_none() {
             let one = |(chord, c): &(Chord, Command)| Shortcut { chord: *chord, tiled: matches!(c, Command::Snap(_)) };
             let shortcuts = self.hooked.iter().map(one).collect();
-            let watch = input::Watch { win: k.win, alt_tab: k.alt_tab, help: k.hold_for_help, shortcuts };
+            let watch = input::Watch { win: k.win, alt_tab: k.alt_tab, help: k.hold_for_help, tasks, shortcuts };
             self.keys = Keys::new(id(self.main), watch);
             if self.keys.is_none() {
                 log::line("no se pudieron vigilar la tecla Windows y Alt+Tab");

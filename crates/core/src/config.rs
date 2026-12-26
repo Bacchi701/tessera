@@ -34,6 +34,7 @@ struct Raw {
     taskbar: Taskbar,
     launcher: Launcher,
     keyboard: Keyboard,
+    tools: Tools,
     system: System,
     bar: Vec<RawBar>,
     widget: Vec<RawWidget>,
@@ -227,6 +228,19 @@ pub struct Keyboard {
 impl Default for Keyboard {
     fn default() -> Self {
         Self { win: false, alt_tab: false, win_shortcuts: true, hold_for_help: true }
+    }
+}
+
+/// Programas de Tessera que ocupan el lugar de uno de Windows.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Tools {
+    /// El Administrador de tareas, también con Ctrl+Mayús+Esc.
+    pub task_manager: bool,
+}
+impl Default for Tools {
+    fn default() -> Self {
+        Self { task_manager: true }
     }
 }
 
@@ -485,6 +499,7 @@ pub struct Settings {
     pub taskbar: Taskbar,
     pub launcher: Launcher,
     pub keyboard: Keyboard,
+    pub tools: Tools,
     pub look: Look,
     /// Cómo se llama en el tema el color de acento.
     pub accent_name: &'static str,
@@ -833,6 +848,7 @@ impl Settings {
             taskbar: raw.taskbar,
             launcher: raw.launcher,
             keyboard: raw.keyboard,
+            tools: raw.tools,
             look,
             accent_name,
             apps,
@@ -885,6 +901,8 @@ mod tests {
         assert_eq!(s.shortcut(&Command::Close), "Win+A");
         assert_eq!(s.shortcut(&Command::Panel(crate::command::Panel::Controls)), "");
         assert!(Settings::parse("[keyboard]\nwin_shortcuts = false").unwrap().win_keys.is_empty());
+        assert!(s.tools.task_manager);
+        assert!(!Settings::parse("[tools]\ntask_manager = false").unwrap().tools.task_manager);
     }
 
     #[test]

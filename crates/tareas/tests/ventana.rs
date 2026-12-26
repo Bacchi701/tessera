@@ -1,0 +1,102 @@
+//! La ventana corriente de los programas que van aparte.
+#![cfg(windows)]
+
+#[path = "../../app/tests/comun/mod.rs"]
+mod comun;
+
+use comun::*;
+use std::process::Command;
+use tessera_app::win::{self, hwnd};
+use tessera_core::config::DEFAULT;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+#[test]
+fn ventana() {
+    let mut t = Tareas::start(DEFAULT);
+    wait(500);
+    capture("t-ventana");
+    println!("{}", t.view());
+
+    // Se abre una sola vez.
+    let _ = unsafe { ShowWindow(hwnd(t.hwnd), SW_MINIMIZE) };
+    let mut second = Command::new(exe("tessera-tareas.exe")).spawn().unwrap();
+    until("la segunda se va", || second.try_wait().unwrap().is_some());
+    assert_eq!(second.wait().unwrap().code(), Some(0));
+    until("vuelve delante", || front() == t.hwnd);
+    assert_eq!(win::top_level().into_iter().filter(|h| win::class(*h) == TAREAS).count(), 1);
+    wait(400);
+
+    // Se repinta al destaparla: igual que antes de taparla. La columna de páginas no cambia sola.
+    let r = win::visible_rect(hwnd(t.hwnd)).unwrap();
+    let column = |r: tessera_core::geom::Rect| -> Vec<u32> {
+        (0..40).map(|i| pixel(r.x + 20 + i * 3, r.y + 60 + i * 4)).collect()
+    };
+    let before = column(r);
+    let over = open("encima", NORMAL);
+    let place = SWP_SHOWWINDOW | SWP_NOACTIVATE;
+    unsafe { SetWindowPos(hwnd(over), Some(HWND_TOPMOST), r.x, r.y, r.w, r.h, place) }.unwrap();
+    until("tapada", || looks(r.center(), 0xFFFFFF));
+    close(over);
+    until("destapada", || column(r) == before);
+
+    // Se dibuja mientras cambia de tamaño, sin soltar el botón.
+    let (mut had, none) = (windows::core::BOOL(0), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    unsafe {
+        SystemParametersInfoW(SPI_GETDRAGFULLWINDOWS, 0, Some(&mut had as *mut _ as _), none).unwrap();
+        SystemParametersInfoW(SPI_SETDRAGFULLWINDOWS, 1, None, none).unwrap();
+        SetWindowPos(hwnd(t.hwnd), None, 40, 40, 700, 500, SWP_NOZORDER).unwrap();
+    }
+    wait(400);
+    let r = win::visible_rect(hwnd(t.hwnd)).unwrap();
+    let inside = pixel(r.right() - 12, r.bottom() - 6);
+    let _ = unsafe { SetCursorPos(r.right() - 1, r.center().1) };
+    wait(100);
+    press(MOUSEEVENTF_LEFTDOWN);
+    wait(100);
+    glide((r.right() + 180, r.center().1));
+    wait(300);
+    let wide = win::visible_rect(hwnd(t.hwnd)).unwrap();
+    capture("t-estirada");
+    let drawn = looks((wide.right() - 12, wide.bottom() - 6), inside);
+    press(MOUSEEVENTF_LEFTUP);
+    unsafe { SystemParametersInfoW(SPI_SETDRAGFULLWINDOWS, had.0 as u32, None, none).unwrap() };
+    assert!(wide.w > r.w + 100, "{r:?} {wide:?}");
+    assert!(drawn, "lo nuevo no se dibuja hasta soltar");
+
+    // Un hueco estrecho, como los del mosaico.
+    unsafe { SetWindowPos(hwnd(t.hwnd), None, 40, 40, 300, 300, SWP_NOZORDER).unwrap() };
+    wait(500);
+    capture("t-estrecha");
+    println!("estrecha {:?}", win::visible_rect(hwnd(t.hwnd)));
+
+    // Al cerrarla no queda nada.
+    close(t.hwnd);
+    until_ms(1000, "proceso fuera", || t.child.try_wait().unwrap().is_some());
+    drop(t);
+
+    // Vuelve a una pantalla que existe, y en claro.
+    let kept = r#"{"rect":{"x":-9000,"y":-9000,"w":800,"h":600},"own":{"page":"performance"}}"#;
+    let light = DEFAULT.replace(
+        "fondo = \"#11131AF2\", panel = \"#1A1D27CC\", texto = \"#E6E8EF\"",
+        "fondo = \"#F4F5F9F2\", panel = \"#FFFFFFCC\", texto = \"#1B1D26\"",
+    );
+    assert_ne!(light, DEFAULT);
+    let t = Tareas::start_after(&light, kept);
+    let r = win::visible_rect(hwnd(t.hwnd)).unwrap();
+    let (x, y) = r.center();
+    assert!(win::screens()[0].work.contains(x, y), "{r:?}");
+    wait(4000);
+    capture("t-rendimiento");
+    let v = t.view();
+    println!("{}", v["meters"]);
+    assert_eq!(v["page"], "performance");
+    // Procesador, memoria y red salen en cualquier equipo.
+    assert!(v["meters"].as_array().unwrap().len() >= 3);
+
+    chord(&[VK_CONTROL, VK_3]);
+    until("inicio", || t.view()["page"] == "startup");
+    wait(400);
+    capture("t-inicio");
+    println!("{}", t.view()["entries"]);
+}
