@@ -240,25 +240,23 @@ fn inicio() {
         wheel(2.0);
         still();
     }
-    let options = |name: &str, keys: &[VIRTUAL_KEY], picture: &str| {
+    let options = |name: &str, steps: &[&str], picture: &str| {
         let r = place(&format!("Pick({})", number(name).unwrap())).unwrap();
-        click_with([MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP], r.x + 20, r.y + r.h / 2);
-        let menu = || unsafe { FindWindowW(w!("#32768"), None) }.is_ok_and(|h| visible(id(h)));
-        until("menú", menu);
-        for (i, k) in keys.iter().enumerate() {
-            tap(*k);
-            if i + 2 == keys.len() {
+        right_click(r.x + 20, r.y + r.h / 2);
+        for (i, s) in steps.iter().enumerate() {
+            until(s, || t.item(s).is_some());
+            if i + 1 == steps.len() {
                 wait(300);
                 capture(picture);
             }
+            t.choose(s);
         }
-        until("menú cerrado", || !menu());
+        until("menú cerrado", || state()["menu"].is_null());
     };
-    options("Juego de prueba", &[VK_DOWN, VK_DOWN, VK_RETURN], "menu");
+    options("Juego de prueba", &["Fijar en el inicio"], "menu");
     until("fijado", || now()[0].items.contains(&"Juego de prueba".to_string()));
     assert!(panel().is_some(), "el inicio sigue abierto");
-    // Y se lleva a otro grupo: el último renglón, y dentro el tercero.
-    options("Juego de prueba", &[VK_UP, VK_RIGHT, VK_DOWN, VK_DOWN, VK_RETURN], "mover");
+    options("Juego de prueba", &["Mover al grupo", Group::Media.title(true)], "mover");
     let inside = |title: &str, name: &str| {
         now().iter().any(|s| s.fold.is_some() && s.title == title && s.items.iter().any(|n| n == name))
     };
