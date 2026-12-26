@@ -91,8 +91,9 @@ el tamaño con el ratón; las demás se van acomodando mientras tanto.
 
 En el menú de Tessera, «Salir y dejar Windows como estaba» muestra las ventanas ocultas,
 devuelve la barra de tareas y los ajustes de Windows a sus valores originales y quita el
-inicio automático y la tarea programada. `tesserac restore` hace lo mismo desde una
-terminal. Después solo queda borrar la carpeta.
+inicio automático, la tarea programada y, si lo activaste, el ayudante de administrador.
+Después solo queda borrar la carpeta. `tesserac restore` hace lo mismo desde una terminal,
+salvo quitar ese ayudante.
 
 Tessera es un único proceso. Si se cierra de forma inesperada, Windows lo nota y devuelve
 las ventanas y la barra por sí solo: de eso se ocupa una tarea del Programador de tareas,
