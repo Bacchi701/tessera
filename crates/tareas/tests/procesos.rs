@@ -30,7 +30,7 @@ fn alive(c: &mut Child) -> bool {
 fn procesos() {
     let t = Tessera::start(DEFAULT);
     let a = open("azul", NORMAL);
-    until("en el mosaico", || t.tile(a).is_some());
+    until("en el mosaico y activa", || t.tile(a).is_some() && t.ask("query state")["foreground"] == a);
     t.ask("send 2");
     until("en otro escritorio", || !visible(a));
 

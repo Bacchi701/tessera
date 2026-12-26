@@ -95,6 +95,7 @@ const T_MENU: usize = 15;
 const T_TUCK: usize = 16;
 const T_PREVIEW: usize = 17;
 const T_GLASS: usize = 18;
+const T_FRONT: usize = 19;
 
 /// Lo que se da a un programa ocupado para enseñar u ocultar su ventana.
 const TURN: Duration = Duration::from_secs(5);
@@ -918,6 +919,11 @@ impl App {
             T_VERIFY => {
                 self.stop_timer(T_VERIFY);
                 self.verify();
+                self.recheck_foreground();
+            }
+            T_FRONT => {
+                self.stop_timer(T_FRONT);
+                self.recheck_foreground();
             }
             T_SCREENS => {
                 self.stop_timer(T_SCREENS);
@@ -1226,10 +1232,23 @@ impl App {
         }
     }
 
+    /// Por si el aviso de la última ventana activa llegó antes de que lo fuera.
+    fn recheck_foreground(&mut self) {
+        let w = unsafe { GetForegroundWindow() };
+        if !w.is_invalid() && id(w) != self.foreground {
+            self.on_foreground();
+        }
+    }
+
     fn on_foreground(&mut self) {
         let w = unsafe { GetForegroundWindow() };
-        // Sin primer plano (transición) o una ventana propia: nada que cambiar.
-        if w.is_invalid() || win::pid(w) == std::process::id() || win::class(w) == programs::OWNER {
+        if w.is_invalid() {
+            // Entre una ventana y otra. El aviso ya ha llegado y no se repite.
+            self.timer(T_FRONT, 60);
+            return;
+        }
+        // Una ventana propia: nada que cambiar.
+        if win::pid(w) == std::process::id() || win::class(w) == programs::OWNER {
             return;
         }
         let h = id(w);

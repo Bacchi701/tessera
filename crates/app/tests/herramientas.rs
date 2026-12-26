@@ -50,6 +50,7 @@ fn administrador_de_tareas() {
         let all = s["apps"].as_array().cloned().unwrap_or_default();
         all.iter().find(|a| a["windows"].as_array().is_some_and(|w| w.contains(&h.into()))).map(|a| a["key"].clone())
     };
+    until("lista de programas", || t.ask("query state")["installed"].as_u64().unwrap() > 5);
     esc();
     until("el de Tessera", || find(TAREAS).is_some());
     let ours = find(TAREAS).unwrap();
