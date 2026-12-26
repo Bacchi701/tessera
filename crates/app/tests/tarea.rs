@@ -96,16 +96,29 @@ fn un_solo_proceso_que_windows_vigila() {
     tap(VK_ESCAPE);
     until("inicio cerrado", || panel().is_none());
     // Mantenida enseña los atajos hasta que se suelta. Un teclado repite la que se mantiene.
-    for _ in 0..40 {
-        key(VK_LWIN, true);
-    }
-    until("hoja de atajos", || request("query state").unwrap()["data"]["shows"]["keys"] == true);
+    let sheet = || request("query state").unwrap()["data"]["shows"]["keys"] == true;
+    let hold = || {
+        (0..40).for_each(|_| key(VK_LWIN, true));
+        until("hoja de atajos", sheet);
+    };
+    // El menú Inicio de Windows y su búsqueda.
+    let windows = || win::class(win::hwnd(front())) == "Windows.UI.Core.CoreWindow";
+    hold();
     wait(300);
     capture("t-hoja");
     key(VK_LWIN, false);
     until("se va al soltarla", || panel().is_none());
-    wait(500);
-    assert!(panel().is_none(), "ni se abre el inicio");
+    wait(1000);
+    assert!(panel().is_none() && !windows(), "ni se abre el inicio ni el de Windows");
+    // Con la hoja a la vista se puede usar uno de ellos.
+    hold();
+    tap(VK_A);
+    until("otro panel en vez de la hoja", || panel().is_some() && !sheet());
+    key(VK_LWIN, false);
+    wait(1000);
+    assert!(panel().is_some_and(|p| p == front()), "sigue a la vista");
+    tap(VK_ESCAPE);
+    until("cerrado", || panel().is_none());
 
     // A la fuerza, con una ventana en otro escritorio y la barra de Windows quitada: todo
     // vuelve a su sitio, y un programa abierto desde Tessera sigue.

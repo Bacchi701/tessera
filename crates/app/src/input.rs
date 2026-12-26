@@ -171,21 +171,21 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 flag.store(false, Relaxed);
             }
         } else if down {
-            // Mientras sigue pulsada se repite sola: no hace falta ningún reloj.
+            // Mientras sigue pulsada se repite sola: no hace falta ningún reloj. Pero cada vez
+            // que se repite, Windows vuelve a estar dispuesto a abrir su menú.
+            HUSHED.store(false, Relaxed);
             let long = k.time.wrapping_sub(WIN_SINCE.load(Relaxed)) >= HOLD;
             if long && !WIN_USED.load(Relaxed) && wanted(|w| w.help) {
                 WIN_USED.store(true, Relaxed);
                 HELPING.store(true, Relaxed);
-                hush();
                 tell(HELP);
             }
         } else if WIN_DOWN.swap(false, Relaxed) {
-            if HELPING.swap(false, Relaxed) {
-                tell(HELPED);
-            } else if !WIN_USED.load(Relaxed) && wanted(|w| w.win) {
+            let helped = HELPING.swap(false, Relaxed);
+            if helped || !WIN_USED.load(Relaxed) && wanted(|w| w.win) {
                 // Llega antes de que se suelte la de Windows, que sigue en espera.
                 hush();
-                tell(LAUNCHER);
+                tell(if helped { HELPED } else { LAUNCHER });
             }
         }
         return next();
