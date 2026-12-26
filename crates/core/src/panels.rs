@@ -92,6 +92,7 @@ pub fn symbol(name: &str) -> Option<char> {
         "devices" => '\u{E772}',
         "disk" => '\u{EDA2}',
         "report" => '\u{E9F9}',
+        "copy" => '\u{E8C8}',
         "overview" => '\u{E7C4}',
         _ => return None,
     })

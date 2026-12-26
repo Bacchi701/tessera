@@ -50,6 +50,11 @@ fn load() -> State {
     std::fs::read(file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
+/// Las ventanas que Tessera tiene ocultas ahora, para otro proceso.
+pub fn hidden_on_disk() -> Vec<isize> {
+    load().hidden.iter().filter_map(alive).map(win::id).collect()
+}
+
 /// Consulta el estado actual.
 pub fn get<T>(f: impl FnOnce(&State) -> T) -> T {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
