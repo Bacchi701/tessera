@@ -26,9 +26,9 @@ fn main() {
         ["--ayudante"] => helper::run(),
         [what @ (helper::INSTALL | helper::REMOVE)] => {
             let r = if *what == helper::INSTALL { helper::install() } else { helper::remove() };
+            // Lo apunta quien lo pidió, que no tiene permisos de administrador.
             if let Err(e) = r {
-                log::line(&format!("ayudante de administrador: {e}"));
-                std::process::exit(1);
+                std::process::exit(e.raw_os_error().unwrap_or(1));
             }
         }
         // Sin órdenes lo abre el usuario, o Windows al iniciar la sesión.

@@ -103,9 +103,10 @@ programa dueño de cada icono igual que los manda Windows.
 - **Sin privilegios.** Tessera no se ejecuta como administrador ni instala servicios o
   controladores. El ayudante opcional (`helper.rs`) sí es de administrador, pero solo
   acepta dos mensajes numéricos: colocar una ventana y mostrarla u ocultarla. Vive en
-  Archivos de programa, que un programa normal no puede modificar, y se quita desde el
-  mismo menú. Tessera tampoco puede cambiarlo: cuando una versión trae uno distinto, lo
-  ofrece una vez y Windows vuelve a pedir confirmación.
+  Archivos de programa, que un programa normal no puede modificar, no escribe nada en las
+  carpetas del usuario y se quita desde el mismo menú. Tessera tampoco puede cambiarlo:
+  cuando una versión trae uno distinto, lo ofrece una vez y Windows vuelve a pedir
+  confirmación.
 - **DLL solo del sistema.** El ejecutable no busca bibliotecas en su propia carpeta,
   así que un archivo dejado en Descargas no puede colarse.
 - **Sin red.** No se conecta a internet ni envía datos: buscar en la web abre tu

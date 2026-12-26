@@ -10,6 +10,9 @@
 //! necesita. En cuanto la deja en su sitio se cierra: solo sigue en marcha mientras
 //! tenga alguna oculta, porque nadie más podría volver a mostrarla.
 //!
+//! Con esos permisos no se escribe nada en las carpetas del usuario, donde cualquier
+//! programa podría poner en su lugar un enlace a un archivo de Windows.
+//!
 //! Tessera no puede cambiarlo por su cuenta. Cuando una versión trae uno distinto,
 //! ofrece actualizarlo al abrirla; mientras tanto, el anterior sigue sirviendo.
 
@@ -165,19 +168,21 @@ pub fn elevate(what: &str, owner: HWND) -> bool {
         let mut code = 1;
         let _ = GetExitCodeProcess(info.hProcess, &mut code);
         let _ = CloseHandle(info.hProcess);
+        if code != 0 {
+            log::line(&format!("ayudante de administrador: {}", std::io::Error::from_raw_os_error(code as i32)));
+        }
         code == 0
     }
 }
 
 // -------------------------------------------------- instalación, ya elevada
 
-pub fn install() -> Result<(), String> {
-    let dir = dir().ok_or("no se encontró Archivos de programa")?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+pub fn install() -> std::io::Result<()> {
+    let dir = dir().ok_or(std::io::ErrorKind::NotFound)?;
+    std::fs::create_dir_all(&dir)?;
     let file = dir.join(FILE);
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::fs::copy(me, &file).map_err(|e| e.to_string())?;
-    let sid = win::user_sid().map_err(|e| e.message())?;
+    std::fs::copy(std::env::current_exe()?, &file)?;
+    let sid = win::user_sid()?;
     let path = file.display().to_string().replace('&', "&amp;").replace('<', "&lt;");
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -196,7 +201,7 @@ pub fn install() -> Result<(), String> {
     );
     let xml_file = dir.join("tarea.xml");
     let units: Vec<u8> = [0xFEFFu16].into_iter().chain(xml.encode_utf16()).flat_map(u16::to_le_bytes).collect();
-    std::fs::write(&xml_file, units).map_err(|e| e.to_string())?;
+    std::fs::write(&xml_file, units)?;
     let made =
         programs::system_wait("schtasks.exe", &["/create", "/f", "/tn", TASK, "/xml", &xml_file.display().to_string()]);
     let _ = std::fs::remove_file(&xml_file);
@@ -207,7 +212,7 @@ pub fn install() -> Result<(), String> {
         dismiss();
         let _ = std::fs::remove_file(dir.join(OLD));
     }
-    made
+    made.map_err(std::io::Error::other)
 }
 
 /// Cierra el que esté en marcha y espera a que suelte su archivo.
@@ -223,7 +228,7 @@ fn dismiss() {
     }
 }
 
-pub fn remove() -> Result<(), String> {
+pub fn remove() -> std::io::Result<()> {
     dismiss();
     let r = programs::system_wait("schtasks.exe", &["/delete", "/f", "/tn", TASK]);
     if let Some(d) = dir() {
@@ -233,7 +238,7 @@ pub fn remove() -> Result<(), String> {
         // Solo si quedó vacía.
         let _ = std::fs::remove_dir(d);
     }
-    r
+    r.map_err(std::io::Error::other)
 }
 
 // --------------------------------------------------------------- el ayudante
@@ -308,7 +313,6 @@ pub fn run() {
         for m in [PLACE, SHOW] {
             let _ = ChangeWindowMessageFilterEx(me, m, MSGFLT_ALLOW, None);
         }
-        log::line("ayudante de administrador en marcha");
         // Atiende lo que haya. Devuelve si había órdenes y si toca irse ya.
         let attend = || {
             let (mut m, mut orders, mut quit) = (MSG::default(), false, false);
