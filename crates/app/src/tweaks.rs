@@ -93,6 +93,13 @@ pub fn set_dark(on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Lo mismo con los efectos de transparencia.
+pub fn set_transparent(on: bool) -> Result<(), String> {
+    write(THEMES, "EnableTransparency", Some(on as u32))?;
+    broadcast();
+    Ok(())
+}
+
 /// Aplica lo pedido y devuelve a su valor original lo que ya no se pide.
 pub fn apply(s: &System) -> Result<(), String> {
     // Dos recargas seguidas no deben mezclarse.

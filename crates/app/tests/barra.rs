@@ -6,6 +6,7 @@ mod comun;
 
 use comun::*;
 use std::time::Instant;
+use tessera_app::tweaks;
 use tessera_app::win::{self, id};
 use tessera_core::config::DEFAULT;
 use tessera_core::geom::Rect;
@@ -74,6 +75,16 @@ fn se_esconde_y_vuelve() {
     wait(400);
     capture("b-vidrio");
     assert!(legible(item()), "el vidrio lo tapa");
+
+    // Si es Windows quien no deja que haya vidrio, el menú lo dice y lo arregla.
+    let notice = || t.item("Activar la transparencia").is_some();
+    assert!(!notice());
+    tweaks::set_transparent(false).unwrap();
+    until("el menú avisa", || notice() && !glass());
+    capture("b-sin-transparencia");
+    t.choose("Activar la transparencia");
+    until("ya no hace falta", || !notice() && flag(true) && glass() == had);
+    assert!(tweaks::is_transparent());
 
     // Más grande con todo lo que lleva dentro: las ventanas le hacen sitio y los menús que
     // hay encima se apartan.

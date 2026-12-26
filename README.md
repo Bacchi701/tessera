@@ -39,7 +39,8 @@ El **botón derecho** da acciones rápidas en cada cosa:
 
 - En un hueco de la barra: Administrador de tareas, configuración, capturas, el mosaico
   y **Personalizar**: vidrio, animaciones, colores, tamaño de la barra o que se esconda
-  sola y vuelva al llevar el ratón al borde.
+  sola y vuelva al llevar el ratón al borde. Si pides vidrio y Windows no lo permite, ahí
+  pone por qué y se activa con un clic.
 - En un programa: sus ventanas, abrirlo como administrador, abrir su carpeta, llevarlo a
   otro escritorio, sacarlo del mosaico, cerrarlo o terminarlo.
 - En el inicio, las herramientas de Windows, como `Windows` + `X`. En el reloj, sonido, red
