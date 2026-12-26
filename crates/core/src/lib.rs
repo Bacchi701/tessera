@@ -24,6 +24,7 @@ pub mod rules;
 pub mod search;
 pub mod sheet;
 pub mod start;
+pub mod tasks;
 pub mod template;
 pub mod ui;
 pub mod wm;
