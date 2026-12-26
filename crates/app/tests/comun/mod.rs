@@ -531,6 +531,18 @@ pub fn contrast(r: Rect) -> u32 {
     high - low
 }
 
+/// Lo claro que es de media un trozo de la pantalla, de 0 a 255.
+pub fn lightness(r: Rect) -> u32 {
+    let (info, px) = shot();
+    let light = |x: i32, y: i32| {
+        let at = (((info.biHeight - 1 - y) * info.biWidth + x) * 4) as usize;
+        px[at..at + 3].iter().map(|c| *c as u32).sum::<u32>() / 3
+    };
+    let sum: u32 =
+        (r.y..r.bottom()).flat_map(|y| (r.x..r.right()).map(move |x| (x, y))).map(|(x, y)| light(x, y)).sum();
+    sum / (r.w * r.h) as u32
+}
+
 fn screen_bmp() -> Vec<u8> {
     let (info, px) = shot();
     let mut out = Vec::with_capacity(px.len() + 54);

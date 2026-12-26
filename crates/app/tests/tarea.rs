@@ -82,7 +82,13 @@ fn un_solo_proceso_que_windows_vigila() {
     // Ofrece una vez ocupar el lugar de las herramientas de Windows.
     let question = || find("#32770").filter(|h| win::title(win::hwnd(*h)) == "Tessera");
     until("la pregunta", || question().is_some());
-    wait(1500);
+    // Y se ve: es casi blanca, y debajo está la Terminal, casi negra.
+    let shown = Instant::now();
+    until("la pregunta a la vista", || {
+        let r = question().and_then(|h| win::visible_rect(win::hwnd(h))).unwrap();
+        lightness(r.inset(20)) > 170
+    });
+    println!("a la vista a los {:?}", shown.elapsed());
     capture("t-ofrece");
     let no = WPARAM(IDNO.0 as usize);
     let _ = unsafe { PostMessageW(question().map(win::hwnd), WM_COMMAND, no, LPARAM(0)) };
