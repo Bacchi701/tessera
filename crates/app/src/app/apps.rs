@@ -134,11 +134,8 @@ impl App {
             self.apps.clear();
             return;
         }
-        let shown: Vec<isize> = win::top_level()
-            .into_iter()
-            .filter(|w| win::in_taskbar(*w, self.hidden.contains(&id(*w))))
-            .map(id)
-            .collect();
+        let shown: Vec<isize> =
+            win::top_level().into_iter().filter(|w| win::in_taskbar(*w, self.is_away(id(*w)))).map(id).collect();
         self.owners.retain(|h, _| shown.contains(h));
         self.calls.retain(|h, _| shown.contains(h));
 

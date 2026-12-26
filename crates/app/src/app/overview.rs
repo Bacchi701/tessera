@@ -270,7 +270,7 @@ impl App {
         let mut out = vec![];
         for w in order.iter().rev() {
             let h = id(*w);
-            let entering = show.contains(&h) && self.wm.workspace_of(h) == Some(m.active);
+            let entering = self.is_entering(m, h, show);
             if !entering && !unsafe { IsWindowVisible(*w).as_bool() && !IsIconic(*w).as_bool() } {
                 continue;
             }

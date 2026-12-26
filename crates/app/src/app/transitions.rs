@@ -124,8 +124,8 @@ impl App {
             if self.is_above(m.id, *w) {
                 continue;
             }
-            let entering = show.contains(&h) && self.wm.workspace_of(h) == Some(m.active);
-            if !entering && (!unsafe { IsWindowVisible(*w) }.as_bool() || unsafe { IsIconic(*w) }.as_bool()) {
+            let entering = self.is_entering(m, h, show);
+            if !entering && !unsafe { IsWindowVisible(*w).as_bool() && !IsIconic(*w).as_bool() } {
                 continue;
             }
             let Some(real) = win::visible_rect(*w).filter(|r| r.w > 1 && r.h > 1) else { continue };
@@ -167,6 +167,12 @@ impl App {
             out.push(a);
         }
         Some(out)
+    }
+
+    /// Vuelve a su escritorio con este cambio, o ya se le mandó volver y aún no ha salido.
+    pub(super) fn is_entering(&self, m: &Monitor, h: isize, show: &[isize]) -> bool {
+        let coming = || self.is_turning(h) && !unsafe { IsWindowVisible(win::hwnd(h)) }.as_bool();
+        self.wm.workspace_of(h) == Some(m.active) && (show.contains(&h) || coming())
     }
 
     /// Hacia dónde queda, en píxeles, lo que entra: los escritorios están en fila, y el

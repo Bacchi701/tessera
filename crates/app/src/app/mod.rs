@@ -95,6 +95,8 @@ const T_MENU: usize = 15;
 const T_TUCK: usize = 16;
 const T_PREVIEW: usize = 17;
 
+/// Lo que se da a un programa ocupado para enseñar u ocultar su ventana.
+const TURN: Duration = Duration::from_secs(5);
 /// Veces que se mira si ya llegó el ayudante, cada 80 ms.
 const HELPER_TRIES: u8 = 40;
 
@@ -266,6 +268,8 @@ struct App {
     /// Los que atiende el gancho del teclado, porque Windows no deja registrarlos.
     hooked: Vec<(Chord, Command)>,
     hidden: HashSet<isize>,
+    /// Las que se ha mandado enseñar u ocultar y aún no lo han hecho, y desde cuándo.
+    turning: HashMap<isize, Instant>,
     /// Monitor en el que se midió y bordes invisibles de cada ventana.
     shadows: HashMap<isize, (isize, [i32; 4])>,
     /// Ventanas recién añadidas: se colocan aunque sigan maximizadas.
@@ -417,6 +421,7 @@ impl App {
                 hotkeys: vec![],
                 hooked: vec![],
                 hidden: HashSet::new(),
+                turning: HashMap::new(),
                 shadows: HashMap::new(),
                 fresh: HashSet::new(),
                 denied: HashSet::new(),
@@ -930,6 +935,12 @@ impl App {
             | EVENT_OBJECT_UNCLOAKED => self.app_window_changed(h),
             _ => {}
         }
+        // Ya ha hecho lo que se le mandó.
+        if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE)
+            && self.hidden.contains(&h) == (event == EVENT_OBJECT_HIDE)
+        {
+            self.turning.remove(&h);
+        }
         match event {
             EVENT_SYSTEM_FOREGROUND => self.on_foreground(),
             EVENT_OBJECT_DESTROY => {
@@ -1008,6 +1019,17 @@ impl App {
         self.timer(T_CHECK, 60);
     }
 
+    /// Se le mandó enseñarse u ocultarse y todavía no ha tenido tiempo: primero sale el
+    /// escenario y después lo hace su programa. Hasta entonces, que se vea o no no dice nada.
+    fn is_turning(&self, h: isize) -> bool {
+        self.turning.get(&h).is_some_and(|t| t.elapsed() < TURN)
+    }
+
+    /// No se ve porque la ocultó Tessera o porque aún no ha vuelto, pero sigue abierta.
+    fn is_away(&self, h: isize) -> bool {
+        self.hidden.contains(&h) || self.is_turning(h)
+    }
+
     /// Compara una ventana con lo que sabemos de ella. Se hace con un pequeño
     /// retraso porque ocultar y mostrar es asíncrono y los avisos llegan tarde.
     fn check(&mut self, h: isize, tries: u8) -> bool {
@@ -1015,16 +1037,21 @@ impl App {
         if !unsafe { IsWindow(Some(w)) }.as_bool() {
             return self.forget(h);
         }
-        if self.hidden.contains(&h) {
-            if self.leaving.contains(&h) {
-                return false;
-            }
-            let visible = unsafe { IsWindowVisible(w).as_bool() && !IsHungAppWindow(w).as_bool() };
+        let visible = unsafe { IsWindowVisible(w) }.as_bool();
+        let hidden = self.hidden.contains(&h);
+        if visible == hidden && self.is_turning(h) {
+            self.check_later(h, tries);
+            return false;
+        }
+        if hidden {
             // El programa se mostró por su cuenta: se va a su escritorio.
-            return visible && self.wm.on_focus(h);
+            return visible && !unsafe { IsHungAppWindow(w) }.as_bool() && self.wm.on_focus(h);
         }
         match (win::classify(w), self.wm.is_managed(h)) {
-            (Kind::Skip, true) => self.forget(h),
+            (Kind::Skip, true) => {
+                self.app_window_changed(h);
+                self.forget(h)
+            }
             (Kind::Tile | Kind::Fixed | Kind::Float, false) => self.try_add(h),
             (Kind::Untitled, false) if tries < 5 => {
                 self.check_later(h, tries + 1);
@@ -1130,6 +1157,7 @@ impl App {
         self.pending.remove(&h);
         self.stubborn.remove(&h);
         self.asked.remove(&h);
+        self.turning.remove(&h);
         self.leaving.retain(|l| *l != h);
         if let Some(a) = &self.animator {
             let _ = a.send(Msg::Forget(h));
@@ -1396,6 +1424,10 @@ impl App {
             }
             self.hidden.retain(|h| !show.contains(h));
             self.hidden.extend(&hide);
+            // Las que aún se estaban yendo no llegaron a ocultarse: ya están a la vista.
+            self.turning.retain(|h, _| !show.contains(h));
+            let back = show.iter().filter(|h| !self.leaving.contains(h));
+            self.turning.extend(back.chain(&hide).map(|h| (*h, Instant::now())));
         }
 
         let mut moves = Vec::with_capacity(plan.place.len());

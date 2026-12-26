@@ -645,11 +645,8 @@ impl App {
             return self.refresh_panel();
         }
         // Las usadas hace poco, primero.
-        let mut windows: Vec<isize> = win::top_level()
-            .into_iter()
-            .filter(|w| win::in_taskbar(*w, self.hidden.contains(&id(*w))))
-            .map(id)
-            .collect();
+        let mut windows: Vec<isize> =
+            win::top_level().into_iter().filter(|w| win::in_taskbar(*w, self.is_away(id(*w)))).map(id).collect();
         windows.sort_by_key(|h| self.recent.iter().position(|r| r == h).unwrap_or(usize::MAX));
         windows.truncate(MAX_CARDS);
         if windows.is_empty() {
