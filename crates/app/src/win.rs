@@ -363,6 +363,14 @@ pub fn to_front(h: HWND) {
     }
 }
 
+/// Enseña u oculta una ventana propia sin cambiar cuál tapa a cuál. `ShowWindow`, además de
+/// enseñarla, la pone delante de las demás.
+pub fn set_visible(h: HWND, on: bool) {
+    let what = if on { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | what;
+    let _ = unsafe { SetWindowPos(h, None, 0, 0, 0, 0, flags) };
+}
+
 /// De arriba abajo en el orden de apilado.
 pub fn top_level() -> Vec<HWND> {
     unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {

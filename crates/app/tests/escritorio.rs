@@ -169,6 +169,9 @@ fn recorrido_completo() {
     assert_eq!(t.ask("query stats")["paints"], paints, "no debe dibujar durante un juego");
     close(game);
     until("reanudación", || t.ask("query stats")["activity"]["fullscreen"] == false);
+    // El widget vuelve a verse donde estaba, y no por encima de las ventanas.
+    until("widget a la vista", || visible(widget));
+    assert!(below(widget, a) && below(widget, b));
 
     // Al cerrar una ventana, la otra ocupa el hueco.
     close(b);
@@ -184,6 +187,10 @@ fn recorrido_completo() {
     drop(t);
     let t = Tessera::start(CONFIG);
     until("a gestionada", || settled(&t, a));
+    // Con ventanas ya abiertas, el widget también sale detrás de ellas.
+    let widget = t.ask("query state")["surfaces"][1]["window"].as_i64().unwrap() as isize;
+    until("widget al empezar", || visible(widget));
+    assert!(below(widget, a));
     t.ask("workspace 3");
     until("a oculta otra vez", || !visible(a));
     let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &t.pid.to_string()]).status();

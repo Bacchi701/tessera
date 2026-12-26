@@ -8,6 +8,7 @@ use comun::*;
 use std::time::Instant;
 use tessera_app::win::{self, id};
 use tessera_core::config::DEFAULT;
+use tessera_core::geom::Rect;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -51,6 +52,28 @@ fn se_esconde_y_vuelve() {
     assert_eq!(bar(), first, "la misma ventana");
     t.choose("Azul");
     until("el de antes", || t.item("Azul").is_some_and(|i| i["on"] == true));
+
+    // Con la barra y el menú a la vista, el vidrio se quita y se pone sin taparlos.
+    let glass = || t.ask("query stats")["glass"] == true;
+    let legible = |more: Option<Rect>| {
+        let parts = ["Panel(Launcher)", "App(0)", "Panel(Controls)"].map(|b| t.button(b).unwrap());
+        let seen: Vec<u32> = parts.into_iter().chain(more).map(contrast).collect();
+        println!("vidrio {}, resaltan {seen:?}", glass());
+        seen.iter().all(|c| *c > 60)
+    };
+    let flag = |on: bool| t.item("Vidrio").is_some_and(|i| i["on"] == on);
+    let item = || t.item("Vidrio").map(|i| rect(&i["rect"]));
+    let had = glass();
+    assert!(legible(item()));
+    t.choose("Vidrio");
+    until("sin vidrio", || flag(false) && !glass());
+    wait(400);
+    assert!(legible(item()));
+    t.choose("Vidrio");
+    until("con vidrio", || flag(true) && glass() == had);
+    wait(400);
+    capture("b-vidrio");
+    assert!(legible(item()), "el vidrio lo tapa");
 
     // Más grande con todo lo que lleva dentro: las ventanas le hacen sitio y los menús que
     // hay encima se apartan.
@@ -183,6 +206,14 @@ fn se_esconde_y_vuelve() {
     until("fija otra vez", || seen() && t.tile(a).unwrap().bottom() == low && settled(&t, a));
     wait(2500);
     assert!(seen());
+
+    // Si Windows reinicia lo que dibuja la pantalla, como tras un fallo de la tarjeta
+    // gráfica, el vidrio vuelve solo.
+    force_effects();
+    until("el vidrio vuelve", || glass() == had);
+    wait(400);
+    capture("b-reinicio");
+    assert!(legible(None), "el vidrio la tapa");
     println!("final {}", t.ask("query stats"));
     assert_eq!(id(unsafe { GetForegroundWindow() }), a);
     close(a);

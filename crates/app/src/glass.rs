@@ -340,7 +340,7 @@ impl Pane {
     }
 
     pub fn show(&self, on: bool) {
-        let _ = unsafe { ShowWindow(self.hwnd, if on { SW_SHOWNA } else { SW_HIDE }) };
+        win::set_visible(self.hwnd, on);
     }
 }
 

@@ -345,7 +345,36 @@ pub fn capture(name: &str) {
     let _ = Command::new("powershell").args(args).env("BMP", &file).env("NOMBRE", name).status();
 }
 
+/// Cuánto resalta lo que se ve en un trozo de la pantalla, de 0 a 255: mucho si hay un texto
+/// o un icono, poco si es un fondo liso o desenfocado.
+pub fn contrast(r: Rect) -> u32 {
+    let (info, px) = shot();
+    let light = |x: i32, y: i32| {
+        let at = (((info.biHeight - 1 - y) * info.biWidth + x) * 4) as usize;
+        px[at..at + 3].iter().map(|c| *c as u32).sum::<u32>() / 3
+    };
+    let (mut low, mut high) = (255, 0);
+    for (y, x) in (r.y..r.bottom()).flat_map(|y| (r.x..r.right()).map(move |x| (y, x))) {
+        let now = light(x, y);
+        (low, high) = (low.min(now), high.max(now));
+    }
+    high - low
+}
+
 fn screen_bmp() -> Vec<u8> {
+    let (info, px) = shot();
+    let mut out = Vec::with_capacity(px.len() + 54);
+    out.extend(b"BM");
+    out.extend((px.len() as u32 + 54).to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(54u32.to_le_bytes());
+    out.extend(unsafe { std::slice::from_raw_parts(&info as *const _ as *const u8, 40) });
+    out.extend(px);
+    out
+}
+
+/// Lo que se ve en la pantalla principal, por filas y desde la de abajo.
+fn shot() -> (BITMAPINFOHEADER, Vec<u8>) {
     unsafe {
         let r = win::screens()[0].full;
         let screen = GetDC(None);
@@ -371,14 +400,7 @@ fn screen_bmp() -> Vec<u8> {
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(dc);
         ReleaseDC(None, screen);
-        let mut out = Vec::with_capacity(px.len() + 54);
-        out.extend(b"BM");
-        out.extend((px.len() as u32 + 54).to_le_bytes());
-        out.extend(0u32.to_le_bytes());
-        out.extend(54u32.to_le_bytes());
-        out.extend(std::slice::from_raw_parts(&info.bmiHeader as *const _ as *const u8, 40));
-        out.extend(px);
-        out
+        (info.bmiHeader, px)
     }
 }
 

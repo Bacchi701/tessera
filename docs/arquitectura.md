@@ -55,7 +55,7 @@ uno dormido, de menos de 1 MB.
   debajo, desenfocado (`glass.rs`). Lo calcula el compositor de Windows en la tarjeta
   gráfica; Tessera le da la forma una vez. No crea un dispositivo de GPU propio y cuesta
   medio MB. Con el ahorro de energía, sin transparencia en Windows o sin tarjeta gráfica, el
-  fondo es liso.
+  fondo es liso; también mientras el compositor se reinicia, y luego el vidrio vuelve solo.
 - **Programas que tardan.** El tamaño mínimo de una ventana se le pregunta a su programa
   desde otro hilo, porque mientras carga puede no contestar. Hasta que atiende se le ve
   en su hueco gracias al escenario, segundo y medio como mucho, y la tardanza no se toma

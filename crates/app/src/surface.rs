@@ -869,16 +869,15 @@ impl Surface {
     pub fn show(&mut self, on: bool) {
         if self.visible != on {
             self.visible = on;
-            // Lo que flota sale por encima de todo, también de una transición en marcha.
-            if on && self.floats {
+            // Lo que va por encima de las ventanas sale delante de todo, también de una
+            // transición en marcha. Lo que va detrás sale donde estaba.
+            if on && win::style(self.hwnd).1.contains(WS_EX_TOPMOST) {
                 self.stack(HWND_TOPMOST);
-            } else if let Some(p) = &self.pane {
-                p.under(self.hwnd);
             }
             if let Some(p) = &self.pane {
                 p.show(on);
             }
-            let _ = unsafe { ShowWindow(self.hwnd, if on { SW_SHOWNA } else { SW_HIDE }) };
+            win::set_visible(self.hwnd, on);
         }
     }
 

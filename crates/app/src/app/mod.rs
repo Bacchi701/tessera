@@ -245,6 +245,8 @@ struct App {
     renderer: Renderer,
     /// Lo que hace el vidrio, si está puesto, y el aspecto de los paneles que le toca.
     glass: Option<Rc<Glass>>,
+    /// Cuándo dejó de poder ponerse.
+    glass_lost: Option<Instant>,
     look: Look,
     placed: Vec<Placed>,
     tray: Tray,
@@ -396,6 +398,7 @@ impl App {
                 sampler,
                 renderer,
                 glass: None,
+                glass_lost: None,
                 look: settings.look.clone(),
                 placed: vec![],
                 tray: Tray::new(main, settings.borders.active),
@@ -1538,10 +1541,19 @@ impl App {
         let g = self.settings.glass;
         let style = Style { tone: self.settings.look.background, saturation: g.saturation };
         let wanted = g.enabled && !self.activity.battery_saver && tweaks::is_transparent() && glass::is_fast();
+        let had = self.glass.is_some();
         if !wanted {
             self.glass = None;
         } else if self.glass.as_ref().is_none_or(|g| g.style != style) {
             self.glass = Glass::new(style).map(Rc::new).inspect_err(|e| log::line(&format!("sin vidrio: {e}"))).ok();
+        }
+        if had && self.glass.is_none() {
+            self.glass_lost = Some(Instant::now());
+        }
+        // Mientras el compositor se reinicia dice que no puede: se le pregunta un rato más.
+        let recent = self.glass_lost.is_some_and(|t| t.elapsed() < Duration::from_secs(20));
+        if g.enabled && self.glass.is_none() && recent {
+            self.timer(T_SCREENS, 5000);
         }
         let solid = &self.settings.look;
         let look = if self.glass.is_some() { solid.over_glass(g.panels) } else { solid.clone() };
