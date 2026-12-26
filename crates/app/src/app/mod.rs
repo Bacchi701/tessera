@@ -61,6 +61,8 @@ const WM_ELEVATED: u32 = WM_APP + 9;
 const WM_VOLUME: u32 = WM_APP + 10;
 /// Cambió un icono de notificación mientras se veían.
 const WM_ICONS: u32 = WM_APP + 11;
+/// Contestó un programa al que se preguntó por el tamaño mínimo de su ventana.
+const WM_ANSWER: u32 = WM_APP + 12;
 
 pub(crate) const CLASS_MAIN: PCWSTR = w!("TesseraMain");
 
@@ -177,21 +179,30 @@ pub fn run() -> i32 {
 /// Con otra copia en marcha, la recién abierta ocupa su lugar: para actualizar basta con
 /// abrir la versión nueva. Si es la misma, no hay nada que hacer.
 fn take_over(only: HANDLE) -> bool {
-    let other = unsafe { FindWindowW(CLASS_MAIN, None) }.map(win::exe_path).unwrap_or_default();
-    let me = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-    if other.is_empty() || other.eq_ignore_ascii_case(&me) {
+    let Ok(other) = (unsafe { FindWindowW(CLASS_MAIN, None) }) else { return false };
+    let (running, me) = (win::exe_path(other), std::env::current_exe().unwrap_or_default());
+    if running.is_empty() || running.eq_ignore_ascii_case(&me.display().to_string()) {
         return false;
     }
     log::line("se abrió otra copia de Tessera y ocupa el lugar de esta");
-    let _ = ipc::request("quit");
-    let free = unsafe { WaitForSingleObject(only, 15_000) };
-    if free != WAIT_OBJECT_0 && free != WAIT_ABANDONED {
+    let free = unsafe {
+        let wait = |h: HANDLE| [WAIT_OBJECT_0, WAIT_ABANDONED].contains(&WaitForSingleObject(h, 15_000));
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, false, win::pid(other));
+        let _ = ipc::request("quit");
+        // Hasta que no termina del todo, el canal de control sigue siendo suyo.
+        let gone = process.is_ok_and(|p| {
+            let gone = wait(p);
+            let _ = CloseHandle(p);
+            gone
+        });
+        gone && wait(only)
+    };
+    if !free {
         fatal(
             "Ya hay otra copia de Tessera abierta y no se pudo cerrar. Ciérrala desde su icono y vuelve a abrir esta.",
         );
-        return false;
     }
-    true
+    free
 }
 
 fn fatal(text: &str) {
@@ -263,6 +274,12 @@ struct App {
     dragged_at: Instant,
     /// Ventanas que no quedaron donde se les pidió y cuántas veces.
     stubborn: HashMap<isize, u8>,
+    /// Lo preguntado al programa de cada ventana desde que se colocó.
+    asked: HashMap<isize, transitions::Question>,
+    /// Acabada la transición, se puede esperar a los que están cargando.
+    patient: bool,
+    /// Cuándo debería estar todo en su sitio.
+    settle: Instant,
     /// Límite para ventanas cuyos bordes nunca llegan a conocerse.
     retile_tries: u8,
     bars_on: bool,
@@ -376,6 +393,9 @@ impl App {
                 dragging: None,
                 dragged_at: Instant::now(),
                 stubborn: HashMap::new(),
+                asked: HashMap::new(),
+                patient: false,
+                settle: Instant::now(),
                 retile_tries: 0,
                 bars_on: true,
                 widgets_on: true,
@@ -729,6 +749,7 @@ impl App {
                 self.activity_changed();
             }
             WM_ICONS => self.refresh_icons(),
+            WM_ANSWER => self.answered(wp as isize, (lp >= 0).then_some((lp as u16 as i32, (lp >> 16) as i32))),
             m if m == self.taskbar_created => {
                 self.tray.add();
                 let explorer = win::taskbar().map_or(0, win::pid);
@@ -851,22 +872,34 @@ impl App {
                     self.timer(T_FULLSCREEN, 50);
                 }
             }
-            EVENT_SYSTEM_MOVESIZESTART if self.wm.tile_of(h).is_some() && !self.activity.paused => {
-                self.dragging = Some(h);
+            EVENT_SYSTEM_MOVESIZESTART => {
+                self.hurry();
+                if self.wm.tile_of(h).is_some() && !self.activity.paused {
+                    self.dragging = Some(h);
+                }
             }
             EVENT_SYSTEM_MOVESIZEEND => self.on_drag_end(h),
             EVENT_OBJECT_LOCATIONCHANGE if self.dragging == Some(h) => self.on_drag(h),
             EVENT_OBJECT_LOCATIONCHANGE if h == self.foreground => {
                 self.timer(T_FULLSCREEN, 120);
+                if unsafe { IsZoomed(win::hwnd(h)) }.as_bool() {
+                    self.hurry();
+                }
                 // Muchos programas recuperan su último sitio o cambian de tamaño
                 // cuando ya llevan un momento abiertos.
                 if self.dragging.is_none() && self.wm.is_managed(h) {
                     self.timer(T_VERIFY, 350);
                 }
             }
-            EVENT_OBJECT_NAMECHANGE if h == self.foreground && self.settings.sources.contains(&Source::Title) => {
-                self.data.snap.title = win::title(win::hwnd(h));
-                self.paint();
+            EVENT_OBJECT_NAMECHANGE if h == self.foreground => {
+                // Algunas se enseñan sin título y lo ponen cuando acaban de cargar.
+                if !self.wm.is_managed(h) {
+                    self.check_later(h, 5);
+                }
+                if self.settings.sources.contains(&Source::Title) {
+                    self.data.snap.title = win::title(win::hwnd(h));
+                    self.paint();
+                }
             }
             _ => {}
         }
@@ -927,15 +960,10 @@ impl App {
         let float = v.float.unwrap_or(float) || win::is_fullscreen(w);
         self.wm.add(h, Some(win::monitor_of(w)), float, v.workspace);
         if !float {
-            let shadow = win::shadow(w).unwrap_or_default();
             let fixed = kind == Kind::Fixed;
-            let min = if fixed {
-                let (w, h) = win::normal_size(w);
-                ((w - shadow[0] - shadow[2]).max(0), (h - shadow[1] - shadow[3]).max(0))
-            } else {
-                win::min_size(w, shadow)
-            };
+            let min = if fixed { win::without_shadow(w, win::normal_size(w)) } else { (0, 0) };
             self.wm.set_limit(h, Limit { min, fixed });
+            self.ask(h);
         }
         self.fresh.insert(h);
         self.retile_tries = 0;
@@ -1002,6 +1030,7 @@ impl App {
         self.opacity.remove(&h);
         self.pending.remove(&h);
         self.stubborn.remove(&h);
+        self.asked.remove(&h);
         self.leaving.retain(|l| *l != h);
         if let Some(a) = &self.animator {
             let _ = a.send(Msg::Forget(h));
@@ -1076,6 +1105,9 @@ impl App {
             self.recent.insert(0, h);
             self.recent.truncate(64);
             let previous = std::mem::replace(&mut self.foreground, h);
+            if !self.asked.contains_key(&h) {
+                self.hurry();
+            }
             if let Some(old) = self.foreground_hook.take() {
                 let _ = unsafe { UnhookWinEvent(old) };
             }
@@ -1153,6 +1185,7 @@ impl App {
         let previous = std::mem::replace(&mut self.fullscreen, now);
         if let Some(h) = now {
             self.fade(h, 1.0);
+            self.hurry();
         }
         if let Some(h) = previous.filter(|h| self.wm.is_managed(*h)) {
             self.style(h, h == self.foreground);
@@ -1265,7 +1298,11 @@ impl App {
             self.fresh.clear();
         }
         if !goals.is_empty() {
-            self.timer(T_VERIFY, 300 + a_ms(&self.settings.animations));
+            // Lo que se contestó antes de esto ya no dice si se atendió.
+            self.asked.retain(|_, q| !q.answered);
+            let ms = 300 + if animated { a_ms(&self.settings.animations) } else { 0 };
+            self.settle = Instant::now() + Duration::from_millis(ms as u64);
+            self.timer(T_VERIFY, ms);
         }
         if let Some(tx) = &self.animator {
             let _ = tx.send(Msg::Place(Batch { moves, animate, show, hide }));
@@ -1282,16 +1319,10 @@ impl App {
         if target.is_invalid() {
             return;
         }
-        unsafe {
-            if !SetForegroundWindow(target).as_bool() {
-                // Windows solo cede el primer plano a quien recibió la última
-                // entrada; un movimiento de ratón nulo cumple ese requisito.
-                SendInput(&[INPUT { r#type: INPUT_MOUSE, ..Default::default() }], size_of::<INPUT>() as i32);
-                let _ = SetForegroundWindow(target);
-            }
-            if h.is_some_and(|h| self.wm.is_floating(h)) {
-                let _ = SetWindowPos(target, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
-            }
+        win::to_front(target);
+        if h.is_some_and(|h| self.wm.is_floating(h)) {
+            let how = SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS;
+            let _ = unsafe { SetWindowPos(target, Some(HWND_TOP), 0, 0, 0, 0, how) };
         }
     }
 

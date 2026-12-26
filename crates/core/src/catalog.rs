@@ -153,6 +153,12 @@ fn file_name(path: &str) -> &str {
     path.trim_matches('"').rsplit(['\\', '/']).next().unwrap_or_default()
 }
 
+/// Lo que abre depende de lo que se le pida, como Python o la consola.
+pub fn is_host(path: &str) -> bool {
+    let name = file_name(path).to_lowercase();
+    HOSTS.contains(&name.rsplit_once('.').map_or(name.as_str(), |n| n.0))
+}
+
 /// Los programas conocidos y su grupo.
 pub struct Catalog {
     keys: Vec<(Group, &'static str)>,
@@ -223,6 +229,45 @@ impl Catalog {
         };
         self.keys.iter().filter(|k| fits(k.1)).max_by_key(|k| k.1.len()).map(|k| k.0)
     }
+}
+
+/// Carpetas en las que conviven programas que no tienen que ver.
+const SHARED: &[&str] = &[
+    "",
+    "appdata",
+    "desktop",
+    "downloads",
+    "local",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "programs",
+    "roaming",
+    "temp",
+    "users",
+];
+
+/// De qué programa de la lista es un ejecutable que no está en ella: del único que vive en
+/// su misma carpeta o en una de más arriba. Steam, por ejemplo, enseña sus ventanas con
+/// otro. Un juego, en cambio, no es parte de la tienda que lo instaló. `targets` son los
+/// archivos de cada programa, o su carpeta acabada en barra.
+pub fn housed<'a>(path: &str, targets: impl IntoIterator<Item = &'a str>) -> Option<usize> {
+    let path = path.to_lowercase();
+    let game = GAMES.iter().find(|g| path.contains(**g));
+    let mut best = (0, None);
+    for (i, target) in targets.into_iter().enumerate() {
+        let target = target.to_lowercase();
+        let dir = &target[..target.rfind('\\').map_or(0, |n| n + 1)];
+        let mut up = dir.trim_end_matches('\\').rsplit('\\');
+        let (last, above) = (up.next().unwrap_or_default(), up.next().unwrap_or_default());
+        let shared = SHARED.contains(&last) || last.ends_with(':') || above == "users" || dir.contains(r":\windows\");
+        if shared || dir.len() < best.0 || !path.starts_with(dir) || game.is_some_and(|g| !dir.contains(g)) {
+            continue;
+        }
+        // Con dos a la misma altura no se sabe de cuál es.
+        best = (dir.len(), (dir.len() > best.0).then_some(i));
+    }
+    best.1
 }
 
 /// Cuánto se usa un programa según lo que apunta Windows (UserAssist): las veces que
@@ -425,6 +470,40 @@ mod tests {
         assert_eq!(place("Algo", "a", r"C:\Algo\algo.exe", "StartUp"), None);
         assert!(!is_steam_game("steam://rungameid/"));
         assert!(!is_steam_game(&format!("steam://rungameid/{}", "9".repeat(21))));
+    }
+
+    #[test]
+    fn un_ejecutable_suelto_es_del_programa_de_su_carpeta() {
+        let targets = [
+            r"C:\Program Files (x86)\Steam\Steam.exe",
+            r"D:\SteamLibrary\steamapps\common\Counter-Strike Global Offensive\",
+            r"C:\Program Files (x86)\Battle.net\Battle.net Launcher.exe",
+            r"C:\Program Files\Git\git-bash.exe",
+            r"C:\Program Files\Git\git-cmd.exe",
+            r"C:\Program Files\Git\cmd\git-gui.exe",
+            r"C:\Windows\System32\charmap.exe",
+            r"C:\Program Files\suelto.exe",
+            r"C:\Users\x\portable.exe",
+            r"D:\algo.exe",
+            "",
+        ];
+        for (path, want) in [
+            (r"C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe", Some(0)),
+            (r"D:\SteamLibrary\steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe", Some(1)),
+            (r"C:\Program Files (x86)\Steam\steamapps\common\Otro juego\otro.exe", None),
+            (r"C:\Program Files (x86)\Battle.net\Battle.net.exe", Some(2)),
+            (r"C:\Program Files\Git\usr\bin\mintty.exe", None),
+            (r"C:\Program Files\Git\cmd\algo.exe", Some(5)),
+            (r"C:\Windows\System32\notepad.exe", None),
+            (r"C:\Program Files\Otro\otro.exe", None),
+            (r"C:\Users\x\AppData\Local\Otro\otro.exe", None),
+            (r"D:\Otro\otro.exe", None),
+            (r"C:\Program Files (x86)\Steam2\otro.exe", None),
+            ("", None),
+        ] {
+            assert_eq!(housed(path, targets), want, "{path}");
+        }
+        assert!(is_host(r"C:\Python312\pythonw.exe") && is_host("CMD.EXE") && !is_host(r"C:\Algo\algo.exe"));
     }
 
     #[test]

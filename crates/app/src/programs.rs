@@ -10,6 +10,7 @@ use tessera_core::catalog::is_steam_game;
 use tessera_core::config::Program;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::GetProcessId;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -22,6 +23,8 @@ pub const OWNER: &str = "TesseraAbrir";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OUTPUT: u64 = 4096;
+/// Lo que se espera a que un programa enseñe su ventana.
+const SHOWN: Duration = Duration::from_secs(3);
 
 fn command(argv: &[String]) -> Command {
     let mut c = Command::new(&argv[0]);
@@ -84,16 +87,16 @@ pub fn open_here(target: &str) -> windows::core::Result<()> {
         let owner = owner()?;
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOASYNC,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
             hwnd: owner,
             lpVerb: w!("open"),
             lpFile: PCWSTR(file.as_ptr()),
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
-        let done = ShellExecuteExW(&mut info);
-        let _ = DestroyWindow(owner);
-        done
+        ShellExecuteExW(&mut info)?;
+        hand_over(owner, GetProcessId(info.hProcess));
+        Ok(())
     }
 }
 
@@ -119,8 +122,33 @@ fn owner() -> windows::core::Result<HWND> {
         let style = WS_POPUP | WS_VISIBLE;
         let me = Some(win::instance());
         let h = CreateWindowExW(WS_EX_TOOLWINDOW, name, w!("Tessera"), style, x, y, 0, 0, None, None, me, None)?;
-        let _ = SetForegroundWindow(h);
+        win::to_front(h);
         Ok(h)
+    }
+}
+
+/// Sigue delante hasta que lo abierto enseñe su ventana y se lo cede. Si terminara antes,
+/// Windows activaría lo que hubiera debajo y lo nuevo podría salir sin el teclado.
+fn hand_over(owner: HWND, program: u32) {
+    let start = Instant::now();
+    unsafe {
+        while GetForegroundWindow() == owner && start.elapsed() < SHOWN {
+            // Cualquier tecla que se suelte retira el permiso: se renueva cada vez.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let own = |h: &HWND| program != 0 && win::pid(*h) == program && win::in_taskbar(*h, false);
+            if let Some(h) = win::top_level().into_iter().find(own) {
+                win::to_front(h);
+            }
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                // Se sigue escribiendo: que vaya a donde iba.
+                if m.message == WM_KEYDOWN && m.lParam.0 & (1 << 30) == 0 {
+                    return;
+                }
+                DispatchMessageW(&m);
+            }
+            MsgWaitForMultipleObjectsEx(None, 15, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
     }
 }
 

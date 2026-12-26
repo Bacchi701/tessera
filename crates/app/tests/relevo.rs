@@ -4,6 +4,7 @@
 mod comun;
 
 use comun::*;
+use std::path::Path;
 use std::process::Command;
 use tessera_core::config::DEFAULT;
 
@@ -29,7 +30,8 @@ fn la_copia_recien_abierta_ocupa_el_lugar_de_la_otra() {
     assert!(Command::new(exe).status().unwrap().success());
     assert!(t.child.as_mut().unwrap().try_wait().unwrap().is_none());
 
-    let copy = t.dir.join("nueva").join("tessera.exe");
+    // Fuera de la carpeta temporal: desde ella no se pone en el inicio con Windows.
+    let copy = Path::new(exe).with_file_name("nueva").join("tessera.exe");
     std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
     std::fs::copy(exe, &copy).unwrap();
     let new = Command::new(&copy).spawn().unwrap();

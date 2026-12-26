@@ -1,19 +1,33 @@
 //! Qué se ve mientras las ventanas cambian de sitio.
 
-use super::{App, T_STAGE, T_VERIFY};
+use super::{App, T_STAGE, T_VERIFY, WM_ANSWER};
 use crate::animator::{Batch, Msg, STATS};
 use crate::log;
 use crate::stage::{Actor, Stage};
 use crate::win::{self, id};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
 use tessera_core::anim::Easing;
 use tessera_core::geom::Rect;
 use tessera_core::wm::Limit;
+use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Con más ventanas a la vista no se aprecia el movimiento de cada una.
 const MAX_ACTORS: usize = 32;
+/// Lo que se sigue enseñando en su sitio la ventana de un programa que está cargando.
+const HOLD: Duration = Duration::from_millis(1500);
+/// Lo que tarda en dibujarse con su tamaño nuevo una vez que atiende, en milisegundos.
+const REDRAW_MS: u32 = 100;
+/// Cuánto se espera la respuesta de un programa, en milisegundos.
+const PATIENCE_MS: u32 = 60_000;
+
+/// Lo que se le preguntó a un programa.
+pub(super) struct Question {
+    since: Instant,
+    pub answered: bool,
+}
 
 impl App {
     /// Prepara la transición hacia `goals`. Devuelve `false` si no se puede y hay
@@ -61,6 +75,7 @@ impl App {
         }
         if played {
             STATS.animations.fetch_add(1, Relaxed);
+            self.patient = true;
             self.timer(T_STAGE, ms);
         }
         played
@@ -150,11 +165,69 @@ impl App {
             self.timer(T_STAGE, 40);
             return;
         }
+        // Un programa que todavía está cargando no ha ido a su sitio; mientras tanto se
+        // le sigue viendo en él y no donde se abrió, encima de los demás.
+        let waits = self.asked.values().filter(|q| !q.answered).map(|q| HOLD.saturating_sub(q.since.elapsed()));
+        let wait = waits.max().unwrap_or_default().as_millis() as u32;
+        if wait > 0 && self.patient && self.stages.values().any(Stage::playing) {
+            self.timer(T_STAGE, wait);
+            return;
+        }
         self.stages.values_mut().for_each(Stage::clear);
     }
 
+    /// El usuario pasó a otra cosa: lo que haga tiene que verse, así que no se espera más.
+    pub(super) fn hurry(&mut self) {
+        if std::mem::take(&mut self.patient) {
+            self.timer(T_STAGE, 1);
+        }
+    }
+
+    /// Pregunta a un programa cuánto admite encoger su ventana. Ocupado, puede tardar en
+    /// contestar, así que espera otro hilo. Que conteste indica también que ya atiende.
+    pub(super) fn ask(&mut self, h: isize) {
+        if self.asked.get(&h).is_some_and(|q| !q.answered) {
+            return;
+        }
+        self.asked.insert(h, Question { since: Instant::now(), answered: false });
+        let main = id(self.main);
+        let wait = move || {
+            let min = win::min_size(win::hwnd(h), PATIENCE_MS).map_or(-1, |(w, h)| (w | h << 16) as isize);
+            let _ = unsafe { PostMessageW(Some(win::hwnd(main)), WM_ANSWER, WPARAM(h as usize), LPARAM(min)) };
+        };
+        if std::thread::Builder::new().stack_size(64 * 1024).spawn(wait).is_err() {
+            self.asked.remove(&h);
+        }
+    }
+
+    /// El programa contestó, o se dejó de esperar por él.
+    pub(super) fn answered(&mut self, h: isize, min: Option<(i32, i32)>) {
+        let Some(q) = self.asked.get_mut(&h) else { return };
+        let Some(min) = min else {
+            self.asked.remove(&h);
+            return;
+        };
+        q.answered = true;
+        let limit = self.wm.limit(h);
+        if !limit.fixed {
+            // Lo que se vio que no admite vale más que lo que declara.
+            let min = win::without_shadow(win::hwnd(h), min);
+            let min = (min.0.max(limit.min.0), min.1.max(limit.min.1));
+            let before = self.wm.plan().place;
+            if self.wm.set_limit(h, Limit { min, ..limit }) && self.wm.plan().place != before {
+                self.arrange(true);
+            }
+        }
+        let left = |t: Instant| t.saturating_duration_since(Instant::now()).as_millis() as u32;
+        self.timer(T_VERIFY, left(self.settle).max(60));
+        if let Some(s) = self.stages.values().filter(|s| s.playing()).max_by_key(|s| s.remaining()) {
+            self.timer(T_STAGE, (s.remaining().as_millis() as u32).max(REDRAW_MS));
+        }
+    }
+
     /// Comprueba que cada ventana quedó donde debía. Algunas declaran un tamaño
-    /// mínimo y aplican otro; si insisten, se aprende y se reparte de nuevo.
+    /// mínimo y aplican otro; si insisten, se aprende y se reparte de nuevo. Las que no
+    /// se han movido porque su programa está ocupado no insisten: se espera por ellas.
     pub(super) fn verify(&mut self) {
         if self.dragging.is_some() || !self.activity.tiling() || self.fullscreen.is_some() {
             return;
@@ -162,29 +235,30 @@ impl App {
         let (mut again, mut learned) = (false, false);
         for (h, want) in self.wm.plan().place {
             let w = win::hwnd(h);
-            let busy = unsafe {
-                IsZoomed(w).as_bool()
-                    || IsIconic(w).as_bool()
-                    || !IsWindowVisible(w).as_bool()
-                    || IsHungAppWindow(w).as_bool()
-            };
-            let Some(have) = win::visible_rect(w).filter(|_| !busy) else { continue };
+            let away = unsafe { IsZoomed(w).as_bool() || IsIconic(w).as_bool() || !IsWindowVisible(w).as_bool() };
+            let Some(have) = win::visible_rect(w).filter(|_| !away) else { continue };
             let off = |a: i32, b: i32| (a - b).abs() > 2;
             if !(off(have.x, want.x) || off(have.y, want.y) || off(have.w, want.w) || off(have.h, want.h)) {
                 self.stubborn.remove(&h);
                 continue;
             }
             let tries = self.stubborn.entry(h).or_default();
-            *tries += 1;
-            if *tries > 4 {
+            if *tries >= 4 {
                 continue;
             }
+            if self.asked.get(&h).is_none_or(|q| !q.answered) {
+                self.ask(h);
+                continue;
+            }
+            *tries += 1;
             again = true;
             let limit = self.wm.limit(h);
             let differ = |r: (i32, i32)| off(have.w, r.0) || off(have.h, r.1);
+            // Si ni siquiera se ha movido es que aún no le ha llegado el turno.
+            let moved = !off(have.x, want.x) && !off(have.y, want.y);
             if limit.fixed && differ(limit.min) && differ((want.w, want.h)) {
                 learned |= self.wm.set_limit(h, Limit { min: (have.w, have.h), ..limit });
-            } else if *tries >= 2 && (have.w > want.w + 2 || have.h > want.h + 2) {
+            } else if *tries >= 2 && moved && (have.w > want.w + 2 || have.h > want.h + 2) {
                 let min = |have: i32, want: i32, known: i32| if have > want + 2 { have } else { known };
                 let min = (min(have.w, want.w, limit.min.0), min(have.h, want.h, limit.min.1));
                 learned |= self.wm.set_limit(h, Limit { min, ..limit });
@@ -193,7 +267,6 @@ impl App {
         if again {
             self.shadows.clear();
             self.arrange(learned);
-            self.timer(T_VERIFY, 300);
         }
     }
 }

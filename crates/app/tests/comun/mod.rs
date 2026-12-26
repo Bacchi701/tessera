@@ -150,9 +150,11 @@ pub struct Shape {
     /// Tamaño mínimo que impone, y si lo oculta cuando Windows pregunta.
     pub min: (i32, i32),
     pub secret: bool,
+    /// Lo que tarda en atender a Windows después de mostrarse, en milisegundos.
+    pub busy: u64,
 }
 
-pub const NORMAL: Shape = Shape { style: WS_OVERLAPPEDWINDOW, color: 0xFFFFFF, min: (0, 0), secret: false };
+pub const NORMAL: Shape = Shape { style: WS_OVERLAPPEDWINDOW, color: 0xFFFFFF, min: (0, 0), secret: false, busy: 0 };
 
 pub fn window(title: &str, popup: bool) -> isize {
     open(title, Shape { style: if popup { WS_POPUP } else { WS_OVERLAPPEDWINDOW }, ..NORMAL })
@@ -192,6 +194,7 @@ pub fn open(title: &str, shape: Shape) -> isize {
         let _ = ShowWindow(h, SW_SHOW);
         let _ = SetForegroundWindow(h);
         tx.send(id(h)).unwrap();
+        wait(shape.busy);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             DispatchMessageW(&m);
@@ -265,6 +268,16 @@ pub fn settled(t: &Tessera, h: isize) -> bool {
     let (Some(want), Some(have)) = (t.tile(h), win::visible_rect(hwnd(h))) else { return false };
     let near = |a: i32, b: i32| (a - b).abs() <= 1;
     near(want.x, have.x) && near(want.y, have.y) && near(want.w, have.w) && near(want.h, have.h)
+}
+
+/// Color de un punto de la pantalla.
+pub fn pixel(x: i32, y: i32) -> u32 {
+    unsafe {
+        let dc = GetDC(None);
+        let c = GetPixel(dc, x, y).0;
+        ReleaseDC(None, dc);
+        c
+    }
 }
 
 /// Deja en el registro una captura de pantalla reducida, para poder verla desde

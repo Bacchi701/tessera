@@ -56,6 +56,12 @@ impl App {
         if self.pins.is_none() && !self.index.apps.is_empty() {
             self.pins = Some(self.index.pins.clone());
         }
+        // Lo que se ancló por su ruta pasa a ser el programa de la lista al que pertenece.
+        for p in self.pins.iter_mut().flatten().filter(|p| p.contains(PATH)) {
+            if let Some(i) = self.index.owner("", p) {
+                *p = self.index.apps[i].id.clone();
+            }
+        }
         if self.index.apps.len() != old.apps.len() {
             // Con la lista completa se pueden reconocer mejor las ventanas.
             self.owners.clear();
@@ -111,8 +117,7 @@ impl App {
             if aumid.is_empty() && path.to_lowercase().ends_with(r"\applicationframehost.exe") {
                 return None;
             }
-            let found = self.index.by_id(&aumid).or_else(|| self.index.by_target(&path));
-            let key = match found {
+            let key = match self.index.owner(&aumid, &path) {
                 Some(i) => self.index.apps[i].id.clone(),
                 None if aumid.is_empty() => path.clone(),
                 None => aumid,

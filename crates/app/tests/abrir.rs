@@ -5,6 +5,7 @@
 mod comun;
 
 use comun::*;
+use serde_json::Value;
 use tessera_app::win::{self, hwnd};
 use tessera_core::config::DEFAULT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -30,23 +31,53 @@ fn lo_que_se_abre_queda_delante_y_aparte() {
     let memory = || t.ask("query stats")["private_working_set_mb"].as_f64().unwrap();
     let before = memory();
 
-    // Desde el inicio: un cuadro de los de siempre, que flota, y una aplicación de Windows.
-    for (text, title, tiled) in [("character map", "Character Map", false), ("luz nocturna", "Settings", true)] {
+    // El botón de la barra en el que está una ventana.
+    let owner = |h: isize| {
+        let s = state();
+        let own = |a: &&Value| a["windows"].as_array().unwrap().iter().any(|w| *w == h);
+        s["apps"].as_array().unwrap().iter().find(own).map(|a| a["key"].as_str().unwrap().to_string())
+    };
+
+    let open = |text: &str, title: &str, hold: u64| {
         tap(VK_LWIN);
         until("inicio", || state()["panel"].as_i64().is_some_and(|p| p as isize == front()));
         write(text);
         wait(200);
-        tap(VK_RETURN);
+        key(VK_RETURN, true);
+        wait(hold);
+        key(VK_RETURN, false);
         until(title, || win::title(hwnd(front())) == title);
-        until("en su sitio", || !tiled || settled(&t, front()));
-        wait(700);
-        assert_eq!(win::title(hwnd(front())), title);
-        capture("abrir");
-        println!("con {title}: {} MB; depende de Tessera: «{}»", memory(), children(t.pid));
-        assert_eq!(children(t.pid), "");
+        wait(500);
+        assert_eq!(win::title(hwnd(front())), title, "sigue delante");
+    };
+    let shut = |title: &str| {
         close(front());
         until("cerrado", || win::title(hwnd(front())) != title);
-        wait(500);
+        wait(300);
+    };
+
+    // Lo que se tarde en soltar la tecla no cambia nada, aunque para Windows sea haber
+    // seguido usando otra cosa.
+    for hold in [0, 20, 40, 60, 90, 150] {
+        open("character map", "Character Map", hold);
+        shut("Character Map");
+    }
+
+    // Uno de los de siempre y dos aplicaciones de Windows.
+    for (text, title) in
+        [("character map", "Character Map"), ("notepad", "Untitled - Notepad"), ("luz nocturna", "Settings")]
+    {
+        open(text, title, 30);
+        until("en su sitio", || settled(&t, front()) || title == "Character Map");
+        capture("abrir");
+        println!("con {title}: {} MB; depende de Tessera: «{}»", memory(), children(t.pid));
+        // Se reconoce como el programa de la lista y no solo por la ruta de su ejecutable.
+        let key = owner(front()).unwrap();
+        println!("en la barra: {key}");
+        assert!(!key.contains(r":\"), "{key}");
+        // El ayudante que lo abrió se va enseguida, y nada más cuelga de Tessera.
+        until("sin procesos a su cargo", || children(t.pid).is_empty());
+        shut(title);
     }
 
     // Desde la barra, donde Tessera no llega a tener el teclado.
@@ -57,6 +88,7 @@ fn lo_que_se_abre_queda_delante_y_aparte() {
     until("el Explorador", || win::class(hwnd(front())) == "CabinetWClass" && settled(&t, front()));
     wait(700);
     capture("carpeta");
+    assert_eq!(owner(front()).as_deref(), Some("microsoft.windows.explorer"), "en el botón que se pulsó");
     close(front());
     until("cerrado", || win::class(hwnd(front())) != "CabinetWClass");
 

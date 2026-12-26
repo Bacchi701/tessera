@@ -18,6 +18,8 @@ pub struct Game {
     /// Dirección con la que Steam lo abre.
     pub id: String,
     pub name: String,
+    /// Dónde está, para reconocer sus ventanas. Acaba en barra.
+    pub folder: String,
     pub icon: Option<PathBuf>,
 }
 
@@ -79,7 +81,8 @@ pub fn games() -> Vec<Game> {
         let part = PARTS.iter().any(|p| name.starts_with(p));
         if ready && !part && is_steam_game(&id) && !name.is_empty() && !out.iter().any(|g| g.id == id) {
             let name = name.chars().filter(|c| !c.is_control()).take(120).collect();
-            out.push(Game { icon: icon(&home, app), id, name });
+            let folder = file.path().with_file_name("common").join(get("installdir"));
+            out.push(Game { icon: icon(&home, app), folder: format!(r"{}\", folder.display()), id, name });
         }
     }
     out

@@ -9,7 +9,6 @@ use tessera_app::stage::{Actor, Stage};
 use tessera_app::win::{self, hwnd};
 use tessera_core::anim::Easing;
 use tessera_core::geom::Rect;
-use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -17,15 +16,6 @@ fn place(h: isize, r: Rect) {
     let [l, t, rr, b] = win::shadow(hwnd(h)).unwrap();
     let flags = SWP_NOZORDER | SWP_NOACTIVATE;
     unsafe { SetWindowPos(hwnd(h), None, r.x - l, r.y - t, r.w + l + rr, r.h + t + b, flags).unwrap() };
-}
-
-fn pixel(x: i32, y: i32) -> u32 {
-    unsafe {
-        let dc = GetDC(None);
-        let c = GetPixel(dc, x, y).0;
-        ReleaseDC(None, dc);
-        c
-    }
 }
 
 fn private_mb() -> f64 {

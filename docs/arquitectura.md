@@ -14,6 +14,7 @@ principal los procesa de uno en uno, actualiza el modelo y aplica la diferencia.
 | Principal | Eventos de ventanas, atajos, cambios en la configuración y temporizadores |
 | Animador | Solo mientras algo se mueve |
 | Teclas | Con cada pulsación, si `[keyboard]` lo pide; nunca durante un juego |
+| Iconos de notificación | Cuando un programa cambia el suyo |
 | Canal de control | Cuando `tesserac` se conecta |
 
 Lo que gasta mucha memoria o necesita sobrevivir a Tessera va en procesos aparte, que
@@ -23,7 +24,7 @@ son el mismo ejecutable con otra orden:
 | --- | --- |
 | Índice de programas e iconos | Un par de segundos cuando cambian los programas instalados |
 | Qué suena | Un instante al abrir los ajustes rápidos |
-| Abrir un programa | Un instante. Windows carga para ello decenas de bibliotecas, que así no se quedan en Tessera ni detienen su dibujo |
+| Abrir un programa | Hasta que enseña su ventana, tres segundos como mucho. Windows carga para ello decenas de bibliotecas, que así no se quedan en Tessera ni detienen su dibujo |
 | Guardián | Toda la sesión, dormido: menos de 1 MB en uso. No es hijo de Tessera, para que terminar su árbol de procesos no se lo lleve |
 | Ayudante de administrador | Opcional, solo mientras haya ventanas de administrador |
 
@@ -36,6 +37,10 @@ son el mismo ejecutable con otra orden:
   el compositor de Windows mueve por su cuenta a la frecuencia del monitor. Mover o
   redimensionar las ventanas de verdad en cada cuadro obligaría a cada programa a
   redibujarse. Si el sistema no lo permite, se anima solo la posición.
+- **Programas que tardan.** El tamaño mínimo de una ventana se le pregunta a su programa
+  desde otro hilo, porque mientras carga puede no contestar. Hasta que atiende se le ve
+  en su hueco gracias al escenario, segundo y medio como mucho, y la tardanza no se toma
+  por un límite de tamaño. En cuanto se usa otra ventana, el escenario se retira.
 - **Barra y paneles.** Solo se repinta y se entrega a Windows la zona que cambia. Una
   lista que se desplaza mueve lo que ya estaba pintado y pinta la franja que asoma.
   Cuando no se mueve nada no hay ningún temporizador de animación.

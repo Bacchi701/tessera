@@ -189,6 +189,12 @@ pub fn shadow(h: HWND) -> Option<[i32; 4]> {
     m.iter().all(|v| (0..=40).contains(v)).then_some(m)
 }
 
+/// Un tamaño de ventana sin sus bordes invisibles.
+pub fn without_shadow(h: HWND, size: (i32, i32)) -> (i32, i32) {
+    let [l, t, r, b] = shadow(h).unwrap_or_default();
+    ((size.0 - l - r).max(0), (size.1 - t - b).max(0))
+}
+
 pub fn visible_rect(h: HWND) -> Option<Rect> {
     dwm::<RECT>(h, DWMWA_EXTENDED_FRAME_BOUNDS).map(from_rect).or_else(|| window_rect(h))
 }
@@ -205,6 +211,9 @@ const SHELL_CLASSES: &[&str] = &[
     "MultitaskingViewFrame",
     "TaskListThumbnailWnd",
     "NotifyIconOverflowWindow",
+    // Lo que Windows enseña en lugar de un programa que no responde. La de verdad
+    // sigue debajo, con su hueco y su botón.
+    "Ghost",
 ];
 
 /// La barra principal del Explorador. Otros programas, y también Tessera, tienen una
@@ -290,18 +299,33 @@ pub fn normal_size(h: HWND) -> (i32, i32) {
     (r.w, r.h)
 }
 
-/// Tamaño mínimo que declara una ventana, sin contar los bordes invisibles. Es la
-/// misma pregunta que le hace Windows cuando se arrastra su borde.
-pub fn min_size(h: HWND, shadow: [i32; 4]) -> (i32, i32) {
+/// Tamaño mínimo que declara una ventana, con sus bordes invisibles. Es la misma
+/// pregunta que le hace Windows cuando se arrastra su borde, y solo la contesta cuando
+/// atiende: `None` si no lo hizo a tiempo.
+pub fn min_size(h: HWND, patience_ms: u32) -> Option<(i32, i32)> {
     let mut m = MINMAXINFO::default();
     let lp = LPARAM(&mut m as *mut _ as isize);
-    let ok = unsafe { SendMessageTimeoutW(h, WM_GETMINMAXINFO, WPARAM(0), lp, SMTO_ABORTIFHUNG, 100, None) };
-    if ok.0 == 0 {
-        return (0, 0);
+    unsafe {
+        if SendMessageTimeoutW(h, WM_GETMINMAXINFO, WPARAM(0), lp, SMTO_NORMAL, patience_ms, None).0 == 0 {
+            // A un programa de administrador Windows no deja preguntarle.
+            return (GetLastError() == ERROR_ACCESS_DENIED).then_some((0, 0));
+        }
     }
-    let [l, t, r, b] = shadow;
-    let of = |v: i32, edges: i32| (v - edges).clamp(0, 16384);
-    (of(m.ptMinTrackSize.x, l + r), of(m.ptMinTrackSize.y, t + b))
+    let of = |v: i32| v.clamp(0, 16384);
+    Some((of(m.ptMinTrackSize.x), of(m.ptMinTrackSize.y)))
+}
+
+/// Pone una ventana delante y le da el teclado.
+pub fn to_front(h: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    unsafe {
+        if !SetForegroundWindow(h).as_bool() {
+            // Windows solo cede el primer plano a quien recibió la última entrada; un
+            // movimiento de ratón nulo cumple ese requisito.
+            SendInput(&[INPUT { r#type: INPUT_MOUSE, ..Default::default() }], size_of::<INPUT>() as i32);
+            let _ = SetForegroundWindow(h);
+        }
+    }
 }
 
 /// De arriba abajo en el orden de apilado.

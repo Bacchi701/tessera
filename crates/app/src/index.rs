@@ -13,7 +13,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
-use tessera_core::catalog::{Catalog, Facts, Group};
+use tessera_core::catalog::{Catalog, Facts, Group, housed, is_host};
 use tessera_core::search::fold;
 use windows::Win32::Foundation::{PROPERTYKEY, SIZE};
 use windows::Win32::Storage::EnhancedStorage::*;
@@ -32,7 +32,7 @@ pub struct App {
     pub name: String,
     /// Identificador con el que Windows lo abre.
     pub id: String,
-    /// Ejecutable, si se sabe.
+    /// Ejecutable, si se sabe. De un juego de Steam, su carpeta.
     pub target: String,
     /// Se abre sin argumentos: es el programa y no un acceso a una parte de él.
     pub plain: bool,
@@ -91,9 +91,22 @@ impl Index {
         self.apps.iter().position(|a| a.id.eq_ignore_ascii_case(id))
     }
 
-    pub fn by_target(&self, path: &str) -> Option<usize> {
+    fn by_target(&self, path: &str) -> Option<usize> {
         let same = |a: &App| !a.target.is_empty() && a.target.eq_ignore_ascii_case(path);
-        self.apps.iter().position(|a| a.plain && same(a)).or_else(|| self.apps.iter().position(same))
+        // Un guion de Python no es el editor que se instala con él.
+        let any = || self.apps.iter().position(|a| same(a) && !is_host(path));
+        self.apps.iter().position(|a| a.plain && same(a)).or_else(any)
+    }
+
+    /// El programa al que pertenece una ventana, por cómo se identifica y por su ejecutable.
+    pub fn owner(&self, id: &str, path: &str) -> Option<usize> {
+        // El Explorador es el único que no dice quién es.
+        let shell = win::windows_dir().join("explorer.exe");
+        if id.is_empty() && path.eq_ignore_ascii_case(&shell.display().to_string()) {
+            return self.by_id("Microsoft.Windows.Explorer");
+        }
+        let near = || housed(path, self.apps.iter().map(|a| a.target.as_str()));
+        self.by_id(id).or_else(|| self.by_target(path)).or_else(near)
     }
 }
 
@@ -233,7 +246,7 @@ pub fn build(side: u32) -> windows::core::Result<()> {
         }
         let facts = Facts { name: &g.name, id: &g.id, ..Default::default() };
         let Some(group) = catalog.group(&facts) else { continue };
-        let app = App { name: g.name, id: g.id, group, ..Default::default() };
+        let app = App { name: g.name, id: g.id, target: g.folder, group, ..Default::default() };
         found.push((app, Picture::File(g.icon)));
     }
     found.sort_by_cached_key(|(a, _)| fold(&a.name));
