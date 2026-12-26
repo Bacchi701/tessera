@@ -319,7 +319,9 @@ pub fn change(on: bool, owner: HWND) -> Outcome {
 
 fn say(text: &str, how: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let text = wide(text);
-    unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Tessera"), how | MB_SETFOREGROUND) }
+    // Encima de todo: Tessera está colocando ventanas y alguna la taparía.
+    let how = how | MB_SETFOREGROUND | MB_TOPMOST;
+    unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Tessera"), how) }
 }
 
 /// Lo ofrece una vez al abrir la versión que lo trae; después queda en el menú de Tessera.

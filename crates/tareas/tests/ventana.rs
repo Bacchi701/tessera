@@ -63,13 +63,14 @@ fn ventana() {
     press(MOUSEEVENTF_LEFTDOWN);
     wait(100);
     glide((r.right() + 180, r.center().1));
+    let width = || win::visible_rect(hwnd(t.hwnd)).unwrap();
+    until("estirada", || width().w > r.w + 170);
     wait(300);
-    let wide = win::visible_rect(hwnd(t.hwnd)).unwrap();
+    let wide = width();
     capture("t-estirada");
     let drawn = looks((wide.right() - 12, wide.bottom() - 6), inside);
     press(MOUSEEVENTF_LEFTUP);
     unsafe { SystemParametersInfoW(SPI_SETDRAGFULLWINDOWS, had.0 as u32, None, none).unwrap() };
-    assert!(wide.w > r.w + 100, "{r:?} {wide:?}");
     assert!(drawn, "lo nuevo no se dibuja hasta soltar");
 
     // Un hueco estrecho, como los del mosaico.

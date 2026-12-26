@@ -1247,7 +1247,9 @@ impl App {
     /// Por si el aviso de la última ventana activa llegó antes de que lo fuera.
     fn recheck_foreground(&mut self) {
         let w = unsafe { GetForegroundWindow() };
-        if !w.is_invalid() && id(w) != self.foreground {
+        // Una que se acaba de ocultar puede seguir siendo la activa un momento. Atenderla ahora
+        // desharía el cambio de escritorio que la ocultó.
+        if !w.is_invalid() && id(w) != self.foreground && !self.hidden.contains(&id(w)) {
             self.on_foreground();
         }
     }

@@ -50,6 +50,9 @@ fn clic_derecho_y_atajos() {
     let tasks = find(TAREAS).unwrap();
     until("delante", || front() == tasks);
     wait(900);
+    // Se cierra para que no tape a ninguna: aquí no caben cuatro.
+    gone(TAREAS);
+    until("en su sitio", || settled(&t, a) && settled(&t, b));
 
     // Pulsar en otra parte lo cierra.
     right_click(empty, y);

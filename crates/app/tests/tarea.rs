@@ -135,6 +135,8 @@ fn un_solo_proceso_que_windows_vigila() {
     chord(&[VK_CONTROL, VK_MENU, VK_SHIFT, VK_F9]);
     until("bloc de notas", || find("Notepad").is_some());
     let note = find("Notepad").unwrap();
+    // Se pone delante cuando acaba de cargar, no al enseñarse.
+    wait(1500);
     for (i, tree) in [&[] as &[&str], &["/T"]].into_iter().enumerate() {
         until("la otra delante", || {
             win::to_front(win::hwnd(b));
