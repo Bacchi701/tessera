@@ -50,6 +50,8 @@ pub struct Glazier {
     pub glass: Option<Rc<Glass>>,
     /// Cuándo dejó de haberlo.
     gone: Option<Instant>,
+    /// Última señal de que el compositor se reiniciaba.
+    restart: Option<Instant>,
     /// Dónde se apunta: cada programa en el suyo.
     note: &'static str,
     tries: u32,
@@ -57,6 +59,7 @@ pub struct Glazier {
     broken: bool,
     /// Cuándo se puso el líquido.
     since: Option<Instant>,
+    /// Reinicios seguidos al poco de ponerlo.
     falls: u32,
 }
 
@@ -67,7 +70,7 @@ impl Glazier {
         if tries >= 2 {
             log::line("el vidrio líquido no llegó a ponerse las últimas veces: se usa el esmerilado");
         }
-        Self { glass: None, gone: None, note, tries, broken: tries >= 2, since: None, falls: 0 }
+        Self { glass: None, gone: None, restart: None, note, tries, broken: tries >= 2, since: None, falls: 0 }
     }
 
     /// Deja puesto el que se pide, o ninguno. Si no puede ser el líquido, el esmerilado.
@@ -85,7 +88,9 @@ impl Glazier {
             style.kind = GlassStyle::Frosted;
         }
         if self.glass.as_ref().is_none_or(|g| g.style != style) {
-            self.glass = self.make(style);
+            // Windows avisa al empezar a reiniciarlo y al acabar: ponerlo en medio sería perderlo.
+            let calm = is_past(self.restart, 1500);
+            self.glass = if calm { self.make(style) } else { None };
         }
     }
 
@@ -112,7 +117,7 @@ impl Glazier {
     /// Conviene pedirlo otra vez dentro de un rato: mientras el compositor se reinicia, Windows
     /// dice que no puede, o falla.
     pub fn is_waiting(&self) -> bool {
-        self.glass.is_none() && self.gone.is_some_and(|t| t.elapsed() < Duration::from_secs(20))
+        self.glass.is_none() && !is_past(self.gone, 20_000)
     }
 
     /// Mira qué ventanas hay ahora detrás. Devuelve si aún hay que comprobar, en un segundo, que
@@ -123,7 +128,7 @@ impl Glazier {
             self.fell();
             return Err(e);
         }
-        let soon = self.since.is_some_and(|t| t.elapsed() < Duration::from_millis(900));
+        let soon = !is_past(self.since, 900);
         let seen = glass.is_seen();
         if seen && !soon {
             self.forget();
@@ -131,20 +136,19 @@ impl Glazier {
         Ok(seen && soon)
     }
 
-    /// El compositor se ha reiniciado y ha olvidado el vidrio. Dos veces al poco de poner el
-    /// líquido no es casualidad.
+    /// El compositor se reinicia, y con él se va el vidrio. Dos veces seguidas al poco de poner
+    /// el líquido no es casualidad.
     pub fn fell(&mut self) {
+        let now = Some(Instant::now());
+        (self.gone, self.restart) = (now, now);
         if self.glass.take().is_none() {
             return;
         }
-        self.gone = Some(Instant::now());
-        if self.since.take().is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
-            self.falls += 1;
-            if self.falls >= 2 {
-                log::line("Windows no puede con el vidrio líquido: se usa el esmerilado");
-                (self.tries, self.broken) = (2, true);
-                self.save();
-            }
+        self.falls = if is_past(self.since.take(), 10_000) { 0 } else { self.falls + 1 };
+        if self.falls >= 2 {
+            log::line("Windows no puede con el vidrio líquido: se usa el esmerilado");
+            (self.tries, self.broken) = (2, true);
+            self.save();
         }
     }
 
@@ -160,6 +164,11 @@ impl Glazier {
             let _ = std::fs::remove_file(paths::state_dir().join(self.note));
         }
     }
+}
+
+/// Ya han pasado esos milisegundos, o no hay nada que esperar.
+fn is_past(since: Option<Instant>, ms: u64) -> bool {
+    since.is_none_or(|t| t.elapsed() >= Duration::from_millis(ms))
 }
 
 /// Cerrar el programa antes de verlo puesto no es que Windows lo haya cerrado.
