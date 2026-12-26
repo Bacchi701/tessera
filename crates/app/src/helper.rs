@@ -1,0 +1,321 @@
+//! Ventanas de programas que se ejecutan como administrador. Windows no deja que
+//! un programa normal las mueva, y elevar Tessera entero sería mucho poder para
+//! tan poco. En su lugar hay un ayudante opcional que solo sabe colocar, mostrar,
+//! ocultar, minimizar y restaurar ventanas: ni abre programas, ni lee nada, ni
+//! acepta texto. Cada orden cabe en un mensaje de Windows con dos números.
+//!
+//! Se instala una vez, con la confirmación de administrador de Windows, en
+//! Archivos de programa, donde otros programas no pueden cambiarlo. Una tarea
+//! programada sin horario permite arrancarlo cuando aparece una ventana que lo
+//! necesita, y se cierra solo cuando ya no queda ninguna.
+
+use crate::win::{self, wide};
+use crate::{log, programs};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use tessera_core::geom::Rect;
+use windows::Win32::Foundation::*;
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, PWSTR, w};
+
+const CLASS: PCWSTR = w!("TesseraHelper");
+const PLACE: u32 = WM_APP + 20;
+const SHOW: u32 = WM_APP + 21;
+const TASK: &str = r"Tessera\Ayudante";
+const FILE: &str = "ayudante.exe";
+
+pub const INSTALL: &str = "--instalar-ayudante";
+pub const REMOVE: &str = "--quitar-ayudante";
+
+// ------------------------------------------------------------- desde Tessera
+
+/// Ventanas que se colocan a través del ayudante.
+static RAISED: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
+
+fn raised<T>(f: impl FnOnce(&mut HashSet<isize>) -> T) -> T {
+    f(RAISED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+}
+
+pub fn alive() -> Option<HWND> {
+    unsafe { FindWindowExW(Some(HWND_MESSAGE), None, CLASS, PCWSTR::null()) }.ok().filter(|h| !h.is_invalid())
+}
+
+fn send(msg: u32, h: isize, lp: i64) -> bool {
+    alive().is_some_and(|to| unsafe { PostMessageW(Some(to), msg, WPARAM(h as usize), LPARAM(lp as isize)) }.is_ok())
+}
+
+/// Coloca una ventana que Windows no nos deja mover. `false` si no hay ayudante.
+pub fn place(h: isize, r: Rect) -> bool {
+    let ok = send(PLACE, h, pack(r));
+    if ok {
+        raised(|s| s.insert(h));
+    }
+    ok
+}
+
+/// Como `ShowWindowAsync`, por la vía que haga falta.
+pub fn show(h: isize, how: SHOW_WINDOW_CMD) {
+    if raised(|s| s.contains(&h)) && send(SHOW, h, how.0 as i64) {
+        return;
+    }
+    let _ = unsafe { ShowWindowAsync(win::hwnd(h), how) };
+}
+
+pub fn forget(h: isize) {
+    raised(|s| s.remove(&h));
+}
+
+fn dir() -> Option<PathBuf> {
+    // La ruta la da Windows: las variables de entorno las puede cambiar cualquiera.
+    let p = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) }.ok()?;
+    let s = unsafe { p.to_string() }.ok();
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _)) };
+    s.map(|s| PathBuf::from(s).join("Tessera"))
+}
+
+pub fn installed() -> bool {
+    dir().is_some_and(|d| d.join(FILE).is_file())
+}
+
+pub fn start() -> Result<(), String> {
+    programs::system_tool("schtasks.exe", &["/run", "/tn", TASK])
+}
+
+/// Pide a Windows ejecutar este mismo programa como administrador para una sola
+/// tarea y espera a que acabe. Quien decide es el usuario en la ventana de
+/// confirmación, que sale delante porque se pide desde `owner`. Devuelve si salió bien.
+pub fn elevate(what: &str, owner: HWND) -> bool {
+    let Ok(me) = std::env::current_exe() else { return false };
+    let (me, what) = (wide(&me.display().to_string()), wide(what));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: owner,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(me.as_ptr()),
+        lpParameters: PCWSTR(what.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    unsafe {
+        if ShellExecuteExW(&mut info).is_err() || info.hProcess.is_invalid() {
+            return false;
+        }
+        WaitForSingleObject(info.hProcess, 60_000);
+        let mut code = 1;
+        let _ = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+        code == 0
+    }
+}
+
+// -------------------------------------------------- instalación, ya elevada
+
+pub fn install() -> Result<(), String> {
+    let dir = dir().ok_or("no se encontró Archivos de programa")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(FILE);
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::fs::copy(me, &file).map_err(|e| e.to_string())?;
+    let sid = user_sid().ok_or("no se pudo identificar al usuario")?;
+    let path = file.display().to_string().replace('&', "&amp;").replace('<', "&lt;");
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Coloca las ventanas de programas de administrador para Tessera. Solo se ejecuta cuando hace falta.</Description></RegistrationInfo>
+  <Principals><Principal id="U"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="U"><Exec><Command>"{path}"</Command><Arguments>--ayudante</Arguments></Exec></Actions>
+</Task>"#
+    );
+    let xml_file = dir.join("tarea.xml");
+    let units: Vec<u8> = [0xFEFFu16].into_iter().chain(xml.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    std::fs::write(&xml_file, units).map_err(|e| e.to_string())?;
+    let made =
+        programs::system_wait("schtasks.exe", &["/create", "/f", "/tn", TASK, "/xml", &xml_file.display().to_string()]);
+    let _ = std::fs::remove_file(&xml_file);
+    if made.is_err() {
+        let _ = std::fs::remove_file(&file);
+    }
+    made
+}
+
+pub fn remove() -> Result<(), String> {
+    if let Some(h) = alive() {
+        let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let r = programs::system_wait("schtasks.exe", &["/delete", "/f", "/tn", TASK]);
+    if let Some(d) = dir() {
+        let _ = std::fs::remove_file(d.join(FILE));
+        // Solo si quedó vacía.
+        let _ = std::fs::remove_dir(d);
+    }
+    r
+}
+
+fn user_sid() -> Option<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut buf = [0u64; 32];
+        let mut n = 0;
+        let size = size_of_val(&buf) as u32;
+        let ok = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr() as _), size, &mut n);
+        let _ = CloseHandle(token);
+        ok.ok()?;
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW((*(buf.as_ptr() as *const TOKEN_USER)).User.Sid, &mut text).ok()?;
+        let s = text.to_string().ok();
+        LocalFree(Some(HLOCAL(text.0 as _)));
+        s
+    }
+}
+
+// --------------------------------------------------------------- el ayudante
+
+/// Ventanas colocadas, y si las tiene ocultas.
+static PLACED: Mutex<Vec<(isize, bool)>> = Mutex::new(Vec::new());
+
+fn note(h: isize, hidden: Option<bool>) {
+    let mut p = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    p.retain(|(o, _)| unsafe { IsWindow(Some(win::hwnd(*o))) }.as_bool());
+    let room = p.len() < 256;
+    match p.iter_mut().find(|(o, _)| *o == h) {
+        Some(e) => e.1 = hidden.unwrap_or(e.1),
+        None if room => p.push((h, hidden.unwrap_or(false))),
+        None => {}
+    }
+}
+
+unsafe extern "system" fn proc(me: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let h = win::hwnd(wp.0 as isize);
+    // Solo ventanas principales de otros programas.
+    let valid = || unsafe {
+        IsWindow(Some(h)).as_bool()
+            && GetAncestor(h, GA_ROOT) == h
+            && win::pid(h) != std::process::id()
+            && !win::is_shell(h)
+    };
+    match msg {
+        PLACE if valid() => {
+            let r = unpack(lp.0 as i64);
+            if r.w > 0 && r.h > 0 {
+                let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+                let _ = unsafe { SetWindowPos(h, None, r.x, r.y, r.w, r.h, flags) };
+                note(wp.0 as isize, None);
+            }
+        }
+        SHOW if valid() => {
+            let how = SHOW_WINDOW_CMD(lp.0 as i32);
+            if [SW_HIDE, SW_SHOWNA, SW_MINIMIZE, SW_RESTORE].contains(&how) {
+                let _ = unsafe { ShowWindowAsync(h, how) };
+                note(wp.0 as isize, Some(how == SW_HIDE));
+            }
+        }
+        PLACE | SHOW => {}
+        WM_CLOSE => unsafe { PostQuitMessage(0) },
+        _ => return unsafe { DefWindowProcW(me, msg, wp, lp) },
+    }
+    LRESULT(0)
+}
+
+/// Trabaja mientras Tessera esté abierto y tenga ventanas que colocar.
+pub fn run() {
+    unsafe {
+        if alive().is_some() {
+            return;
+        }
+        let Ok(main) = FindWindowW(crate::app::CLASS_MAIN, PCWSTR::null()) else { return };
+        let Ok(owner) = OpenProcess(PROCESS_SYNCHRONIZE, false, win::pid(main)) else { return };
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc),
+            hInstance: win::instance(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        });
+        let none = WINDOW_EX_STYLE(0);
+        let parent = Some(HWND_MESSAGE);
+        let Ok(me) = CreateWindowExW(
+            none,
+            CLASS,
+            w!("Tessera"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            parent,
+            None,
+            Some(win::instance()),
+            None,
+        ) else {
+            return;
+        };
+        for m in [PLACE, SHOW] {
+            let _ = ChangeWindowMessageFilterEx(me, m, MSGFLT_ALLOW, None);
+        }
+        log::line("ayudante de administrador en marcha");
+        loop {
+            let r = MsgWaitForMultipleObjectsEx(Some(&[owner]), 60_000, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if r == WAIT_OBJECT_0 || r == WAIT_FAILED {
+                break;
+            }
+            let mut m = MSG::default();
+            let mut quit = false;
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                quit |= m.message == WM_QUIT;
+                DispatchMessageW(&m);
+            }
+            let idle = r == WAIT_TIMEOUT && {
+                let mut p = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+                p.retain(|(h, _)| IsWindow(Some(win::hwnd(*h))).as_bool());
+                p.is_empty()
+            };
+            if quit || idle {
+                break;
+            }
+        }
+        // Nada debe quedar oculto cuando nadie puede volver a mostrarlo.
+        for (h, hidden) in PLACED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if *hidden {
+                let _ = ShowWindowAsync(win::hwnd(*h), SW_SHOWNA);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Cuatro números de 16 bits en uno de 64.
+fn pack(r: Rect) -> i64 {
+    [r.x, r.y, r.w, r.h].iter().fold(0u64, |a, v| a << 16 | (*v).clamp(-32768, 32767) as i16 as u16 as u64) as i64
+}
+
+fn unpack(v: i64) -> Rect {
+    let at = |i: u32| (v as u64 >> i) as u16 as i16 as i32;
+    Rect::new(at(48), at(32), at(16), at(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rectangulos_de_ida_y_vuelta() {
+        for r in [Rect::new(0, 0, 1920, 1080), Rect::new(-1928, -8, 976, 1048), Rect::new(5000, -300, 1, 32767)] {
+            assert_eq!(unpack(pack(r)), r);
+        }
+    }
+}

@@ -1,0 +1,330 @@
+//! Utilidades para arrancar el programa real y crear ventanas de prueba.
+#![allow(dead_code)]
+
+use serde_json::Value;
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+use tessera_app::win::{self, hwnd, id};
+use tessera_core::geom::Rect;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::PCWSTR;
+
+pub struct Tessera {
+    pub child: Option<Child>,
+    pub pid: u32,
+    pub dir: PathBuf,
+}
+
+impl Tessera {
+    pub fn start(config: &str) -> Self {
+        Self::launch(config, false)
+    }
+    /// Con los permisos de un programa corriente, aunque la prueba sea de
+    /// administrador: así Windows le impide tocar las ventanas de la prueba.
+    pub fn start_limited(config: &str) -> Self {
+        Self::launch(config, true)
+    }
+    fn launch(config: &str, limited: bool) -> Self {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let dir = std::env::temp_dir().join(format!("tessera-prueba-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tessera.toml"), config).unwrap();
+        // El cliente del canal y el programa comparten estas carpetas.
+        unsafe {
+            std::env::set_var("TESSERA_CONFIG_DIR", &dir);
+            std::env::set_var("TESSERA_STATE_DIR", &dir);
+        }
+        let exe = env!("CARGO_BIN_EXE_tessera");
+        let child = (!limited).then(|| Command::new(exe).spawn().unwrap());
+        let pid = child.as_ref().map_or_else(|| spawn_limited(exe), Child::id);
+        let t = Self { child, pid, dir };
+        until("arranque", || t.try_ask("query state").is_ok());
+        t
+    }
+    pub fn try_ask(&self, line: &str) -> Result<Value, String> {
+        tessera_app::ipc::request(line)
+    }
+    pub fn ask(&self, line: &str) -> Value {
+        let v = self.try_ask(line).unwrap();
+        assert!(v.get("error").is_none(), "{line}: {v}");
+        v["data"].clone()
+    }
+    pub fn tile(&self, h: isize) -> Option<Rect> {
+        let s = self.ask("query state");
+        Some(rect(&s["tiles"].as_array()?.iter().find(|t| t["window"] == h)?["rect"]))
+    }
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("tessera.log")).unwrap_or_default()
+    }
+}
+
+impl Drop for Tessera {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("--- estado\n{:#?}", self.try_ask("query state"));
+            for h in win::top_level().into_iter().filter(|h| win::class(*h).starts_with("PruebaTessera")) {
+                eprintln!("{} visible {:?} total {:?}", id(h), win::visible_rect(h), win::window_rect(h));
+            }
+        }
+        let _ = self.try_ask("quit");
+        std::thread::sleep(Duration::from_millis(500));
+        if let Some(c) = &mut self.child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        eprintln!("--- registro\n{}", self.log());
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn spawn_limited(exe: &str) -> u32 {
+    use windows::Win32::Security::*;
+    use windows::Win32::System::Threading::*;
+    use windows::core::{PWSTR, w};
+    unsafe {
+        let (mut own, mut token) = (HANDLE::default(), HANDLE::default());
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own).unwrap();
+        DuplicateTokenEx(own, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut token).unwrap();
+        let mut sid = PSID::default();
+        windows::Win32::Security::Authorization::ConvertStringSidToSidW(w!("S-1-16-8192"), &mut sid).unwrap();
+        let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: 0x20 } };
+        let size = size_of_val(&label) as u32 + GetLengthSid(sid);
+        SetTokenInformation(token, TokenIntegrityLevel, &label as *const _ as _, size).unwrap();
+        let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+        let mut pi = PROCESS_INFORMATION::default();
+        let mut line = win::wide(&format!("\"{exe}\""));
+        let line = Some(PWSTR(line.as_mut_ptr()));
+        let flags = PROCESS_CREATION_FLAGS(0);
+        CreateProcessAsUserW(Some(token), None, line, None, None, false, flags, None, None, &si, &mut pi).unwrap();
+        pi.dwProcessId
+    }
+}
+
+pub fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        if start.elapsed() > Duration::from_secs(10) {
+            let h = unsafe { GetForegroundWindow() };
+            println!("al frente: {} {} «{}»", id(h), win::class(h), win::title(h));
+            capture("fallo");
+            panic!("no se cumplió: {what}");
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        let data = GetWindowLongPtrW(h, GWLP_USERDATA);
+        let (min_w, min_h, secret) = ((data & 0xFFFF) as i32, (data >> 16 & 0xFFFF) as i32, data >> 32 != 0);
+        match m {
+            WM_GETMINMAXINFO if min_w > 0 && !secret => {
+                (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: min_w, y: min_h };
+                return LRESULT(0);
+            }
+            // Un programa que impone su mínimo sin declararlo.
+            WM_WINDOWPOSCHANGING if min_w > 0 && secret => {
+                let p = &mut *(l.0 as *mut WINDOWPOS);
+                (p.cx, p.cy) = (p.cx.max(min_w), p.cy.max(min_h));
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(h, m, w, l)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub style: WINDOW_STYLE,
+    pub color: u32,
+    /// Tamaño mínimo que impone, y si lo oculta cuando Windows pregunta.
+    pub min: (i32, i32),
+    pub secret: bool,
+    /// Lo que tarda en atender a Windows después de mostrarse, en milisegundos.
+    pub busy: u64,
+}
+
+pub const NORMAL: Shape = Shape { style: WS_OVERLAPPEDWINDOW, color: 0xFFFFFF, min: (0, 0), secret: false, busy: 0 };
+
+pub fn window(title: &str, popup: bool) -> isize {
+    open(title, Shape { style: if popup { WS_POPUP } else { WS_OVERLAPPEDWINDOW }, ..NORMAL })
+}
+
+/// Ventana de prueba en su propio hilo, como si fuera otro programa.
+pub fn open(title: &str, shape: Shape) -> isize {
+    let (tx, rx) = channel();
+    let title = win::wide(title);
+    std::thread::spawn(move || unsafe {
+        let class = win::wide(&format!("PruebaTessera{:06x}", shape.color));
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc),
+            hInstance: win::instance(),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            hbrBackground: CreateSolidBrush(COLORREF(shape.color)),
+            ..Default::default()
+        });
+        let h = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            shape.style,
+            100,
+            100,
+            500,
+            400,
+            None,
+            None,
+            Some(win::instance()),
+            None,
+        )
+        .unwrap();
+        let data = shape.min.0 as isize | (shape.min.1 as isize) << 16 | (shape.secret as isize) << 32;
+        SetWindowLongPtrW(h, GWLP_USERDATA, data);
+        let _ = ShowWindow(h, SW_SHOW);
+        let _ = SetForegroundWindow(h);
+        tx.send(id(h)).unwrap();
+        wait(shape.busy);
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            DispatchMessageW(&m);
+        }
+    });
+    rx.recv().unwrap()
+}
+
+pub fn close(h: isize) {
+    let _ = unsafe { PostMessageW(Some(hwnd(h)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+}
+
+pub fn visible(h: isize) -> bool {
+    unsafe { IsWindowVisible(hwnd(h)) }.as_bool()
+}
+
+pub fn wait(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+pub fn key(k: VIRTUAL_KEY, down: bool) {
+    let flags = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
+    let ki = KEYBDINPUT { wVk: k, dwFlags: flags, ..Default::default() };
+    let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
+    unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+    wait(30);
+}
+
+pub fn tap(k: VIRTUAL_KEY) {
+    key(k, true);
+    key(k, false);
+}
+
+pub fn write(text: &str) {
+    for c in text.encode_utf16() {
+        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            let ki = KEYBDINPUT { wScan: c, dwFlags: flags, ..Default::default() };
+            let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
+            unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+        }
+        wait(20);
+    }
+}
+
+pub fn click(x: i32, y: i32) {
+    click_with([MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP], x, y);
+}
+
+pub fn click_with(button: [MOUSE_EVENT_FLAGS; 2], x: i32, y: i32) {
+    let _ = unsafe { SetCursorPos(x, y) };
+    wait(60);
+    for flags in button {
+        let mi = MOUSEINPUT { dwFlags: flags, ..Default::default() };
+        let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
+        unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+        wait(40);
+    }
+}
+
+pub fn front() -> isize {
+    id(unsafe { GetForegroundWindow() })
+}
+
+/// Un rectángulo tal como viene en el estado.
+pub fn rect(v: &Value) -> Rect {
+    let n = |k: &str| v[k].as_i64().unwrap() as i32;
+    Rect::new(n("x"), n("y"), n("w"), n("h"))
+}
+
+pub fn settled(t: &Tessera, h: isize) -> bool {
+    let (Some(want), Some(have)) = (t.tile(h), win::visible_rect(hwnd(h))) else { return false };
+    let near = |a: i32, b: i32| (a - b).abs() <= 1;
+    near(want.x, have.x) && near(want.y, have.y) && near(want.w, have.w) && near(want.h, have.h)
+}
+
+/// Color de un punto de la pantalla.
+pub fn pixel(x: i32, y: i32) -> u32 {
+    unsafe {
+        let dc = GetDC(None);
+        let c = GetPixel(dc, x, y).0;
+        ReleaseDC(None, dc);
+        c
+    }
+}
+
+/// Deja en el registro una captura de pantalla reducida, para poder verla desde
+/// la integración continua. Se toma al instante; la conversión viene después.
+pub fn capture(name: &str) {
+    let file = std::env::temp_dir().join(format!("tessera-{name}.bmp"));
+    std::fs::write(&file, screen_bmp()).unwrap();
+    let script = r#"Add-Type -A System.Drawing
+        $i=[Drawing.Image]::FromFile($env:BMP); $m=New-Object IO.MemoryStream
+        $i.Save($m,[Drawing.Imaging.ImageFormat]::Jpeg); 'JPG:'+$env:NOMBRE+':'+[Convert]::ToBase64String($m.ToArray())"#;
+    let args = ["-NoProfile", "-Command", script];
+    let _ = Command::new("powershell").args(args).env("BMP", &file).env("NOMBRE", name).status();
+}
+
+fn screen_bmp() -> Vec<u8> {
+    unsafe {
+        let r = win::screens()[0].full;
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, r.w, r.h);
+        let old = SelectObject(dc, bmp.into());
+        BitBlt(dc, 0, 0, r.w, r.h, Some(screen), r.x, r.y, SRCCOPY).unwrap();
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: r.w,
+                biHeight: r.h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut px = vec![0u8; (r.w * r.h * 4) as usize];
+        SelectObject(dc, old);
+        GetDIBits(dc, bmp, 0, r.h as u32, Some(px.as_mut_ptr() as _), &mut info, DIB_RGB_COLORS);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        let mut out = Vec::with_capacity(px.len() + 54);
+        out.extend(b"BM");
+        out.extend((px.len() as u32 + 54).to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(54u32.to_le_bytes());
+        out.extend(std::slice::from_raw_parts(&info.bmiHeader as *const _ as *const u8, 40));
+        out.extend(px);
+        out
+    }
+}

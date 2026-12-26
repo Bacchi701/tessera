@@ -1,0 +1,925 @@
+//! Disposición de barra y widgets. Convierte un árbol declarativo en una lista
+//! de dibujo; si la lista no cambia respecto a la anterior no se repinta nada.
+
+use crate::command::Command;
+use crate::template::{Snapshot, Source, Template};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub fn parse(s: &str) -> Option<Color> {
+        let h = s.strip_prefix('#')?;
+        if !h.is_ascii() || !matches!(h.len(), 6 | 8) {
+            return None;
+        }
+        let b = |i: usize| u8::from_str_radix(h.get(i..i + 2)?, 16).ok();
+        Some(Color { r: b(0)?, g: b(2)?, b: b(4)?, a: if h.len() == 8 { b(6)? } else { 255 } })
+    }
+    pub fn faded(self, by: f32) -> Color {
+        Color { a: (self.a as f32 * by.clamp(0.0, 1.0)) as u8, ..self }
+    }
+    /// De este color a otro, con `t` de 0 a 1.
+    pub fn mix(self, to: Color, t: f32) -> Color {
+        let t = t.clamp(0.0, 1.0);
+        let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+        Color { r: f(self.r, to.r), g: f(self.g, to.g), b: f(self.b, to.b), a: f(self.a, to.a) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl RectF {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w: w.max(0.0), h: h.max(0.0) }
+    }
+    pub fn inset(&self, p: f32) -> Self {
+        Self::new(self.x + p, self.y + p, self.w - 2.0 * p, self.h - 2.0 * p)
+    }
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+    pub fn meets(&self, o: &RectF) -> bool {
+        self.x < o.right() && o.x < self.right() && self.y < o.bottom() && o.y < self.bottom()
+    }
+    /// La parte que tienen en común.
+    pub fn common(&self, o: &RectF) -> Option<Self> {
+        let (x, y) = (self.x.max(o.x), self.y.max(o.y));
+        self.meets(o).then(|| Self::new(x, y, self.right().min(o.right()) - x, self.bottom().min(o.bottom()) - y))
+    }
+    pub fn area(&self) -> f32 {
+        self.w * self.h
+    }
+    /// El menor que los contiene a los dos.
+    pub fn union(&self, o: &RectF) -> Self {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        Self::new(x, y, self.right().max(o.right()) - x, self.bottom().max(o.bottom()) - y)
+    }
+    /// De este rectángulo a otro, con `t` de 0 a 1.
+    pub fn mix(&self, to: &RectF, t: f32) -> Self {
+        let f = |a: f32, b: f32| a + (b - a) * t;
+        Self::new(f(self.x, to.x), f(self.y, to.y), f(self.w, to.w), f(self.h, to.h))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Font {
+    pub family: String,
+    pub size: f32,
+    pub weight: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Text {
+        text: Template,
+        font: Font,
+        align: Align,
+    },
+    /// Barra horizontal de progreso.
+    Gauge {
+        value: Source,
+        max: f32,
+        track: Color,
+    },
+    Ring {
+        value: Source,
+        max: f32,
+        track: Color,
+        thickness: f32,
+    },
+    Graph {
+        value: Source,
+        max: f32,
+    },
+    Workspaces {
+        font: Font,
+        accent: Color,
+    },
+    /// Programas anclados y abiertos.
+    Apps {
+        size: f32,
+        accent: Color,
+    },
+    Row(Vec<Node>),
+    Column(Vec<Node>),
+    Spacer,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    pub kind: Kind,
+    pub color: Color,
+    pub background: Option<Color>,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub padding: f32,
+    pub gap: f32,
+    pub radius: f32,
+    pub on_click: Option<Command>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    Rect {
+        rect: RectF,
+        radius: f32,
+        color: Color,
+    },
+    Text {
+        rect: RectF,
+        text: String,
+        font: Font,
+        color: Color,
+        align: Align,
+    },
+    Ring {
+        rect: RectF,
+        thickness: f32,
+        fraction: f32,
+        color: Color,
+    },
+    /// Imagen guardada por quien dibuja; si no la tiene, no pinta nada.
+    Image {
+        rect: RectF,
+        image: u64,
+        alpha: f32,
+    },
+    /// Puntos ya en coordenadas de la superficie, con relleno hasta `base`.
+    Graph {
+        points: Vec<(f32, f32)>,
+        base: f32,
+        color: Color,
+    },
+    /// Lo que sigue está en una lista que se desplaza, hasta que llega otra sin nada.
+    Scroll(Option<Scroll>),
+}
+
+/// Hueco por el que se ve una lista más larga que él. Lo que hay dentro no cambia al
+/// moverla: solo cambia cuánto ha subido.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Scroll {
+    pub clip: RectF,
+    pub by: f32,
+    /// Lo que mide la lista entera.
+    pub long: f32,
+}
+
+impl Scroll {
+    /// La marca que enseña por dónde va, a la derecha del hueco.
+    fn thumb(&self) -> RectF {
+        let h = (self.clip.h * self.clip.h / self.long.max(1.0)).max(30.0).min(self.clip.h);
+        let y = self.by / (self.long - self.clip.h).max(1.0) * (self.clip.h - h);
+        RectF::new(self.clip.right() + 3.0, self.clip.y + y, 3.0, h)
+    }
+
+    /// Dónde se ve algo de la lista, si se ve.
+    pub fn seen(&self, r: &RectF) -> Option<RectF> {
+        RectF::new(r.x, r.y - self.by, r.w, r.h).common(&self.clip)
+    }
+}
+
+impl Op {
+    /// Lo que puede llegar a pintar, con el suavizado de los bordes incluido.
+    pub fn bounds(&self) -> RectF {
+        match self {
+            Op::Rect { rect, .. } | Op::Ring { rect, .. } | Op::Image { rect, .. } => rect.inset(-1.0),
+            // Algunas letras se salen un poco de su caja.
+            Op::Text { rect, .. } => rect.inset(-4.0),
+            Op::Graph { points, base, .. } => {
+                let start = points.first().map_or(RectF::default(), |p| RectF::new(p.0, *base, 0.0, 0.0));
+                points.iter().fold(start, |r, p| r.union(&RectF::new(p.0, p.1, 0.0, 0.0))).inset(-2.0)
+            }
+            Op::Scroll(s) => s.map_or(RectF::default(), |s| s.clip),
+        }
+    }
+}
+
+/// Dónde pinta cada operación, contando con las listas que se desplazan. Ninguna
+/// zona es que no se ve.
+fn places(ops: &[Op]) -> Vec<Option<RectF>> {
+    let mut within: Option<Scroll> = None;
+    let place = |op: &Op| {
+        if let Op::Scroll(s) = op {
+            within = *s;
+            return s.map(|s| s.clip);
+        }
+        let r = op.bounds();
+        within.map_or(Some(r), |s| s.seen(&r))
+    };
+    ops.iter().map(place).collect()
+}
+
+/// Zonas que hay que volver a pintar para pasar de una lista de dibujo a otra.
+pub fn changed(old: &[Op], new: &[Op]) -> Vec<RectF> {
+    let same = |(a, b): &(&Op, &Op)| a == b;
+    let head = old.iter().zip(new).take_while(same).count();
+    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(same).count();
+    // Con la misma cantidad, casi siempre es la misma pieza con otro aspecto.
+    let paired = old.len() == new.len();
+    let mut zones: Vec<RectF> = vec![];
+    for list in [old, new] {
+        for (i, place) in places(list).into_iter().enumerate().take(list.len() - tail).skip(head) {
+            if (!paired || old[i] != new[i])
+                && let Some(p) = place.filter(|p| p.area() > 0.0)
+            {
+                add_zone(&mut zones, p);
+            }
+        }
+    }
+    zones
+}
+
+/// Junta una zona con las que tenga encima o tan cerca que no compense separarlas.
+pub fn add_zone(zones: &mut Vec<RectF>, mut zone: RectF) {
+    const MANY: usize = 8;
+    while let Some(i) = zones.iter().position(|z| {
+        let both = z.union(&zone).area();
+        both <= 1.25 * (z.area() + zone.area())
+    }) {
+        zone = zone.union(&zones.swap_remove(i));
+    }
+    zones.push(zone);
+    if zones.len() > MANY {
+        *zones = zones.drain(..).reduce(|a, b| a.union(&b)).into_iter().collect();
+    }
+}
+
+/// Cómo responde al ratón un elemento pulsable, de 0 a 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Glow {
+    pub hover: f32,
+    pub press: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hit {
+    /// Su sitio donde se dibuja: en una lista, dentro de ella.
+    pub rect: RectF,
+    pub command: Command,
+    pub radius: f32,
+    /// Cuántas operaciones había al añadirla: el resalte va justo detrás.
+    pub at: usize,
+    pub within: Option<Scroll>,
+}
+
+impl Hit {
+    /// Dónde se ve en la superficie, si se ve.
+    pub fn seen(&self) -> Option<RectF> {
+        self.within.map_or(Some(self.rect), |s| s.seen(&self.rect))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scene {
+    pub ops: Vec<Op>,
+    pub hits: Vec<Hit>,
+    /// La lista que se está escribiendo.
+    within: Option<Scroll>,
+    /// Cuál de las operaciones es la marca de por dónde va la lista.
+    thumb: Option<usize>,
+}
+
+impl Scene {
+    pub fn hit(&self, x: f32, y: f32) -> Option<&Hit> {
+        self.hits.iter().rev().find(|h| h.seen().is_some_and(|r| r.contains(x, y)))
+    }
+
+    /// Lo que se añada a partir de aquí va en una lista que se desplaza.
+    pub fn list(&mut self, s: Scroll) {
+        self.ops.push(Op::Scroll(Some(s)));
+        self.within = Some(s);
+    }
+
+    /// Termina la lista. Si no cabe entera, añade una marca que enseña por dónde va y
+    /// que se puede arrastrar.
+    pub fn end_list(&mut self, color: Color) {
+        self.ops.push(Op::Scroll(None));
+        if let Some(s) = self.within.take().filter(|s| s.long > s.clip.h) {
+            let margin = RectF::new(s.clip.right(), s.clip.y, 10.0, s.clip.h);
+            self.click(margin, 0.0, Command::Scrollbar);
+            self.thumb = Some(self.ops.len());
+            self.rect(s.thumb(), 1.5, color);
+        }
+    }
+
+    /// Mueve la lista sin rehacer nada. Devuelve si cambió.
+    pub fn scroll(&mut self, by: f32) -> bool {
+        let mut list = None;
+        for op in &mut self.ops {
+            if let Op::Scroll(Some(s)) = op {
+                list = Some(std::mem::replace(&mut s.by, by) != by).map(|moved| (moved, *s));
+            }
+        }
+        let Some((true, now)) = list else { return false };
+        for h in &mut self.hits {
+            h.within = h.within.map(|_| now);
+        }
+        if let Some(Op::Rect { rect, .. }) = self.thumb.and_then(|i| self.ops.get_mut(i)) {
+            *rect = now.thumb();
+        }
+        true
+    }
+
+    /// Lo que tiene que subir la lista para llevar el centro de la marca a una altura.
+    pub fn scrolled_to(&self, y: f32) -> Option<f32> {
+        let s = self.ops.iter().find_map(|o| if let Op::Scroll(s) = o { *s } else { None })?;
+        let h = s.thumb().h;
+        Some(((y - s.clip.y - h / 2.0) / (s.clip.h - h).max(1.0)).clamp(0.0, 1.0) * (s.long - s.clip.h).max(0.0))
+    }
+
+    pub fn rect(&mut self, rect: RectF, radius: f32, color: Color) {
+        self.ops.push(Op::Rect { rect, radius, color });
+    }
+
+    pub fn text(&mut self, rect: RectF, text: impl Into<String>, font: &Font, color: Color, align: Align) {
+        self.ops.push(Op::Text { rect, text: text.into(), font: font.clone(), color, align });
+    }
+
+    /// Hace pulsable lo que se dibuje a continuación.
+    pub fn click(&mut self, rect: RectF, radius: f32, command: Command) {
+        self.hits.push(Hit { rect, command, radius, at: self.ops.len(), within: self.within });
+    }
+
+    /// La lista de dibujo con los elementos que responden al ratón: fondo que se
+    /// enciende, icono que se levanta y que cede al pulsarlo.
+    pub fn lit(&self, color: Color, glow: impl Fn(usize) -> Option<Glow>) -> Vec<Op> {
+        let mut out = self.ops.clone();
+        // De atrás adelante, para que insertar no mueva lo que falta por mirar.
+        for (i, h) in self.hits.iter().enumerate().rev() {
+            let Some(g) = glow(i).filter(|g| g.hover > 0.0 || g.press > 0.0) else { continue };
+            let at = h.at.min(self.ops.len());
+            let end = self.hits.get(i + 1).map_or(self.ops.len(), |n| n.at.clamp(at, self.ops.len()));
+            for op in &mut out[at..end] {
+                if let Op::Image { rect, .. } = op
+                    && h.rect.contains(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+                {
+                    *rect = rect.inset(rect.w * PRESSED * g.press);
+                    rect.y -= LIFT * g.hover * (1.0 - g.press);
+                }
+            }
+            let strength = (g.hover + 0.5 * g.press).min(1.4) / 1.4;
+            let lit = Color { a: (color.a as f32 * 1.4).min(255.0) as u8, ..color };
+            out.insert(at, Op::Rect { rect: h.rect, radius: h.radius, color: lit.faded(strength) });
+        }
+        out
+    }
+}
+
+/// Lo que encoge un icono al pulsarlo, por cada lado, y lo que sube al pasar por
+/// encima. Píxeles enteros: quieto se ve igual de nítido que sin resaltar.
+const PRESSED: f32 = 0.07;
+const LIFT: f32 = 2.0;
+
+pub trait Measure {
+    fn text(&self, text: &str, font: &Font) -> (f32, f32);
+}
+
+/// Un escritorio tal como se ve en este instante.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WsCell {
+    pub index: u8,
+    /// Cuánto ha aparecido, de 0 a 1.
+    pub shown: f32,
+    /// Ya no existe y se está yendo: no se puede pulsar.
+    pub leaving: bool,
+}
+
+/// Un programa de la barra tal como se ve en este instante.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppCell {
+    pub image: u64,
+    /// Su sitio en la lista de programas; ninguno si se está yendo.
+    pub index: Option<usize>,
+    /// Cuánto ha aparecido, si tiene ventanas y si es el que se usa, de 0 a 1.
+    pub shown: f32,
+    pub open: f32,
+    pub active: f32,
+}
+
+pub const HISTORY: usize = 60;
+
+#[derive(Default)]
+pub struct Data {
+    pub snap: Snapshot,
+    pub workspaces: Vec<WsCell>,
+    /// Escritorio activo; mientras se cambia, un punto entre dos.
+    pub at: Option<f32>,
+    pub apps: Vec<AppCell>,
+    pub history: BTreeMap<Source, VecDeque<f32>>,
+}
+
+impl Data {
+    pub fn record(&mut self, graphs: &BTreeSet<Source>) {
+        self.history.retain(|k, _| graphs.contains(k));
+        for g in graphs {
+            let h = self.history.entry(g.clone()).or_default();
+            if h.len() == HISTORY {
+                h.pop_front();
+            }
+            h.push_back(g.value(&self.snap));
+        }
+    }
+}
+
+const DEFAULT_GRAPH: (f32, f32) = (120.0, 40.0);
+const WS_PAD: f32 = 9.0;
+/// Aire a cada lado de un icono de programa.
+const APP_PAD: f32 = 8.0;
+
+impl Node {
+    pub fn sources(&self, all: &mut BTreeSet<Source>, graphs: &mut BTreeSet<Source>) {
+        match &self.kind {
+            Kind::Text { text, .. } => text.sources(all),
+            Kind::Gauge { value, .. } | Kind::Ring { value, .. } => drop(all.insert(value.clone())),
+            Kind::Graph { value, .. } => {
+                all.insert(value.clone());
+                graphs.insert(value.clone());
+            }
+            Kind::Row(c) | Kind::Column(c) => c.iter().for_each(|n| n.sources(all, graphs)),
+            Kind::Workspaces { .. } => drop(all.insert(Source::Workspace)),
+            Kind::Spacer | Kind::Apps { .. } => {}
+        }
+    }
+
+    fn is_spacer(&self) -> bool {
+        matches!(self.kind, Kind::Spacer) && self.width.is_none() && self.height.is_none()
+    }
+
+    pub fn size(&self, d: &Data, m: &dyn Measure) -> (f32, f32) {
+        let (w, h) = match &self.kind {
+            Kind::Text { text, font, .. } => {
+                let t = text.render(&d.snap);
+                if t.is_empty() { (0.0, 0.0) } else { m.text(&t, font) }
+            }
+            Kind::Gauge { .. } => (80.0, 6.0),
+            Kind::Ring { .. } => (48.0, 48.0),
+            Kind::Graph { .. } => DEFAULT_GRAPH,
+            Kind::Workspaces { font, .. } => d.workspaces.iter().fold((0.0, 0.0), |(w, h), ws| {
+                let (tw, th) = m.text(&ws.index.to_string(), font);
+                (w + (tw.max(th * 0.6) + 2.0 * WS_PAD) * ws.shown, f32::max(h, th + 6.0))
+            }),
+            Kind::Apps { size, .. } => {
+                let side = size + 2.0 * APP_PAD;
+                (d.apps.iter().map(|a| a.shown * side).sum(), side)
+            }
+            Kind::Row(c) => stack(c, self.gap, d, m, |s| s),
+            Kind::Column(c) => swap(stack(c, self.gap, d, m, swap)),
+            Kind::Spacer => (0.0, 0.0),
+        };
+        (self.width.unwrap_or(w + 2.0 * self.padding), self.height.unwrap_or(h + 2.0 * self.padding))
+    }
+
+    pub fn draw(&self, rect: RectF, d: &Data, m: &dyn Measure, out: &mut Scene) {
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        if let Some(color) = self.background {
+            out.ops.push(Op::Rect { rect, radius: self.radius, color });
+        }
+        if let Some(command) = &self.on_click {
+            // Algo de aire alrededor, para que el resalte no quede pegado al texto.
+            let grown = RectF::new(rect.x - 6.0, rect.y - 4.0, rect.w + 12.0, rect.h + 8.0);
+            let radius = self.radius.max(6.0);
+            out.click(if self.background.is_some() { rect } else { grown }, radius, command.clone());
+        }
+        let inner = rect.inset(self.padding);
+        let fraction = |v: &Source, max: f32| (v.value(&d.snap) / max.max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
+        match &self.kind {
+            Kind::Text { text, font, align } => {
+                let text = text.render(&d.snap);
+                if !text.is_empty() {
+                    out.ops.push(Op::Text { rect: inner, text, font: font.clone(), color: self.color, align: *align });
+                }
+            }
+            Kind::Gauge { value, max, track } => {
+                let radius = inner.h / 2.0;
+                out.ops.push(Op::Rect { rect: inner, radius, color: *track });
+                // Se redondea a medio píxel para no repintar por cambios invisibles.
+                let w = (inner.w * fraction(value, *max) * 2.0).round() / 2.0;
+                if w > 0.0 {
+                    let rect = RectF::new(inner.x, inner.y, w.max(inner.h.min(inner.w)), inner.h);
+                    out.ops.push(Op::Rect { rect, radius, color: self.color });
+                }
+            }
+            Kind::Ring { value, max, track, thickness } => {
+                let side = inner.w.min(inner.h);
+                let sq = RectF::new(inner.x + (inner.w - side) / 2.0, inner.y + (inner.h - side) / 2.0, side, side);
+                let ring = |fraction, color| Op::Ring { rect: sq, thickness: *thickness, fraction, color };
+                out.ops.push(ring(1.0, *track));
+                let f = (fraction(value, *max) * 200.0).round() / 200.0;
+                if f > 0.0 {
+                    out.ops.push(ring(f, self.color));
+                }
+            }
+            Kind::Graph { value, max } => {
+                let Some(h) = d.history.get(value).filter(|h| h.len() > 1) else { return };
+                // La red no tiene tope fijo: se escala a su propio máximo.
+                let top = if value.is_network() { h.iter().copied().fold(*max, f32::max) } else { *max };
+                let step = inner.w / (HISTORY - 1) as f32;
+                let x0 = inner.x + inner.w - step * (h.len() - 1) as f32;
+                let points = h
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        (x0 + step * i as f32, inner.y + inner.h * (1.0 - (v / top.max(1e-6)).clamp(0.0, 1.0)))
+                    })
+                    .collect();
+                out.ops.push(Op::Graph { points, base: inner.y + inner.h, color: self.color });
+            }
+            Kind::Workspaces { font, accent } => {
+                let mut x = inner.x;
+                let mut cells = Vec::with_capacity(d.workspaces.len());
+                for ws in &d.workspaces {
+                    let text = ws.index.to_string();
+                    let (tw, th) = m.text(&text, font);
+                    let w = (tw.max(th * 0.6) + 2.0 * WS_PAD) * ws.shown;
+                    let h = (th + 6.0).min(inner.h);
+                    cells.push((*ws, text, RectF::new(x, inner.y + (inner.h - h) / 2.0, w, h)));
+                    x += w;
+                }
+                // La marca se desliza por los escritorios que hay por medio.
+                let mark = d.at.and_then(|at| {
+                    let before = cells.iter().rfind(|c| c.0.index as f32 <= at);
+                    let after = cells.iter().find(|c| c.0.index as f32 >= at);
+                    let (a, b) = (before.or(after)?, after.or(before)?);
+                    let gap = (b.0.index - a.0.index) as f32;
+                    Some(if gap > 0.0 { a.2.mix(&b.2, (at - a.0.index as f32) / gap) } else { a.2 })
+                });
+                if let Some(r) = mark {
+                    out.rect(r, r.h / 2.0, accent.faded(0.25));
+                }
+                for (ws, text, cell) in cells {
+                    if !ws.leaving {
+                        out.click(cell, cell.h / 2.0, Command::Workspace(ws.index));
+                    }
+                    let near = mark.map_or(0.0, |m| {
+                        let apart = (m.x + m.w / 2.0 - cell.x - cell.w / 2.0).abs();
+                        1.0 - (apart / cell.w.max(1.0)).min(1.0)
+                    });
+                    let color = self.color.mix(*accent, near).faded(ws.shown);
+                    out.text(cell, text, font, color, Align::Center);
+                }
+            }
+            Kind::Apps { size, accent } => {
+                let side = size + 2.0 * APP_PAD;
+                let y = inner.y + (inner.h - side) / 2.0;
+                let mut x = inner.x;
+                for app in &d.apps {
+                    let w = side * app.shown;
+                    if x + w > inner.x + inner.w + 0.5 {
+                        break;
+                    }
+                    let cell = RectF::new(x + (w - side) / 2.0, y, side, side);
+                    x += w;
+                    if let Some(i) = app.index {
+                        out.click(cell.inset(2.0), 8.0, Command::App(i));
+                    }
+                    // Al aparecer crece desde el centro de su hueco.
+                    let rect = cell.inset(APP_PAD + size * 0.25 * (1.0 - app.shown));
+                    out.ops.push(Op::Image { rect, image: app.image, alpha: app.shown });
+                    let w = (5.0 + 9.0 * app.active) * app.open;
+                    if w > 0.5 {
+                        let mark = RectF::new(cell.x + (side - w) / 2.0, cell.y + side - 4.5, w, 3.0);
+                        out.rect(mark, 1.5, self.color.mix(*accent, app.active).faded(app.shown * app.open));
+                    }
+                }
+            }
+            Kind::Row(c) => place(
+                c,
+                self.gap,
+                inner.w,
+                d,
+                m,
+                out,
+                |s| s,
+                |at, size, natural| {
+                    let h = natural.1.min(inner.h);
+                    RectF::new(inner.x + at, inner.y + (inner.h - h) / 2.0, size, h)
+                },
+            ),
+            Kind::Column(c) => place(c, self.gap, inner.h, d, m, out, swap, |at, size, _| {
+                RectF::new(inner.x, inner.y + at, inner.w, size)
+            }),
+            Kind::Spacer => {}
+        }
+    }
+}
+
+fn swap((a, b): (f32, f32)) -> (f32, f32) {
+    (b, a)
+}
+
+fn stack(c: &[Node], gap: f32, d: &Data, m: &dyn Measure, axis: fn((f32, f32)) -> (f32, f32)) -> (f32, f32) {
+    let mut out = (0.0f32, 0.0f32);
+    let mut seen = 0;
+    for n in c {
+        let (main, cross) = axis(n.size(d, m));
+        if main > 0.0 {
+            out.0 += main + if seen > 0 { gap } else { 0.0 };
+            seen += 1;
+        }
+        out.1 = out.1.max(cross);
+    }
+    out
+}
+
+/// Coloca los hijos en el eje principal. Los espaciadores se reparten lo que
+/// sobra y lo que no cabe se recorta en vez de salirse.
+#[allow(clippy::too_many_arguments)]
+fn place(
+    c: &[Node],
+    gap: f32,
+    total: f32,
+    d: &Data,
+    m: &dyn Measure,
+    out: &mut Scene,
+    axis: fn((f32, f32)) -> (f32, f32),
+    slot: impl Fn(f32, f32, (f32, f32)) -> RectF,
+) {
+    let sizes: Vec<_> = c.iter().map(|n| n.size(d, m)).collect();
+    let used = stack(c, gap, d, m, axis).0;
+    let spacers = c.iter().filter(|n| n.is_spacer()).count();
+    let extra = if spacers > 0 { (total - used).max(0.0) / spacers as f32 } else { 0.0 };
+    let mut at = 0.0;
+    for (n, natural) in c.iter().zip(sizes) {
+        if n.is_spacer() {
+            at += extra;
+            continue;
+        }
+        let main = axis(natural).0;
+        if main <= 0.0 {
+            continue;
+        }
+        let size = main.min(total - at);
+        if size <= 0.0 {
+            break;
+        }
+        n.draw(slot(at, size, natural), d, m, out);
+        at += main + gap;
+    }
+}
+
+/// Fondo propio de cada zona, como islas separadas.
+#[derive(Clone, Copy, Debug)]
+pub struct Island {
+    pub color: Color,
+    pub radius: f32,
+    pub padding: f32,
+}
+
+/// Barra con tres zonas. La central queda centrada en el monitor y cede espacio
+/// si las laterales crecen.
+pub fn bar(zones: &[Node; 3], area: RectF, island: Option<Island>, d: &Data, m: &dyn Measure) -> Scene {
+    let mut out = Scene::default();
+    let pad = island.map_or(0.0, |i| i.padding);
+    let width = |z: &Node| {
+        let w = z.size(d, m).0;
+        if w > 0.0 { w + 2.0 * pad } else { 0.0 }
+    };
+    let [left, center, right] = zones;
+    let lw = width(left).min(area.w);
+    let rw = width(right).min(area.w - lw);
+    let cw = width(center).min(area.w - 2.0 * lw.max(rw) - 16.0);
+    let places = [(left, area.x, lw), (center, area.x + (area.w - cw) / 2.0, cw), (right, area.x + area.w - rw, rw)];
+    for (zone, x, w) in places {
+        if w <= 2.0 * pad {
+            continue;
+        }
+        if let Some(i) = island {
+            out.rect(RectF::new(x, area.y, w, area.h), i.radius, i.color);
+        }
+        zone.draw(RectF::new(x + pad, area.y, w - 2.0 * pad, area.h), d, m, &mut out);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Mono;
+    impl Measure for Mono {
+        fn text(&self, t: &str, f: &Font) -> (f32, f32) {
+            (t.chars().count() as f32 * f.size * 0.5, f.size)
+        }
+    }
+
+    fn node(kind: Kind) -> Node {
+        Node {
+            kind,
+            color: Color::default(),
+            background: None,
+            width: None,
+            height: None,
+            padding: 0.0,
+            gap: 4.0,
+            radius: 0.0,
+            on_click: None,
+        }
+    }
+    fn text(t: &str) -> Node {
+        let font = Font { family: "x".into(), size: 10.0, weight: 400 };
+        node(Kind::Text { text: Template::parse(t).unwrap(), font, align: Align::Left })
+    }
+    fn app(i: usize) -> AppCell {
+        AppCell { image: i as u64, index: Some(i), shown: 1.0, open: 1.0, active: 0.0 }
+    }
+    fn rects(s: &Scene) -> Vec<RectF> {
+        s.ops
+            .iter()
+            .map(|o| match o {
+                Op::Text { rect, .. } | Op::Rect { rect, .. } | Op::Ring { rect, .. } | Op::Image { rect, .. } => *rect,
+                Op::Graph { .. } | Op::Scroll(_) => RectF::default(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn el_centro_no_pisa_los_lados() {
+        let d = Data::default();
+        let zones = [
+            node(Kind::Row(vec![text("izquierda")])),
+            node(Kind::Row(vec![text(&"t".repeat(500))])),
+            node(Kind::Row(vec![text("der")])),
+        ];
+        let s = bar(&zones, RectF::new(0.0, 0.0, 400.0, 30.0), None, &d, &Mono);
+        let r = rects(&s);
+        assert!(r[0].x + r[0].w <= r[1].x && r[1].x + r[1].w <= r[2].x, "{r:?}");
+        assert!((r[1].x + r[1].w / 2.0 - 200.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn el_espaciador_empuja_al_final() {
+        let row = node(Kind::Row(vec![text("ab"), node(Kind::Spacer), text("cd")]));
+        let mut s = Scene::default();
+        row.draw(RectF::new(0.0, 0.0, 100.0, 20.0), &Data::default(), &Mono, &mut s);
+        let r = rects(&s);
+        assert!((r[1].x + r[1].w - 100.0).abs() < 4.01, "{r:?}");
+    }
+
+    #[test]
+    fn clic_y_colores() {
+        let mut n = text("x");
+        n.on_click = Some(Command::Reload);
+        let mut s = Scene::default();
+        n.draw(RectF::new(10.0, 10.0, 20.0, 20.0), &Data::default(), &Mono, &mut s);
+        assert_eq!(s.hit(15.0, 15.0).map(|h| &h.command), Some(&Command::Reload));
+        assert_eq!(s.hit(1.0, 1.0), None);
+        let lit = s.lit(Color::default(), |_| Some(Glow { hover: 1.0, press: 0.0 }));
+        assert!(matches!(lit[0], Op::Rect { .. }) && lit.len() == s.ops.len() + 1, "el resalte va detrás");
+        assert_eq!(s.lit(Color::default(), |_| Some(Glow::default())), s.ops);
+        assert_eq!(Color::parse("#01020304"), Some(Color { r: 1, g: 2, b: 3, a: 4 }));
+        for bad in ["", "#", "123456", "#12345", "#ñ1234", "#zzzzzz"] {
+            assert_eq!(Color::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn las_islas_rodean_su_contenido() {
+        let d = Data { apps: (0..3).map(app).collect(), ..Default::default() };
+        let apps = node(Kind::Apps { size: 24.0, accent: Color::default() });
+        let zones = [node(Kind::Row(vec![text("izq")])), node(Kind::Row(vec![apps])), node(Kind::Row(vec![]))];
+        let island = Island { color: Color::default(), radius: 12.0, padding: 6.0 };
+        let s = bar(&zones, RectF::new(0.0, 0.0, 800.0, 48.0), Some(island), &d, &Mono);
+        assert_eq!(s.hits.iter().filter(|h| matches!(h.command, Command::App(_))).count(), 3);
+        let islands = s.ops.iter().filter(|o| matches!(o, Op::Rect { radius: 12.0, .. })).count();
+        assert_eq!(islands, 2, "una zona vacía no deja un hueco pintado");
+    }
+
+    #[test]
+    fn la_marca_del_escritorio_pasa_por_medio() {
+        let accent = Color::parse("#ff0000").unwrap();
+        let font = Font { family: "x".into(), size: 10.0, weight: 400 };
+        let n = node(Kind::Workspaces { font, accent });
+        let cell = |index| WsCell { index, shown: 1.0, leaving: false };
+        let mut d = Data { workspaces: [1, 2, 5].map(cell).into(), ..Default::default() };
+        let mut look = |at: f32| {
+            d.at = Some(at);
+            let mut s = Scene::default();
+            n.draw(RectF::new(0.0, 0.0, 200.0, 20.0), &d, &Mono, &mut s);
+            let colors: Vec<Color> =
+                s.ops.iter().filter_map(|o| if let Op::Text { color, .. } = o { Some(*color) } else { None }).collect();
+            (rects(&s)[0], rects(&s)[1..].to_vec(), colors)
+        };
+        let (one, cells, colors) = look(1.0);
+        assert_eq!(one, cells[0]);
+        assert_eq!(colors[0], accent);
+        assert_eq!(look(2.0).0, cells[1]);
+        assert_eq!(look(5.0).0, cells[2]);
+        let half = look(3.5).0;
+        assert!(half.x > cells[1].x && half.x < cells[2].x, "a medio camino entre el 2 y el 5: {half:?}");
+        assert_eq!(look(9.0).0, cells[2], "nunca se sale");
+    }
+
+    #[test]
+    fn un_programa_que_se_va_deja_su_hueco_poco_a_poco() {
+        let n = node(Kind::Apps { size: 24.0, accent: Color::default() });
+        let gone = AppCell { index: None, shown: 0.5, ..app(1) };
+        let d = Data { apps: vec![app(0), gone, app(2)], ..Default::default() };
+        assert_eq!(n.size(&d, &Mono).0, 2.5 * 40.0);
+        let mut s = Scene::default();
+        n.draw(RectF::new(0.0, 0.0, 100.0, 40.0), &d, &Mono, &mut s);
+        let hits: Vec<_> = s.hits.iter().map(|h| h.command.clone()).collect();
+        assert_eq!(hits, [Command::App(0), Command::App(2)], "el que se va no se puede pulsar");
+    }
+
+    #[test]
+    fn solo_se_repinta_lo_que_cambia() {
+        let r = |x: f32, a: u8| Op::Rect {
+            rect: RectF::new(x, 0.0, 10.0, 10.0),
+            radius: 0.0,
+            color: Color { a, ..Default::default() },
+        };
+        let old = [r(0.0, 1), r(100.0, 1), r(200.0, 1)];
+        let grown = |x: f32| RectF::new(x - 1.0, -1.0, 12.0, 12.0);
+        assert_eq!(changed(&old, &old), []);
+        assert_eq!(changed(&old, &[r(0.0, 1), r(100.0, 9), r(200.0, 1)]), [grown(100.0)]);
+        let extra = [r(0.0, 1), r(50.0, 1), r(100.0, 1), r(200.0, 1)];
+        assert_eq!(changed(&old, &extra), [grown(50.0)]);
+        // Lo que está lejos va por separado, y lo que está al lado, junto.
+        let apart = changed(&old, &[r(5.0, 1), r(100.0, 1), r(200.0, 2)]);
+        assert_eq!(apart, [RectF::new(-1.0, -1.0, 17.0, 12.0), grown(200.0)]);
+        assert_eq!(changed(&old, &[]).len(), 3);
+        // Nunca muchas: cada una cuesta por sí misma.
+        let many: Vec<Op> = (0..40).map(|i| r(i as f32 * 100.0, 1)).collect();
+        assert!(changed(&many, &[]).len() <= 8);
+        assert!(changed(&many, &[]).iter().any(|z| z.meets(&grown(3900.0))));
+    }
+
+    #[test]
+    fn una_lista_se_desplaza_sin_rehacerla() {
+        let mut s = Scene::default();
+        let c = Color::default();
+        s.rect(RectF::new(0.0, 0.0, 100.0, 20.0), 0.0, c);
+        s.list(Scroll { clip: RectF::new(0.0, 20.0, 90.0, 50.0), by: 0.0, long: 200.0 });
+        for i in 0..10 {
+            let cell = RectF::new(0.0, 20.0 + 20.0 * i as f32, 90.0, 20.0);
+            s.click(cell, 0.0, Command::Pick(i));
+            s.rect(cell, 0.0, c);
+        }
+        s.end_list(c);
+        s.click(RectF::new(0.0, 70.0, 100.0, 20.0), 0.0, Command::Quit);
+        s.rect(RectF::new(0.0, 70.0, 100.0, 20.0), 0.0, c);
+        let pick = |s: &Scene, y: f32| s.hit(5.0, y).map(|h| h.command.clone());
+        assert_eq!(pick(&s, 25.0), Some(Command::Pick(0)));
+        assert_eq!(pick(&s, 65.0), Some(Command::Pick(2)));
+        // Lo que queda por debajo del hueco no tapa lo de fuera.
+        assert_eq!(pick(&s, 75.0), Some(Command::Quit));
+        let before = s.clone();
+        assert!(!s.scroll(0.0));
+        assert!(s.scroll(30.0));
+        assert_eq!(pick(&s, 25.0), Some(Command::Pick(1)));
+        assert_eq!(pick(&s, 35.0), Some(Command::Pick(2)));
+        assert_eq!(pick(&s, 75.0), Some(Command::Quit));
+        assert_eq!(s.hits[0].seen(), None, "ya no se ve");
+        assert_eq!(s.hits[1].seen(), Some(RectF::new(0.0, 20.0, 90.0, 10.0)), "se ve a medias");
+        // Al moverse cambian su hueco y la marca, que se arrastra a su aire.
+        let moved = changed(&before.ops, &s.ops).into_iter().reduce(|a, b| a.union(&b)).unwrap();
+        assert_eq!((moved.x, moved.y, moved.h), (0.0, 19.0, 51.0));
+        assert_eq!(pick(&s, 65.0), Some(Command::Pick(3)));
+        assert_eq!(s.hit(95.0, 40.0).map(|h| &h.command), Some(&Command::Scrollbar));
+        assert_eq!((s.scrolled_to(-9.0), s.scrolled_to(999.0)), (Some(0.0), Some(150.0)));
+        // Cambiar algo que no se ve no repinta nada, y lo que se ve, solo donde se ve.
+        let lit = |i: usize| s.lit(c, |h| (h == i).then_some(Glow { hover: 1.0, press: 0.0 }));
+        assert_eq!(changed(&s.ops, &lit(0)), []);
+        assert_eq!(changed(&s.ops, &lit(1)), [RectF::new(0.0, 20.0, 90.0, 11.0)]);
+    }
+
+    #[test]
+    fn el_historial_tiene_tope() {
+        let mut d = Data::default();
+        let g = BTreeSet::from([Source::Cpu]);
+        (0..500).for_each(|_| d.record(&g));
+        assert_eq!(d.history[&Source::Cpu].len(), HISTORY);
+        d.record(&BTreeSet::new());
+        assert!(d.history.is_empty());
+    }
+}

@@ -1,0 +1,412 @@
+//! Envoltorios pequeños sobre Win32 y clasificación de ventanas.
+
+use tessera_core::geom::Rect;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR, w};
+
+pub fn hwnd(id: isize) -> HWND {
+    HWND(id as *mut _)
+}
+
+pub fn id(h: HWND) -> isize {
+    h.0 as isize
+}
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+pub fn from_rect(r: RECT) -> Rect {
+    Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+
+pub fn to_rect(r: Rect) -> RECT {
+    RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }
+}
+
+/// Carpeta de Windows, preguntada al sistema y no a las variables de entorno.
+pub fn windows_dir() -> std::path::PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+    String::from_utf16_lossy(&buf[..n.min(buf.len())]).into()
+}
+
+pub fn instance() -> HINSTANCE {
+    unsafe { GetModuleHandleW(None) }.map(|m| HINSTANCE(m.0)).unwrap_or_default()
+}
+
+/// Las bibliotecas que se pidan solo por su nombre, también las que pide Windows al abrir
+/// un programa, salen de System32 y nunca de la carpeta del ejecutable.
+pub fn system_libraries_only() {
+    use windows::Win32::System::LibraryLoader::*;
+    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+}
+
+/// Busca una función que puede faltar en versiones antiguas de Windows.
+///
+/// # Safety
+/// `T` debe ser un puntero a función con la firma exacta de la exportada.
+pub unsafe fn optional<T: Copy>(module: PCWSTR, name: PCSTR) -> Option<T> {
+    const { assert!(size_of::<T>() == size_of::<usize>()) };
+    let module = unsafe {
+        windows::Win32::System::LibraryLoader::LoadLibraryExW(
+            module,
+            None,
+            windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }
+    .ok()?;
+    let f = unsafe { GetProcAddress(module, name) }?;
+    Some(unsafe { std::mem::transmute_copy(&f) })
+}
+
+pub fn class(h: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+pub fn title(h: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+pub fn pid(h: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    pid
+}
+
+/// Ruta completa del ejecutable de una ventana.
+pub fn exe_path(h: HWND) -> String {
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid(h)) else { return String::new() };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(p);
+        if ok { String::from_utf16_lossy(&buf[..len as usize]) } else { String::new() }
+    }
+}
+
+pub fn exe(h: HWND) -> String {
+    exe_path(h).rsplit('\\').next().unwrap_or_default().to_string()
+}
+
+/// Identificador con el que Windows agrupa la ventana en su barra, si lo declara.
+pub fn app_id(h: HWND) -> String {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToString;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    let mut buf = [0u16; 512];
+    let read = unsafe {
+        SHGetPropertyStoreForWindow::<IPropertyStore>(h)
+            .and_then(|s| s.GetValue(&PKEY_AppUserModel_ID))
+            .and_then(|v| PropVariantToString(&v, &mut buf))
+    };
+    if read.is_ok() {
+        let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+        if n > 0 {
+            return String::from_utf16_lossy(&buf[..n]);
+        }
+    }
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid(h)) else { return String::new() };
+        let mut n = buf.len() as u32;
+        let r = windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId(
+            p,
+            &mut n,
+            Some(PWSTR(buf.as_mut_ptr())),
+        );
+        let _ = CloseHandle(p);
+        if r == ERROR_SUCCESS {
+            String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)])
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// Le corresponde un botón en la barra. `hidden` si la ocultó Tessera.
+pub fn in_taskbar(h: HWND, hidden: bool) -> bool {
+    unsafe {
+        if !IsWindow(Some(h)).as_bool() || !(hidden || IsWindowVisible(h).as_bool()) {
+            return false;
+        }
+        let (st, ex) = style(h);
+        if st.contains(WS_CHILD) || pid(h) == GetCurrentProcessId() || GetWindowTextLengthW(h) == 0 {
+            return false;
+        }
+        let app = ex.contains(WS_EX_APPWINDOW);
+        let owned = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+        let quiet = ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_NOACTIVATE) || owned;
+        (app || !quiet) && !is_shell(h) && !is_cloaked(h)
+    }
+}
+
+pub fn style(h: HWND) -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
+    unsafe {
+        (
+            WINDOW_STYLE(GetWindowLongPtrW(h, GWL_STYLE) as u32),
+            WINDOW_EX_STYLE(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32),
+        )
+    }
+}
+
+fn dwm<T: Default>(h: HWND, attr: DWMWINDOWATTRIBUTE) -> Option<T> {
+    let mut v = T::default();
+    unsafe { DwmGetWindowAttribute(h, attr, &mut v as *mut T as *mut _, size_of::<T>() as u32) }.ok().map(|_| v)
+}
+
+pub fn set_dwm(h: HWND, attr: DWMWINDOWATTRIBUTE, value: u32) {
+    // Falla sin consecuencias si la ventana es de un proceso elevado.
+    let _ = unsafe { DwmSetWindowAttribute(h, attr, &value as *const u32 as *const _, 4) };
+}
+
+pub fn is_cloaked(h: HWND) -> bool {
+    dwm::<u32>(h, DWMWA_CLOAKED).is_some_and(|c| c != 0)
+}
+
+pub fn window_rect(h: HWND) -> Option<Rect> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(h, &mut r) }.ok().map(|_| from_rect(r))
+}
+
+/// Bordes invisibles que Windows añade alrededor del marco visible:
+/// izquierda, arriba, derecha, abajo.
+pub fn shadow(h: HWND) -> Option<[i32; 4]> {
+    let outer = window_rect(h)?;
+    let vis = from_rect(dwm::<RECT>(h, DWMWA_EXTENDED_FRAME_BOUNDS)?);
+    let m = [vis.x - outer.x, vis.y - outer.y, outer.right() - vis.right(), outer.bottom() - vis.bottom()];
+    // Durante una animación de Windows los valores no tienen sentido.
+    m.iter().all(|v| (0..=40).contains(v)).then_some(m)
+}
+
+/// Un tamaño de ventana sin sus bordes invisibles.
+pub fn without_shadow(h: HWND, size: (i32, i32)) -> (i32, i32) {
+    let [l, t, r, b] = shadow(h).unwrap_or_default();
+    ((size.0 - l - r).max(0), (size.1 - t - b).max(0))
+}
+
+pub fn visible_rect(h: HWND) -> Option<Rect> {
+    dwm::<RECT>(h, DWMWA_EXTENDED_FRAME_BOUNDS).map(from_rect).or_else(|| window_rect(h))
+}
+
+const SHELL_CLASSES: &[&str] = &[
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow",
+    "XamlExplorerHostIslandWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "ForegroundStaging",
+    "MultitaskingViewFrame",
+    "TaskListThumbnailWnd",
+    "NotifyIconOverflowWindow",
+    // Lo que Windows enseña en lugar de un programa que no responde. La de verdad
+    // sigue debajo, con su hueco y su botón.
+    "Ghost",
+];
+
+/// La barra principal del Explorador. Otros programas, y también Tessera, tienen una
+/// ventana con su mismo nombre.
+pub fn taskbar() -> Option<HWND> {
+    let shell = pid(unsafe { GetShellWindow() });
+    let mut after = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, after, w!("Shell_TrayWnd"), None) } {
+        let owner = pid(h);
+        if owner == shell || (shell == 0 && owner != std::process::id()) {
+            return Some(h);
+        }
+        after = Some(h);
+    }
+    None
+}
+
+pub fn is_desktop(h: HWND) -> bool {
+    matches!(class(h).as_str(), "Progman" | "WorkerW")
+}
+
+pub fn is_shell(h: HWND) -> bool {
+    SHELL_CLASSES.contains(&class(h).as_str())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Kind {
+    Tile,
+    /// Ventana principal de tamaño invariable: ocupa un hueco, centrada en él.
+    Fixed,
+    Float,
+    /// Podría ser gestionable en cuanto tenga título.
+    Untitled,
+    Skip,
+}
+
+pub fn classify(h: HWND) -> Kind {
+    unsafe {
+        if !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return Kind::Skip;
+        }
+        let (st, ex) = style(h);
+        if GetAncestor(h, GA_ROOT) != h || st.contains(WS_CHILD) || pid(h) == GetCurrentProcessId() {
+            return Kind::Skip;
+        }
+        let app = ex.contains(WS_EX_APPWINDOW);
+        if (ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_NOACTIVATE)) && !app {
+            return Kind::Skip;
+        }
+        if is_shell(h) || is_cloaked(h) {
+            return Kind::Skip;
+        }
+        if window_rect(h).is_none_or(|r| r.w < 2 || r.h < 2) {
+            return Kind::Skip;
+        }
+        if GetWindowTextLengthW(h) == 0 {
+            return Kind::Untitled;
+        }
+        let owned = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+        // Algunos programas usan un diálogo como ventana principal; se reconocen
+        // porque se pueden minimizar.
+        let dialog = ex.contains(WS_EX_DLGMODALFRAME) && !st.contains(WS_MINIMIZEBOX);
+        if owned || dialog || ex.contains(WS_EX_TOPMOST) {
+            Kind::Float
+        } else if st.contains(WS_THICKFRAME) {
+            Kind::Tile
+        } else if st.contains(WS_MINIMIZEBOX) {
+            // Los diálogos y las pantallas de carga no se pueden minimizar; las
+            // ventanas principales, sí.
+            Kind::Fixed
+        } else {
+            Kind::Float
+        }
+    }
+}
+
+/// Tamaño de una ventana, con sus bordes invisibles, cuando no está minimizada. Al
+/// recuperarla, Windows avisa antes de devolvérselo, así que no vale con medirla.
+pub fn normal_size(h: HWND) -> (i32, i32) {
+    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    let _ = unsafe { GetWindowPlacement(h, &mut p) };
+    let r = from_rect(p.rcNormalPosition);
+    (r.w, r.h)
+}
+
+/// Tamaño mínimo que declara una ventana, con sus bordes invisibles. Es la misma
+/// pregunta que le hace Windows cuando se arrastra su borde, y solo la contesta cuando
+/// atiende: `None` si no lo hizo a tiempo.
+pub fn min_size(h: HWND, patience_ms: u32) -> Option<(i32, i32)> {
+    let mut m = MINMAXINFO::default();
+    let lp = LPARAM(&mut m as *mut _ as isize);
+    unsafe {
+        if SendMessageTimeoutW(h, WM_GETMINMAXINFO, WPARAM(0), lp, SMTO_NORMAL, patience_ms, None).0 == 0 {
+            // A un programa de administrador Windows no deja preguntarle.
+            return (GetLastError() == ERROR_ACCESS_DENIED).then_some((0, 0));
+        }
+    }
+    let of = |v: i32| v.clamp(0, 16384);
+    Some((of(m.ptMinTrackSize.x), of(m.ptMinTrackSize.y)))
+}
+
+/// Pone una ventana delante y le da el teclado.
+pub fn to_front(h: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    unsafe {
+        if !SetForegroundWindow(h).as_bool() {
+            // Windows solo cede el primer plano a quien recibió la última entrada; un
+            // movimiento de ratón nulo cumple ese requisito.
+            SendInput(&[INPUT { r#type: INPUT_MOUSE, ..Default::default() }], size_of::<INPUT>() as i32);
+            let _ = SetForegroundWindow(h);
+        }
+    }
+}
+
+/// De arriba abajo en el orden de apilado.
+pub fn top_level() -> Vec<HWND> {
+    unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
+        unsafe { (*(out.0 as *mut Vec<HWND>)).push(h) };
+        TRUE
+    }
+    let mut out: Vec<HWND> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize)) };
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Screen {
+    pub id: isize,
+    pub full: Rect,
+    pub work: Rect,
+    pub primary: bool,
+    pub scale: f32,
+}
+
+pub fn screens() -> Vec<Screen> {
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
+        unsafe {
+            if let Some(s) = screen(m) {
+                (*(out.0 as *mut Vec<Screen>)).push(s);
+            }
+        }
+        TRUE
+    }
+    let mut out: Vec<Screen> = Vec::new();
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut _ as isize)) };
+    out.sort_by_key(|s| (s.full.x, s.full.y));
+    out
+}
+
+fn screen(m: HMONITOR) -> Option<Screen> {
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let (mut dx, mut dy) = (96, 96);
+    unsafe {
+        if !GetMonitorInfoW(m, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+            return None;
+        }
+        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+    }
+    // Se identifica por nombre de salida: el manejador cambia al desconectar y
+    // volver a conectar un monitor, y sus escritorios no volverían a él.
+    let id = mi.szDevice.iter().take_while(|c| **c != 0).fold(5381i32, |h, c| h.wrapping_mul(33) ^ *c as i32);
+    Some(Screen {
+        id: id as isize,
+        full: from_rect(mi.monitorInfo.rcMonitor),
+        work: from_rect(mi.monitorInfo.rcWork),
+        primary: mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+        scale: dx as f32 / 96.0,
+    })
+}
+
+pub fn monitor_of(h: HWND) -> isize {
+    screen(unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) }).map_or(0, |s| s.id)
+}
+
+/// Una ventana que ocupa el monitor entero sin ser una maximizada normal: juego,
+/// vídeo o presentación.
+pub fn is_fullscreen(h: HWND) -> bool {
+    unsafe {
+        if h.is_invalid() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || is_shell(h) || is_cloaked(h) {
+            return false;
+        }
+        if pid(h) == GetCurrentProcessId() {
+            return false;
+        }
+        let (st, ex) = style(h);
+        if ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_TRANSPARENT) {
+            return false;
+        }
+        if IsZoomed(h).as_bool() && st.contains(WS_CAPTION) {
+            return false;
+        }
+        let Some(s) = screen(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)) else { return false };
+        window_rect(h).is_some_and(|r| r.covers(&s.full))
+    }
+}

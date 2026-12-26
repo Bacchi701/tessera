@@ -1,0 +1,191 @@
+//! Programas externos: comandos de atajos y datos definidos en `[[source]]`.
+//! Siempre se lanzan directamente, sin `cmd` ni PowerShell de por medio.
+
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tessera_core::catalog::is_steam_game;
+use tessera_core::config::Program;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::GetProcessId;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, w};
+
+use crate::win;
+
+/// Clase de la ventana desde la que se abren los programas: Tessera no la toma por uno.
+pub const OWNER: &str = "TesseraAbrir";
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_OUTPUT: u64 = 4096;
+/// Lo que se espera a que un programa enseñe su ventana.
+const SHOWN: Duration = Duration::from_secs(3);
+
+fn command(argv: &[String]) -> Command {
+    let mut c = Command::new(&argv[0]);
+    c.args(&argv[1..]).stdin(Stdio::null()).stderr(Stdio::null());
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        c.current_dir(home);
+    }
+    c
+}
+
+pub fn launch(argv: &[String]) -> Result<(), String> {
+    command(argv).stdout(Stdio::null()).spawn().map(drop).map_err(|e| format!("no se pudo abrir {}: {e}", argv[0]))
+}
+
+/// Herramienta de Windows, por su ruta completa y sin que asome una consola.
+pub fn system_tool(name: &str, args: &[&str]) -> Result<(), String> {
+    system(name, args).spawn().map(drop).map_err(|e| format!("no se pudo ejecutar {name}: {e}"))
+}
+
+/// Igual, pero espera a que termine y comprueba que salió bien.
+pub fn system_wait(name: &str, args: &[&str]) -> Result<(), String> {
+    match system(name, args).status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("{name} terminó con {s}")),
+        Err(e) => Err(format!("no se pudo ejecutar {name}: {e}")),
+    }
+}
+
+fn system(name: &str, args: &[&str]) -> Command {
+    let path = win::windows_dir().join("System32").join(name);
+    let mut c = Command::new(path);
+    c.args(args).creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
+/// Abre con la aplicación asociada, como un doble clic. Lo hace otro proceso que termina
+/// enseguida: para abrir algo Windows carga unas cuarenta bibliotecas, a veces de otros
+/// programas, y puede tardar medio segundo. Aquí se quedarían en la memoria y pararían
+/// el dibujo.
+pub fn open(target: &str) -> Result<(), String> {
+    let run = || {
+        let mut c = Command::new(std::env::current_exe()?);
+        c.args(["--abrir", target]).creation_flags(CREATE_NO_WINDOW);
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            c.current_dir(home);
+        }
+        c.spawn()
+    };
+    let child = run().map_err(|e| format!("no se pudo abrir {target}: {e}"))?;
+    // Quien recibió el clic es Tessera, y así lo que se abra puede ponerse delante.
+    let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+    Ok(())
+}
+
+/// Trabajo de ese proceso. Si algo falla, Windows enseña por qué.
+pub fn open_here(target: &str) -> windows::core::Result<()> {
+    let file = win::wide(target);
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
+        let owner = owner()?;
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+            hwnd: owner,
+            lpVerb: w!("open"),
+            lpFile: PCWSTR(file.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut info)?;
+        hand_over(owner, GetProcessId(info.hProcess));
+        Ok(())
+    }
+}
+
+/// Ventana sin tamaño desde la que se abren los programas. Windows solo enseña delante
+/// su confirmación de administrador si se pide desde una ventana activa; si no, la deja
+/// parpadeando en su barra de tareas, que Tessera esconde.
+fn owner() -> windows::core::Result<HWND> {
+    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(h, msg, wp, lp) }
+    }
+    unsafe {
+        let name = win::wide(OWNER);
+        let name = PCWSTR(name.as_ptr());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: win::instance(),
+            lpszClassName: name,
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        // En el centro de lo que se está usando, para que los avisos salgan ahí.
+        let (x, y) = win::window_rect(GetForegroundWindow()).unwrap_or_default().center();
+        let style = WS_POPUP | WS_VISIBLE;
+        let me = Some(win::instance());
+        let h = CreateWindowExW(WS_EX_TOOLWINDOW, name, w!("Tessera"), style, x, y, 0, 0, None, None, me, None)?;
+        win::to_front(h);
+        Ok(h)
+    }
+}
+
+/// Sigue delante hasta que lo abierto enseñe su ventana y se lo cede. Si terminara antes,
+/// Windows activaría lo que hubiera debajo y lo nuevo podría salir sin el teclado.
+fn hand_over(owner: HWND, program: u32) {
+    let start = Instant::now();
+    unsafe {
+        while GetForegroundWindow() == owner && start.elapsed() < SHOWN {
+            // Cualquier tecla que se suelte retira el permiso: se renueva cada vez.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let own = |h: &HWND| program != 0 && win::pid(*h) == program && win::in_taskbar(*h, false);
+            if let Some(h) = win::top_level().into_iter().find(own) {
+                win::to_front(h);
+            }
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                // Se sigue escribiendo: que vaya a donde iba.
+                if m.message == WM_KEYDOWN && m.lParam.0 & (1 << 30) == 0 {
+                    return;
+                }
+                DispatchMessageW(&m);
+            }
+            MsgWaitForMultipleObjectsEx(None, 15, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
+    }
+}
+
+/// Con qué se abre un programa de la lista de instalados.
+pub fn address(id: &str) -> String {
+    if is_steam_game(id) { id.into() } else { format!(r"shell:AppsFolder\{id}") }
+}
+
+/// Ejecuta en segundo plano y entrega la primera línea de la salida. `running`
+/// se suelta cuando no queda ningún hilo esperando al programa.
+pub fn collect(p: &Program, running: Arc<()>, done: impl FnOnce(String) + Send + 'static) {
+    let argv = p.command.clone();
+    let body = move || done(output(&argv, running).unwrap_or_default());
+    let _ = std::thread::Builder::new().name("fuente".into()).stack_size(128 * 1024).spawn(body);
+}
+
+fn output(argv: &[String], running: Arc<()>) -> Option<String> {
+    let mut child = command(argv).creation_flags(CREATE_NO_WINDOW).stdout(Stdio::piped()).spawn().ok()?;
+    let out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        // Si el programa dejó un proceso hijo con la salida abierta, este hilo
+        // sigue bloqueado aunque el programa ya se haya cerrado.
+        let _running = running;
+        let mut buf = Vec::new();
+        let _ = out.take(MAX_OUTPUT).read_to_end(&mut buf);
+        buf
+    });
+    let start = Instant::now();
+    while !reader.is_finished() && start.elapsed() < TIMEOUT {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Terminó, se pasó de tiempo o escribió de más: en todos los casos se cierra.
+    let _ = child.kill();
+    let _ = child.wait();
+    if !reader.is_finished() {
+        return None;
+    }
+    let buf = reader.join().ok()?;
+    String::from_utf8_lossy(&buf).lines().next().map(|l| l.trim().chars().take(200).collect())
+}
