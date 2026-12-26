@@ -284,7 +284,16 @@ impl Liquid {
         self.save();
     }
 
-    fn worked(&mut self) {
+    /// Se ve puesto. Devuelve si lleva ya un momento, y entonces la nota sobra.
+    fn worked(&mut self) -> bool {
+        let soon = self.tries > 0 && self.since.is_some_and(|t| t.elapsed() < Duration::from_millis(900));
+        if !soon {
+            self.forget();
+        }
+        !soon
+    }
+
+    fn forget(&mut self) {
         if self.tries > 0 && !self.broken {
             self.tries = 0;
             let _ = std::fs::remove_file(paths::state_dir().join(TRIES));
@@ -293,7 +302,7 @@ impl Liquid {
 
     /// Windows no lo ofrece: por ahora no se vuelve a pedir, y no cuenta como un cierre.
     fn give_up(&mut self) {
-        self.worked();
+        self.forget();
         self.broken = true;
     }
 
@@ -335,6 +344,8 @@ struct App {
     glass: Option<Rc<Glass>>,
     /// Cuándo dejó de poder ponerse.
     glass_lost: Option<Instant>,
+    /// Ya está previsto mirar qué tiene detrás.
+    glass_due: bool,
     liquid: Liquid,
     /// Lo que impedía el vidrio la última vez que se miró.
     no_glass: Option<NoGlass>,
@@ -495,6 +506,7 @@ impl App {
                 renderer,
                 glass: None,
                 glass_lost: None,
+                glass_due: false,
                 liquid: Liquid::load(),
                 no_glass: None,
                 look: settings.look.clone(),
@@ -947,10 +959,13 @@ impl App {
                 self.data.snap.time = sample::now();
                 self.schedule_clock();
                 self.paint();
+                self.follow_glass();
             }
             T_SAMPLE => {
                 self.sample();
                 self.paint();
+                // Ya que está despierto: solo avisa de cómo se mueve la ventana activa.
+                self.follow_glass();
             }
             T_CHECK => {
                 self.stop_timer(T_CHECK);
@@ -1003,6 +1018,7 @@ impl App {
             T_VERIFY => {
                 self.stop_timer(T_VERIFY);
                 self.verify();
+                self.follow_glass();
             }
             T_SCREENS => {
                 self.stop_timer(T_SCREENS);
@@ -1027,9 +1043,10 @@ impl App {
             | EVENT_OBJECT_UNCLOAKED => self.app_window_changed(h),
             _ => {}
         }
-        if self.glass.is_some() && !matches!(event, EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_NAMECHANGE) {
-            // Suelen venir varios seguidos.
-            self.timer(T_GLASS, 30);
+        match (event, &self.glass) {
+            (EVENT_OBJECT_NAMECHANGE, _) | (_, None) => {}
+            (EVENT_OBJECT_LOCATIONCHANGE, Some(g)) if g.moved(win::hwnd(h)).is_ok() => {}
+            _ => self.glance_soon(),
         }
         // Ya ha hecho lo que se le mandó.
         if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE)
@@ -1675,7 +1692,6 @@ impl App {
         });
     }
 
-    /// Pone o quita el vidrio, según lo que se pida y lo que Windows permita ahora.
     /// Lo que impide ahora mismo que haya vidrio, aunque esté pedido.
     fn no_glass(&self) -> Option<NoGlass> {
         if self.activity.battery_saver {
@@ -1707,12 +1723,20 @@ impl App {
         Glass::new(style).map(Rc::new).inspect_err(|e| fail(e.clone())).ok()
     }
 
-    /// Las ventanas de detrás del vidrio han cambiado, o toca ver si se ha puesto bien.
+    /// Ha cambiado qué ventanas hay. Suelen venir varios avisos seguidos: se mira una vez.
+    fn glance_soon(&mut self) {
+        if !std::mem::replace(&mut self.glass_due, true) {
+            self.timer(T_GLASS, 30);
+        }
+    }
+
+    /// Mira qué ventanas hay detrás del vidrio y si se ha puesto bien.
     fn follow_glass(&mut self) {
         self.stop_timer(T_GLASS);
+        self.glass_due = false;
         let Some(glass) = &self.glass else { return };
         match glass.refresh() {
-            Ok(()) if glass.is_seen() => self.liquid.worked(),
+            Ok(()) if glass.is_seen() && !self.liquid.worked() => self.timer(T_GLASS, 1000),
             Ok(()) => {}
             Err(e) => {
                 log::line(&format!("vidrio: {e}"));
@@ -1721,6 +1745,7 @@ impl App {
         }
     }
 
+    /// Pone o quita el vidrio, según lo que se pida y lo que Windows permita ahora.
     fn refresh_glass(&mut self) {
         let g = self.settings.glass;
         let kind = if self.liquid.is_broken() { GlassStyle::Frosted } else { g.style };
@@ -1735,7 +1760,7 @@ impl App {
         let had = self.glass.is_some();
         if !wanted {
             self.glass = None;
-        } else if self.glass.as_ref().is_none_or(|g| g.style != style || !g.fits()) {
+        } else if self.glass.as_ref().is_none_or(|g| g.style != style || g.refresh().is_err()) {
             self.glass = self.make_glass(style);
         }
         if had && self.glass.is_none() {
