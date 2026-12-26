@@ -8,11 +8,14 @@ use crate::win::{self, id};
 use crate::{helper, icons, log, paths, programs};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use tessera_core::live::AppInfo;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const PINS: &str = "anclados.json";
+/// Lo que tiene que pasar sin avisar para que el siguiente aviso sea otro distinto.
+const QUIET: Duration = Duration::from_secs(3);
 /// Lo que distingue una ruta de un identificador.
 const PATH: &str = r":\";
 
@@ -137,6 +140,7 @@ impl App {
             .map(id)
             .collect();
         self.owners.retain(|h, _| shown.contains(h));
+        self.calls.retain(|h, _| shown.contains(h));
 
         let entry = |index: &Index, key: String| {
             // Lo que no está en la lista se abre por su ruta, si es eso lo que se sabe.
@@ -211,10 +215,38 @@ impl App {
     }
 
     pub(super) fn app_infos(&self) -> Vec<AppInfo> {
-        self.apps
-            .iter()
-            .map(|a| AppInfo { image: a.image, windows: a.windows.len(), active: a.windows.contains(&self.foreground) })
-            .collect()
+        let one = |a: &Entry| AppInfo {
+            image: a.image,
+            windows: a.windows.len(),
+            active: a.windows.contains(&self.foreground),
+            calls: self.calls_of(a),
+        };
+        self.apps.iter().map(one).collect()
+    }
+
+    /// Veces que han pedido atención sus ventanas sin que se les haga caso.
+    pub(super) fn calls_of(&self, a: &Entry) -> u32 {
+        a.windows.iter().filter_map(|h| self.calls.get(h)).map(|c| c.1).sum()
+    }
+
+    /// Una ventana pide atención, como cuando llega un mensaje. La barra de Windows la hace
+    /// parpadear; aquí su icono da unos botes y queda marcado hasta que se va a ella.
+    pub(super) fn on_call(&mut self, h: isize) {
+        if h == self.foreground || !self.apps.iter().any(|a| a.windows.contains(&h)) {
+            return;
+        }
+        let now = Instant::now();
+        let (last, times) = self.calls.entry(h).or_insert((now, 0));
+        // Mientras parpadea, Windows lo repite un par de veces por segundo.
+        let new = *times == 0 || now - *last > QUIET;
+        *last = now;
+        if new {
+            *times += 1;
+            if self.fullscreen.is_none() {
+                self.screens.iter().map(|s| s.id).collect::<Vec<_>>().into_iter().for_each(|m| self.reveal(m));
+            }
+            self.paint();
+        }
     }
 
     /// Clic en un programa, como en la barra de Windows.

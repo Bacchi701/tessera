@@ -107,6 +107,33 @@ fn se_esconde_y_vuelve() {
     tap(VK_ESCAPE);
     until("se van los dos", || panel().is_none() && !seen());
 
+    // Un programa que pide atención la hace asomar un momento, y queda marcado hasta que
+    // se va a él.
+    let b = open("Mensajes", Shape { color: 0x4060D0, ..NORMAL });
+    until("dos ventanas", || settled(&t, a) && settled(&t, b) && front() == b);
+    until("delante la otra", || {
+        win::to_front(win::hwnd(a));
+        front() == a
+    });
+    wait(500);
+    let calls = || state()["apps"].as_array().unwrap().iter().map(|a| a["calls"].as_u64().unwrap()).sum::<u64>();
+    assert!(calls() == 0 && !seen());
+    let size = size_of::<FLASHWINFO>() as u32;
+    let flash = FLASHWINFO { cbSize: size, hwnd: win::hwnd(b), dwFlags: FLASHW_TRAY, uCount: 4, dwTimeout: 0 };
+    let _ = unsafe { FlashWindowEx(&flash) };
+    until("asoma para avisar", || seen() && calls() == 1);
+    wait(200);
+    capture("b-aviso");
+    until("y se vuelve a ir", || !seen());
+    wait(3000);
+    assert_eq!(calls(), 1, "varios parpadeos son un solo aviso");
+    until("se le hace caso", || {
+        win::to_front(win::hwnd(b));
+        front() == b && calls() == 0
+    });
+    close(b);
+    until("sola otra vez", || settled(&t, a) && front() == a);
+
     // Una sola ventana y sin separación ocupa la pantalla, y no es un juego.
     let text = std::fs::read_to_string(t.dir.join("tessera.toml")).unwrap();
     let tight = text.replace("gap_inner = 8", "gap_inner = 0").replace("gap_outer = 8", "gap_outer = 0");

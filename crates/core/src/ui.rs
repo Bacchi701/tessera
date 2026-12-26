@@ -466,10 +466,14 @@ pub struct AppCell {
     pub image: u64,
     /// Su sitio en la lista de programas; ninguno si se está yendo.
     pub index: Option<usize>,
-    /// Cuánto ha aparecido, si tiene ventanas y si es el que se usa, de 0 a 1.
+    /// Cuánto ha aparecido, si tiene ventanas, si es el que se usa y si pide atención, de
+    /// 0 a 1.
     pub shown: f32,
     pub open: f32,
     pub active: f32,
+    pub call: f32,
+    /// Lo que se levanta de su sitio mientras da un bote.
+    pub lift: f32,
 }
 
 pub const HISTORY: usize = 60;
@@ -501,6 +505,8 @@ const DEFAULT_GRAPH: (f32, f32) = (120.0, 40.0);
 const WS_PAD: f32 = 9.0;
 /// Aire a cada lado de un icono de programa.
 const APP_PAD: f32 = 8.0;
+/// La marca de un programa que pide atención.
+const CALL: Color = Color { r: 0xFF, g: 0xB4, b: 0x54, a: 0xFF };
 
 impl Node {
     pub fn sources(&self, all: &mut BTreeSet<Source>, graphs: &mut BTreeSet<Source>) {
@@ -656,12 +662,14 @@ impl Node {
                         out.click(cell.inset(2.0), 8.0, Command::App(i));
                     }
                     // Al aparecer crece desde el centro de su hueco.
-                    let rect = cell.inset(APP_PAD + size * 0.25 * (1.0 - app.shown));
+                    let mut rect = cell.inset(APP_PAD + size * 0.25 * (1.0 - app.shown));
+                    rect.y -= app.lift;
                     out.ops.push(Op::Image { rect, image: app.image, alpha: app.shown });
-                    let w = (5.0 + 9.0 * app.active) * app.open;
+                    let w = (5.0 + 9.0 * app.active.max(app.call)) * app.open;
                     if w > 0.5 {
                         let mark = RectF::new(cell.x + (side - w) / 2.0, cell.y + side - 4.5, w, 3.0);
-                        out.rect(mark, 1.5, self.color.mix(*accent, app.active).faded(app.shown * app.open));
+                        let color = self.color.mix(*accent, app.active).mix(CALL, app.call);
+                        out.rect(mark, 1.5, color.faded(app.shown * app.open));
                     }
                 }
             }
@@ -812,7 +820,7 @@ mod tests {
         node(Kind::Text { text: Template::parse(t).unwrap(), font, align: Align::Left })
     }
     fn app(i: usize) -> AppCell {
-        AppCell { image: i as u64, index: Some(i), shown: 1.0, open: 1.0, active: 0.0 }
+        AppCell { image: i as u64, index: Some(i), shown: 1.0, open: 1.0, active: 0.0, call: 0.0, lift: 0.0 }
     }
     fn rects(s: &Scene) -> Vec<RectF> {
         s.ops

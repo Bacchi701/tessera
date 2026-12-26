@@ -308,6 +308,10 @@ struct App {
     program_runs: Vec<Option<(Instant, Weak<()>)>>,
     program_out: Channel,
     taskbar_created: u32,
+    /// Con lo que Windows avisa a las barras de tareas.
+    shell_hook: u32,
+    /// Ventanas que piden atención: cuándo avisaron por última vez y cuántas van.
+    calls: HashMap<isize, (Instant, u32)>,
     /// Proceso del Explorador, para notar que se reinició.
     explorer: u32,
     /// Quien recibe los iconos de notificación.
@@ -433,6 +437,8 @@ impl App {
                 program_runs: vec![None; settings.programs.len()],
                 program_out: channel(),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+                shell_hook: RegisterWindowMessageW(w!("SHELLHOOK")),
+                calls: HashMap::new(),
                 explorer: win::taskbar().map_or(0, win::pid),
                 icons: None,
                 index: Index::default(),
@@ -471,6 +477,8 @@ impl App {
         }
         unsafe {
             let _ = WTSRegisterSessionNotification(self.main, NOTIFY_FOR_THIS_SESSION);
+            // Para saber qué programas piden atención.
+            let _ = RegisterShellHookWindow(self.main);
             for g in [GUID_CONSOLE_DISPLAY_STATE, GUID_POWER_SAVING_STATUS] {
                 let _ = RegisterPowerSettingNotification(HANDLE(self.main.0), &g, DEVICE_NOTIFY_WINDOW_HANDLE);
             }
@@ -807,6 +815,11 @@ impl App {
             }
             WM_ICONS => self.refresh_icons(),
             WM_ANSWER => self.answered(wp as isize, (lp >= 0).then_some((lp as u16 as i32, (lp >> 16) as i32))),
+            m if m == self.shell_hook => {
+                if wp as u32 == HSHELL_REDRAW | HSHELL_HIGHBIT {
+                    self.on_call(lp);
+                }
+            }
             m if m == self.taskbar_created => {
                 self.tray.add();
                 let explorer = win::taskbar().map_or(0, win::pid);
@@ -1179,6 +1192,7 @@ impl App {
             self.recent.retain(|r| *r != h);
             self.recent.insert(0, h);
             self.recent.truncate(64);
+            self.calls.remove(&h);
             // La última usada de cada programa es la que sale al pulsarlo.
             if let Some(a) = self.apps.iter_mut().find(|a| a.windows.contains(&h)) {
                 a.windows.retain(|w| *w != h);
@@ -1932,8 +1946,11 @@ impl App {
             .iter()
             .map(|p| json!({"window": id(p.surface.hwnd), "visible": p.surface.visible, "appbar": p.appbar}))
             .collect();
-        let apps: Vec<_> =
-            self.apps.iter().map(|a| json!({"name": a.name, "key": a.key, "windows": a.windows})).collect();
+        let apps: Vec<_> = self
+            .apps
+            .iter()
+            .map(|a| json!({"name": a.name, "key": a.key, "windows": a.windows, "calls": self.calls_of(a)}))
+            .collect();
         // Dónde está cada botón, en píxeles de pantalla.
         let above = self.panel.iter().map(|p| &p.surface).chain(self.preview.iter().map(|p| &p.surface));
         let above = above.chain(self.overview.iter().map(|o| &o.surface));

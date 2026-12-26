@@ -440,6 +440,8 @@ pub struct Surface {
     pub glass: Option<Rc<Glass>>,
     /// Está pegada al borde de la pantalla: lo que falta en las puntas hasta sus botones.
     pub reach: Option<f32>,
+    /// Lo que enseña está cambiando poco a poco: enseguida habrá otro dibujo.
+    pub lively: bool,
     /// Está encima de las ventanas y les da sombra.
     floats: bool,
     pane: Option<Pane>,
@@ -506,6 +508,7 @@ impl Surface {
             floats: false,
             pane: None,
             lasting: false,
+            lively: false,
             pointer: None,
             sliding: false,
             lit: None,
@@ -647,6 +650,7 @@ impl Surface {
     /// Dibuja lo que haya cambiado hasta este instante. Devuelve si hubo trabajo.
     pub fn draw(&mut self, r: &Renderer, now: f64) -> Result<bool> {
         if !self.stale {
+            self.rest();
             return Ok(false);
         }
         // Si algo falla no se insiste en cada cuadro: se espera al próximo cambio.
@@ -689,11 +693,16 @@ impl Surface {
         }
         self.drawn = ops;
         self.stale = moving;
-        if !moving && !self.lasting {
+        self.rest();
+        Ok(given.is_some())
+    }
+
+    /// Suelta lo pintado si no va a hacer falta enseguida para pintar solo lo que cambie.
+    fn rest(&mut self) {
+        if !self.stale && !self.lasting && !self.lively {
             self.canvas = None;
             self.drawn = vec![];
         }
-        Ok(given.is_some())
     }
 
     /// Si una lista se ha desplazado, mueve lo que ya estaba pintado en vez de volver

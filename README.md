@@ -30,7 +30,8 @@ Tessera sustituye a la barra de tareas:
   escritorio, y un clic en el que ya estás enseña todas sus ventanas.
 - **Centro:** programas anclados y abiertos. Clic para abrir, traer al frente o
   minimizar; botón central para otra ventana. Al dejar el ratón encima se ven sus
-  ventanas en vivo, para elegir una o cerrarla.
+  ventanas en vivo, para elegir una o cerrarla. El que pide atención, por ejemplo por un
+  mensaje nuevo, da unos botes y queda marcado hasta que vas a él.
 - **Derecha:** la flecha abre los iconos de notificación, con sus clics y sus menús de
   siempre. El reloj abre volumen, música, modo oscuro y calendario.
 

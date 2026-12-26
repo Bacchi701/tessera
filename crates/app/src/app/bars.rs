@@ -462,6 +462,7 @@ impl App {
             }
         };
         let p = &mut self.placed[i];
+        p.surface.lively = p.live.busy();
         let drawn = p.surface.present(&self.renderer, rect, scene, now);
         if matches!(p.what, What::Bar(_)) {
             let main = self.screens.iter().any(|s| s.primary && s.id == p.surface.monitor);
