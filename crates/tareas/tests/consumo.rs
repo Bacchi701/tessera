@@ -1,4 +1,5 @@
-//! Lo que gasta el Administrador de tareas, con la lista moviéndose. Con `--release`.
+//! Lo que gasta el Administrador de tareas, con la lista moviéndose, y lo que le hace trabajar
+//! a Windows al componer su ventana. Con `--release`, y con `--nocapture` para que haya vidrio.
 #![cfg(all(windows, not(debug_assertions)))]
 
 #[path = "../../app/tests/comun/mod.rs"]
@@ -15,23 +16,34 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// Milisegundos de procesador y MB propios.
-fn used(pid: u32) -> (f64, f64) {
+/// Por ciento de un núcleo del programa y del compositor de Windows, y MB propios.
+#[derive(Debug)]
+struct Cost {
+    own: f64,
+    dwm: f64,
+    ram: f64,
+}
+
+impl std::fmt::Display for Cost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{:.2} % de un núcleo y {:.1} MB; Windows al componerlo, {:.2} %", self.own, self.ram, self.dwm)
+    }
+}
+
+fn memory(pid: u32) -> f64 {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid).unwrap();
-        let (mut a, mut b, mut kernel, mut user) = Default::default();
-        GetProcessTimes(h, &mut a, &mut b, &mut kernel, &mut user).unwrap();
-        let ms = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 / 10_000.0;
         let mut m =
             PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
         GetProcessMemoryInfo(h, &mut m as *mut _ as _, m.cb).unwrap();
         let _ = CloseHandle(h);
-        (ms(kernel) + ms(user), m.PrivateWorkingSetSize as f64 / 1_048_576.0)
+        m.PrivateWorkingSetSize as f64 / 1_048_576.0
     }
 }
 
 #[test]
 fn cumple_las_metas() {
+    force_effects();
     // Uno que gasta procesador, para que la lista cambie de orden.
     let script = "$t=Get-Date; while(((Get-Date)-$t).TotalSeconds -lt 240){ 1..20000 | % {$_*2} | Out-Null; Start-Sleep -m 300 }";
     let mut noise = Command::new("powershell").args(["-NoProfile", "-Command", script]).spawn().unwrap();
@@ -45,23 +57,24 @@ fn cumple_las_metas() {
     let t = Tareas::start(DEFAULT);
     let pid = t.child.id();
     let _ = unsafe { SetCursorPos(2, 2) };
+    let dwm = compositor();
     let over_of = |pid: u32, secs: f64| {
         wait(3000);
-        let before = used(pid).0;
+        let before = [pid, dwm].map(cpu_ms);
         wait((secs * 1000.0) as u64);
-        let (cpu, ram) = used(pid);
-        ((cpu - before) / (secs * 10.0), ram)
+        let spent = |pid, before| (cpu_ms(pid) - before) / (secs * 10.0);
+        Cost { own: spent(pid, before[0]), dwm: spent(dwm, before[1]), ram: memory(pid) }
     };
     let over = |secs: f64| over_of(pid, secs);
     let list = over(30.0);
-    println!("lista: {:.2} % de un núcleo y {:.1} MB; {} filas", list.0, list.1, t.rows().len());
+    println!("lista de {} filas, vidrio {}: {list}", t.rows().len(), t.view()["glass"]);
     // El de Windows en las mismas condiciones, con el de Tessera sin leer nada.
     let _ = unsafe { ShowWindow(hwnd(t.hwnd), SW_MINIMIZE) };
     drop(Command::new("taskmgr.exe").spawn().unwrap());
     until("el de Windows", || find(WINDOWS).is_some());
     let h = find(WINDOWS).unwrap();
     let theirs = over_of(tessera_app::win::pid(hwnd(h)), 30.0);
-    println!("el de Windows: {:.2} % de un núcleo y {:.1} MB", theirs.0, theirs.1);
+    println!("el de Windows: {theirs}");
     gone(WINDOWS);
     let _ = unsafe { ShowWindow(hwnd(t.hwnd), SW_RESTORE) };
     until("de vuelta", || {
@@ -71,7 +84,7 @@ fn cumple_las_metas() {
     chord(&[VK_CONTROL, VK_2]);
     until("rendimiento", || t.view()["page"] == "performance");
     let meters = over(30.0);
-    println!("rendimiento: {:.2} % y {:.1} MB", meters.0, meters.1);
+    println!("rendimiento: {meters}");
     chord(&[VK_CONTROL, VK_1]);
     let count = || t.view()["count"].as_u64().unwrap();
     let _ = unsafe { ShowWindow(hwnd(t.hwnd), SW_MINIMIZE) };
@@ -79,15 +92,15 @@ fn cumple_las_metas() {
     wait(2000);
     let before = count();
     let away = over(20.0);
-    println!("minimizado: {:.2} % y {:.1} MB; {} lecturas", away.0, away.1, count() - before);
+    println!("minimizado, {} lecturas: {away}", count() - before);
     println!("desde abrir hasta la segunda lectura: {best} ms");
     let read = count() - before;
     let _ = noise.kill();
     let _ = noise.wait();
     assert_eq!(read, 0, "lee aunque no se vea");
     // Solo tiene sentido que ocupe su lugar si gasta menos.
-    assert!(list.0 < theirs.0 && list.1 < theirs.1, "{list:?} frente a {theirs:?}");
-    assert!(list.1 < 20.0 && meters.1 < 25.0, "{list:?} {meters:?}");
-    assert!(list.0 < 3.0 && meters.0 < 5.0 && away.0 < 0.1, "{list:?} {meters:?} {away:?}");
+    assert!(list.own < theirs.own && list.ram < theirs.ram, "{list:?} frente a {theirs:?}");
+    assert!(list.ram < 20.0 && meters.ram < 25.0, "{list:?} {meters:?}");
+    assert!(list.own < 3.0 && meters.own < 5.0 && away.own < 0.1, "{list:?} {meters:?} {away:?}");
     assert!(best < 1000, "{best} ms");
 }

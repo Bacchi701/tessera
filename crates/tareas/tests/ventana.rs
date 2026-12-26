@@ -94,6 +94,14 @@ fn ventana() {
     let names = tessera_core::geom::Rect::new(r.x + 12, r.y + 44, 150, 100);
     println!("contraste de la columna: {}", contrast(names));
     assert!(contrast(names) > 60);
+
+    // Si lo que compone la pantalla se reinicia, el vidrio vuelve a enseñar lo de detrás.
+    if !t.view()["glass"].is_null() {
+        let at = (r.x + 70, r.bottom() - 60);
+        let through = pixel(at.0, at.1);
+        force_effects();
+        until("vidrio otra vez", || looks(at, through));
+    }
     close(light);
     close(red);
 
