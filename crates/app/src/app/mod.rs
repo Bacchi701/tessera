@@ -1266,6 +1266,11 @@ impl App {
             return;
         }
         let h = id(w);
+        // Al ocultar la activa, Windows elige otra, que puede ser la siguiente por ocultar. No
+        // la ha pedido nadie, y volver a su escritorio desharía el cambio.
+        if self.hidden.contains(&h) && self.is_turning(h) {
+            return;
+        }
         self.leave_panel();
         self.leave_overview(Some(h));
         if let Some(i) = &self.icons {

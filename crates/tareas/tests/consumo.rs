@@ -75,7 +75,8 @@ fn cumple_las_metas() {
     chord(&[VK_CONTROL, VK_1]);
     let count = || t.view()["count"].as_u64().unwrap();
     let _ = unsafe { ShowWindow(hwnd(t.hwnd), SW_MINIMIZE) };
-    wait(500);
+    // La lectura que estuviera a medias.
+    wait(2000);
     let before = count();
     let away = over(20.0);
     println!("minimizado: {:.2} % y {:.1} MB; {} lecturas", away.0, away.1, count() - before);

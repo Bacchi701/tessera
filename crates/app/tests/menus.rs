@@ -47,8 +47,7 @@ fn clic_derecho_y_atajos() {
     t.choose("Administrador de tareas");
     until("administrador de tareas", || find(TAREAS).is_some());
     assert_eq!(menu(), 0);
-    let tasks = find(TAREAS).unwrap();
-    until("delante", || front() == tasks);
+    until("delante", || find(TAREAS) == Some(front()));
     wait(900);
     // Se cierra para que no tape a ninguna: aquí no caben cuatro.
     gone(TAREAS);
@@ -219,6 +218,11 @@ fn clic_derecho_y_atajos() {
     assert_eq!(front(), me);
 
     // «Finalizar tarea» acaba con un programa que no se quiere cerrar.
+    right_click(empty, y);
+    t.choose("Administrador de tareas");
+    until("otra vez delante", || find(TAREAS) == Some(front()));
+    let tasks = find(TAREAS).unwrap();
+    wait(900);
     let i = state()["apps"]
         .as_array()
         .unwrap()
