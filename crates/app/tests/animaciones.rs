@@ -4,6 +4,7 @@
 mod comun;
 
 use comun::*;
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 use tessera_app::win;
 use tessera_core::config::DEFAULT;
@@ -54,21 +55,33 @@ fn la_barra_se_anima_y_descansa() {
     wait(800);
     still();
 
-    // Al pasar el ratón se enciende poco a poco, y al salir se apaga igual.
+    // Al pasar el ratón se enciende poco a poco, y al salir se apaga igual. Para leer un punto
+    // de la pantalla hay que esperar al compositor, y mientras pasan uno o dos cuadros: los
+    // pasos que se escapan una vez se ven en otra.
     let r = button("App(0)").unwrap();
     let (x, y) = (r.x + r.w / 2, r.y + 3);
     let base = light(x, y);
-    let before = count("paints");
+    let (mut up, mut down) = (BTreeSet::new(), BTreeSet::new());
+    for _ in 0..6 {
+        let before = count("paints");
+        let _ = unsafe { SetCursorPos(x, y + 10) };
+        let on = follow(300, || light(x, y));
+        println!("encender {on:?} con {} dibujos", count("paints") - before);
+        assert!(on.is_sorted() && on[on.len() - 1] > base, "{base} {on:?}");
+        up.extend(on);
+        away();
+        let off = follow(600, || light(x, y));
+        println!("apagar {off:?}");
+        assert!(off.iter().rev().is_sorted() && off[off.len() - 1] == base, "{base} {off:?}");
+        down.extend(off);
+        still();
+    }
+    assert!(up.len() >= 4 && down.len() >= 4, "{up:?} {down:?}");
     let _ = unsafe { SetCursorPos(x, y + 10) };
-    let on = follow(500, || light(x, y));
-    println!("encender {on:?} con {} dibujos", count("paints") - before);
-    assert!(on.len() >= 4 && on.is_sorted() && on[on.len() - 1] > base, "{base} {on:?}");
-    still();
+    wait(300);
     capture("ratón");
     away();
-    let off = follow(700, || light(x, y));
-    println!("apagar {off:?}");
-    assert!(off.len() >= 4 && off.iter().rev().is_sorted() && off[off.len() - 1] == base, "{base} {off:?}");
+    wait(700);
     still();
 
     // Un programa nuevo se hace sitio entre los demás en vez de aparecer de golpe.

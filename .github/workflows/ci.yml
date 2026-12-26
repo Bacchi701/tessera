@@ -38,7 +38,7 @@ jobs:
       - name: Análisis
         run: cargo clippy --locked --release --all-targets -- -D warnings
       - name: Pruebas en el escritorio
-        run: cargo test --locked --release -p tessera -- --nocapture
+        run: cargo test --locked --release -p tessera --no-fail-fast -- --nocapture
         env:
           TESSERA_CAPTURA: ${{ github.workspace }}\captura.png
           RUST_BACKTRACE: 1
