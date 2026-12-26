@@ -222,13 +222,16 @@ fn clic_derecho_y_atajos() {
     t.choose("Administrador de tareas");
     until("otra vez delante", || find(TAREAS) == Some(front()));
     let tasks = find(TAREAS).unwrap();
+    let icon = || {
+        let state = state();
+        let mut apps = state["apps"].as_array().unwrap().iter();
+        let i = apps.position(|p| p["windows"].as_array().is_some_and(|w| w.contains(&tasks.into())))?;
+        t.button(&format!("App({i})"))
+    };
+    until("en la barra", || icon().is_some());
+    // Al entrar en la barra, los iconos se apartan.
     wait(900);
-    let i = state()["apps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .position(|p| p["windows"].as_array().is_some_and(|w| w.contains(&tasks.into())));
-    let on = t.button(&format!("App({})", i.unwrap())).unwrap().center();
+    let on = icon().unwrap().center();
     right_click(on.0, on.1);
     t.choose("Finalizar tarea");
     until("terminado", || !unsafe { IsWindow(Some(hwnd(tasks))) }.as_bool());
