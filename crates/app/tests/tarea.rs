@@ -90,15 +90,25 @@ fn un_solo_proceso_que_windows_vigila() {
     });
     println!("a la vista a los {:?}", shown.elapsed());
     capture("t-ofrece");
-    let no = WPARAM(IDNO.0 as usize);
-    let _ = unsafe { PostMessageW(question().map(win::hwnd), WM_COMMAND, no, LPARAM(0)) };
-    until("contestada", || question().is_none());
+    let answer = |with: MESSAGEBOX_RESULT| {
+        let with = WPARAM(with.0 as usize);
+        let _ = unsafe { PostMessageW(question().map(win::hwnd), WM_COMMAND, with, LPARAM(0)) };
+        until("contestada", || question().is_none());
+    };
+    answer(IDNO);
     wait(3000);
     let all = processes();
     println!("{all:?} {}", request("query stats").unwrap()["data"]);
     assert_eq!(all.len(), 1, "{all:?}");
     assert!(all[0].1.ends_with("--tarea"), "{all:?}");
-    // Volver a abrirlo no hace nada.
+    // La siguiente vez pregunta por las fotos: nunca dos cosas seguidas.
+    let mut again = Command::new(exe).spawn().unwrap();
+    until("la de las fotos", || question().is_some());
+    wait(500);
+    capture("t-fotos");
+    answer(IDNO);
+    assert!(again.wait().unwrap().success());
+    // Y ya no hay más: volver a abrirlo no hace nada.
     start(exe);
     assert_eq!(processes(), all);
     // Abierto así también puede quedarse con el teclado.

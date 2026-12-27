@@ -2,7 +2,7 @@
 
 #[cfg(windows)]
 fn main() {
-    use tessera_app::{app, bridge, files, guard, helper, index, log, music, programs, replace, win};
+    use tessera_app::{app, bridge, files, guard, helper, index, log, music, photos, programs, replace, win};
     win::system_libraries_only();
     // La primera, y sin exigir que lo que sigue sea texto válido: lo escribe cualquiera.
     let mut order = std::env::args_os().skip(1);
@@ -47,8 +47,8 @@ fn main() {
         // Sin órdenes lo abre el usuario, o Windows al iniciar la sesión.
         [] if guard::hand_over() => {
             // Una sola pregunta cada vez.
-            if !helper::offer() {
-                replace::offer();
+            if !helper::offer() && !replace::offer() {
+                photos::offer();
             }
         }
         _ => std::process::exit(app::run()),

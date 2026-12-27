@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Security::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -38,6 +39,20 @@ pub fn windows_dir() -> std::path::PathBuf {
     let mut buf = [0u16; 260];
     let n = unsafe { windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
     String::from_utf16_lossy(&buf[..n.min(buf.len())]).into()
+}
+
+/// La clave existe y no tiene nada dentro.
+pub fn is_hollow(root: HKEY, key: PCWSTR) -> bool {
+    unsafe {
+        let (mut k, mut keys, mut values) = (HKEY::default(), 1u32, 1u32);
+        if RegOpenKeyExW(root, key, None, KEY_READ, &mut k) != ERROR_SUCCESS {
+            return false;
+        }
+        let (a, b) = (Some(&raw mut keys), Some(&raw mut values));
+        let r = RegQueryInfoKeyW(k, None, None, None, a, None, None, b, None, None, None, None);
+        let _ = RegCloseKey(k);
+        r == ERROR_SUCCESS && keys == 0 && values == 0
+    }
 }
 
 pub fn instance() -> HINSTANCE {

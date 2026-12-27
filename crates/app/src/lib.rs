@@ -30,6 +30,7 @@ pub mod log;
 pub mod music;
 pub mod notify;
 pub mod paths;
+pub mod photos;
 pub mod programs;
 pub mod recovery;
 pub mod replace;
