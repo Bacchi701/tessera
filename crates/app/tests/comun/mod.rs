@@ -4,6 +4,7 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::LazyLock;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 use tessera_app::win::{self, hwnd, id};
@@ -514,11 +515,13 @@ pub fn right_click(x: i32, y: i32) {
     click_with([MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP], x, y);
 }
 
-/// La rueda, hacia abajo.
+/// La rueda, hacia abajo. Con un respiro después, como la de verdad: si llegan varias muescas en el
+/// mismo instante Windows las junta en un aviso, y a veces se le pierde una.
 pub fn wheel(turns: f32) {
     let mi = MOUSEINPUT { dwFlags: MOUSEEVENTF_WHEEL, mouseData: (turns * -120.0) as i32 as u32, ..Default::default() };
     let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
     unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+    wait(15);
 }
 
 /// Un atajo: mantiene las primeras y pulsa la última.
@@ -622,16 +625,33 @@ pub fn compositor() -> u32 {
     String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
 }
 
-/// Lo que ha trabajado un proceso, en milisegundos de procesador.
+/// Lo que ha trabajado un proceso, en milisegundos de procesador. Sale de sus ciclos: el tiempo que
+/// da `GetProcessTimes` va de 15,6 en 15,6 ms, y a quien solo despierta un instante le puede tocar
+/// uno entero.
 pub fn cpu_ms(pid: u32) -> f64 {
     use windows::Win32::System::Threading::*;
+    use windows::Win32::System::WindowsProgramming::*;
+    /// Los que caben en un milisegundo.
+    static RATE: LazyLock<f64> = LazyLock::new(|| {
+        let own = || {
+            let mut n = 0;
+            unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut n) }.unwrap();
+            n
+        };
+        let one = |_| {
+            let (start, from) = (Instant::now(), own());
+            while start.elapsed() < Duration::from_millis(10) {}
+            (own() - from) as f64 / start.elapsed().as_secs_f64() / 1000.0
+        };
+        // La mayor: si a mitad le quitan el procesador, sale de menos.
+        (0..10).map(one).fold(0.0, f64::max)
+    });
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap();
-        let (mut a, mut b, mut kernel, mut user) = Default::default();
-        GetProcessTimes(h, &mut a, &mut b, &mut kernel, &mut user).unwrap();
+        let mut n = 0;
+        QueryProcessCycleTime(h, &mut n).unwrap();
         let _ = CloseHandle(h);
-        let ms = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 / 10_000.0;
-        ms(kernel) + ms(user)
+        n as f64 / *RATE
     }
 }
 

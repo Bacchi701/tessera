@@ -58,6 +58,7 @@ impl Visor {
             v["name"] == name
                 && v["waiting"] == false
                 && v["leaving"] == 0
+                && v["held"] == false
                 && p["moves"] == false
                 && p["asked"] == false
         };
@@ -301,6 +302,8 @@ fn lo_que_cambia_fuera(t: &Visor, dir: &Place) {
     let other = open("otra ventana", NORMAL);
     until("la otra delante", || front() == other);
     std::fs::remove_file(dir.at("1.jpg")).unwrap();
+    // Si vuelve en unos milisegundos, Windows no le llega a decir al visor que se había ido.
+    wait(300);
     close(other);
     win::to_front(hwnd(t.0.hwnd));
     let v = t.at("2.png");
