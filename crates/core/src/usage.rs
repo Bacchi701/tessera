@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use crate::search::fold;
 use crate::table::{Cell, Column, Key, List, Row, Sheet, Sort, View, ordered};
 use crate::tasks::{bytes, heat};
+use crate::template::Time;
 
 pub const SHEET: Sheet = Sheet {
     name: ("Nombre", "Name"),
@@ -112,6 +113,30 @@ pub struct Program {
     pub cpu_ms: u64,
     pub net: u64,
     pub notices: u64,
+}
+
+/// Todo lo anotado.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct History {
+    pub programs: Vec<Program>,
+    /// Año, mes y día de lo más antiguo.
+    pub since: Option<(u16, u16, u16)>,
+    /// Windows no ha dado lo de la red.
+    pub without_net: bool,
+}
+
+impl History {
+    /// Desde cuándo cuenta, y lo que le falta.
+    pub fn about(&self, spanish: bool) -> String {
+        let Some((year, month, day)) = self.since else { return String::new() };
+        let t = Time { year, month, day, weekday: 0, hour: 0, minute: 0, second: 0 };
+        let tr = |es: &'static str, en: &'static str| if spanish { es } else { en };
+        let mut out = t.format(tr("Desde el %e de %B, con tu cuenta", "Since %B %e, with your account"), spanish);
+        if self.without_net {
+            out += tr(". Windows no da los datos de la red", ". Windows doesn't give the network data");
+        }
+        out
+    }
 }
 
 /// «1:02:03». Lo que no llega a un segundo cuenta como uno.
@@ -254,5 +279,16 @@ mod tests {
         assert_eq!((see("dos").rows.len(), see("ya no").rows.len(), see("nada").rows.len()), (1, 1, 0));
         // Lo que más ha gastado es lo que más se ve.
         assert!(l.rows[0].cells[0].heat > l.rows[1].cells[0].heat && l.rows[1].cells[2].heat == 0.0);
+    }
+
+    #[test]
+    fn dice_desde_cuando_cuenta() {
+        let mut h = History { since: Some((2026, 11, 27)), ..History::default() };
+        assert_eq!(h.about(true), "Desde el 27 de noviembre, con tu cuenta");
+        assert_eq!(h.about(false), "Since November 27, with your account");
+        h.without_net = true;
+        assert_eq!(h.about(true), "Desde el 27 de noviembre, con tu cuenta. Windows no da los datos de la red");
+        // Recién estrenado no hay nada.
+        assert_eq!(History::default().about(true), "");
     }
 }

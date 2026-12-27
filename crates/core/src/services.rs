@@ -69,6 +69,25 @@ pub struct Service {
     pub state: State,
     /// Con cuáles comparte proceso, si comparte.
     pub group: String,
+    /// Atiende si se le pide que pare. Los que Windows necesita no lo hacen.
+    pub stops: bool,
+}
+
+/// Lo que se le puede pedir a un servicio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl Service {
+    pub fn allows(&self, order: Order) -> bool {
+        match order {
+            Order::Start => self.state == State::Stopped,
+            Order::Stop | Order::Restart => self.stops && matches!(self.state, State::Running | State::Paused),
+        }
+    }
 }
 
 /// El grupo de un servicio, que Windows pone en la orden con la que lo abre.
@@ -107,6 +126,16 @@ pub fn is_plain(id: &str) -> bool {
     !id.is_empty() && id.trim() == id && !id.starts_with('-') && id.chars().all(plain)
 }
 
+/// Cómo se llama en cualquier equipo. A los de cada usuario Windows les pone detrás el número de
+/// su sesión: «CDPUserSvc_3f2a1».
+pub fn common(id: &str) -> &str {
+    let session = |s: &str| (4..=8).contains(&s.len()) && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    match id.rsplit_once('_') {
+        Some((name, end)) if !name.is_empty() && session(end) => name,
+        _ => id,
+    }
+}
+
 /// Los servicios. Los parados se ven apagados.
 pub fn list(all: &[Service], v: &View) -> List {
     let filter = fold(v.filter.trim());
@@ -133,7 +162,7 @@ mod tests {
 
     fn service(id: &str, name: &str, pid: u32) -> Service {
         let state = if pid == 0 { State::Stopped } else { State::Running };
-        Service { id: id.into(), name: name.into(), pid, state, group: String::new() }
+        Service { id: id.into(), name: name.into(), pid, state, ..Service::default() }
     }
 
     #[test]
@@ -198,12 +227,35 @@ mod tests {
     }
 
     #[test]
+    fn solo_se_le_pide_lo_que_puede_hacer() {
+        let can = |state, stops| {
+            let s = Service { state, stops, ..Service::default() };
+            [Order::Start, Order::Stop, Order::Restart].map(|o| s.allows(o))
+        };
+        assert_eq!(can(State::Stopped, false), [true, false, false]);
+        assert_eq!(can(State::Running, true), [false, true, true]);
+        assert_eq!(can(State::Paused, true), [false, true, true]);
+        assert_eq!(can(State::Running, false), [false; 3]);
+        // A medio camino, nada.
+        assert_eq!(can(State::Starting, true), [false; 3]);
+        assert_eq!(can(State::Stopping, true), [false; 3]);
+    }
+
+    #[test]
     fn solo_van_en_una_orden_los_nombres_corrientes() {
         for ok in ["wuauserv", "Steam Client Service", "MSSQL$UNO", "CDPUserSvc_1a2b", "Intel(R) TCP", "a.b-c"] {
             assert!(is_plain(ok), "{ok}");
         }
         for bad in ["", "a\"b", "a&b", "%PATH%", "/x", "-x", " x", "x ", "a|b", "a^b", "a\nb", "a>b", "a\\b"] {
             assert!(!is_plain(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn el_nombre_que_tiene_en_todos_los_equipos() {
+        assert_eq!(common("CDPUserSvc_3f2a1"), "CDPUserSvc");
+        for id in ["Spooler", "Intel(R)_Servicio", "nada_", "_3f2a1", "NVDisplay.ContainerLocalSystem"] {
+            assert_eq!(common(id), id);
         }
     }
 }

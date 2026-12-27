@@ -1,15 +1,22 @@
-//! Lee los procesos en un hilo aparte, una vez por segundo y solo mientras se ven.
+//! Lee los procesos y los servicios en un hilo aparte, una vez por segundo y solo mientras se
+//! ven.
 
+use crate::owners::Owners;
 use crate::performance::{Meters, Moment};
+use crate::services::Manager;
+use crate::sessions;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tessera_app::frame::Waker;
+use tessera_app::index::{Index, Pictures};
 use tessera_app::surface::Pixels;
 use tessera_app::win::{self, hwnd, wide};
-use tessera_app::{icons, recovery};
-use tessera_core::tasks::{Id, Named, Process, Reading, Win};
+use tessera_app::{icons, programs, recovery};
+use tessera_core::services::Service;
+use tessera_core::tasks::{Id, Named, Owner, Process, Reading, Session, Win};
+use tessera_core::usage::dos_path;
 use windows::Wdk::System::SystemInformation::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
@@ -24,6 +31,9 @@ pub enum What {
     #[default]
     Nothing,
     Processes,
+    Users,
+    Details,
+    Services,
     Meters,
 }
 
@@ -31,11 +41,17 @@ pub struct Snapshot {
     pub reading: Reading,
     pub wins: Vec<Win>,
     pub names: HashMap<Id, Named>,
+    /// Solo para Detalles.
+    pub owners: Option<HashMap<Id, Owner>>,
+    /// Solo para Usuarios.
+    pub sessions: Option<Vec<Session>>,
 }
 
 pub enum News {
     Processes(Snapshot),
     Meters(Moment),
+    /// Solo cuando cambia alguno.
+    Services(Vec<Service>),
 }
 
 #[derive(Default)]
@@ -65,6 +81,8 @@ pub struct Reader(Arc<Shared>);
 const EVERY: Duration = Duration::from_secs(1);
 /// Entre las dos primeras lecturas: la primera cifra de procesador sale enseguida.
 const FIRST: Duration = Duration::from_millis(250);
+/// Que alguien abra o cierre su sesión no pasa cada segundo.
+const SESSIONS: Duration = Duration::from_secs(5);
 
 impl Reader {
     pub fn new(wake: Waker, window: isize) -> Reader {
@@ -117,8 +135,9 @@ impl Drop for Reader {
 
 fn read_for(s: &Shared, wake: Waker, window: isize) {
     let (mut due, mut before) = (Instant::now(), What::Nothing);
-    let mut names = Names::default();
-    let mut meters = None;
+    let (mut names, mut owners) = (Names::default(), Owners::default());
+    // Lo que solo hace falta en una página se suelta al salir de ella.
+    let (mut meters, mut services, mut asked) = (None, None, None);
     let mut checked = false;
     let mut quick = false;
     loop {
@@ -148,7 +167,8 @@ fn read_for(s: &Shared, wake: Waker, window: isize) {
             }
         };
         if !wanted.is_empty() {
-            let made = wanted.into_iter().filter_map(|p| icons::of_file(&p, side).map(|i| (p, i)));
+            let mut index = None;
+            let made = wanted.into_iter().filter_map(|p| picture(&p, side, &mut index).map(|i| (p, i)));
             let made: Vec<_> = made.collect();
             if !made.is_empty() {
                 lock(&s.pictures).extend(made);
@@ -159,19 +179,63 @@ fn read_for(s: &Shared, wake: Waker, window: isize) {
         if what != before {
             before = what;
             quick = true;
-            meters = None;
+            (meters, services, asked) = (None, None, None);
         }
         due = Instant::now() + if std::mem::take(&mut quick) { FIRST } else { EVERY };
         if resting(window) {
             continue;
         }
         let news = match what {
-            What::Processes => read(&mut names, window, &mut checked).map(News::Processes),
-            _ => Ok(News::Meters(meters.get_or_insert_with(Meters::new).read(&mut names))),
+            What::Meters => Ok(News::Meters(meters.get_or_insert_with(Meters::new).read(&mut names))),
+            What::Services => match read_services(&mut services) {
+                Some(news) => news.map(News::Services),
+                None => continue,
+            },
+            _ => read(&mut names, window, &mut checked).map(|mut s| {
+                if what == What::Details {
+                    s.owners = Some(owners.of(&s.reading, &s.names));
+                }
+                if what == What::Users && asked.is_none_or(|t: Instant| t.elapsed() >= SESSIONS) {
+                    asked = Some(Instant::now());
+                    s.sessions = Some(sessions::all());
+                }
+                News::Processes(s)
+            }),
         };
         *lock(&s.news) = Some(news);
         wake.wake();
     }
+}
+
+/// Los servicios, si no son como la última vez.
+fn read_services(open: &mut Option<(Manager, Vec<Service>)>) -> Option<Result<Vec<Service>, String>> {
+    let (manager, last) = match open {
+        Some(o) => o,
+        None => match Manager::open() {
+            Ok(m) => open.insert((m, vec![])),
+            Err(e) => return Some(Err(e)),
+        },
+    };
+    match manager.all() {
+        Ok(all) if all == *last => None,
+        Ok(all) => {
+            last.clone_from(&all);
+            Some(Ok(all))
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// El icono de un programa, por su ruta o por cómo está en la lista de instalados.
+fn picture(path: &str, side: u32, index: &mut Option<Option<(Index, Pictures)>>) -> Option<Pixels> {
+    let Some(id) = path.strip_prefix(programs::LISTED) else { return icons::of_file(path, side) };
+    let load = || {
+        let index = Index::load()?;
+        let pictures = index.pictures()?;
+        Some((index, pictures))
+    };
+    let (index, pictures) = index.get_or_insert_with(load).as_mut()?;
+    pictures.get(index.by_id(id)?)
 }
 
 /// Windows no avisa cuando algo deja de tapar la ventana, así que se mira cada segundo.
@@ -189,7 +253,7 @@ fn read(names: &mut Names, window: isize, checked: &mut bool) -> Result<Snapshot
     }
     let found = reading.all.iter().map(|p| (p.id, names.of(p))).collect();
     names.keep(&reading);
-    Ok(Snapshot { wins: windows(window), names: found, reading })
+    Ok(Snapshot { wins: windows(window), names: found, reading, owners: None, sessions: None })
 }
 
 fn windows(own: isize) -> Vec<Win> {
@@ -234,6 +298,11 @@ struct Raw {
     written: i64,
     other: i64,
 }
+
+/// Detrás de cada proceso van sus hilos.
+const THREADS: usize = size_of::<Raw>();
+const THREAD: usize = 80;
+const _: () = assert!(THREADS == 256);
 
 pub fn read_once() -> Result<Reading, String> {
     read_with(512 * 1024)
@@ -284,6 +353,8 @@ fn parse(buf: &[u64], len: usize) -> Vec<Process> {
             cpu: n(r.user) + n(r.kernel),
             memory: n(r.private),
             io: n(r.read) + n(r.written),
+            session: r.session,
+            asleep: is_asleep(buf, at + THREADS, len, r.threads as usize),
         });
         if r.next == 0 {
             break;
@@ -291,6 +362,15 @@ fn parse(buf: &[u64], len: usize) -> Vec<Process> {
         at += r.next as usize;
     }
     out
+}
+
+/// Windows ha parado todos sus hilos, como hace con las aplicaciones de la Tienda que no se ven.
+fn is_asleep(buf: &[u64], from: usize, len: usize, threads: usize) -> bool {
+    /// Esperan, y lo que esperan es que alguien los reanude.
+    const STOPPED: u64 = 5 << 32 | 5;
+    let of = |i: usize| buf.get((from + i * THREAD + 68) / 8..(from + i * THREAD) / 8 + 10);
+    let stopped = |i: usize| of(i).is_some_and(|v| v[0] >> 32 | v[1] << 32 == STOPPED);
+    threads > 0 && from + threads * THREAD <= len && (0..threads).all(stopped)
 }
 
 /// El formato no está garantizado: lo que dice de este proceso tiene que coincidir con lo
@@ -328,11 +408,44 @@ pub fn path_of(p: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
+/// La de uno que no se deja abrir. Windows la dice, pero con la unidad como la llama por dentro.
+fn path_from_outside(pid: u32) -> Option<String> {
+    /// `SystemProcessIdInformation`.
+    const PATH: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(88);
+    #[repr(C)]
+    struct Ask {
+        pid: usize,
+        len: u16,
+        max: u16,
+        text: *mut u16,
+    }
+    let mut buf = [0u16; 1024];
+    let mut ask = Ask { pid: pid as usize, len: 0, max: size_of_val(&buf) as u16, text: buf.as_mut_ptr() };
+    let mut need = 0;
+    let to = (&raw mut ask).cast();
+    unsafe { NtQuerySystemInformation(PATH, to, size_of::<Ask>() as u32, &mut need) }.is_ok().then_some(())?;
+    Some(String::from_utf16_lossy(&buf[..(ask.len as usize / 2).min(buf.len())]))
+}
+
+/// Las unidades: cómo las llama Windows por dentro, y su letra.
+pub fn drives() -> Vec<(String, String)> {
+    let all = unsafe { GetLogicalDrives() };
+    let drive = |i: u8| {
+        let letter = format!("{}:", (b'A' + i) as char);
+        let (name, mut inside) = (wide(&letter), [0u16; 512]);
+        let n = unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut inside)) } as usize;
+        let inside = String::from_utf16_lossy(inside[..n.min(inside.len())].split(|c| *c == 0).next()?);
+        (!inside.is_empty()).then_some((inside, letter))
+    };
+    (0..26).filter(|i| all & (1 << i) != 0).filter_map(drive).collect()
+}
+
 /// Cómo se llama cada programa. Se pregunta una vez por proceso y otra por archivo.
 #[derive(Default)]
 pub struct Names {
     known: HashMap<Id, Named>,
     files: HashMap<String, String>,
+    drives: Option<Vec<(String, String)>>,
 }
 
 impl Names {
@@ -360,15 +473,15 @@ impl Names {
             })
         };
         // Los del sistema dan nombres que no son de un archivo.
-        let path = path.filter(|p| p.contains('\\')).unwrap_or_default();
-        let plain = |f: &str| f.strip_suffix(".exe").unwrap_or(f).to_string();
+        let path = path.filter(|p| p.contains('\\')).or_else(|| {
+            let inside = path_from_outside(pid).filter(|_| pid != 0)?;
+            dos_path(&inside, self.drives.get_or_insert_with(drives))
+        });
+        let path = path.unwrap_or_default();
         if path.is_empty() {
             return Named { name: plain(file), path };
         }
-        let name = self
-            .files
-            .entry(path.clone())
-            .or_insert_with(|| description(&path).unwrap_or_else(|| plain(path.rsplit('\\').next().unwrap_or(file))));
+        let name = self.files.entry(path.clone()).or_insert_with(|| description(&path).unwrap_or_else(|| plain(&path)));
         Named { name: name.clone(), path }
     }
 
@@ -380,8 +493,14 @@ impl Names {
     }
 }
 
+/// El nombre de un ejecutable sin su carpeta.
+pub fn plain(path: &str) -> String {
+    let file = path.rsplit('\\').next().unwrap_or(path);
+    file.strip_suffix(".exe").unwrap_or(file).into()
+}
+
 /// La descripción que lleva dentro un ejecutable.
-fn description(path: &str) -> Option<String> {
+pub fn description(path: &str) -> Option<String> {
     let file = wide(path);
     let file = PCWSTR(file.as_ptr());
     unsafe {
@@ -425,6 +544,67 @@ mod tests {
         unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut kernel, &mut user) }.unwrap();
         let ticks = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
         assert!((ticks(kernel) + ticks(user)).abs_diff(me.cpu) < 5_000_000);
+    }
+
+    #[test]
+    fn se_sabe_la_ruta_del_que_no_se_deja_abrir() {
+        let inside = path_from_outside(std::process::id()).unwrap();
+        let path = dos_path(&inside, &drives()).unwrap_or_else(|| panic!("{inside} con {:?}", drives()));
+        assert!(path.eq_ignore_ascii_case(&std::env::current_exe().unwrap().display().to_string()), "{path}");
+        assert_eq!(path_from_outside(3), None);
+        // Uno que ni un administrador puede abrir del todo, y uno que no tiene archivo.
+        let r = read_once().unwrap();
+        let mut names = Names::default();
+        let mut of = |file: &str| names.of(r.all.iter().find(|p| p.file.eq_ignore_ascii_case(file)).unwrap());
+        assert!(of("csrss.exe").path.to_lowercase().ends_with(r"\system32\csrss.exe"));
+        assert_eq!(of("System"), Named { name: "System".into(), path: String::new() });
+    }
+
+    #[test]
+    fn se_nota_el_que_esta_parado() {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("ping.exe");
+        let quiet = c.args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).creation_flags(0x0800_0000);
+        let mut ping = quiet.spawn().unwrap();
+        let find = || read_once().unwrap().all.into_iter().find(|p| p.id.pid == ping.id()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let before = find();
+        let threads = crate::processes::tests::threads_of(ping.id());
+        let each = |f: unsafe fn(HANDLE) -> u32| {
+            for t in &threads {
+                let h = unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, *t) }.unwrap();
+                unsafe { f(h) };
+                let _ = unsafe { CloseHandle(h) };
+            }
+        };
+        each(SuspendThread);
+        std::thread::sleep(Duration::from_millis(100));
+        let stopped = find();
+        each(ResumeThread);
+        std::thread::sleep(Duration::from_millis(100));
+        let after = find();
+        ping.kill().unwrap();
+        let _ = ping.wait();
+        assert_eq!([before.asleep, stopped.asleep, after.asleep], [false, true, false]);
+        assert_eq!(before.session, sessions::own());
+    }
+
+    fn threads_of(pid: u32) -> Vec<u32> {
+        use windows::Win32::System::Diagnostics::ToolHelp::*;
+        let mut out = vec![];
+        unsafe {
+            let all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap();
+            let mut t = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut more = Thread32First(all, &mut t).is_ok();
+            while more {
+                if t.th32OwnerProcessID == pid {
+                    out.push(t.th32ThreadID);
+                }
+                more = Thread32Next(all, &mut t).is_ok();
+            }
+            let _ = CloseHandle(all);
+        }
+        out
     }
 
     #[test]

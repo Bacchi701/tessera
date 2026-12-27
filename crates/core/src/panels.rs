@@ -102,6 +102,9 @@ pub fn symbol(name: &str) -> Option<char> {
         "user" => '\u{E77B}',
         "details" => '\u{EA37}',
         "service" => '\u{EA86}',
+        "chip" => '\u{E950}',
+        "speed" => '\u{EC4A}',
+        "tree" => '\u{F003}',
         _ => return None,
     })
 }
