@@ -271,6 +271,9 @@ impl Renderer {
         let brush = |c: &Color| t.CreateSolidColorBrush(&color(*c), None);
         match op {
             Op::Edge { rect, radius, line, .. } if zone.inside(&rect.inset(*line), radius - line) => {}
+            // Las tablas dibujan siempre las mismas piezas, aunque no haya nada que enseñar.
+            Op::Rect { color, .. } if color.a == 0 => {}
+            Op::Text { text, .. } if text.is_empty() => {}
             Op::Rect { rect, radius, color } => {
                 let r = rectf(*rect);
                 let radius = radius.min(rect.w / 2.0).min(rect.h / 2.0);

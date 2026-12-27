@@ -1,7 +1,7 @@
 //! Lo que se le puede hacer a un proceso. Todo pasa por [`open`], que comprueba que el
 //! número sigue siendo del mismo: mientras su manejador esté abierto, Windows no lo da a otro.
 
-use crate::processes::{born, path_of};
+use crate::processes::{born, path_of, read_once};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use tessera_app::win::{self, wide};
@@ -32,14 +32,23 @@ fn open(id: Id, access: PROCESS_ACCESS_RIGHTS) -> Result<Owned<HANDLE>, String> 
     if born(*h) == Some(id.born) { Ok(h) } else { Err("ese proceso ya había terminado".into()) }
 }
 
-pub fn can_end(id: Id) -> End {
-    let Ok(h) = open(id, PROCESS_ACCESS_RIGHTS(0)) else { return End::No };
+/// `path` es dónde está, para el que no se deja abrir.
+pub fn can_end(id: Id, path: &str) -> End {
+    let Ok(h) = open(id, PROCESS_ACCESS_RIGHTS(0)) else {
+        // Los de otra cuenta. Con la ruta vacía es una parte de Windows sin archivo propio.
+        return if is_vital(path) || !is_same(id) { End::No } else { End::Admin };
+    };
     let mut critical = BOOL::default();
     let vital = unsafe { IsProcessCritical(*h, &mut critical) }.is_err() || critical.as_bool();
     if vital || path_of(*h).is_none_or(|p| is_vital(&p)) {
         return End::No;
     }
     if open(id, PROCESS_TERMINATE).is_ok() { End::Yes } else { End::Admin }
+}
+
+/// El número sigue siendo del mismo proceso, aunque no se deje abrir.
+fn is_same(id: Id) -> bool {
+    read_once().is_ok_and(|r| r.all.iter().any(|p| p.id == id))
 }
 
 fn is_vital(path: &str) -> bool {
@@ -56,15 +65,31 @@ pub fn end(id: Id) -> Result<(), String> {
 }
 
 /// Le pide a Windows que lo termine como administrador. Sale su confirmación cada vez.
-pub fn end_as_admin(id: Id, owner: HWND) -> Result<(), String> {
-    // Se conserva abierto hasta el final, para que el número no pueda pasar a otro.
-    let _held = open(id, PROCESS_ACCESS_RIGHTS(0))?;
-    let tool = wide(&win::windows_dir().join(r"System32\taskkill.exe").display().to_string());
-    let args = wide(&format!("/PID {} /F", id.pid));
+pub fn end_as_admin(id: Id, file: &str, window: isize) -> Result<(), String> {
+    // Se conserva abierto hasta el final, para que el número no pueda pasar a otro. Si no se
+    // deja, el nombre tiene que seguir siendo el mismo.
+    let _held = open(id, PROCESS_ACCESS_RIGHTS(0));
+    if !is_same(id) {
+        return Err("ese proceso ya había terminado".into());
+    }
+    // Un nombre que cerrara las comillas podría añadir algo a la orden.
+    let file = file.replace('"', "?");
+    elevated("taskkill.exe", &format!("/PID {} /FI \"IMAGENAME eq {file}\" /F", id.pid), window).map(drop)
+}
+
+/// La ruta de una herramienta de Windows.
+pub fn system_file(name: &str) -> String {
+    win::windows_dir().join("System32").join(name).display().to_string()
+}
+
+/// Ejecuta una herramienta de Windows como administrador, si se concede en su confirmación, y
+/// espera a que termine. Devuelve con qué código.
+pub fn elevated(tool: &str, args: &str, window: isize) -> Result<u32, String> {
+    let (tool, args) = (wide(&system_file(tool)), wide(args));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
-        hwnd: owner,
+        hwnd: win::hwnd(window),
         lpVerb: w!("runas"),
         lpFile: PCWSTR(tool.as_ptr()),
         lpParameters: PCWSTR(args.as_ptr()),
@@ -75,9 +100,47 @@ pub fn end_as_admin(id: Id, owner: HWND) -> Result<(), String> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         ShellExecuteExW(&mut info).map_err(|e| e.message())?;
         let tool = Owned::new(info.hProcess);
-        WaitForSingleObject(*tool, 3000);
+        let mut code = 0;
+        if WaitForSingleObject(*tool, 60_000) != WAIT_OBJECT_0 {
+            return Err("la herramienta de Windows no termina".into());
+        }
+        GetExitCodeProcess(*tool, &mut code).map_err(|e| e.message())?;
+        Ok(code)
     }
-    Ok(())
+}
+
+/// Las prioridades que se ofrecen. La de tiempo real no: puede dejar el equipo sin responder.
+pub const PRIORITIES: [(PROCESS_CREATION_FLAGS, (&str, &str)); 5] = [
+    (HIGH_PRIORITY_CLASS, ("Alta", "High")),
+    (ABOVE_NORMAL_PRIORITY_CLASS, ("Por encima de lo normal", "Above normal")),
+    (NORMAL_PRIORITY_CLASS, ("Normal", "Normal")),
+    (BELOW_NORMAL_PRIORITY_CLASS, ("Por debajo de lo normal", "Below normal")),
+    (IDLE_PRIORITY_CLASS, ("Baja", "Low")),
+];
+
+/// Nada si no se deja preguntar.
+pub fn priority(id: Id) -> Option<PROCESS_CREATION_FLAGS> {
+    let h = open(id, PROCESS_ACCESS_RIGHTS(0)).ok()?;
+    Some(PROCESS_CREATION_FLAGS(unsafe { GetPriorityClass(*h) })).filter(|p| p.0 != 0)
+}
+
+pub fn set_priority(id: Id, class: PROCESS_CREATION_FLAGS) -> Result<(), String> {
+    let h = open(id, PROCESS_SET_INFORMATION)?;
+    unsafe { SetPriorityClass(*h, class) }.map_err(|e| e.message())
+}
+
+/// En qué procesadores puede correr y cuáles hay, un bit por cada uno. Nada si no se deja
+/// preguntar, o si el equipo tiene más de los que caben.
+pub fn affinity(id: Id) -> Option<(usize, usize)> {
+    let h = open(id, PROCESS_ACCESS_RIGHTS(0)).ok()?;
+    let (mut own, mut all) = (0, 0);
+    unsafe { GetProcessAffinityMask(*h, &mut own, &mut all) }.ok()?;
+    (own != 0).then_some((own, all))
+}
+
+pub fn set_affinity(id: Id, mask: usize) -> Result<(), String> {
+    let h = open(id, PROCESS_SET_INFORMATION)?;
+    unsafe { SetProcessAffinityMask(*h, mask) }.map_err(|e| e.message())
 }
 
 /// Si está en modo de eficiencia. Nada si no se deja preguntar.
@@ -123,7 +186,7 @@ pub fn set_efficiency(id: Id, on: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::processes::read_once;
+    use crate::processes::Names;
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command, Stdio};
 
@@ -149,7 +212,8 @@ mod tests {
         let real = id_of(&ping);
         let other = Id { born: real.born + 1, ..real };
         assert!(end(other).is_err() && set_efficiency(other, true).is_err());
-        assert_eq!(can_end(other), End::No);
+        assert_eq!(can_end(other, ""), End::No);
+        assert!(set_priority(other, IDLE_PRIORITY_CLASS).is_err() && set_affinity(other, 1).is_err());
         assert!(ping.try_wait().unwrap().is_none());
         ping.kill().unwrap();
         let _ = ping.wait();
@@ -161,7 +225,7 @@ mod tests {
         for name in ["csrss.exe", "lsass.exe", "svchost.exe", "explorer.exe", "System"] {
             let found = all.iter().filter(|p| p.file.eq_ignore_ascii_case(name));
             for p in found {
-                assert_eq!(can_end(p.id), End::No, "{p:?}");
+                assert_eq!(can_end(p.id, &Names::default().of(p).path), End::No, "{p:?}");
             }
         }
         // Un programa corriente que se hace pasar por uno de Windows.
@@ -169,10 +233,27 @@ mod tests {
         std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
         std::fs::copy(win::windows_dir().join(r"System32\ping.exe"), &copy).unwrap();
         let mut fake = quiet(&copy.display().to_string());
-        assert_eq!(can_end(id_of(&fake)), End::Yes);
+        assert_eq!(can_end(id_of(&fake), ""), End::Yes);
         fake.kill().unwrap();
         let _ = fake.wait();
         let _ = std::fs::remove_dir_all(copy.parent().unwrap());
+    }
+
+    #[test]
+    fn la_prioridad_y_los_procesadores_se_cambian() {
+        let mut ping = quiet("ping.exe");
+        let id = id_of(&ping);
+        for (class, _) in PRIORITIES {
+            set_priority(id, class).unwrap();
+            assert_eq!(priority(id), Some(class));
+        }
+        let (own, all) = affinity(id).unwrap();
+        assert_eq!(own, all);
+        set_affinity(id, 1).unwrap();
+        assert_eq!(affinity(id), Some((1, all)));
+        assert!(set_affinity(id, 0).is_err());
+        ping.kill().unwrap();
+        let _ = ping.wait();
     }
 
     #[test]

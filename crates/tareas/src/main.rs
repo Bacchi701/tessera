@@ -5,11 +5,19 @@
 #[cfg(windows)]
 mod act;
 #[cfg(windows)]
+mod history;
+#[cfg(windows)]
+mod owners;
+#[cfg(windows)]
 mod pages;
 #[cfg(windows)]
 mod performance;
 #[cfg(windows)]
 mod processes;
+#[cfg(windows)]
+mod services;
+#[cfg(windows)]
+mod sessions;
 #[cfg(windows)]
 mod startup;
 
@@ -29,6 +37,9 @@ fn main() {
             log::line(&format!("no se pudo abrir {target}: {}", e.message()));
         }
         return;
+    }
+    if args == [history::ORDER] {
+        std::process::exit(history::serve());
     }
     // Hace falta sobre todo cuando otro programa se está comiendo el procesador.
     let _ = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };

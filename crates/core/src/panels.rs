@@ -104,6 +104,14 @@ pub fn symbol(name: &str) -> Option<char> {
         "report" => '\u{E9F9}',
         "copy" => '\u{E8C8}',
         "overview" => '\u{E7C4}',
+        "history" => '\u{E81C}',
+        "people" => '\u{E716}',
+        "user" => '\u{E77B}',
+        "details" => '\u{EA37}',
+        "service" => '\u{EA86}',
+        "chip" => '\u{E950}',
+        "speed" => '\u{EC4A}',
+        "tree" => '\u{F003}',
         _ => return None,
     })
 }

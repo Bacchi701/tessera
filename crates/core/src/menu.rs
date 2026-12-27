@@ -167,6 +167,32 @@ pub fn draw<A>(items: &[Item<A>], selected: Option<usize>, k: &Look, m: &dyn Mea
     ((w, h), s)
 }
 
+/// Cambia lo que hace cada elemento, también los de los submenús, por un número, y dice qué era
+/// cada uno.
+pub fn numbered<A>(items: Vec<Item<A>>) -> (Vec<Item<usize>>, Vec<A>) {
+    fn walk<A>(items: Vec<Item<A>>, acts: &mut Vec<A>) -> Vec<Item<usize>> {
+        let mut out = Vec::with_capacity(items.len());
+        for Item { icon, text, swatch, keys, danger, does } in items {
+            let mut number = |a| {
+                acts.push(a);
+                acts.len() - 1
+            };
+            let does = match does {
+                Does::Act(a) => Does::Act(number(a)),
+                Does::Switch(on, a) => Does::Switch(on, number(a)),
+                Does::More(v) => Does::More(walk(v, acts)),
+                Does::Nothing => Does::Nothing,
+                Does::Title => Does::Title,
+                Does::Line => Does::Line,
+            };
+            out.push(Item { icon, text, swatch, keys, danger, does });
+        }
+        out
+    }
+    let mut acts = vec![];
+    (walk(items, &mut acts), acts)
+}
+
 /// Dónde está un elemento dentro del menú: su altura desde arriba.
 pub fn top_of<A>(items: &[Item<A>], n: usize) -> f32 {
     PAD + items.iter().take(n).map(Item::height).sum::<f32>()
@@ -278,6 +304,19 @@ mod tests {
         assert_eq!(by_letter(&m, Some(6), 'á'), Some((3, false)));
         assert_eq!(by_letter(&m, None, 'm'), Some((5, true)));
         assert_eq!(by_letter(&m, None, 'c'), None);
+    }
+
+    #[test]
+    fn cada_elemento_con_su_numero() {
+        let (items, acts) = numbered(sample());
+        assert_eq!(acts, [1, 2, 4, 5]);
+        let same = |a: &Item<usize>, b: &Item<u8>| (&a.text, a.icon, a.danger) == (&b.text, b.icon, b.danger);
+        assert!(items.len() == 7 && items.iter().zip(&sample()).all(|(a, b)| same(a, b)));
+        assert_eq!((&items[1].does, &items[3].does), (&Does::Act(0), &Does::Switch(true, 1)));
+        // Lo apagado sigue apagado, y los del submenú siguen la cuenta.
+        assert_eq!(items[4].does, Does::Nothing);
+        assert!(matches!(&items[5].does, Does::More(v) if v[0].does == Does::Act(2)), "{:?}", items[5]);
+        assert_eq!(items[6].does, Does::Act(3));
     }
 
     #[test]
