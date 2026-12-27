@@ -12,6 +12,8 @@ const MOST: usize = 400;
 const DEEPEST: usize = 100;
 /// Las operaciones y los números que se recuerdan.
 const REMEMBERED: usize = 100;
+/// Las cifras de un exponente.
+const POWERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -594,8 +596,12 @@ impl Calc {
             }
             Key::Exp => {
                 self.settle(Next::Other);
-                let number = run(&self.pieces, self.at).filter(|r| r.start < self.at);
-                if number.is_some_and(|r| !self.pieces[r].contains(&Piece::Exp)) {
+                // En medio de un número, si lo que queda detrás puede ser un exponente.
+                if let Some(r) = run(&self.pieces, self.at).filter(|r| r.start < self.at)
+                    && !self.pieces[r.start..self.at].contains(&Piece::Exp)
+                    && r.end - self.at <= POWERS
+                    && self.pieces[self.at..r.end].iter().all(|p| matches!(p, Piece::Digit(_)))
+                {
                     self.put(Piece::Exp);
                 }
             }
@@ -672,25 +678,17 @@ impl Calc {
                 Piece::Op(Op::Sub) if !after => self.pieces[i] = Piece::Neg,
                 Piece::Digit(0) if matches!(self.pieces.get(i + 1), Some(Piece::Digit(_))) => {
                     if !before.is_some_and(|p| matches!(p, Piece::Digit(_) | Piece::Point | Piece::Exp)) {
-                        self.pieces.remove(i);
-                        self.at -= usize::from(self.at > i);
+                        self.cut_out(i..i + 1);
                         continue;
                     }
                 }
-                // Al borrar lo que había entre dos números se juntan: se queda con las cifras que caben.
-                Piece::Digit(_) if !matches!(before, Some(Piece::Digit(_))) => {
-                    if let Some(r) = run(&self.pieces, i).filter(|_| self.bits.is_some()) {
-                        let fits = |end: &usize| self.fits(i, &self.pieces[i..*end]);
-                        let end = (i + 1..=r.end).rev().find(fits).unwrap_or(r.end);
-                        self.pieces.drain(end..r.end);
-                        self.at = self.at.min(end.max(self.at.saturating_sub(r.end - end)));
-                    }
-                }
+                Piece::Digit(_) | Piece::Point if i == 0 || !in_number(&self.pieces, i - 1) => self.trim(i),
                 Piece::Exp => {
                     let end = i + 1 + usize::from(self.pieces.get(i + 1) == Some(&Piece::Neg));
-                    if !matches!(self.pieces.get(end), Some(Piece::Digit(_))) && !(i + 1..=end).contains(&self.at) {
-                        self.pieces.drain(i..end);
-                        self.at -= if self.at > i { end - i } else { 0 };
+                    let writing = (i + 1..=end).contains(&self.at);
+                    let alone = i == 0 || !in_number(&self.pieces, i - 1);
+                    if alone || !matches!(self.pieces.get(end), Some(Piece::Digit(_))) && !writing {
+                        self.cut_out(i..end);
                         continue;
                     }
                 }
@@ -698,6 +696,44 @@ impl Calc {
             }
             i += 1;
         }
+    }
+
+    /// Al borrar lo que había entre dos números se juntan. El que empieza ahí se queda con lo que se podría
+    /// haber escrito: una coma, un exponente y las cifras que caben.
+    fn trim(&mut self, start: usize) {
+        let (mut i, mut point, mut exp, mut figures) = (start, false, false, 0);
+        while in_number(&self.pieces, i) {
+            let fits = match self.pieces[i] {
+                Piece::Digit(_) if self.bits.is_some() => {
+                    figures += usize::from(figures > 0 || !self.fits(start, &self.pieces[start..=i]));
+                    figures == 0
+                }
+                Piece::Digit(0) if figures == 0 && !exp => true,
+                Piece::Digit(_) => {
+                    figures += 1;
+                    figures <= if exp { POWERS } else { self.digits }
+                }
+                Piece::Point => !exp && !std::mem::replace(&mut point, true),
+                Piece::Exp if !exp => {
+                    (exp, figures) = (true, 0);
+                    true
+                }
+                Piece::Exp => false,
+                _ => true,
+            };
+            if fits {
+                i += 1;
+            } else {
+                let sign = self.pieces[i] == Piece::Exp && self.pieces.get(i + 1) == Some(&Piece::Neg);
+                self.cut_out(i..i + 1 + usize::from(sign));
+            }
+        }
+    }
+
+    /// Quita eso y deja el cursor donde estaba.
+    fn cut_out(&mut self, r: Range<usize>) {
+        self.at -= self.at.clamp(r.start, r.end) - r.start;
+        self.pieces.drain(r);
     }
 
     /// Un carácter del teclado. Falso si no sirve para nada.
@@ -775,7 +811,7 @@ impl Calc {
             let exp = number.iter().position(|p| *p == Piece::Exp).map_or(r.end, |i| r.start + i);
             let figures = |p: &[Piece]| p.iter().filter(|p| matches!(p, Piece::Digit(_))).count();
             if self.at > exp {
-                if figures(&self.pieces[exp..r.end]) >= 4 {
+                if figures(&self.pieces[exp..r.end]) >= POWERS {
                     return;
                 }
             } else if self.at == r.start + 1 && self.pieces[r.start] == Piece::Digit(0) {
@@ -795,8 +831,8 @@ impl Calc {
     }
 
     fn point(&mut self) {
-        if run(&self.pieces, self.at)
-            .is_some_and(|r| self.pieces[r].iter().any(|p| matches!(p, Piece::Point | Piece::Exp)))
+        if let Some(r) = run(&self.pieces, self.at)
+            && (self.pieces[r.start..self.at].contains(&Piece::Exp) || self.pieces[r].contains(&Piece::Point))
         {
             return;
         }
@@ -955,7 +991,7 @@ impl Calc {
     /// Lo escrito, con las letras ya cambiadas por lo que significan y sin lo que se ha quedado a
     /// medias al final. Nada si hay letras que no significan nada.
     fn ready(&self) -> Option<Vec<Piece>> {
-        let mut c = Calc { pieces: self.pieces.clone(), bits: self.bits, ..Calc::default() };
+        let mut c = Calc { pieces: self.pieces.clone(), bits: self.bits, ..Calc::new(self.digits) };
         while let Some(i) = c.pieces.iter().rposition(|p| matches!(p, Piece::Letter(_))) {
             let left = c.letters_in();
             c.at = i + 1;
@@ -2042,6 +2078,26 @@ mod tests {
             ("12 EXP ± =", "12", "= 12"),
         ]);
         assert_eq!(c("12+34 ← ←").line().1, 3);
+    }
+
+    /// Al borrar lo que hay entre dos números se juntan, y uno se puede partir por donde sea: siempre
+    /// queda algo que se podría haber escrito.
+    #[test]
+    fn un_numero_tocado_por_en_medio_sigue_siendo_un_numero() {
+        all(&[
+            ("1.5*2.5 ← ← ← ⌫", "1,525", ""),
+            ("1234567890123456*789 ← ← ← ⌫", "1.234.567.890.123.456", ""),
+            ("0.001*1234567890123456 INICIO → → → → → SUPR", "0,001123456789012345", ""),
+            ("2 EXP 123*456 ← ← ← ⌫", "2e+1234", ""),
+            ("2 EXP 12*4 EXP 5 ← ← ← ⌫", "2e+1245", ""),
+            ("2 EXP 12*4 EXP -5 ← ← ← ← ⌫", "2e+1245", ""),
+            ("516183 ← ← ← ← ← EXP", "516.183", ""),
+            ("51.5 ← ← ← EXP", "51,5", ""),
+            ("5 EXP 10 ← ← ← .2", "5,2e+10", ""),
+            ("5 EXP 10 .", "5e+10", ""),
+            ("5 EXP 10 INICIO SUPR", "10", ""),
+            ("7*5 EXP 10 ← ← ← ⌫", "7 × 10", "70"),
+        ]);
     }
 
     #[test]
