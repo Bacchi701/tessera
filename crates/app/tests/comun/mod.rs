@@ -564,6 +564,29 @@ pub fn cpu_ms(pid: u32) -> f64 {
     }
 }
 
+/// Lo que ocupa un proceso y no comparte con otros, en MB.
+pub fn memory(pid: u32) -> f64 {
+    use windows::Win32::System::ProcessStatus::*;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid).unwrap();
+        let mut m =
+            PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
+        GetProcessMemoryInfo(h, &mut m as *mut _ as _, m.cb).unwrap();
+        let _ = CloseHandle(h);
+        m.PrivateWorkingSetSize as f64 / 1_048_576.0
+    }
+}
+
+pub fn alive(pid: u32) -> bool {
+    unsafe {
+        OpenProcess(PROCESS_SYNCHRONIZE, false, pid).is_ok_and(|h| {
+            let gone = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+            let _ = CloseHandle(h);
+            !gone
+        })
+    }
+}
+
 fn screen_bmp() -> Vec<u8> {
     let (info, px) = shot();
     let mut out = Vec::with_capacity(px.len() + 54);

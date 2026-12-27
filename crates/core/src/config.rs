@@ -205,10 +205,12 @@ impl Default for Taskbar {
 pub struct Launcher {
     /// Buscador para lo que no es un programa; `{}` es el texto.
     pub web: String,
+    /// También los archivos, con el índice de Windows.
+    pub files: bool,
 }
 impl Default for Launcher {
     fn default() -> Self {
-        Self { web: "https://www.google.com/search?q={}".into() }
+        Self { web: "https://www.google.com/search?q={}".into(), files: true }
     }
 }
 

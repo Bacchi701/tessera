@@ -10,9 +10,6 @@ use std::process::Command;
 use std::time::Instant;
 use tessera_app::win::hwnd;
 use tessera_core::config::DEFAULT;
-use windows::Win32::Foundation::*;
-use windows::Win32::System::ProcessStatus::*;
-use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -27,17 +24,6 @@ struct Cost {
 impl std::fmt::Display for Cost {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{:.2} % de un núcleo y {:.1} MB; Windows al componerlo, {:.2} %", self.own, self.ram, self.dwm)
-    }
-}
-
-fn memory(pid: u32) -> f64 {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid).unwrap();
-        let mut m =
-            PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
-        GetProcessMemoryInfo(h, &mut m as *mut _ as _, m.cb).unwrap();
-        let _ = CloseHandle(h);
-        m.PrivateWorkingSetSize as f64 / 1_048_576.0
     }
 }
 

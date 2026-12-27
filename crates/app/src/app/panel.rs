@@ -3,7 +3,7 @@
 
 use super::bars::PATIENCE;
 use super::start::Home;
-use super::{App, T_PANEL, T_SWITCH, WM_MUSIC};
+use super::{App, T_FILES, T_PANEL, T_SWITCH, WM_MUSIC};
 use crate::surface::{self, Renderer, Surface};
 use crate::thumbs::Thumbs;
 use crate::win::{self, id};
@@ -176,6 +176,7 @@ impl App {
     pub(super) fn close_panel(&mut self, back: bool) {
         self.stop_timer(T_PANEL);
         self.stop_timer(T_SWITCH);
+        self.stop_timer(T_FILES);
         let active = id(unsafe { GetForegroundWindow() });
         let menu = self.panel.as_ref().is_some_and(|p| self.menu_over(id(p.surface.hwnd), active));
         let Some(p) = &mut self.panel else { return };
@@ -291,8 +292,8 @@ impl App {
         match &mut p.view {
             View::Launcher(h) => {
                 let room = (area.h - 2 * gap) as f32 / scale;
-                let ((w, h), scene) =
-                    h.draw(&self.index, &self.look, self.settings.spanish, renderer, room, scale, now);
+                let says = (self.settings.spanish, self.settings.launcher.files);
+                let ((w, h), scene) = h.draw(&self.index, &self.look, says, renderer, room, scale, now);
                 let rect = Rect::new(area.x + gap, along(px(h)), px(w), px(h));
                 p.surface.present(renderer, rect, scene, now)?;
             }

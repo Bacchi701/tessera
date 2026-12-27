@@ -1,15 +1,16 @@
 //! Inicio: lo fijado y lo más usado arriba, debajo todos los programas por grupos, y
 //! la búsqueda.
 
-use super::App;
 use super::apps::image_id;
-use super::menu::{About, At, Tweak};
+use super::menu::{About, At, Tweak, tool};
 use super::panel::View;
+use super::{App, T_FILES, WM_FILES};
+use crate::files::Search;
 use crate::index::{self, Index, Pictures};
 use crate::programs::How;
 use crate::surface::{Renderer, Surface};
 use crate::usage::Usage;
-use crate::win::wheel_lines;
+use crate::win::{hwnd, id, wheel_lines};
 use crate::{clipboard, paths, programs};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,10 +18,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tessera_core::anim::Track;
 use tessera_core::catalog::{Group, faded};
 use tessera_core::command::{Command, Power};
+use tessera_core::files::{self, Found, Question};
 use tessera_core::panels::Look;
 use tessera_core::search;
 use tessera_core::start::{self, Fold, Item, Layout, Section, Shape, Start, Step};
 use tessera_core::ui::Scene;
+use windows::Win32::Foundation::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -32,6 +35,12 @@ const TOP: usize = 6;
 const LINE: f32 = 34.0;
 /// Lo que tarda en llegar, en segundos.
 const GLIDE: f32 = 0.28;
+/// Programas que se enseñan cuando hay archivos debajo.
+const FEW: usize = 8;
+/// Desde aquí un acierto es claro; por debajo son letras salteadas.
+const CLEAR: i32 = 150;
+/// Lo que espera Intro a los archivos, en milisegundos.
+const RUSH: u32 = 2000;
 
 /// Páginas de Configuración: dirección, nombre y palabras con las que se buscan.
 const SETTINGS: &[(&str, &str, &str)] = &[
@@ -75,6 +84,31 @@ enum Act {
     Open(String),
     Copy(String),
     Run(Command),
+    File(Found),
+    /// Donde se enciende la búsqueda de Windows.
+    Services,
+}
+
+/// Lo que falta por llegar de los archivos.
+#[derive(Clone, Copy, PartialEq)]
+enum Due {
+    Nothing,
+    /// Solo los que salgan al mirar todos los nombres, que van detrás.
+    Loose,
+    All,
+}
+
+impl Act {
+    /// Lo que lo distingue de los demás aunque cambie la lista.
+    fn key(&self, index: &Index) -> String {
+        match self {
+            Act::App(i) => index.apps.get(*i).map_or(String::new(), |a| a.id.clone()),
+            Act::Open(text) | Act::Copy(text) => text.clone(),
+            Act::Run(c) => format!("{c:?}"),
+            Act::File(f) => f.path.clone(),
+            Act::Services => String::new(),
+        }
+    }
 }
 
 /// Lo que el usuario ha cambiado del inicio.
@@ -127,6 +161,23 @@ pub(super) struct Home {
     /// El usuario arrastra la marca que enseña por dónde va.
     grabbed: bool,
     pictures: Option<Pictures>,
+    /// Quien busca los archivos, desde que se escriben dos letras hasta que se cierra el inicio.
+    search: Option<Search>,
+    /// Los de la última respuesta. Mientras llega la siguiente se enseñan los que aún encajan.
+    found: Vec<Found>,
+    /// La búsqueda de Windows está apagada.
+    off: bool,
+    /// Número de la última pregunta y lo que falta de su respuesta.
+    asked: u32,
+    due: Due,
+    /// Lo que falta no va a cambiar lo primero.
+    sure: bool,
+    /// Lo que se eligió con las flechas.
+    chosen: Option<String>,
+    /// Se pulsó Intro sin esperar a los archivos.
+    entered: bool,
+    /// Hay un botón del ratón pulsado.
+    held: bool,
 }
 
 impl Home {
@@ -147,6 +198,15 @@ impl Home {
             sliding: false,
             grabbed: false,
             pictures: None,
+            search: None,
+            found: vec![],
+            off: false,
+            asked: 0,
+            due: Due::Nothing,
+            sure: false,
+            chosen: None,
+            entered: false,
+            held: false,
         }
     }
 
@@ -157,6 +217,26 @@ impl Home {
 
     fn searching(&self) -> bool {
         !self.query.trim().is_empty()
+    }
+
+    /// Pregunta por los archivos de lo que hay escrito.
+    fn ask(&self, now: bool) -> bool {
+        let q = Question { n: self.asked, text: self.query.trim().into(), now };
+        self.search.as_ref().is_some_and(|s| s.ask(q).is_ok())
+    }
+
+    /// Lo primero ya no va a cambiar.
+    fn settled(&self) -> bool {
+        self.due == Due::Nothing || self.sure
+    }
+
+    /// Lo que se elige solo: lo primero, salvo que pueda ejecutar algo o no sea un resultado.
+    fn first(&self) -> Option<usize> {
+        match self.acts.first()? {
+            Act::File(f) if f.runs => None,
+            Act::Services => Some(1),
+            _ => Some(0),
+        }
     }
 
     fn worth(&self, app: &index::App, today: u32) -> f32 {
@@ -205,7 +285,16 @@ impl Home {
 
     /// El dibujo del panel, en un sitio de `room` puntos de alto.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, index: &Index, k: &Look, es: bool, r: &Renderer, room: f32, scale: f32, now: f64) -> Drawn {
+    pub fn draw(
+        &mut self,
+        index: &Index,
+        k: &Look,
+        (es, files): (bool, bool),
+        r: &Renderer,
+        room: f32,
+        scale: f32,
+        now: f64,
+    ) -> Drawn {
         self.height = start::height(room);
         let by = self.place(now, scale);
         self.load(index, r, by);
@@ -217,6 +306,7 @@ impl Home {
             height: self.height,
             scroll: by,
             spanish: es,
+            files,
             confirm: self.confirm,
             loading: index.apps.is_empty(),
         };
@@ -236,11 +326,18 @@ impl Home {
             "selected": self.selected,
             "scroll": self.scroll.at(now),
             "most": self.layout.most(self.height),
+            "files": {
+                "pid": self.search.as_ref().and_then(Search::pid),
+                "pending": self.due != Due::Nothing,
+                "off": self.off,
+            },
         })
     }
 }
 
 type Drawn = ((f32, f32), Scene);
+/// Qué hace cada elemento, cómo se enseñan y si lo que falta no cambia lo primero.
+type Shown = (Vec<Act>, Vec<Section>, bool);
 
 impl App {
     fn home(&mut self) -> Option<&mut Home> {
@@ -254,19 +351,24 @@ impl App {
     pub(super) fn fill_home(&mut self, keep: bool) {
         let Some(mut p) = self.panel.take() else { return };
         if let View::Launcher(h) = &mut p.view {
-            let (acts, sections) = if h.searching() { self.results(h) } else { self.groups(h) };
+            let (acts, sections, sure) = if h.searching() { self.results(h) } else { self.groups(h) };
             h.layout = start::layout(&sections);
-            (h.acts, h.sections, h.confirm) = (acts, sections, None);
+            (h.acts, h.sections, h.sure, h.confirm) = (acts, sections, sure, None);
             h.pictures = None;
+            h.selected = match &h.chosen {
+                _ if !h.searching() => h.selected.filter(|i| keep && *i < h.acts.len()),
+                Some(k) => h.acts.iter().position(|a| a.key(&self.index) == *k),
+                None => h.first(),
+            };
             if keep {
-                h.selected = h.selected.filter(|i| *i < h.acts.len());
-                // Puede haber encogido: lo que sobre se recorre sin saltos.
-                let most = h.layout.most(h.height);
-                if h.scroll.goal() > most {
-                    h.scroll = Track::new(most);
+                // Puede haber encogido, o haber entrado algo por encima de lo elegido.
+                let goal = h.scroll.goal();
+                let mine = h.selected.filter(|_| h.chosen.is_some());
+                let to = mine.map_or(goal, |i| h.layout.reveal(i, goal, h.height)).min(h.layout.most(h.height));
+                if to != goal {
+                    h.scroll = Track::new(to);
                 }
             } else {
-                h.selected = h.searching().then_some(0);
                 h.scroll = Track::new(0.0);
             }
             h.sliding = true;
@@ -275,8 +377,75 @@ impl App {
         self.refresh_panel();
     }
 
+    /// Pregunta por los archivos de lo que se acaba de escribir.
+    fn look_for_files(&mut self) {
+        self.stop_timer(T_FILES);
+        let (on, main) = (self.settings.launcher.files, id(self.main));
+        let Some(h) = self.home() else { return };
+        (h.chosen, h.entered, h.due) = (None, false, Due::Nothing);
+        if !on || !files::enough(&h.query) {
+            return;
+        }
+        let wake = move || {
+            let _ = unsafe { PostMessageW(Some(hwnd(main)), WM_FILES, WPARAM(0), LPARAM(0)) };
+        };
+        h.search.get_or_insert_with(|| Search::open(std::env::current_exe().unwrap_or_default(), wake));
+        h.asked += 1;
+        // Si no arranca o se cae, quedan los programas y la web hasta que se vuelva a abrir.
+        if h.ask(false) {
+            h.due = Due::All;
+        }
+    }
+
+    /// Recoge la respuesta que haya. Con un botón del ratón pulsado, al soltarlo: lo que hay
+    /// debajo no puede cambiar a mitad de un clic.
+    pub(super) fn files_found(&mut self) {
+        let Some(h) = self.home().filter(|h| !h.held) else { return };
+        let Some(a) = h.search.as_ref().and_then(Search::answer) else { return };
+        if a.n == h.asked {
+            h.due = if a.more { Due::Loose } else { Due::Nothing };
+        }
+        h.off = a.off;
+        // Los de antes no se van y vuelven mientras falte una parte.
+        h.found = if a.more { files::join(a.found, std::mem::take(&mut h.found)) } else { a.found };
+        // Se borró lo escrito mientras buscaba.
+        if !h.searching() {
+            return;
+        }
+        self.fill_home(true);
+        // Ahora mismo: un clic que ya venga de camino elige en lo que se ve.
+        self.show_panel();
+        if self.home().is_some_and(|h| h.settled()) {
+            self.enter_now();
+        }
+    }
+
+    /// Intro. Si los archivos pueden cambiar lo primero, les da un momento para llegar.
+    fn enter(&mut self) {
+        let Some(h) = self.home() else { return };
+        if !h.settled() && h.chosen.is_none() {
+            if !std::mem::replace(&mut h.entered, true) {
+                h.ask(true);
+                self.timer(T_FILES, RUSH);
+            }
+        } else if let Some(i) = h.selected {
+            self.choose(i);
+        }
+    }
+
+    /// Han llegado los que esperaba Intro, o no llegan.
+    pub(super) fn enter_now(&mut self) {
+        self.stop_timer(T_FILES);
+        let Some(h) = self.home() else { return };
+        if std::mem::take(&mut h.entered)
+            && let Some(i) = h.selected
+        {
+            self.choose(i);
+        }
+    }
+
     /// Fijados, más usados y todos los programas por grupos.
-    fn groups(&self, h: &Home) -> (Vec<Act>, Vec<Section>) {
+    fn groups(&self, h: &Home) -> Shown {
         let es = self.settings.spanish;
         let tr = |a: &'static str, b: &'static str| if es { a } else { b };
         let apps = &self.index.apps;
@@ -314,7 +483,7 @@ impl App {
                 add(group.title(es), "", Shape::Names, fold, if closed { &[] } else { &all });
             }
         }
-        (acts, out)
+        (acts, out, false)
     }
 
     fn app_item(&self, i: usize) -> Item {
@@ -324,8 +493,8 @@ impl App {
         Item { title: app.name.clone(), detail: detail.into(), image, glyph: "window" }
     }
 
-    /// Programas, páginas de Configuración, órdenes, cuentas y la web.
-    fn results(&self, h: &Home) -> (Vec<Act>, Vec<Section>) {
+    /// Programas, páginas de Configuración, órdenes, cuentas, archivos y la web.
+    fn results(&self, h: &Home) -> Shown {
         let es = self.settings.spanish;
         let tr = |a: &'static str, b: &'static str| if es { a } else { b };
         let item = |title: String, detail: &str, glyph| Item { title, detail: detail.into(), image: None, glyph };
@@ -358,21 +527,51 @@ impl App {
             }
         }
         ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
-        // Con aciertos claros, los de letras sueltas solo estorban.
-        if ranked.first().is_some_and(|r| r.0 >= 250) {
-            ranked.retain(|r| r.0 >= 150);
+        let sum = search::calculate(&h.query);
+        let clear = sum.is_some() || ranked.first().is_some_and(|r| r.0 >= CLEAR);
+
+        let mut found: Vec<(Act, Item)> = vec![];
+        let looks = self.settings.launcher.files && files::enough(&h.query);
+        if looks {
+            let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
+            let best = files::rank(&h.query, &h.found, now).into_iter().take(files::SHOWN).map(|i| &h.found[i]);
+            found.extend(best.map(|f| (Act::File(f.clone()), files::row(f))));
+        }
+        // Lo que venga suelto va detrás de lo que haya.
+        let sure = clear || (h.due == Due::Loose && !(ranked.is_empty() && found.is_empty()));
+        // Con aciertos claros, los de letras salteadas solo estorban.
+        let solid = |(act, _): &(Act, Item)| matches!(act, Act::File(f) if !f.loose);
+        if found.iter().any(solid) || ranked.first().is_some_and(|r| r.0 >= 250) {
+            ranked.retain(|r| r.0 >= CLEAR);
+        }
+        let most = if found.is_empty() { 40 } else { FEW };
+        // Con un programa claro no hace falta decirlo en cada búsqueda.
+        if looks && h.off && !clear {
+            let text = tr("La búsqueda de Windows está apagada", "Windows Search is turned off");
+            found.push((Act::Services, item(text.into(), tr("Abrir Servicios", "Open Services"), "settings")));
         }
         let mut out: Vec<(Act, Item)> = vec![];
-        if let Some(r) = search::calculate(&h.query) {
+        if let Some(r) = sum {
             let how = tr("Intro para copiar", "Enter to copy");
             out.push((Act::Copy(r.clone()), item(format!("= {r}"), how, "calculator")));
         }
-        out.extend(ranked.into_iter().take(40).map(|r| (r.1, r.2)));
+        out.extend(ranked.into_iter().take(most).map(|r| (r.1, r.2)));
         let address = search::address(&self.settings.launcher.web, h.query.trim());
         let title = format!("{} «{}»", tr("Buscar en la web", "Search the web for"), h.query.trim());
-        out.push((Act::Open(address), item(title, tr("Navegador", "Browser"), "web")));
-        let (acts, items) = out.into_iter().unzip();
-        (acts, vec![Section { shape: Shape::Rows, items, ..Default::default() }])
+        let web = (Act::Open(address), item(title, tr("Navegador", "Browser"), "web"));
+        let parts = if found.is_empty() {
+            out.push(web);
+            vec![("", out)]
+        } else {
+            vec![("", out), (tr("Archivos", "Files"), found), ("", vec![web])]
+        };
+        let (mut acts, mut sections) = (vec![], vec![]);
+        for (title, list) in parts.into_iter().filter(|(_, list)| !list.is_empty()) {
+            let (does, items): (Vec<_>, _) = list.into_iter().unzip();
+            acts.extend(does);
+            sections.push(Section { title: title.into(), shape: Shape::Rows, items, ..Default::default() });
+        }
+        (acts, sections, sure)
     }
 
     /// Hace lo que toque con un elemento.
@@ -400,6 +599,14 @@ impl App {
                 self.close_panel(true);
             }
             Some(Act::Run(c)) => self.panel_command(&c),
+            Some(Act::File(f)) => {
+                self.close_panel(false);
+                self.report(self.open(How::Normal, &f.path));
+            }
+            Some(Act::Services) => {
+                self.close_panel(false);
+                self.report(self.open(How::Normal, &tool("services.msc")));
+            }
             None => {}
         }
     }
@@ -430,15 +637,18 @@ impl App {
         }
     }
 
-    /// Menú de un programa: fijarlo, anclarlo, llevarlo a otro grupo…
+    /// Menú de un programa: fijarlo, anclarlo, llevarlo a otro grupo… O de un archivo.
     pub(super) fn home_menu(&mut self, n: usize, at: Option<At>) {
         let Some(p) = &self.panel else { return };
         let View::Launcher(h) = &p.view else { return };
-        let Some(Act::App(i)) = h.acts.get(n) else { return };
-        let Some(app) = self.index.apps.get(*i).map(|a| a.id.clone()) else { return };
+        let about = match h.acts.get(n) {
+            Some(Act::App(i)) => self.index.apps.get(*i).map(|a| About::Installed(a.id.clone())),
+            Some(Act::File(f)) => Some(About::File(f.path.clone())),
+            _ => None,
+        };
         let under = p.surface.place_of(&Command::Pick(n)).map(|r| At::Point(r.x + 8, r.bottom()));
-        if let Some(at) = at.or(under) {
-            self.open_menu(About::Installed(app), at);
+        if let (Some(about), Some(at)) = (about, at.or(under)) {
+            self.open_menu(about, at);
         }
     }
 
@@ -492,21 +702,25 @@ impl App {
         let View::Launcher(h) = &mut p.view else { return };
         let to = p.surface.scene.scrolled_to(y as f32 / p.surface.scale);
         match msg {
-            WM_LBUTTONDOWN if p.surface.hit(x, y).is_some_and(|h| h.command == Command::Scrollbar) => {
-                h.grabbed = true;
+            WM_LBUTTONDOWN => {
+                h.held = true;
                 let _ = unsafe { SetCapture(p.surface.hwnd) };
-                h.slide(to.unwrap_or_default(), now, quick / 2.0);
+                if p.surface.hit(x, y).is_some_and(|h| h.command == Command::Scrollbar) {
+                    h.grabbed = true;
+                    h.slide(to.unwrap_or_default(), now, quick / 2.0);
+                }
             }
             WM_MOUSEMOVE if h.grabbed => h.slide(to.unwrap_or_default(), now, 0.0),
-            WM_CAPTURECHANGED => h.grabbed = false,
-            WM_LBUTTONUP if h.grabbed => {
-                h.grabbed = false;
-                let _ = unsafe { ReleaseCapture() };
+            WM_CAPTURECHANGED => {
+                (h.held, h.grabbed) = (false, false);
+                self.files_found();
             }
             WM_LBUTTONUP => {
-                if let Some(c) = p.surface.hit(x, y).map(|h| h.command.clone()) {
-                    self.panel_command(&c);
-                }
+                let on = p.surface.hit(x, y).map(|h| h.command.clone()).filter(|_| !h.grabbed);
+                (h.held, h.grabbed) = (false, false);
+                let _ = unsafe { ReleaseCapture() };
+                on.into_iter().for_each(|c| self.panel_command(&c));
+                self.files_found();
             }
             WM_MOUSEWHEEL => {
                 // Un giro rápido llega como un solo aviso de varias muescas: cuentan todas.
@@ -542,6 +756,7 @@ impl App {
                     }
                 };
                 if changed {
+                    self.look_for_files();
                     self.fill_home(false);
                 }
             }
@@ -556,7 +771,7 @@ impl App {
                     VK_PRIOR => Step::Page(-h.height),
                     VK_HOME => Step::First,
                     VK_END => Step::Last,
-                    VK_RETURN => return h.selected.into_iter().for_each(|i| self.choose(i)),
+                    VK_RETURN => return self.enter(),
                     VK_APPS => return h.selected.into_iter().for_each(|i| self.home_menu(i, None)),
                     _ => return,
                 };
@@ -566,6 +781,7 @@ impl App {
                 // La primera pulsación solo marca por dónde se empieza.
                 let i = h.selected.map_or(0, |i| h.layout.step(i, step));
                 h.selected = Some(i);
+                (h.chosen, h.entered) = (h.acts.get(i).map(|a| a.key(&self.index)), false);
                 let by = h.layout.reveal(i, h.scroll.goal(), h.height);
                 h.slide(by, now, quick * 0.8);
                 self.refresh_panel();

@@ -27,7 +27,7 @@ Esa opción es la que manda; «Efectos de animación» de Windows no influye en 
 | `[taskbar]` | `hide`: oculta la barra de Windows mientras Tessera esté abierto. `icons`: enseña los iconos de notificación en un panel propio; con `false`, la flecha muestra un momento la barra de Windows |
 | `[keyboard]` | `win`: la tecla Windows abre el inicio; `alt_tab`: Alt+Tab de Tessera; `win_shortcuts`: los atajos de abajo con la tecla Windows; `hold_for_help`: mantenerla pulsada enseña todos los atajos |
 | `[tools]` | `task_manager`: Ctrl+Mayús+Esc, los menús y el inicio abren el Administrador de tareas de Tessera; con `false`, el de Windows. Vale también fuera de Tessera si has activado «Ocupar el lugar de las herramientas de Windows» en su menú |
-| `[launcher]` | `web`: dirección del buscador, con `{}` donde va el texto |
+| `[launcher]` | `web`: dirección del buscador, con `{}` donde va el texto; `files`: buscar también tus archivos por su nombre |
 | `[system]` | `dark_mode`, `transparency`, `taskbar_align`, `show_extensions`, `show_hidden_files`, `clock_seconds`, `wallpaper` |
 
 Lo que no pongas en `[system]` no se toca. Si quitas una opción que habías puesto,
@@ -36,6 +36,16 @@ vuelve el valor que tenía Windows antes.
 Disposiciones: `dwindle`, `master`, `columns`, `rows`, `grid`, `monocle`.
 
 Curvas: `spring` (de serie; conserva la velocidad si cambia el destino), `linear`, `out-cubic`, `out-expo`, `in-out-cubic`.
+
+### Qué archivos encuentra el inicio
+
+Los que Windows tiene en su índice, que de serie son los de tus carpetas de usuario. Para que
+mire en otra carpeta o en otro disco, añádelo en sus opciones: `Windows` + `R` y
+`control srchadmin.dll`.
+
+Si el inicio dice que la búsqueda de Windows está apagada, se enciende en Servicios: en
+«Windows Search», «Tipo de inicio» en «Automático (inicio retrasado)», y después «Iniciar». La
+primera vez tarda un rato en saber qué archivos tienes.
 
 ### Quitar a mano el reemplazo de las herramientas de Windows
 

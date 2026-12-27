@@ -3,6 +3,8 @@
 /// Minúsculas y sin tildes, para que «calculo» encuentre «Cálculo».
 pub fn fold(s: &str) -> String {
     s.chars()
+        // Algunos programas escriben la tilde como un signo aparte, detrás de su letra.
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
         .flat_map(char::to_lowercase)
         .map(|c| match c {
             'á' | 'à' | 'ä' | 'â' | 'ã' => 'a',
@@ -42,7 +44,7 @@ pub fn score(query: &str, name: &str) -> Option<i32> {
     if query.chars().count() > 1 && words().filter_map(|w| w.chars().next()).collect::<String>().starts_with(query) {
         return Some(450 + short);
     }
-    if name.contains(query) {
+    if parts.iter().all(|p| name.contains(p)) {
         return Some(300 + short);
     }
     // Letras salteadas, solo desde tres para no llenar la lista de ruido.

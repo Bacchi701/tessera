@@ -57,8 +57,9 @@ herramientas de Windows van aparte, plegadas al final. Un clic en un título pli
 despliega su grupo. Con el botón derecho sobre un programa lo fijas, lo anclas a la
 barra o lo llevas a otro grupo.
 
-También basta con escribir: encuentra programas, páginas de Configuración, hace cuentas
-y, si no hay nada, busca en la web.
+También basta con escribir: encuentra programas, páginas de Configuración y tus archivos por
+su nombre, hace cuentas y, si no hay nada, busca en la web. Con el botón derecho sobre un
+archivo abres su carpeta o copias su ruta.
 
 1. Descarga el zip de [Releases](https://github.com/Bacchi701/tessera/releases), extráelo
    en una carpeta fija y abre `tessera.exe`. Aparece un icono junto al reloj. Los tres
@@ -102,9 +103,11 @@ reemplazo de las herramientas de Windows. Después solo queda borrar la carpeta.
 restore` hace lo mismo desde una terminal, salvo quitar esos dos, que piden permiso de
 administrador.
 
-Tessera es un único proceso; el Administrador de tareas es otro, solo mientras esté abierto. Si se cierra de forma inesperada, Windows lo nota y devuelve
-las ventanas y la barra por sí solo: de eso se ocupa una tarea del Programador de tareas,
-sin horario ni permisos de administrador, que Tessera crea la primera vez que se abre.
+Tessera es un único proceso. El Administrador de tareas es otro, solo mientras esté abierto, y
+el que busca tus archivos, solo mientras buscas en el inicio. Si Tessera se cierra de forma
+inesperada, Windows lo nota y devuelve las ventanas y la barra por sí solo: de eso se ocupa
+una tarea del Programador de tareas, sin horario ni permisos de administrador, que Tessera
+crea la primera vez que se abre.
 
 ## Documentación
 

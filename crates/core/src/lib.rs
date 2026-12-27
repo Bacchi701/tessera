@@ -12,6 +12,7 @@ pub mod command;
 pub mod config;
 pub mod cpu;
 pub mod edit;
+pub mod files;
 pub mod geom;
 pub mod keys;
 pub mod layout;

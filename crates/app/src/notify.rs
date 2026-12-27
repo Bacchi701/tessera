@@ -12,6 +12,7 @@ use crate::{icons, log, win};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use std::sync::mpsc::channel;
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tessera_core::geom::Rect;
 use tessera_core::notify::{self, Action, Gesture, Icons, Key, Question, Request};
 use windows::Win32::Foundation::*;
@@ -28,6 +29,8 @@ const BUTTONS: PCWSTR = w!("TaskbandHWND");
 const STOP: u32 = WM_APP + 1;
 /// Lo que se espera al Explorador antes de dejar de esperarlo.
 const PATIENCE: u32 = 300;
+/// Lo que se vigila si se pone delante, cada segundo, desde que aparece su barra.
+const SETTLING: Duration = Duration::from_secs(30);
 
 /// Copia propia del dibujo de un icono: el original es de otro programa, que lo
 /// puede destruir en cualquier momento.
@@ -101,21 +104,12 @@ impl Host {
     /// El Explorador se pone delante de vez en cuando; se comprueba en cada cambio
     /// de ventana, sin vigilarlo.
     pub fn keep_first(&self) {
-        let own = OWN.load(Relaxed);
-        if own == 0 || unsafe { FindWindowW(CLASS, None) }.is_ok_and(|h| win::id(h) == own) {
-            return;
-        }
-        MISSED.store(true, Relaxed);
-        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
-        let _ = unsafe { SetWindowPos(win::hwnd(own), Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
+        keep_first();
     }
 
     /// Pregunta a los programas que pudieron haber hablado solo con el Explorador.
     pub fn catch_up(&self) {
-        self.keep_first();
-        if MISSED.swap(false, Relaxed) {
-            unsafe { announce(false, false) };
-        }
+        catch_up();
     }
 
     pub fn watch(&self, on: bool) {
@@ -197,6 +191,23 @@ pub fn tell(key: &Key, what: Gesture, at: (i32, i32)) {
     }
 }
 
+fn keep_first() {
+    let own = OWN.load(Relaxed);
+    if own == 0 || unsafe { FindWindowW(CLASS, None) }.is_ok_and(|h| win::id(h) == own) {
+        return;
+    }
+    MISSED.store(true, Relaxed);
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+    let _ = unsafe { SetWindowPos(win::hwnd(own), Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
+}
+
+fn catch_up() {
+    keep_first();
+    if MISSED.swap(false, Relaxed) {
+        unsafe { announce(false, false) };
+    }
+}
+
 // ------------------------------------------------------------------- el hilo
 
 thread_local! {
@@ -227,15 +238,19 @@ unsafe fn serve(main: isize, changed: u32, started: impl FnOnce(u32)) {
         }
         started(GetCurrentThreadId());
 
-        // Mientras vive el Explorador se espera su final sin gastar nada.
+        // Mientras vive el Explorador se espera su final sin gastar nada, salvo al principio:
+        // al arrancar se pone delante varias veces, y puede que nadie cambie de ventana entonces.
         let mut shell: Option<HANDLE> = None;
+        let mut since = Instant::now();
         let (mut seen, mut looks) = (u32::from(shell_ready().is_some()), 0u32);
         let (mut again, mut told) = (false, false);
         loop {
             let waited: Vec<HANDLE> = shell.into_iter().collect();
             // Sin Explorador se le espera; si tarda mucho, con menos prisa.
             let pause = if looks < 60 { 500 } else { 5000 };
-            let wait = if shell.is_some() { INFINITE } else { pause };
+            let settling = shell.is_some() && since.elapsed() < SETTLING;
+            let wait = if settling { 1000 } else { pause };
+            let wait = if shell.is_some() && !settling { INFINITE } else { wait };
             let some = (!waited.is_empty()).then_some(waited.as_slice());
             let r = MsgWaitForMultipleObjectsEx(some, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if r == WAIT_OBJECT_0
@@ -247,6 +262,9 @@ unsafe fn serve(main: isize, changed: u32, started: impl FnOnce(u32)) {
                 (seen, looks) = (0, 0);
                 continue;
             }
+            if settling {
+                catch_up();
+            }
             if shell.is_none() && r == WAIT_TIMEOUT {
                 looks = looks.saturating_add(1);
                 let real = shell_ready();
@@ -255,7 +273,7 @@ unsafe fn serve(main: isize, changed: u32, started: impl FnOnce(u32)) {
                 if let Some(real) = real.filter(|_| seen >= 2) {
                     match open(real) {
                         Ok(process) => {
-                            shell = Some(process);
+                            (shell, since) = (Some(process), Instant::now());
                             // Tras un reinicio, el Explorador ya preguntó a las demás.
                             announce(!std::mem::replace(&mut again, true), true);
                         }

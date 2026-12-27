@@ -8,7 +8,7 @@ use super::{App, NoGlass, T_MENU};
 use crate::programs::How;
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, Screen, id};
-use crate::{autostart, helper, input, paths, programs, replace, tweaks};
+use crate::{autostart, clipboard, helper, input, paths, programs, replace, tweaks};
 use tessera_core::bridge::State;
 use tessera_core::catalog::Group;
 use tessera_core::command::{Command, Panel, Power, WORKSPACES};
@@ -53,6 +53,7 @@ pub(super) enum Act {
     Pin(String),
     /// Enciende los «Efectos de transparencia» de Windows.
     SeeThrough,
+    Copy(String),
     /// Algo de un programa del inicio.
     Home(String, Tweak),
     /// Cambia la configuración.
@@ -106,6 +107,8 @@ pub(super) enum About {
     Tessera,
     /// Un programa del inicio.
     Installed(String),
+    /// Un archivo o una carpeta del inicio.
+    File(String),
     /// Una parte del centro de control.
     Dial(Command),
 }
@@ -175,7 +178,7 @@ fn open(icon: &'static str, text: &str, target: impl Into<String>) -> Item<Act> 
     Item::new(icon, text, Act::Open(How::Normal, target.into()))
 }
 
-fn tool(name: &str) -> String {
+pub(super) fn tool(name: &str) -> String {
     win::windows_dir().join("System32").join(name).display().to_string()
 }
 
@@ -212,6 +215,7 @@ impl App {
             About::Widget(i) => self.about_widget(*i),
             About::Tessera => self.about_tessera(true),
             About::Installed(id) => self.about_installed(id),
+            About::File(path) => self.about_file(path),
             About::Dial(c) => self.about_dial(c),
         })
     }
@@ -407,6 +411,7 @@ impl App {
         if !widgets.is_empty() {
             v.push(Item::more("", "Widgets", widgets));
         }
+        v.push(flag("", tr("Archivos en el inicio", "Files in Start"), s.launcher.files, one("launcher", "files")));
         if programs::stand_in(&programs::task_manager()).is_some() {
             let text = tr("Administrador de tareas de Tessera", "Tessera's Task Manager");
             v.push(flag("", text, s.tools.task_manager, one("tools", "task_manager")));
@@ -736,6 +741,17 @@ impl App {
         v
     }
 
+    fn about_file(&self, path: &str) -> Items {
+        let tr = self.tr();
+        let name = path.rsplit('\\').next().unwrap_or(path);
+        vec![
+            Item::title(name),
+            open("window", tr("Abrir", "Open"), path),
+            Item::new("folder", tr("Abrir su ubicación", "Open file location"), Act::Open(How::Folder, path.into())),
+            Item::new("copy", tr("Copiar la ruta", "Copy as path"), Act::Copy(path.into())),
+        ]
+    }
+
     fn about_dial(&self, c: &Command) -> Items {
         let tr = self.tr();
         match c {
@@ -820,6 +836,7 @@ impl App {
             }
             Act::Pin(key) => self.toggle_pin(&key),
             Act::SeeThrough => self.report(tweaks::set_transparent(true)),
+            Act::Copy(text) => clipboard::copy(self.main, &text),
             Act::Home(id, what) => self.tweak_home(&id, what),
             Act::Set(all) => self.configure(|text| {
                 all.iter().try_fold(text.to_string(), |text, (at, value)| edit::set(&text, *at, value))
