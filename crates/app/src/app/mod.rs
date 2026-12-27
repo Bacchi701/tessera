@@ -859,6 +859,9 @@ impl App {
             }
             m if m == self.taskbar_created => {
                 self.tray.add();
+                if let Some(i) = &self.icons {
+                    i.called();
+                }
                 let explorer = win::taskbar().map_or(0, win::pid);
                 // El aviso también lo da Tessera, para conocer los iconos.
                 if std::mem::replace(&mut self.explorer, explorer) != explorer {

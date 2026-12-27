@@ -213,6 +213,63 @@ impl<P> Icons<P> {
     }
 }
 
+/// A qué ventanas se les pide su icono.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Who {
+    #[default]
+    Nobody,
+    /// Las que no tienen ninguno apuntado. Hay programas que estrenan número cada vez que se les
+    /// pide, y saldrían dos veces.
+    Unknown,
+    All,
+}
+
+/// Lo que se pide a las ventanas corrientes y a las que solo reciben mensajes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Asked {
+    pub usual: Who,
+    pub silent: Who,
+}
+
+/// Cuándo se pide, para que cada programa conteste una vez. El Explorador llama a todas las ventanas
+/// cuando tiene la barra lista, y hasta entonces dice que no a los iconos. Esa llamada no les llega
+/// a las que solo reciben mensajes: se la repite Tessera.
+#[derive(Debug, Default)]
+pub struct Roll {
+    begun: bool,
+    /// La siguiente llamada que se oiga es la de Tessera.
+    own: bool,
+    placed: bool,
+    called: bool,
+}
+
+impl Roll {
+    /// Los programas ya encuentran antes a Tessera que al Explorador.
+    pub fn placed(&mut self) -> Asked {
+        self.placed = true;
+        if !std::mem::replace(&mut self.begun, true) {
+            self.own = true;
+            return Asked { usual: Who::All, silent: Who::All };
+        }
+        // Si llamó antes, alguna pudo contestarle solo a él.
+        if self.called { Asked { usual: Who::Unknown, silent: Who::All } } else { Asked::default() }
+    }
+
+    /// Alguien ha llamado a todas las ventanas.
+    pub fn called(&mut self) -> Asked {
+        if std::mem::take(&mut self.own) {
+            return Asked::default();
+        }
+        self.called = true;
+        if self.placed { Asked { usual: Who::Nobody, silent: Who::All } } else { Asked::default() }
+    }
+
+    /// El Explorador se ha cerrado.
+    pub fn gone(&mut self) {
+        (self.placed, self.called) = (false, false);
+    }
+}
+
 /// Pregunta de `Shell_NotifyIconGetRect`: dónde está un icono.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Question {
@@ -450,6 +507,30 @@ mod tests {
         apply(&mut l, &req(0, 10, 3, 0x27));
         assert_eq!(l.find(&Key { window: 0, id: 0, guid: Some(G) }), Some(0));
         assert_eq!(l.find(&key), None);
+    }
+
+    #[test]
+    fn se_pregunta_a_cada_programa_una_vez() {
+        let (nobody, silent) = (Asked::default(), Asked { usual: Who::Nobody, silent: Who::All });
+        // Al empezar, a todos. Tessera oye también esa llamada suya.
+        let mut r = Roll::default();
+        assert_eq!(r.placed(), Asked { usual: Who::All, silent: Who::All });
+        assert_eq!(r.called(), nobody);
+        // El Explorador se reinicia. Hasta que llama a todos dice que no a los iconos.
+        r.gone();
+        assert_eq!(r.placed(), nobody);
+        assert_eq!(r.called(), silent);
+        // Si llama antes de que Tessera esté delante, pudieron hablar solo con él.
+        r.gone();
+        assert_eq!(r.called(), nobody);
+        assert_eq!(r.placed(), Asked { usual: Who::Unknown, silent: Who::All });
+        // Vuelve a llamar sin reiniciarse, y a las de siempre les llega.
+        assert_eq!(r.called(), silent);
+        // Lo que se oyó del anterior no vale para el siguiente.
+        r.gone();
+        r.called();
+        r.gone();
+        assert_eq!(r.placed(), nobody);
     }
 
     #[test]

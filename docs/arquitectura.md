@@ -222,6 +222,10 @@ de cada icono y pasa todos los avisos al Explorador. Así la barra de Windows si
 y no se pierde ninguno al cerrar Tessera, aunque sea de golpe. Los clics se mandan al
 programa dueño de cada icono igual que los manda Windows.
 
+Cuando el Explorador se reinicia no admite iconos hasta que avisa a todas las ventanas de que
+su barra está lista. Ese aviso no les llega a las que solo reciben mensajes, y se lo repite
+Tessera (`Roll`, en `crates/core/src/notify.rs`).
+
 ## Seguridad
 
 - **Sin inyección.** Los eventos de ventanas se reciben fuera de proceso.
