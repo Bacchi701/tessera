@@ -11,8 +11,9 @@
 use crate::win;
 use std::time::{Duration, Instant};
 use tessera_core::geom::Rect;
-use tessera_core::ui::Color;
+use tessera_core::ui::{Color, RectF};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -159,6 +160,11 @@ impl Sheet {
         }
     }
 
+    /// Su página, sin lo que tiene de tres dimensiones.
+    fn flat(&self) -> Option<IDCompositionVisual> {
+        self.page.clone().map(|p| p.into())
+    }
+
     fn apply(&self) -> Result<()> {
         let Some(v) = &self.page else { return Ok(()) };
         let [m11, m12, m21, m22, m31, m32] = self.place.matrix;
@@ -178,6 +184,34 @@ impl Sheet {
             v.SetBitmapInterpolationMode(between)?;
             v.SetBorderMode(border)
         }
+    }
+}
+
+/// El hueco por el que se ven las hojas de una capa. Van dentro de una página aparte, que no se
+/// mueve: el recorte de una hoja se ampliaría con ella.
+struct Crop {
+    layer: u8,
+    to: RectF,
+    page: Option<IDCompositionVisual2>,
+}
+
+impl Crop {
+    fn apply(&self) -> Result<()> {
+        let Some(v) = &self.page else { return Ok(()) };
+        let r = self.to;
+        unsafe {
+            v.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
+            v.SetClip2(&D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() })
+        }
+    }
+}
+
+/// Mete una página en otra, justo encima de `below`.
+fn insert(into: &IDCompositionVisual, page: &IDCompositionVisual, below: Option<IDCompositionVisual>) -> Result<()> {
+    match below {
+        Some(b) => unsafe { into.AddVisual(page, true, &b) },
+        // Sin ninguna, `true` la deja por detrás de todas.
+        None => unsafe { into.AddVisual(page, true, None::<&IDCompositionVisual>) },
     }
 }
 
@@ -213,6 +247,7 @@ pub struct Board {
     tree: Option<Tree>,
     /// De la de más abajo a la de más arriba.
     sheets: Vec<Sheet>,
+    crops: Vec<Crop>,
     /// Las que se quitarán en cuanto se vea lo que las sustituye, y desde cuándo esperan.
     leaving: Vec<(Id, Instant)>,
     /// Ya no se ven: su ventana se cierra cuando el compositor lo sepa.
@@ -239,7 +274,8 @@ impl Board {
             })
         };
         let tree = Some(Tree::new(hwnd)?);
-        Ok(Self { hwnd, tree, sheets: vec![], leaving: vec![], gone: vec![], changed: true, next: 0 })
+        let (sheets, crops, leaving, gone) = (vec![], vec![], vec![], vec![]);
+        Ok(Self { hwnd, tree, sheets, crops, leaving, gone, changed: true, next: 0 })
     }
 
     /// Una hoja nueva, encima de las de su capa y las de debajo. No se ve hasta que se llena y se
@@ -250,6 +286,21 @@ impl Board {
         let at = self.sheets.partition_point(|s| s.layer <= layer);
         self.sheets.insert(at, sheet);
         Ok(Id(self.next))
+    }
+
+    /// Lo de una capa se ve solo dentro de ese hueco, en píxeles de la ventana. La primera vez, antes
+    /// de añadirle nada.
+    pub fn crop(&mut self, layer: u8, to: RectF) -> Result<()> {
+        let Some(c) = self.crops.iter_mut().find(|c| c.layer == layer) else {
+            self.crops.push(Crop { layer, to, page: None });
+            return Ok(());
+        };
+        if c.to == to {
+            return Ok(());
+        }
+        c.to = to;
+        self.changed = true;
+        c.apply()
     }
 
     fn at(&self, id: Id) -> Option<usize> {
@@ -281,6 +332,14 @@ impl Board {
         if self.sheets[i].page.is_none() { self.wrap(i) } else { Ok(()) }
     }
 
+    /// Lo que hay de una hoja en la raíz del árbol: el hueco de su capa, o ella misma.
+    fn outer(&self, s: &Sheet) -> Option<IDCompositionVisual> {
+        match self.crops.iter().find(|c| c.layer == s.layer) {
+            Some(c) => c.page.clone().map(|p| p.into()),
+            None => s.flat(),
+        }
+    }
+
     /// Mete la hoja en el árbol de la ventana, en su sitio entre las demás.
     fn wrap(&mut self, i: usize) -> Result<()> {
         let Some(tree) = &self.tree else { return Ok(()) };
@@ -288,17 +347,28 @@ impl Board {
         if s.size.0 <= 0 || s.size.1 <= 0 {
             return Ok(());
         }
-        unsafe {
-            let page: IDCompositionVisual3 = tree.device.CreateVisual()?.cast()?;
+        let page: IDCompositionVisual3 = unsafe {
+            let page = tree.device.CreateVisual()?;
             page.SetContent(&tree.device.CreateSurfaceFromHwnd(s.hwnd)?)?;
-            s.page = Some(page.clone());
-            s.apply()?;
-            // Justo encima de la primera de las de debajo que ya esté. Sin ninguna, `true` la deja
-            // por detrás de todas.
-            let below = self.sheets[..i].iter().rev().find_map(|s| s.page.clone());
-            match below {
-                Some(b) => tree.root.AddVisual(&page, true, &b)?,
-                None => tree.root.AddVisual(&page, true, None::<&IDCompositionVisual>)?,
+            page.cast()?
+        };
+        s.page = Some(page.clone());
+        s.apply()?;
+        let layer = s.layer;
+        // Encima de la primera de las de debajo que ya esté.
+        let (under, own) = self.sheets[..i].split_at(self.sheets.partition_point(|s| s.layer < layer));
+        let top = under.iter().rev().find_map(|s| self.outer(s));
+        let next = own.iter().rev().find_map(Sheet::flat);
+        match self.crops.iter_mut().find(|c| c.layer == layer) {
+            None => insert(&tree.root, &page, next.or(top))?,
+            Some(c) => {
+                if c.page.is_none() {
+                    let hole = unsafe { tree.device.CreateVisual()? };
+                    insert(&tree.root, &hole, top)?;
+                    c.page = Some(hole);
+                    c.apply()?;
+                }
+                c.page.as_ref().map_or(Ok(()), |hole| insert(hole, &page, next))?;
             }
         }
         self.changed = true;
@@ -315,8 +385,9 @@ impl Board {
     pub fn remove(&mut self, id: Id) {
         let Some(i) = self.at(id) else { return };
         let s = self.sheets.remove(i);
+        let hole = self.crops.iter().find(|c| c.layer == s.layer).and_then(|c| c.page.as_ref());
         if let (Some(tree), Some(page)) = (&self.tree, &s.page) {
-            let _ = unsafe { tree.root.RemoveVisual(page) };
+            let _ = unsafe { hole.unwrap_or(&tree.root).RemoveVisual(page) };
         }
         self.gone.push(s);
         self.changed = true;
@@ -349,6 +420,7 @@ impl Board {
     /// y olvida el árbol.
     pub fn revive(&mut self) -> Result<()> {
         self.sheets.iter_mut().for_each(|s| s.page = None);
+        self.crops.iter_mut().for_each(|c| c.page = None);
         // Una ventana no puede tener dos árboles.
         self.tree = None;
         self.tree = Some(Tree::new(self.hwnd)?);

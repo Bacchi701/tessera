@@ -170,6 +170,35 @@ fn all() {
     b.commit().unwrap();
     seen("al quitarlas", &[((130.0, 80.0), RED), ((80.0, 50.0), RED)]);
 
+    // Una capa con un hueco se ve solo por él, amplíe lo que amplíe, y las demás siguen enteras.
+    let cut = |b: &mut Board, r: RectF| b.crop(5, r).unwrap();
+    cut(&mut b, RectF::new(100.0, 80.0, 200.0, 120.0));
+    let above = b.add(9).unwrap();
+    b.paint(above, BLUE).unwrap();
+    b.place(above, Board::stretched((280.0, 60.0), (60.0, 60.0), 1.0)).unwrap();
+    let map = b.add(5).unwrap();
+    b.fill(map, &quarters(120, 80), None).unwrap();
+    b.remove(photo);
+    put(&mut b, map, large);
+    let out = [((95.0, 90.0), DARK), ((200.0, 75.0), DARK), ((200.0, 205.0), DARK), ((305.0, 190.0), DARK)];
+    let hole = [((105.0, 85.0), RED), ((270.0, 85.0), GREEN), ((105.0, 195.0), BLUE), ((295.0, 195.0), SAND)];
+    seen("por su hueco", &[&hole[..], &out, &[((290.0, 70.0), BLUE), ((330.0, 110.0), BLUE)]].concat());
+    // Otra más grande en la misma capa, encima de la anterior y también recortada.
+    let next = b.add(5).unwrap();
+    b.paint(next, GREEN).unwrap();
+    b.place(next, Board::stretched((0.0, 0.0), (180.0, 400.0), 1.0)).unwrap();
+    b.commit().unwrap();
+    seen("dos en el hueco", &[((105.0, 85.0), GREEN), ((170.0, 195.0), GREEN), ((90.0, 85.0), DARK), hole[3]]);
+    b.remove(next);
+    cut(&mut b, RectF::new(60.0, 40.0, 60.0, 60.0));
+    b.commit().unwrap();
+    seen("con otro hueco", &[((65.0, 45.0), RED), hole[0], ((125.0, 90.0), DARK), ((65.0, 105.0), DARK)]);
+    let photo = b.add(1).unwrap();
+    b.fill(photo, &quarters(120, 80), None).unwrap();
+    put(&mut b, photo, large);
+    b.remove(map);
+    b.remove(above);
+
     // Solo cambia la zona que se entrega.
     let full = Picture::plain(120, 80, SAND).unwrap();
     b.fill(photo, &full, Some(Rect::new(0, 0, 60, 40))).unwrap();
@@ -225,6 +254,12 @@ fn all() {
         b.revive().unwrap();
         seen("tras reiniciarse el compositor", &corners(large, (120.0, 80.0)));
         seen("con su fondo", &[((620.0, 470.0), DARK)]);
+        b.remove(photo);
+        let map = b.add(5).unwrap();
+        b.fill(map, &quarters(120, 80), None).unwrap();
+        put(&mut b, map, large);
+        seen("y su hueco", &[((65.0, 45.0), RED), ((125.0, 90.0), DARK), ((65.0, 105.0), DARK)]);
+        b.remove(map);
     }
 
     // Al soltarlo no quedan ventanas.
