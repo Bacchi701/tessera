@@ -3,6 +3,7 @@
 //! inicio está en [`crate::start`].
 
 use crate::command::{Command, Media};
+use crate::dates::days_in;
 use crate::template::Time;
 use crate::ui::{Align, Color, Font, Measure, Op, RectF, Scene};
 
@@ -285,16 +286,8 @@ fn calendar(s: &mut Scene, r: RectF, v: &Controls, k: &Look) {
 
 /// Columna del día 1 (lunes = 0) y número de días.
 fn month(t: &Time) -> (u32, u32) {
-    let y = t.year as u32;
-    let leap = y.is_multiple_of(4) && !y.is_multiple_of(100) || y.is_multiple_of(400);
-    let days = match t.month {
-        2 if leap => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
     let monday = (t.weekday as i32 + 6) % 7;
-    ((monday - (t.day as i32 - 1)).rem_euclid(7) as u32, days)
+    ((monday - (t.day as i32 - 1)).rem_euclid(7) as u32, days_in(t.year.into(), t.month.into()))
 }
 
 /// Ventana en el cambio con Alt+Tab. `size` es el de la ventana real.

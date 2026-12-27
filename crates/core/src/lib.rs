@@ -13,6 +13,7 @@ pub mod catalog;
 pub mod command;
 pub mod config;
 pub mod cpu;
+pub mod dates;
 pub mod disk;
 pub mod disk_view;
 pub mod edit;
