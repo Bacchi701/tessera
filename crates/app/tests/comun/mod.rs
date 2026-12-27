@@ -201,7 +201,12 @@ impl Tareas {
             find(TAREAS).is_some()
         });
         let t = Self { child, hwnd: find(TAREAS).unwrap(), dir, own };
-        until("dos lecturas", || t.view()["count"].as_u64() >= Some(2) || t.view()["page"] == "startup");
+        // En estas páginas no se lee cada segundo.
+        let still = |v: &Value| ["startup", "history", "services"].iter().any(|p| v["page"] == *p);
+        until("dos lecturas", || {
+            let v = t.view();
+            v["count"].as_u64() >= Some(2) || still(&v)
+        });
         t
     }
     /// Lo que enseña ahora mismo.

@@ -14,12 +14,12 @@ use std::sync::mpsc::channel;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tessera_core::geom::Rect;
-use tessera_core::notify::{self, Action, Gesture, Icons, Key, Question, Request};
+use tessera_core::notify::{self, Action, Asked, Gesture, Icons, Key, Question, Request, Roll, Who};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PCWSTR, w};
+use windows::core::{PCWSTR, w};
 
 const CLASS: PCWSTR = w!("Shell_TrayWnd");
 const INNER: PCWSTR = w!("TrayNotifyWnd");
@@ -27,6 +27,7 @@ const INNER: PCWSTR = w!("TrayNotifyWnd");
 /// donde piden su progreso o quitan el suyo.
 const BUTTONS: PCWSTR = w!("TaskbandHWND");
 const STOP: u32 = WM_APP + 1;
+const CALLED: u32 = WM_APP + 2;
 /// Lo que se espera al Explorador antes de dejar de esperarlo.
 const PATIENCE: u32 = 300;
 /// Lo que se vigila si se pone delante, cada segundo, desde que aparece su barra.
@@ -110,6 +111,11 @@ impl Host {
     /// Pregunta a los programas que pudieron haber hablado solo con el Explorador.
     pub fn catch_up(&self) {
         catch_up();
+    }
+
+    /// El Explorador ha llamado a todas las ventanas.
+    pub fn called(&self) {
+        let _ = unsafe { PostThreadMessageW(self.id, CALLED, WPARAM(0), LPARAM(0)) };
     }
 
     pub fn watch(&self, on: bool) {
@@ -204,7 +210,7 @@ fn keep_first() {
 fn catch_up() {
     keep_first();
     if MISSED.swap(false, Relaxed) {
-        unsafe { announce(false, false) };
+        unsafe { announce(Asked { usual: Who::Unknown, silent: Who::Unknown }) };
     }
 }
 
@@ -243,7 +249,7 @@ unsafe fn serve(main: isize, changed: u32, started: impl FnOnce(u32)) {
         let mut shell: Option<HANDLE> = None;
         let mut since = Instant::now();
         let (mut seen, mut looks) = (u32::from(shell_ready().is_some()), 0u32);
-        let (mut again, mut told) = (false, false);
+        let (mut roll, mut told) = (Roll::default(), false);
         loop {
             let waited: Vec<HANDLE> = shell.into_iter().collect();
             // Sin Explorador se le espera; si tarda mucho, con menos prisa.
@@ -258,6 +264,7 @@ unsafe fn serve(main: isize, changed: u32, started: impl FnOnce(u32)) {
             {
                 // Terminó. Si el nuevo encuentra esta ventana, solo arranca a medias.
                 close();
+                roll.gone();
                 let _ = CloseHandle(ended);
                 (seen, looks) = (0, 0);
                 continue;
@@ -274,8 +281,7 @@ unsafe fn serve(main: isize, changed: u32, started: impl FnOnce(u32)) {
                     match open(real) {
                         Ok(process) => {
                             (shell, since) = (Some(process), Instant::now());
-                            // Tras un reinicio, el Explorador ya preguntó a las demás.
-                            announce(!std::mem::replace(&mut again, true), true);
+                            announce(roll.placed());
                         }
                         Err(e) => {
                             if !std::mem::replace(&mut told, true) {
@@ -293,6 +299,7 @@ unsafe fn serve(main: isize, changed: u32, started: impl FnOnce(u32)) {
                         shell.into_iter().for_each(|h| drop(CloseHandle(h)));
                         return;
                     }
+                    CALLED if m.hwnd.is_invalid() => announce(roll.called()),
                     // Hay instaladores que cierran así el Explorador.
                     WM_QUIT => drop(PostMessageW(real(), WM_QUIT, m.wParam, m.lParam)),
                     _ => {
@@ -347,31 +354,18 @@ fn real() -> Option<HWND> {
     (h != 0).then(|| win::hwnd(h))
 }
 
-/// Pide a los programas que registren sus iconos, como cuando arranca el Explorador:
-/// a todas las ventanas (`all`) y a todas las que solo reciben mensajes (`silent`), o
-/// nada más que a las que no tienen ninguno apuntado, porque hay programas que
-/// estrenan número cada vez que se les pide.
-unsafe fn announce(all: bool, silent: bool) {
-    unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
-        unsafe { (*(out.0 as *mut Vec<HWND>)).push(h) };
-        TRUE
-    }
+/// Pide a los programas que registren sus iconos, como cuando arranca el Explorador.
+unsafe fn announce(ask: Asked) {
     let known: Vec<u32> = lock(&ICONS).0.iter().map(|i| i.key.window).collect();
-    let missing = |h: &HWND| !known.contains(&(win::id(*h) as u32));
+    let pick = |who: Who, all: fn() -> Vec<HWND>| {
+        let mut to = if who == Who::Nobody { vec![] } else { all() };
+        to.retain(|h| who == Who::All || !known.contains(&(win::id(*h) as u32)));
+        to
+    };
+    let mut to = if ask.usual == Who::All { vec![HWND_BROADCAST] } else { pick(ask.usual, win::top_level) };
+    // A las de solo mensajes no les llega lo que se manda a todas.
+    to.extend(pick(ask.silent, win::silent));
     unsafe {
-        let mut to: Vec<HWND> = vec![];
-        if all {
-            to.push(HWND_BROADCAST);
-        } else {
-            let _ = EnumWindows(Some(each), LPARAM(&mut to as *mut _ as isize));
-            to.retain(missing);
-        }
-        // A las de solo mensajes no les llega lo que se manda a todas.
-        let mut after = None;
-        while let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), after, None, None) {
-            to.extend(Some(h).filter(|h| silent || missing(h)));
-            after = Some(h);
-        }
         let created = RegisterWindowMessageW(w!("TaskbarCreated"));
         for h in to {
             let _ = PostMessageW(Some(h), created, WPARAM(0), LPARAM(0));

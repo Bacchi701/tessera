@@ -30,6 +30,7 @@ termina:
 | Buscar archivos | Desde la segunda letra que escribes en el inicio hasta que lo cierras. Es quien pregunta al índice de Windows |
 | Repaso | Un instante después de que Tessera termine, para devolver lo que hubiera quedado a medias |
 | Administrador de tareas | Mientras su ventana esté abierta. Es otro ejecutable, `tessera-tareas.exe` |
+| Historial de aplicaciones | Un instante, al abrir esa página del Administrador de tareas |
 | Puente a las herramientas de Windows | Opcional. Un instante, al abrir una |
 | Ayudante de administrador | Opcional. Lo que tarda en colocar una ventana de administrador, o mientras tenga alguna oculta |
 
@@ -147,10 +148,23 @@ de Tessera solo con el reemplazo puesto.
 - **Cifras.** El procesador, sobre todo el equipo, como el de Windows. El disco suma lo que
   cada proceso lee y escribe, también lo que sale de la memoria, y puede dar más que el de
   Windows. En la tarjeta gráfica cuenta su motor más ocupado.
+- **De quién es cada proceso** (`owners.rs`). Se le pregunta una sola vez. Sin permisos de
+  administrador algunos no contestan: entonces lo dice el servicio que corre en él o, en los
+  de Windows que usan siempre la misma cuenta, su nombre. Si no se sabe, sale una raya.
+- **Historial** (`history.rs`). Es lo que Windows ya anota cada hora, la misma fuente que usa
+  su Administrador de tareas, y solo lo de tu cuenta. Son miles de anotaciones, así que las
+  suma un proceso corto (`tessera-tareas.exe --historial`) que devuelve una fila por programa
+  y se cierra con toda su memoria. No se guarda en ningún sitio ni sale del equipo.
+- **Servicios** (`services.rs`). La lista entera se pide en una llamada, y solo se rehace si
+  algo ha cambiado. No se para el que otros en marcha necesitan. Se arrancan y se paran con
+  los permisos que haya; si no bastan, lo hace una herramienta de Windows (`sc.exe`,
+  `net.exe`), que pide confirmación.
+- **Lo que no ofrece.** Terminar lo que tumbaría Windows ni la prioridad de tiempo real, que
+  puede dejar el equipo sin responder. Finalizar un árbol de procesos enseña antes cuáles son.
 - **Ventana.** `frame.rs` es una ventana corriente con el marco de Windows, el dibujo de los
   paneles y el mismo vidrio. Entra en el mosaico como cualquier otra.
 - **Límites comprobados** (`crates/tareas/tests/consumo.rs`): 20 MB y 3 % de un núcleo con
-  la lista a la vista, 25 MB y 5 % con las gráficas, y 0,1 % sin verse.
+  cualquiera de las listas a la vista, 25 MB y 5 % con las gráficas, y 0,1 % sin verse.
 
 ## En el lugar de las herramientas de Windows
 
@@ -179,6 +193,10 @@ Tessera pone delante una ventana suya con el mismo nombre (`notify.rs`), guarda 
 de cada icono y pasa todos los avisos al Explorador. Así la barra de Windows sigue al día
 y no se pierde ninguno al cerrar Tessera, aunque sea de golpe. Los clics se mandan al
 programa dueño de cada icono igual que los manda Windows.
+
+Cuando el Explorador se reinicia no admite iconos hasta que avisa a todas las ventanas de que
+su barra está lista. Ese aviso no les llega a las que solo reciben mensajes, y se lo repite
+Tessera (`Roll`, en `crates/core/src/notify.rs`).
 
 ## Seguridad
 

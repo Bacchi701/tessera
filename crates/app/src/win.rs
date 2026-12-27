@@ -421,14 +421,33 @@ pub fn set_visible(h: HWND, on: bool) {
     let _ = unsafe { SetWindowPos(h, None, 0, 0, 0, 0, flags) };
 }
 
+unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
+    unsafe { (*(out.0 as *mut Vec<HWND>)).push(h) };
+    TRUE
+}
+
 /// De arriba abajo en el orden de apilado.
 pub fn top_level() -> Vec<HWND> {
-    unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
-        unsafe { (*(out.0 as *mut Vec<HWND>)).push(h) };
-        TRUE
-    }
     let mut out: Vec<HWND> = Vec::new();
     let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize)) };
+    out
+}
+
+/// Las que solo reciben mensajes. Se piden todas de una vez: buscándolas de una en una, si se cierra
+/// la última encontrada ya no se puede seguir, y mientras arranca el Explorador se abren y se cierran
+/// muchas.
+pub fn silent() -> Vec<HWND> {
+    // Cuelgan de una que no tiene nombre, y cualquiera de ellas dice cuál es.
+    let find = || unsafe {
+        let one = FindWindowExW(Some(HWND_MESSAGE), None, None, None).ok()?;
+        Some(GetAncestor(one, GA_PARENT)).filter(|h| !h.is_invalid())
+    };
+    let Some(root) = (0..10).find_map(|_| find()) else { return vec![] };
+    let mut out: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumChildWindows(Some(root), Some(each), LPARAM(&mut out as *mut _ as isize));
+        out.retain(|h| GetAncestor(*h, GA_PARENT) == root);
+    }
     out
 }
 
@@ -527,4 +546,36 @@ pub fn wheel_lines() -> f32 {
 
 pub fn colorref(c: Color) -> u32 {
     (c.b as u32) << 16 | (c.g as u32) << 8 | c.r as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    /// Mientras otros programas abren y cierran las suyas, no falta ninguna.
+    #[test]
+    fn las_de_solo_mensajes_salen_todas() {
+        let new = || {
+            let (none, at) = (WINDOW_EX_STYLE(0), Some(HWND_MESSAGE));
+            unsafe { CreateWindowExW(none, w!("STATIC"), None, WINDOW_STYLE(0), 0, 0, 0, 0, at, None, None, None) }
+                .unwrap()
+        };
+        let ours: Vec<HWND> = (0..3).map(|_| new()).collect();
+        let busy = AtomicBool::new(true);
+        let missed = std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while busy.load(Relaxed) {
+                        let some: Vec<HWND> = (0..20).map(|_| new()).collect();
+                        some.into_iter().for_each(|h| drop(unsafe { DestroyWindow(h) }));
+                    }
+                });
+            }
+            let missed = (0..500).map(|_| silent()).filter(|all| !ours.iter().all(|h| all.contains(h))).count();
+            busy.store(false, Relaxed);
+            missed
+        });
+        assert_eq!(missed, 0, "de 500 veces");
+    }
 }

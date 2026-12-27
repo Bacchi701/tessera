@@ -147,7 +147,7 @@ fn ventana() {
     // Procesador, memoria y red salen en cualquier equipo.
     assert!(v["meters"].as_array().unwrap().len() >= 3);
 
-    chord(&[VK_CONTROL, VK_3]);
+    chord(&[VK_CONTROL, VK_4]);
     until("inicio", || t.view()["page"] == "startup");
     wait(400);
     capture("t-inicio");

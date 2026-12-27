@@ -45,6 +45,11 @@ const WM_OTHER: u32 = WM_APP + 3;
 const SEE_THROUGH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(39);
 /// Reloj que mira qué hay detrás del vidrio.
 const T_BEHIND: usize = 1;
+/// Reloj de los submenús.
+const T_MENU: usize = 2;
+/// Lo que se espera con el ratón parado para abrir o cerrar un submenú: da tiempo a llegar
+/// hasta él en diagonal, pasando por encima de otros elementos.
+const LINGER: u32 = 160;
 
 /// Lo que avanza una lista por cada renglón de los que mueve la rueda, en puntos.
 const LINE: f32 = 32.0;
@@ -139,10 +144,13 @@ struct Memory {
     own: Value,
 }
 
-struct Menu {
+/// Un menú abierto, o el submenú de un elemento del anterior.
+struct Level {
     surface: Surface,
     items: Vec<Item<usize>>,
     selected: Option<usize>,
+    /// De qué elemento salió.
+    from: usize,
 }
 
 pub struct Window {
@@ -164,7 +172,14 @@ pub struct Window {
     drawn_at: f32,
     /// Dónde está lo último que se quiso enseñar, para el menú del teclado.
     focus: Option<RectF>,
-    menu: Option<Menu>,
+    /// Falta mover la lista hasta ello: se hace con el dibujo que ya lo tiene.
+    unseen: bool,
+    /// El menú abierto y sus submenús.
+    menu: Vec<Level>,
+    /// Sobre cuál de ellos está el ratón.
+    over: usize,
+    /// El menú del que se acaba de elegir algo, mientras se atiende.
+    chosen: Vec<Level>,
     /// Botón pulsado: lo que había debajo. Hasta soltarlo no se cambia el dibujo, para que
     /// un clic no pueda acabar en otra cosa.
     held: Option<Option<Command>>,
@@ -190,43 +205,100 @@ impl Window {
 
     /// Mueve la lista lo justo para que se vea una zona de ella.
     pub fn reveal(&mut self, r: RectF) {
-        self.focus = Some(r);
-        let Some(s) = self.list() else { return };
-        let to = self.scroll.goal().max(r.bottom() - s.clip.bottom()).min(r.y - s.clip.y);
-        self.slide(to, GLIDE * 0.7);
+        (self.focus, self.unseen, self.stale) = (Some(r), true, true);
+    }
+
+    /// Vuelve al principio de una vez: lo que se enseña es otra cosa.
+    pub fn top(&mut self) {
+        (self.focus, self.unseen, self.stale) = (None, false, true);
+        self.scroll = Track::new(0.0);
     }
 
     /// Abre un menú. Lo elegido llega como [`Input::Chosen`].
     pub fn menu(&mut self, items: Vec<Item<usize>>, at: (i32, i32)) {
+        self.close_menu();
         let screens = win::screens();
         let Some(screen) = screens.iter().find(|s| s.full.contains(at.0, at.1)).or(screens.first()) else { return };
+        self.open_level(items, 0, screen, |w, h, area| {
+            let x = if at.0 + w > area.right() { at.0 - w } else { at.0 };
+            let y = if at.1 + h > area.bottom() { at.1 - h } else { at.1 };
+            (x, y)
+        });
+    }
+
+    /// Al atender [`Input::Chosen`]: el menú no se cierra, y enseña cómo queda ahora.
+    pub fn keep_menu(&mut self, items: Vec<Item<usize>>) {
+        self.menu = std::mem::take(&mut self.chosen);
+        let mut items = menu::tidy(items);
+        for i in 0..self.menu.len() {
+            let next = self.menu.get(i + 1).map(|l| l.from);
+            let inner = next.and_then(|n| match items.get(n).map(|x| &x.does) {
+                Some(Does::More(v)) => Some(menu::tidy(v.clone())),
+                _ => None,
+            });
+            self.menu[i].items = items;
+            self.draw_level(i);
+            let Some(inner) = inner else { return self.menu.truncate(i + 1) };
+            items = inner;
+        }
+    }
+
+    fn close_menu(&mut self) {
+        self.menu.clear();
+        let _ = unsafe { KillTimer(Some(self.surface.hwnd), T_MENU) };
+    }
+
+    /// `at` dice dónde ponerlo, con lo que mide y el sitio que hay.
+    fn open_level(
+        &mut self,
+        items: Vec<Item<usize>>,
+        from: usize,
+        screen: &win::Screen,
+        at: impl FnOnce(i32, i32, Rect) -> (i32, i32),
+    ) {
         let items = menu::tidy(items);
         if items.is_empty() {
             return;
         }
-        let surface = match Surface::panel(screen.id, screen.scale, false) {
+        let mut surface = match Surface::panel(screen.id, screen.scale, false) {
             Ok(s) => s,
             Err(e) => return log::line(&format!("menú: {}", e.message())),
         };
-        let mut m = Menu { surface, items, selected: None };
-        (m.surface.animated, m.surface.hover) = (false, self.look.hover());
-        m.surface.glass = self.glazier.glass.clone();
-        let ((w, h), _) = menu::draw(&m.items, None, &self.look, &self.renderer);
+        (surface.animated, surface.hover) = (false, self.look.hover());
+        surface.glass = self.glazier.glass.clone();
+        let ((w, h), _) = menu::draw(&items, None, &self.look, &self.renderer);
         let px = |v: f32| (v * screen.scale).round() as i32;
         let (w, h, area) = (px(w), px(h), screen.work);
-        let x = if at.0 + w > area.right() { at.0 - w } else { at.0 };
-        let y = if at.1 + h > area.bottom() { at.1 - h } else { at.1 };
-        m.surface.rect = Rect::new(x.max(area.x), y.max(area.y), w, h);
-        self.menu = Some(m);
-        self.draw_menu();
-        if let Some(m) = &mut self.menu {
-            m.surface.show(true);
+        let (x, y) = at(w, h, area);
+        surface.rect = Rect::new(x.min(area.right() - w).max(area.x), y.min(area.bottom() - h).max(area.y), w, h);
+        self.menu.push(Level { surface, items, selected: None, from });
+        let last = self.menu.len() - 1;
+        self.draw_level(last);
+        self.menu[last].surface.show(true);
+    }
+
+    /// Abre el submenú de un elemento, si lo tiene, y cierra los que estorben.
+    fn open_submenu(&mut self, level: usize, n: usize) {
+        if self.menu.get(level + 1).is_some_and(|l| l.from == n) {
+            return;
         }
+        self.menu.truncate(level + 1);
+        let Some(l) = self.menu.get(level) else { return };
+        let Some(Does::More(items)) = l.items.get(n).map(|i| &i.does) else { return };
+        let (items, parent, scale) = (items.clone(), l.surface.rect, l.surface.scale);
+        let top = parent.y + ((menu::top_of(&l.items, n) - menu::top_of(&items, 0)) * scale).round() as i32;
+        let Some(screen) = win::screens().into_iter().find(|s| s.id == l.surface.monitor) else { return };
+        self.open_level(items, n, &screen, |w, _, area| {
+            // Se monta un poco sobre el otro; si no cabe a la derecha, sale a la izquierda.
+            let lap = (4.0 * scale).round() as i32;
+            let right = parent.right() - lap;
+            (if right + w > area.right() { parent.x - w + lap } else { right }, top)
+        });
     }
 
     /// El puntero se ha movido hace nada, o hay un menú abierto: que no cambie el orden.
     pub fn busy(&self) -> bool {
-        self.menu.is_some() || self.held.is_some() || self.moved_at.is_some_and(|t| t.elapsed() < BUSY)
+        !self.menu.is_empty() || self.held.is_some() || self.moved_at.is_some_and(|t| t.elapsed() < BUSY)
     }
 
     pub fn close(&mut self) {
@@ -285,9 +357,7 @@ impl Window {
 
     fn moving(&self) -> bool {
         self.seen
-            && (self.surface.busy()
-                || self.scroll.moves(self.now())
-                || self.menu.as_ref().is_some_and(|m| m.surface.busy()))
+            && (self.surface.busy() || self.scroll.moves(self.now()) || self.menu.iter().any(|l| l.surface.busy()))
     }
 
     /// Un cuadro de lo que se esté moviendo.
@@ -300,10 +370,14 @@ impl Window {
         if (by - self.drawn_at).abs() > half || (by != self.drawn_at && !self.scroll.moves(now)) {
             self.stale = true;
         }
-        let drawn = self.surface.draw(&self.renderer, now);
-        self.count(drawn);
-        if let Some(m) = &mut self.menu {
-            let _ = m.surface.draw(&self.renderer, now);
+        // Lo dibujado solo llega un poco más allá de lo que se veía. Si va a hacerse otro
+        // enseguida, este enseñaría un hueco.
+        if !self.stale || self.held.is_some() {
+            let drawn = self.surface.draw(&self.renderer, now);
+            self.count(drawn);
+        }
+        for l in &mut self.menu {
+            let _ = l.surface.draw(&self.renderer, now);
         }
     }
 
@@ -334,13 +408,17 @@ impl Window {
         self.drawn_at = self.scroll.at(now);
         let drawn = self.surface.present(&self.renderer, self.surface.rect, scene, now);
         self.count(drawn);
+        if let (true, Some(r), Some(s)) = (std::mem::take(&mut self.unseen), self.focus, self.list()) {
+            let to = self.scroll.goal().max(r.bottom() - s.clip.bottom()).min(r.y - s.clip.y);
+            self.slide(to, GLIDE * 0.7);
+        }
     }
 
-    fn draw_menu(&mut self) {
+    fn draw_level(&mut self, n: usize) {
         let now = self.now();
-        let Some(m) = &mut self.menu else { return };
-        let (_, scene) = menu::draw(&m.items, m.selected, &self.look, &self.renderer);
-        if let Err(e) = m.surface.present(&self.renderer, m.surface.rect, scene, now) {
+        let Some(l) = self.menu.get_mut(n) else { return };
+        let (_, scene) = menu::draw(&l.items, l.selected, &self.look, &self.renderer);
+        if let Err(e) = l.surface.present(&self.renderer, l.surface.rect, scene, now) {
             log::line(&format!("menú: {}", e.message()));
         }
     }
@@ -360,7 +438,7 @@ impl Window {
             let moved = rect != self.surface.rect;
             self.surface.rect = rect;
             if moved {
-                self.menu = None;
+                self.close_menu();
                 if let Err(e) = self.surface.place() {
                     log::line(&format!("vidrio: {}", e.message()));
                 }
@@ -377,7 +455,7 @@ impl Window {
             self.stale = true;
             self.watch_behind();
             if !seen {
-                self.menu = None;
+                self.close_menu();
                 self.surface.sleep(&self.renderer);
                 surface::give_back();
             }
@@ -489,10 +567,8 @@ impl Window {
         if msg == WM_OTHER {
             return self.on_other(wp as u32, win::hwnd(lp));
         }
-        if let Some(m) = &self.menu
-            && m.surface.hwnd.0 as isize == h
-        {
-            return self.on_menu(msg, wp, lp, p);
+        if let Some(level) = self.menu.iter().position(|l| l.surface.hwnd.0 as isize == h) {
+            return self.on_menu(level, msg, lp, p);
         }
         if self.surface.hwnd.0 as isize != h {
             return;
@@ -524,7 +600,7 @@ impl Window {
             }
             WM_ACTIVATE => {
                 if wp & 0xFFFF == WA_INACTIVE as usize {
-                    self.menu = None;
+                    self.close_menu();
                     self.let_go();
                 } else {
                     self.reload();
@@ -532,12 +608,13 @@ impl Window {
                 self.look_behind();
             }
             WM_TIMER if wp == T_BEHIND => self.look_behind(),
+            WM_TIMER if wp == T_MENU => self.menu_waited(),
             WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE => self.glaze(),
             WM_DWMCOMPOSITIONCHANGED => {
                 self.glazier.fell();
                 self.glaze();
             }
-            WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => self.menu = None,
+            WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => self.close_menu(),
             WM_CAPTURECHANGED => self.let_go(),
             WM_MOUSEMOVE => {
                 self.moved_at = Some(Instant::now());
@@ -558,7 +635,9 @@ impl Window {
                 self.surface.point(None, now);
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
-                if self.menu.take().is_some() && msg != WM_RBUTTONDOWN {
+                let had = !self.menu.is_empty();
+                self.close_menu();
+                if had && msg != WM_RBUTTONDOWN {
                     return;
                 }
                 let on = self.surface.hit(x, y).map(|h| h.command.clone());
@@ -593,7 +672,7 @@ impl Window {
                 }
             }
             WM_MOUSEWHEEL => {
-                self.menu = None;
+                self.close_menu();
                 self.moved_at = Some(Instant::now());
                 let turns = -((wp >> 16) as i16 as f32) / WHEEL_DELTA as f32;
                 let page = self.list().map_or(0.0, |s| s.clip.h);
@@ -604,7 +683,7 @@ impl Window {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let mods = Mods::unpack(lp);
                 let key = VIRTUAL_KEY(wp as u16);
-                if self.menu.is_some() {
+                if !self.menu.is_empty() {
                     return self.menu_key(key, p);
                 }
                 if key == VK_APPS || (key == VK_F10 && mods.shift) {
@@ -620,12 +699,14 @@ impl Window {
                 let units: Vec<u16> = self.half.take().into_iter().chain([c]).collect();
                 if (0xD800..0xDC00).contains(&c) {
                     self.half = Some(c);
-                } else if let Some(m) = &self.menu {
-                    let letter = char::from_u32(c as u32).unwrap_or(' ');
-                    match menu::by_letter(&m.items, m.selected, letter) {
-                        Some((n, true)) => self.choose(n, p),
-                        Some((n, false)) => self.select(Some(n)),
-                        None => {}
+                } else if !self.menu.is_empty() {
+                    let (level, letter) = (self.menu_level(), char::from_u32(c as u32).unwrap_or(' '));
+                    let l = &self.menu[level];
+                    if let Some((n, only)) = menu::by_letter(&l.items, l.selected, letter) {
+                        self.select(level, Some(n));
+                        if only {
+                            self.choose(level, n, true, p);
+                        }
                     }
                 } else {
                     let text: String = String::from_utf16_lossy(&units).chars().filter(|c| !c.is_control()).collect();
@@ -641,13 +722,18 @@ impl Window {
                 v["window"] = (self.surface.hwnd.0 as isize).into();
                 v["glass"] = self.glazier.glass.as_ref().map(|g| format!("{:?}", g.style.kind)).into();
                 v["paints"] = self.paints.into();
-                v["menu"] = self.menu.as_ref().map_or(Value::Null, |m| {
-                    let item = |(n, i): (usize, &Item<usize>)| {
-                        let rect = m.surface.place_of(&Command::Pick(n));
-                        serde_json::json!({ "text": i.text, "active": i.active(), "rect": rect })
-                    };
-                    m.items.iter().enumerate().map(item).collect()
-                });
+                // Los elementos de todos los niveles, seguidos.
+                let mut items = vec![];
+                for (level, l) in self.menu.iter().enumerate() {
+                    for (n, i) in l.items.iter().enumerate() {
+                        let on = if let Does::Switch(on, _) = i.does { Some(on) } else { None };
+                        items.push(serde_json::json!({
+                            "text": i.text, "level": level, "active": i.active(), "on": on,
+                            "rect": l.surface.place_of(&Command::Pick(n)),
+                        }));
+                    }
+                }
+                v["menu"] = if items.is_empty() { Value::Null } else { items.into() };
                 let _ = paths::save(&name, &v);
             }
             WM_CLOSE => self.close(),
@@ -682,46 +768,102 @@ impl Window {
         }
     }
 
-    fn on_menu(&mut self, msg: u32, _: usize, lp: isize, p: &mut dyn Program) {
-        let Some(m) = &self.menu else { return };
-        let on = m.surface.hit(lp as i16 as i32, (lp >> 16) as i16 as i32).map(|h| h.command.clone());
-        let on = on.and_then(|c| if let Command::Pick(n) = c { Some(n) } else { None });
+    fn on_menu(&mut self, level: usize, msg: u32, lp: isize, p: &mut dyn Program) {
+        let l = &self.menu[level];
+        let on = match l.surface.hit(lp as i16 as i32, (lp >> 16) as i16 as i32).map(|h| &h.command) {
+            Some(Command::Pick(n)) => Some(*n),
+            _ => None,
+        };
         match (msg, on) {
-            (WM_MOUSEMOVE, _) if on != m.selected => self.select(on),
-            (WM_LBUTTONUP | WM_RBUTTONUP, Some(n)) => self.choose(n, p),
+            (WM_MOUSEMOVE, _) => {
+                // Mientras haya un submenú abierto, su elemento sigue marcado.
+                let deeper = self.menu.get(level + 1).map(|l| l.from);
+                let to = on.or(deeper);
+                if l.selected != to || self.over != level {
+                    self.over = level;
+                    self.select(level, to);
+                    // De camino pudo quedar marcado otro.
+                    for i in 0..level {
+                        self.select(i, Some(self.menu[i + 1].from));
+                    }
+                    let h = Some(self.surface.hwnd);
+                    unsafe {
+                        if to == deeper {
+                            let _ = KillTimer(h, T_MENU);
+                        } else {
+                            SetTimer(h, T_MENU, LINGER, None);
+                        }
+                    }
+                }
+            }
+            (WM_LBUTTONUP | WM_RBUTTONUP, Some(n)) => self.choose(level, n, false, p),
             _ => {}
         }
     }
 
-    fn select(&mut self, n: Option<usize>) {
-        if let Some(m) = &mut self.menu {
-            m.selected = n;
-            self.draw_menu();
+    /// El ratón lleva un momento quieto en un menú: se abre o se cierra lo que toque.
+    fn menu_waited(&mut self) {
+        let _ = unsafe { KillTimer(Some(self.surface.hwnd), T_MENU) };
+        let level = self.over;
+        match self.menu.get(level).and_then(|l| l.selected) {
+            Some(n) => self.open_submenu(level, n),
+            None => self.menu.truncate(level + 1),
         }
     }
 
-    fn choose(&mut self, n: usize, p: &mut dyn Program) {
-        let Some(m) = self.menu.take() else { return };
-        if let Some(Does::Act(a) | Does::Switch(_, a)) = m.items.get(n).map(|i| &i.does) {
-            p.on(Input::Chosen(*a), self);
+    /// En cuál de los niveles se está con el teclado: el último que tiene algo marcado.
+    fn menu_level(&self) -> usize {
+        self.menu.iter().rposition(|l| l.selected.is_some()).unwrap_or(0)
+    }
+
+    fn select(&mut self, level: usize, n: Option<usize>) {
+        if let Some(l) = self.menu.get_mut(level).filter(|l| l.selected != n) {
+            l.selected = n;
+            self.draw_level(level);
+        }
+    }
+
+    /// Con el teclado, al abrir un submenú se marca su primer elemento.
+    fn choose(&mut self, level: usize, n: usize, keyboard: bool, p: &mut dyn Program) {
+        match self.menu.get(level).and_then(|l| l.items.get(n)).map(|i| &i.does) {
+            Some(Does::More(_)) => {
+                self.open_submenu(level, n);
+                if keyboard && let Some(l) = self.menu.get(level + 1) {
+                    self.select(level + 1, menu::step(&l.items, None, 1));
+                }
+            }
+            Some(Does::Act(a) | Does::Switch(_, a)) => {
+                let a = *a;
+                self.chosen = std::mem::take(&mut self.menu);
+                self.close_menu();
+                p.on(Input::Chosen(a), self);
+                self.chosen.clear();
+            }
+            _ => {}
         }
     }
 
     fn menu_key(&mut self, key: VIRTUAL_KEY, p: &mut dyn Program) {
-        let Some(m) = &self.menu else { return };
-        match key {
-            VK_DOWN | VK_TAB => self.select(menu::step(&m.items, m.selected, 1)),
-            VK_UP => self.select(menu::step(&m.items, m.selected, -1)),
-            VK_HOME => self.select(menu::step(&m.items, None, 1)),
-            VK_END => self.select(menu::step(&m.items, None, -1)),
-            VK_RETURN => {
-                if let Some(n) = m.selected {
-                    self.choose(n, p);
+        let level = self.menu_level();
+        let l = &self.menu[level];
+        let to = match key {
+            VK_DOWN | VK_TAB => menu::step(&l.items, l.selected, 1),
+            VK_UP => menu::step(&l.items, l.selected, -1),
+            VK_HOME => menu::step(&l.items, None, 1),
+            VK_END => menu::step(&l.items, None, -1),
+            VK_RETURN | VK_RIGHT => {
+                let has_more = |n: &usize| matches!(l.items[*n].does, Does::More(_));
+                if let Some(n) = l.selected.filter(|n| key == VK_RETURN || has_more(n)) {
+                    self.choose(level, n, true, p);
                 }
+                return;
             }
-            VK_ESCAPE | VK_APPS => self.menu = None,
-            _ => {}
-        }
+            VK_LEFT | VK_ESCAPE if level > 0 => return self.menu.truncate(level),
+            VK_ESCAPE | VK_APPS => return self.close_menu(),
+            _ => return,
+        };
+        self.menu.truncate(level + 1);
+        self.select(level, to);
     }
 }
 
@@ -956,7 +1098,10 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             scroll: Track::new(0.0),
             drawn_at: 0.0,
             focus: None,
-            menu: None,
+            unseen: false,
+            menu: vec![],
+            over: 0,
+            chosen: vec![],
             held: None,
             dragging: false,
             half: None,
