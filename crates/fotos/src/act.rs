@@ -9,7 +9,9 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use tessera_app::{frame, log, programs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use tessera_app::{frame, log, programs, replace};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
@@ -17,7 +19,10 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, IUnknown, PCWSTR, Result, w};
+use windows::core::{HRESULT, HSTRING, IUnknown, PCWSTR, Ref, Result, implement, w};
+
+/// Con este código termina el proceso si lo ha borrado para siempre.
+const GONE: i32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Job {
@@ -36,6 +41,8 @@ pub struct Done {
     pub target: PathBuf,
     /// Salió bien, y nadie lo canceló.
     pub ok: bool,
+    /// Borrada para siempre: no ha pasado por la Papelera.
+    pub gone: bool,
     /// La que se eligió.
     pub chosen: Option<PathBuf>,
 }
@@ -68,14 +75,15 @@ pub fn start(job: Job, target: PathBuf, done: impl FnOnce(Done) + Send + 'static
             let _ = unsafe { AllowSetForegroundWindow(child.id()) };
             child.wait_with_output()
         };
-        let (ok, chosen) = match run() {
-            Ok(o) => (o.status.success(), unpack(&o.stdout)),
+        let (code, chosen) = match run() {
+            Ok(o) => (o.status.code(), unpack(&o.stdout)),
             Err(e) => {
                 log::line(&format!("{job:?}: {e}"));
-                (false, None)
+                (None, None)
             }
         };
-        done(Done { job, target, ok, chosen });
+        let gone = code == Some(GONE);
+        done(Done { job, target, ok: gone || code == Some(0), gone, chosen });
     };
     let _ = std::thread::Builder::new().name("encargo".into()).spawn(body);
 }
@@ -97,20 +105,21 @@ pub fn run(job: Job, target: &Path) -> i32 {
         .and_then(|owner| {
             let file = HSTRING::from(target);
             match job {
-                Job::Delete => delete(owner, &file),
-                Job::Print => print(owner, &file),
-                Job::Wallpaper => wallpaper(&file),
-                Job::With => with(owner, &file),
-                Job::Choose => choose(owner, &file).map(|chosen| {
-                    let all = chosen.as_deref().map(pack).unwrap_or_default();
-                    std::io::stdout().write_all(&all).is_ok()
-                }),
+                Job::Delete => return delete(owner, &file),
+                Job::Print => print(owner, &file)?,
+                Job::Wallpaper => wallpaper(&file)?,
+                Job::With => with(owner, &file)?,
+                Job::Choose => {
+                    let all = choose(owner, &file)?.as_deref().map(pack).unwrap_or_default();
+                    std::io::stdout().write_all(&all)?;
+                }
             }
+            Ok(0)
         });
     match done {
-        Ok(done) => !done as i32,
-        // Cerrar la ventana sin elegir nada no es un fallo.
-        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => 1,
+        Ok(code) => code,
+        // Cerrar la ventana sin elegir nada, o decir que no, no es un fallo.
+        Err(e) if [ERROR_CANCELLED.to_hresult(), COPYENGINE_E_USER_CANCELLED].contains(&e.code()) => 1,
         Err(e) => {
             log::line(&format!("{job:?}: {}", e.message()));
             1
@@ -118,21 +127,117 @@ pub fn run(job: Job, target: &Path) -> i32 {
     }
 }
 
-/// Si no cabe en la Papelera o ese disco no tiene, Windows pregunta antes.
-fn delete(owner: HWND, file: &HSTRING) -> Result<bool> {
-    unsafe {
-        let all: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-        all.SetOperationFlags(FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING)?;
-        all.SetOwnerWindow(owner)?;
-        let item: IShellItem = SHCreateItemFromParsingName(file, None)?;
-        all.DeleteItem(&item, None)?;
-        all.PerformOperations()?;
-        Ok(!all.GetAnyOperationsAborted()?.as_bool())
+/// Lo que Windows dice de un borrado.
+#[derive(Default)]
+struct Fate {
+    /// Solo se quería saber qué haría: se le para antes de que borre nada.
+    trial: bool,
+    recycles: AtomicBool,
+    binned: AtomicBool,
+}
+
+#[implement(IFileOperationProgressSink)]
+struct Watch(Arc<Fate>);
+
+type Item<'a> = Ref<'a, IShellItem>;
+
+impl IFileOperationProgressSink_Impl for Watch_Impl {
+    fn PreDeleteItem(&self, how: u32, _: Item) -> Result<()> {
+        self.0.recycles.store(how & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0, Relaxed);
+        if self.0.trial { Err(E_ABORT.into()) } else { Ok(()) }
+    }
+    fn PostDeleteItem(&self, _: u32, _: Item, _: HRESULT, binned: Item) -> Result<()> {
+        self.0.binned.store(binned.is_some(), Relaxed);
+        Ok(())
+    }
+    fn StartOperations(&self) -> Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _: HRESULT) -> Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _: u32, _: Item, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(&self, _: u32, _: Item, _: &PCWSTR, _: HRESULT, _: Item) -> Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn PostMoveItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR, _: HRESULT, _: Item) -> Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn PostCopyItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR, _: HRESULT, _: Item) -> Result<()> {
+        Ok(())
+    }
+    fn PreNewItem(&self, _: u32, _: Item, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(&self, _: u32, _: Item, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Item) -> Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> Result<()> {
+        Ok(())
     }
 }
 
+/// Si no puede ir a la Papelera se pregunta siempre antes. Cuando no cabe lo hace Windows; con ella
+/// apagada no preguntaría, y por eso se mira primero si iría.
+fn delete(owner: HWND, file: &HSTRING) -> Result<i32> {
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(file, None)?;
+        let all = |fate: &Arc<Fate>, how: FILEOPERATION_FLAGS| {
+            let all: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            all.SetOperationFlags(how)?;
+            all.SetOwnerWindow(owner)?;
+            all.DeleteItem(&item, &IFileOperationProgressSink::from(Watch(fate.clone())))?;
+            all.PerformOperations()?;
+            all.GetAnyOperationsAborted()
+        };
+        let trial = Arc::new(Fate { trial: true, ..Default::default() });
+        let _ = all(&trial, FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NO_UI);
+        let how = if trial.recycles.load(Relaxed) {
+            FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING
+        } else if for_good(file) {
+            FOF_NOCONFIRMATION
+        } else {
+            return Ok(1);
+        };
+        let fate = Arc::new(Fate::default());
+        Ok(match all(&fate, how)?.as_bool() {
+            true => 1,
+            false if fate.binned.load(Relaxed) => 0,
+            false => GONE,
+        })
+    }
+}
+
+fn for_good(file: &HSTRING) -> bool {
+    let file = file.to_string_lossy();
+    let name = file.rsplit('\\').next().unwrap_or_default();
+    let text = if frame::settings().spanish {
+        format!("¿Borrar «{name}» para siempre?\n\nNo puede ir a la Papelera.")
+    } else {
+        format!("Delete “{name}” permanently?\n\nIt can't go to the Recycle Bin.")
+    };
+    replace::say(&text, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK
+}
+
 /// Con el asistente de Windows para fotos, sea cual sea el programa con el que se abren.
-fn print(owner: HWND, file: &HSTRING) -> Result<bool> {
+fn print(owner: HWND, file: &HSTRING) -> Result<()> {
     unsafe {
         // El asistente va en este proceso y en otro hilo. Mientras dure, tiene esto en la mano.
         let mut held = 0;
@@ -165,23 +270,21 @@ fn print(owner: HWND, file: &HSTRING) -> Result<bool> {
                 DispatchMessageW(&m);
             }
         }
-        Ok(true)
+        Ok(())
     }
 }
 
-fn wallpaper(file: &HSTRING) -> Result<bool> {
+fn wallpaper(file: &HSTRING) -> Result<()> {
     unsafe {
         let desktop: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
-        desktop.SetWallpaper(None, file)?;
+        desktop.SetWallpaper(None, file)
     }
-    Ok(true)
 }
 
 /// Solo esta vez: con cuál se abren siempre se elige en la Configuración de Windows.
-fn with(owner: HWND, file: &HSTRING) -> Result<bool> {
+fn with(owner: HWND, file: &HSTRING) -> Result<()> {
     let what = OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), oaifInFlags: OAIF_EXEC, ..Default::default() };
-    unsafe { SHOpenWithDialog(Some(owner), &what)? };
-    Ok(true)
+    unsafe { SHOpenWithDialog(Some(owner), &what) }
 }
 
 fn choose(owner: HWND, dir: &HSTRING) -> Result<Option<PathBuf>> {

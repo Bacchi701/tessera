@@ -636,7 +636,11 @@ impl Viewer {
                 }
             }
             (Job::Delete, true) => {
-                self.say("En la Papelera", "In the Recycle Bin", now);
+                if d.gone {
+                    self.say("Borrada", "Deleted", now);
+                } else {
+                    self.say("En la Papelera", "In the Recycle Bin", now);
+                }
                 if d.target.parent() == Some(&self.dir) {
                     self.album.lose(&name(&d.target));
                     if d.target == self.asked.path {
@@ -932,6 +936,7 @@ impl Program for Viewer {
             "trouble": self.trouble.map(|t| format!("{t:?}")), "slow": self.slow, "note": self.shown.note,
             "bar": self.veil.at(now), "full": self.shown.full, "leaving": self.leaving.len(),
             "waiting": self.asked.since.is_some(), "origin": self.origin, "room": self.room,
+            "held": self.drag.is_some(),
             "buttons": self.acts.iter().enumerate()
                 .map(|(i, a)| json!({"act": format!("{a:?}"), "rect": w.place_of(&Command::Pick(i))}))
                 .collect::<Vec<_>>(),
