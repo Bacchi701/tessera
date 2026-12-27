@@ -4,7 +4,8 @@
 
 use crate::almanac::{self, Dates, Field};
 use crate::bits::{Base, Bits};
-use crate::calc::{Calc, Format, Func, Key, Marks, Op, Piece, Trig};
+use crate::calc::{Calc, Format, Func, Key, Marks, Op, Piece, Post, Trig};
+use crate::graph::{self, Graph};
 use crate::math::Angle;
 use crate::menu::Item;
 use crate::number::{Num, Style};
@@ -18,6 +19,7 @@ pub enum Page {
     #[default]
     Standard,
     Scientific,
+    Graph,
     Programmer,
     Dates,
     /// Una de las [`FAMILIES`].
@@ -63,6 +65,9 @@ pub enum Menu {
     Line,
     Entry(usize),
     Stored(usize),
+    /// El de la gráfica y el de una de sus funciones.
+    Plane,
+    Curve(usize),
 }
 
 /// Lo que se copia.
@@ -72,6 +77,7 @@ pub enum What {
     Line,
     Entry(usize),
     Stored(usize),
+    Curve(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,6 +116,7 @@ pub enum Act {
     Unit(usize),
     Swap,
     Dates(almanac::Act),
+    Graph(graph::Act),
     Copy(What),
     Paste,
     Random,
@@ -134,6 +141,8 @@ pub struct Kept {
     page: String,
     tab: Tab,
     angle: Angle,
+    /// El de la gráfica, si no es el suyo.
+    graph: Option<Angle>,
     base: Base,
     width: u32,
     shift: Shift,
@@ -149,6 +158,7 @@ pub struct Calculator {
     plain: Calc,
     whole: Calc,
     amount: Calc,
+    pub graph: Graph,
     /// De qué medida a cuál, en cada familia.
     pub units: [(usize, usize); FAMILIES.len()],
     pub dates: Dates,
@@ -175,6 +185,8 @@ impl Act {
     pub fn menu(self) -> Option<Menu> {
         match self {
             Act::Screen | Act::Caret(_) => Some(Menu::Line),
+            Act::Graph(graph::Act::Plane) => Some(Menu::Plane),
+            Act::Graph(graph::Act::Edit(n) | graph::Act::Show(n) | graph::Act::Remove(n)) => Some(Menu::Curve(n)),
             Act::Recall(n) => Some(Menu::Entry(n)),
             Act::Stored(Stored::Recall, n) => Some(Menu::Stored(n)),
             _ => None,
@@ -185,7 +197,7 @@ impl Act {
 impl Page {
     /// En el orden de la de Windows.
     pub fn all() -> impl Iterator<Item = Page> {
-        let first = [Page::Standard, Page::Scientific, Page::Programmer, Page::Dates];
+        let first = [Page::Standard, Page::Scientific, Page::Graph, Page::Programmer, Page::Dates];
         first.into_iter().chain((0..FAMILIES.len()).map(Page::Units))
     }
 
@@ -193,6 +205,7 @@ impl Page {
         let (es, en) = match self {
             Page::Standard => ("Estándar", "Standard"),
             Page::Scientific => ("Científica", "Scientific"),
+            Page::Graph => ("Gráfica", "Graphing"),
             Page::Programmer => ("Programador", "Programmer"),
             Page::Dates => ("Cálculo de fechas", "Date calculation"),
             Page::Units(n) => FAMILIES[n].name,
@@ -223,6 +236,7 @@ impl Calculator {
             plain: Calc::new(SHORT),
             whole,
             amount,
+            graph: Graph::new(),
             units: FAMILIES.each_ref().map(|f| f.first),
             dates,
             second: false,
@@ -240,6 +254,7 @@ impl Calculator {
     /// Lo escrito en la página que se ve.
     pub fn calc(&self) -> &Calc {
         match self.page {
+            Page::Graph => self.graph.calc(),
             Page::Programmer => &self.whole,
             Page::Units(_) => &self.amount,
             _ => &self.plain,
@@ -248,6 +263,7 @@ impl Calculator {
 
     fn calc_mut(&mut self) -> &mut Calc {
         match self.page {
+            Page::Graph => self.graph.calc_mut(),
             Page::Programmer => &mut self.whole,
             Page::Units(_) => &mut self.amount,
             _ => &mut self.plain,
@@ -304,12 +320,20 @@ impl Calculator {
     fn result(&self) -> Option<String> {
         match self.page {
             Page::Dates => Some(self.dates.answer(self.marks, self.spanish).0),
+            Page::Graph => None,
             Page::Units(_) => {
                 let n = self.amount_in(self.family()?.1.1)?;
                 Some(Format { digits: units::digits(n), style: Style::Auto, ..self.format() }.plain(n))
             }
             _ => self.calc().value().map(|v| self.format().plain(v)),
         }
+    }
+
+    /// Lo escrito en una de las funciones de la gráfica, si hay algo.
+    fn function(&self, n: usize) -> Option<String> {
+        let calc = &self.graph.curves.get(n)?.calc;
+        let text = calc.format(self.marks, self.spanish).line(calc.line().0).0;
+        (!text.is_empty()).then_some(text)
     }
 
     fn text_of(&self, what: What) -> Option<String> {
@@ -319,12 +343,14 @@ impl Calculator {
             What::Line => Some(self.format().line(c.line().0).0),
             What::Entry(n) => c.history.get(n).map(|e| Format { bits: e.bits, ..self.format() }.plain(e.value)),
             What::Stored(n) => c.memory.get(n).map(|v| self.format().plain(*v)),
+            What::Curve(n) => self.function(n),
         }
     }
 
     fn go(&mut self, page: Page) {
         self.dates.settle();
         (self.page, self.open, self.from) = (page, false, false);
+        self.graph.pointer = None;
         if let Page::Standard | Page::Scientific = page {
             self.plain.style = Style::Auto;
             self.plain.set_digits(if page == Page::Standard { SHORT } else { LONG });
@@ -375,12 +401,21 @@ impl Calculator {
                 Key::Equals => self.dates.settle(),
                 _ => {}
             },
-            Act::Key(k) => self.calc_mut().press(k),
+            Act::Key(Key::Equals) if self.page == Page::Graph => self.graph.act(graph::Act::Next),
+            Act::Key(Key::Back) if self.page == Page::Graph && self.calc().line().0.is_empty() => {
+                self.graph.act(graph::Act::Previous);
+                self.calc_mut().press(Key::End);
+            }
+            Act::Key(k) => {
+                self.calc_mut().press(k);
+                self.written();
+            }
             Act::Screen => {}
             Act::Caret(at) => self.calc_mut().put_caret(at),
             Act::Page(p) => self.go(p),
             Act::Menu(m) => return Some(Ask::Menu(m)),
             Act::Second => self.second = !self.second,
+            Act::Angle(a) if self.page == Page::Graph => self.graph.set_angle(a),
             Act::Angle(a) => self.plain.angle = a,
             Act::Style => {
                 self.plain.style = if self.plain.style == Style::Auto { Style::Always } else { Style::Auto };
@@ -427,6 +462,7 @@ impl Calculator {
             Act::Unit(n) => self.choose(n),
             Act::Swap => self.swap(),
             Act::Dates(a) => self.dates.act(a),
+            Act::Graph(a) => self.graph.act(a),
             Act::Copy(what) => return self.text_of(what).map(Ask::Copy),
             Act::Paste => return Some(Ask::Paste),
             Act::Random => {
@@ -441,6 +477,13 @@ impl Calculator {
         None
     }
 
+    /// Tras escribir algo.
+    fn written(&mut self) {
+        if self.page == Page::Graph {
+            self.graph.tidy();
+        }
+    }
+
     fn set_bits(&mut self, change: impl Fn(&mut Bits)) {
         if let Some(mut b) = self.whole.bits() {
             change(&mut b);
@@ -451,17 +494,42 @@ impl Calculator {
     /// Un carácter del teclado. Falso si no sirve para nada.
     pub fn typed(&mut self, c: char) -> bool {
         (self.note, self.back) = (None, None);
-        if self.page == Page::Dates { self.dates.typed(c) } else { self.calc_mut().typed(c) }
+        if self.page == Page::Dates {
+            return self.dates.typed(c);
+        }
+        if self.page == Page::Graph {
+            // El «y =» de delante ya está puesto.
+            let empty = self.calc().line().0.is_empty();
+            match c {
+                'y' | 'Y' | '=' if empty => return true,
+                '=' => {
+                    self.graph.act(graph::Act::Next);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        let ok = self.calc_mut().typed(c);
+        self.written();
+        ok
     }
 
     pub fn paste(&mut self, text: &str) {
         let marks = self.marks;
-        let ok = if self.page == Page::Dates { self.dates.paste(text) } else { self.calc_mut().paste(text, marks) };
-        let wrong = if self.page == Page::Dates {
-            ("Lo que has copiado no es una fecha", "What you copied isn't a date")
-        } else {
-            ("Lo que has copiado no es una operación", "What you copied isn't a calculation")
+        let (ok, wrong) = match self.page {
+            Page::Dates => {
+                (self.dates.paste(text), ("Lo que has copiado no es una fecha", "What you copied isn't a date"))
+            }
+            Page::Graph => {
+                let ok = self.calc_mut().paste(unnamed(text), marks);
+                (ok, ("Lo que has copiado no es una función", "What you copied isn't a function"))
+            }
+            _ => {
+                let ok = self.calc_mut().paste(text, marks);
+                (ok, ("Lo que has copiado no es una operación", "What you copied isn't a calculation"))
+            }
         };
+        self.written();
         self.note = (!ok).then(|| self.say(wrong));
     }
 
@@ -476,18 +544,25 @@ impl Calculator {
             // Ctrl+Alt es AltGr, que escribe.
             return match vk {
                 _ if ctrl => None,
-                0x31..=0x34 => Page::all().nth(usize::from(vk - 0x31)).map(Act::Page),
+                0x31..=0x35 => Page::all().nth(usize::from(vk - 0x31)).map(Act::Page),
                 0x26 => Some(Act::Top(true)),
                 0x28 => Some(Act::Top(false)),
                 _ => None,
             };
         }
+        if ctrl
+            && self.page == Page::Graph
+            && let Some(act) = graph_key(vk)
+        {
+            return Some(Act::Graph(act));
+        }
         if ctrl {
             let letter = char::from_u32(vk.into())?;
             return Some(match letter {
+                'C' if self.page == Page::Graph => Act::Copy(What::Curve(self.graph.at)),
                 'C' => Act::Copy(What::Result),
                 'V' => Act::Paste,
-                _ if vk == INSERT => Act::Copy(What::Result),
+                _ if vk == INSERT => return self.key(b'C'.into(), true, false, false),
                 'H' | 'M' | 'P' | 'Q' | 'R' | 'L' | 'D' if !remembers => return None,
                 'H' if self.open && self.tab == Tab::History => Act::Open(false),
                 'H' => Act::Tab(Tab::History),
@@ -517,11 +592,14 @@ impl Calculator {
             (0x24, _) => Key::Home,
             (0x25, _) => Key::Left,
             (0x27, _) => Key::Right,
+            (0x09, Page::Graph) if !shift => Key::Equals,
+            (0x09 | 0x26, Page::Graph) => return Some(Act::Graph(graph::Act::Previous)),
+            (0x28, Page::Graph) => Key::Equals,
             (0x26, _) if remembers => return Some(Act::Older),
             (0x28, _) if remembers => return Some(Act::Newer),
             (DELETE, _) => Key::Delete,
             _ if f == 9 => Key::Sign,
-            (_, Page::Scientific) => {
+            (_, Page::Scientific | Page::Graph) => {
                 return match f {
                     3 => Some(Act::Angle(Angle::Degrees)),
                     4 => Some(Act::Angle(Angle::Radians)),
@@ -569,13 +647,13 @@ impl Calculator {
         match menu {
             Menu::Pages => {
                 let page = |(n, p): (usize, Page)| {
-                    let keys = if n < 4 { format!("Alt+{}", n + 1) } else { String::new() };
+                    let keys = if n < 5 { format!("Alt+{}", n + 1) } else { String::new() };
                     Item::switch("", p.title(self.spanish), p == self.page, Act::Page(p)).keys(keys)
                 };
                 let mut all = vec![Item::title(self.say(("Calculadora", "Calculator")))];
                 all.extend(Page::all().enumerate().map(page));
-                all.insert(5, Item::title(self.say(("Conversor", "Converter"))));
-                all.insert(5, Item::line());
+                all.insert(6, Item::title(self.say(("Conversor", "Converter"))));
+                all.insert(6, Item::line());
                 all
             }
             Menu::Trig => {
@@ -602,15 +680,30 @@ impl Calculator {
                     let name = self.name_of(Piece::Func(f));
                     item(t, Act::Key(Key::Func(f))).keys(name)
                 };
-                vec![
+                let rounds = [
                     func(("Redondear hacia abajo", "Round down"), Func::Floor),
                     func(("Redondear hacia arriba", "Round up"), Func::Ceil),
                     Item::line(),
+                ];
+                if self.page == Page::Graph {
+                    let key = |t, name: &str, key| item(t, Act::Key(key)).keys(name);
+                    return rounds
+                        .into_iter()
+                        .chain([
+                            key(("Factorial", "Factorial"), "n!", Key::Post(Post::Factorial)),
+                            key(("Resto de dividir", "Remainder"), "mod", Key::Op(Op::Mod)),
+                            func(("Dos elevado a", "Two to the power of"), Func::Two),
+                            key(("Logaritmo en otra base", "Logarithm in another base"), "logᵧx", Key::Op(Op::Log)),
+                        ])
+                        .collect();
+                }
+                let more = [
                     func(("A grados, minutos y segundos", "To degrees, minutes, seconds"), Func::ToDms),
                     func(("De grados, minutos y segundos", "From degrees, minutes, seconds"), Func::FromDms),
                     Item::line(),
                     item(("Número al azar", "Random number"), Act::Random),
-                ]
+                ];
+                rounds.into_iter().chain(more).collect()
             }
             Menu::Bitwise => {
                 let op = |op| Item::new("", self.name_of(Piece::Op(op)), Act::Key(Key::Op(op)));
@@ -626,12 +719,32 @@ impl Calculator {
                     shift(("En círculo, con acarreo", "Rotate through carry"), Shift::Carry),
                 ]
             }
+            Menu::Line if self.page == Page::Graph => self.menu(Menu::Curve(self.graph.at)),
             Menu::Line => vec![
                 copy(("Copiar el resultado", "Copy the result"), What::Result).keys("Ctrl+C"),
                 copy(("Copiar la operación", "Copy the calculation"), What::Line)
                     .only_if(!matches!(self.page, Page::Dates) && !self.calc().line().0.is_empty()),
                 item(("Pegar", "Paste"), Act::Paste).keys("Ctrl+V"),
             ],
+            Menu::Plane => vec![
+                item(("Acercar", "Zoom in"), Act::Graph(graph::Act::Nearer)).keys("Ctrl +"),
+                item(("Alejar", "Zoom out"), Act::Graph(graph::Act::Farther)).keys("Ctrl −"),
+                item(("Ajustar a las curvas", "Fit the curves"), Act::Graph(graph::Act::Fit)),
+                item(("Volver al principio", "Back to the start"), Act::Graph(graph::Act::Home)).keys("Ctrl 0"),
+            ],
+            Menu::Curve(n) => {
+                let there = self.function(n).is_some();
+                let on = self.graph.curves.get(n).is_some_and(|c| c.on);
+                let show = Item::switch("", self.say(("Dibujarla", "Draw it")), on, Act::Graph(graph::Act::Show(n)));
+                let mut all = vec![copy(("Copiar", "Copy"), What::Curve(n))];
+                if n == self.graph.at {
+                    all[0].keys = "Ctrl+C".into();
+                    all.push(item(("Pegar", "Paste"), Act::Paste).keys("Ctrl+V"));
+                }
+                all.push(show.only_if(there));
+                all.push(item(("Quitar", "Remove"), Act::Graph(graph::Act::Remove(n))).only_if(there));
+                all
+            }
             Menu::Entry(n) => vec![
                 copy(("Copiar el resultado", "Copy the result"), What::Entry(n)),
                 item(("Borrar", "Delete"), Act::Forget(n)),
@@ -655,6 +768,7 @@ impl Calculator {
             page: self.page.name(),
             tab: self.tab,
             angle: self.plain.angle,
+            graph: Some(self.graph.angle),
             base: bits.base,
             width: bits.width,
             shift: self.shift,
@@ -664,6 +778,7 @@ impl Calculator {
 
     pub fn restore(&mut self, kept: &Kept) {
         (self.tab, self.shift, self.plain.angle) = (kept.tab, kept.shift, kept.angle);
+        self.graph.set_angle(kept.graph.unwrap_or(self.graph.angle));
         let width = if [8, 16, 32, 64].contains(&kept.width) { kept.width } else { 64 };
         self.whole.set_bits(Bits { base: kept.base, width });
         for (f, units) in FAMILIES.iter().zip(&mut self.units) {
@@ -676,6 +791,29 @@ impl Calculator {
         }
         self.go(Page::named(&kept.page).unwrap_or_default());
     }
+}
+
+/// Con Ctrl, lo que mueve la gráfica.
+fn graph_key(vk: u16) -> Option<graph::Act> {
+    Some(match vk {
+        0xBB | 0x6B => graph::Act::Nearer,
+        0xBD | 0x6D => graph::Act::Farther,
+        0x30 | 0x60 => graph::Act::Home,
+        0x25 => graph::Act::Move(-1, 0),
+        0x26 => graph::Act::Move(0, 1),
+        0x27 => graph::Act::Move(1, 0),
+        0x28 => graph::Act::Move(0, -1),
+        _ => return None,
+    })
+}
+
+/// Una función sin el «y =» o el «f(x) =» de delante.
+fn unnamed(text: &str) -> &str {
+    let Some((name, function)) = text.split_once('=') else { return text };
+    let name: String = name.to_lowercase().split_whitespace().collect();
+    let letter = |c: Option<char>| c.is_some_and(char::is_alphabetic);
+    let named = name.strip_suffix("(x)").is_some_and(|f| f.chars().count() == 1 && letter(f.chars().next()));
+    if name == "y" || named { function } else { text }
 }
 
 /// Un número entre 0 y 1. Las claves con las que Rust desordena sus tablas se las pide a Windows, y
@@ -714,14 +852,15 @@ mod tests {
     #[test]
     fn las_paginas() {
         let all: Vec<Page> = Page::all().collect();
-        assert_eq!(all.len(), 16);
+        assert_eq!(all.len(), 17);
         for (n, p) in all.iter().enumerate() {
             assert_eq!(Page::named(&p.name()), Some(*p));
             assert!(all[..n].iter().all(|q| q.name() != p.name()));
         }
         assert_eq!(Page::named("otra"), None);
-        assert_eq!((all[4].title(true), all[4].title(false)), ("Volumen", "Volume"));
-        assert_eq!((all[3].title(true), all[3].title(false)), ("Cálculo de fechas", "Date calculation"));
+        assert_eq!((all[2].title(true), all[2].title(false)), ("Gráfica", "Graphing"));
+        assert_eq!((all[4].title(true), all[4].title(false)), ("Cálculo de fechas", "Date calculation"));
+        assert_eq!((all[5].title(true), all[5].title(false)), ("Volumen", "Volume"));
     }
 
     #[test]
@@ -919,7 +1058,7 @@ mod tests {
         assert_eq!(press(&mut c, 0x26, alt), Some(Some(Ask::Top(true))));
         assert_eq!(press(&mut c, 0x28, alt), Some(Some(Ask::Top(false))));
         // Las páginas. Con AltGr se escribe: AltGr+2 es @.
-        for (n, page) in Page::all().take(4).enumerate() {
+        for (n, page) in Page::all().take(5).enumerate() {
             press(&mut c, u16::from(b'1') + n as u16, alt);
             assert_eq!(c.page, page);
             assert_eq!(press(&mut c, u16::from(b'2'), alt | ctrl), None);
@@ -961,7 +1100,7 @@ mod tests {
             out
         }
         let mut c = new();
-        assert_eq!(acts(c.menu(Menu::Pages)).len(), 16);
+        assert_eq!(acts(c.menu(Menu::Pages)).len(), 17);
         c.act(Act::Page(Page::Scientific));
         typed(&mut c, "1+1=");
         c.act(Act::Store);
@@ -999,6 +1138,162 @@ mod tests {
             assert!(before != (c.shift, c.calc().line().0.to_vec()) || text == "Aritmético", "{text}");
         }
         assert_ne!(shift(&c), ["<<", ">>"]);
+    }
+
+    /// Las funciones que hay escritas, y en cuál se está.
+    fn functions(c: &Calculator) -> (Vec<String>, usize) {
+        let line = |f: &graph::Curve| f.calc.format(ES, true).line(f.calc.line().0).0;
+        (c.graph.curves.iter().map(line).collect(), c.graph.at)
+    }
+
+    fn graphing(texts: &[&str]) -> Calculator {
+        let mut c = new();
+        c.act(Act::Page(Page::Graph));
+        c.graph.place(crate::ui::RectF::new(0.0, 0.0, 400.0, 240.0), 3);
+        for text in texts {
+            typed(&mut c, text);
+            typed(&mut c, "=");
+        }
+        c
+    }
+
+    #[test]
+    fn en_la_grafica_se_escriben_funciones() {
+        let mut c = graphing(&[]);
+        assert_eq!(c.graph.angle, Angle::Radians);
+        // Con «y =» delante o sin él, y cada una con lo suyo.
+        typed(&mut c, "y=x^2=");
+        assert_eq!(functions(&c), (vec!["x^2".into(), "".into()], 1));
+        typed(&mut c, "sen(x)");
+        c.act(Act::Key(Key::Equals));
+        assert_eq!(functions(&c), (vec!["x^2".into(), "sen(x)".into(), "".into()], 2));
+        assert_eq!(c.graph.drawn().len(), 2);
+        // Borrar en una vacía vuelve a la de antes, al final.
+        c.act(Act::Key(Key::Back));
+        assert_eq!(functions(&c).1, 1);
+        c.act(Act::Key(Key::Back));
+        typed(&mut c, "+1");
+        assert_eq!(functions(&c).0[1], "sen(x + 1");
+        assert_eq!(c.graph.drawn().len(), 2);
+        // Quitar una, y dejar de dibujar otra.
+        c.act(Act::Graph(graph::Act::Show(1)));
+        assert_eq!(c.graph.drawn().len(), 1);
+        c.act(Act::Graph(graph::Act::Remove(0)));
+        assert_eq!(functions(&c), (vec!["sen(x + 1".into(), "".into()], 0));
+        // Lo de las demás páginas no se ha enterado.
+        c.act(Act::Page(Page::Scientific));
+        assert_eq!(shown(&c), ("".into(), "".into()));
+        assert!(c.calc().history.is_empty());
+        // El ángulo es el suyo.
+        c.act(Act::Page(Page::Graph));
+        c.act(Act::Angle(Angle::Degrees));
+        assert!((c.graph.angle, c.calc().angle) == (Angle::Degrees, Angle::Degrees));
+        c.act(Act::Page(Page::Scientific));
+        c.act(Act::Angle(Angle::Gradians));
+        assert_eq!(c.graph.angle, Angle::Degrees);
+    }
+
+    #[test]
+    fn en_la_grafica_se_copia_y_se_pega_una_funcion() {
+        let mut c = graphing(&["x^2+1"]);
+        assert_eq!(c.act(Act::Copy(What::Curve(0))), Some(Ask::Copy("x^2 + 1".into())));
+        assert_eq!(c.act(Act::Copy(What::Curve(1))), None, "no hay nada escrito");
+        assert_eq!(c.act(Act::Copy(What::Curve(7))), None);
+        for (text, want) in [
+            ("sen(x)/2", "sen(x) ÷ 2"),
+            ("y = 2x", "2·x"),
+            ("Y=x", "x"),
+            ("f(x) = x²", "x²"),
+            ("g(x)=cos(x)", "cos(x)"),
+        ] {
+            c.act(Act::Key(Key::Clear));
+            c.paste(text);
+            assert_eq!((functions(&c).0[1].as_str(), c.note), (want, None), "{text}");
+        }
+        c.act(Act::Key(Key::Clear));
+        c.paste("esto no es una función");
+        assert_eq!(c.note, Some("Lo que has copiado no es una función"));
+    }
+
+    #[test]
+    fn las_teclas_de_la_grafica() {
+        let mut c = graphing(&["x", "x^2", "x^3"]);
+        let press = |c: &mut Calculator, vk: u16, ctrl: bool, shift: bool| {
+            let act = c.key(vk, ctrl, shift, false);
+            act.and_then(|a| c.act(a))
+        };
+        for (vk, shift, at) in
+            [(0x26, false, 2), (0x26, false, 1), (0x28, false, 2), (0x09, true, 1), (0x09, false, 2), (0x0D, false, 3)]
+        {
+            press(&mut c, vk, false, shift);
+            assert_eq!(c.graph.at, at, "{vk:x}");
+        }
+        // Acercar, alejar y volver al principio, con las teclas de arriba y con las del bloque de números.
+        for (vk, nearer) in [(0xBB, true), (0x6B, true), (0xBD, false), (0x6D, false)] {
+            press(&mut c, vk, true, false);
+            assert!(!c.graph.step(0.0, false));
+            let wide = c.graph.view.wide;
+            assert!(if nearer { wide < 10.0 } else { wide > 10.0 }, "{vk:x}: {wide}");
+            press(&mut c, if nearer { 0x30 } else { 0x60 }, true, false);
+            c.graph.step(0.0, false);
+            assert_eq!(c.graph.view, graph::View::default());
+        }
+        for (vk, x, y) in [(0x25, -2.0, 0.0), (0x26, -2.0, 1.2), (0x27, 0.0, 1.2), (0x28, 0.0, 0.0)] {
+            press(&mut c, vk, true, false);
+            c.graph.step(0.0, false);
+            assert!((c.graph.view.x - x).abs() < 1e-9 && (c.graph.view.y - y).abs() < 1e-9, "{vk:x}");
+        }
+        for (vk, angle) in [(0x72, Angle::Degrees), (0x73, Angle::Radians), (0x74, Angle::Gradians)] {
+            press(&mut c, vk, false, false);
+            assert_eq!(c.graph.angle, angle);
+        }
+        // Copiar es copiar la función, y no hay ni historial ni memoria.
+        press(&mut c, 0x26, false, false);
+        assert_eq!(press(&mut c, u16::from(b'C'), true, false), Some(Ask::Copy("x^3".into())));
+        assert_eq!(press(&mut c, u16::from(b'V'), true, false), Some(Ask::Paste));
+        assert_eq!(c.key(u16::from(b'M'), true, false, false), None);
+        // Esc quita antes la lista de encima de las teclas, y luego lo escrito.
+        c.act(Act::Open(true));
+        press(&mut c, 0x1B, false, false);
+        assert!(!c.open && functions(&c).0[2] == "x^3");
+        press(&mut c, 0x1B, false, false);
+        assert_eq!(functions(&c).0[2], "");
+    }
+
+    #[test]
+    fn los_menus_de_la_grafica() {
+        let mut c = graphing(&["x", "x^2"]);
+        for (act, menu) in [
+            (Act::Graph(graph::Act::Plane), Some(Menu::Plane)),
+            (Act::Graph(graph::Act::Edit(1)), Some(Menu::Curve(1))),
+            (Act::Graph(graph::Act::Show(0)), Some(Menu::Curve(0))),
+            (Act::Graph(graph::Act::Nearer), None),
+        ] {
+            assert_eq!(act.menu(), menu, "{act:?}");
+        }
+        let acts = |items: Vec<Item<Act>>| -> Vec<Act> {
+            let act = |i: Item<Act>| match i.does {
+                Does::Act(a) | Does::Switch(_, a) => Some(a),
+                _ => None,
+            };
+            items.into_iter().filter_map(act).collect()
+        };
+        use graph::Act::*;
+        assert_eq!(acts(c.menu(Menu::Plane)), [Nearer, Farther, Fit, Home].map(Act::Graph));
+        let curve = [Act::Copy(What::Curve(0)), Act::Graph(Show(0)), Act::Graph(Remove(0))];
+        assert_eq!(acts(c.menu(Menu::Curve(0))), curve);
+        // Donde se escribe también se pega, y el menú de lo escrito es el suyo.
+        c.act(Act::Graph(Edit(1)));
+        assert!(acts(c.menu(Menu::Curve(1))).contains(&Act::Paste));
+        assert_eq!(c.menu(Menu::Line), c.menu(Menu::Curve(1)));
+        // En la vacía solo se puede pegar.
+        c.act(Act::Graph(Edit(2)));
+        assert_eq!(acts(c.menu(Menu::Curve(2))), [Act::Paste]);
+        let more = acts(c.menu(Menu::More));
+        assert!(!more.contains(&Act::Random));
+        for key in [Key::Func(Func::Floor), Key::Post(Post::Factorial), Key::Op(Op::Mod), Key::Op(Op::Log)] {
+            assert!(more.contains(&Act::Key(key)), "falta {key:?}");
+        }
     }
 
     #[test]
@@ -1055,13 +1350,20 @@ mod tests {
         c.act(Act::Page(Page::Units(3)));
         c.act(Act::Swap);
         typed(&mut c, "987654");
+        c.act(Act::Page(Page::Graph));
+        typed(&mut c, "98765*sen(x)=");
+        c.act(Act::Angle(Angle::Degrees));
         let text = toml::to_string(&c.keep()).unwrap();
-        assert!(!text.to_lowercase().contains("beb") && !text.contains("98765"), "{text}");
+        for written in ["beb", "98765", "sen", "sin"] {
+            assert!(!text.to_lowercase().contains(written), "{text}");
+        }
 
         let mut d = new();
         d.restore(&toml::from_str(&text).unwrap());
         assert_eq!((d.page, d.shift, d.tab, d.open), (c.page, c.shift, c.tab, false));
         assert_eq!(d.units, c.units);
+        assert_eq!((d.graph.angle, d.graph.curves.len()), (Angle::Degrees, 1));
+        d.act(Act::Page(Page::Units(3)));
         assert_eq!(shown(&d).0, "1");
         d.act(Act::Page(Page::Programmer));
         assert_eq!((shown(&d).0, d.calc().bits()), ("".into(), Some(Bits { base: Base::Hex, width: 16 })));
@@ -1072,6 +1374,7 @@ mod tests {
             let mut d = new();
             d.restore(&toml::from_str(text).unwrap());
             assert_eq!((d.page, d.units), (Page::Standard, new().units), "{text}");
+            assert_eq!(d.graph.angle, Angle::Radians);
             d.act(Act::Page(Page::Programmer));
             assert_eq!(d.calc().bits().unwrap().width, 64);
         }

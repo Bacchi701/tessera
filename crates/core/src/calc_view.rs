@@ -468,7 +468,7 @@ impl View<'_> {
         match (over, c.page) {
             (Some(by), _) => self.list(r, by, true),
             (_, Page::Standard) => self.grid(r, self.standard()),
-            (_, Page::Scientific) => self.grid(r, self.scientific()),
+            (_, Page::Scientific | Page::Graph) => self.grid(r, self.scientific()),
             _ => self.grid(r, self.programmer()),
         }
     }

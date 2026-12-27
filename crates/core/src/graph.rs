@@ -1,7 +1,7 @@
 //! La página Gráfica de la calculadora: las funciones que hay escritas, el trozo del plano que se ve,
 //! por dónde pasa cada curva y sus puntos notables. Cómo se ve está en [`crate::calc_view`].
 
-use crate::calc::{Calc, Key};
+use crate::calc::Calc;
 use crate::formula::Formula;
 use crate::math::Angle;
 use crate::number::Num;
@@ -676,6 +676,20 @@ impl Graph {
         g
     }
 
+    /// Dónde está la gráfica en la ventana, y cuántas funciones caben en la lista.
+    pub fn place(&mut self, plane: RectF, rows: usize) {
+        self.plane = plane;
+        if std::mem::replace(&mut self.rows, rows.max(1)) != self.rows {
+            self.reveal();
+        }
+    }
+
+    /// Que se vea la que se está escribiendo, y no quede sitio de sobra debajo de la última.
+    fn reveal(&mut self) {
+        self.first = self.first.min(self.at).max((self.at + 1).saturating_sub(self.rows));
+        self.roll(0);
+    }
+
     pub fn map(&self) -> Map {
         Map { r: self.plane, view: self.view }
     }
@@ -723,8 +737,7 @@ impl Graph {
             self.curves.push(Curve { calc, on: true, color });
         }
         self.at = self.at.min(self.curves.len() - 1);
-        self.first = self.first.min(self.at).max((self.at + 1).saturating_sub(self.rows));
-        self.roll(0);
+        self.reveal();
         self.shown = None;
     }
 
@@ -918,7 +931,7 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calc::Marks;
+    use crate::calc::{Key, Marks};
     use std::f64::consts::{FRAC_PI_2, SQRT_2};
 
     const PLANE: RectF = RectF { x: 8.0, y: 44.0, w: 400.0, h: 240.0 };
@@ -1396,6 +1409,24 @@ mod tests {
         g.roll(3);
         typed(&mut g, "+1");
         assert_eq!(g.first, 0, "al escribir vuelve a verse");
+    }
+
+    /// Si la ventana encoge, la que se escribe sigue a la vista; si crece, no queda hueco debajo.
+    #[test]
+    fn la_lista_cambia_de_tamano() {
+        let mut g = graph();
+        for _ in 0..7 {
+            typed(&mut g, "x");
+            g.act(Act::Next);
+        }
+        g.place(PLANE, 2);
+        assert_eq!((g.at, g.first), (7, 6));
+        g.place(PLANE, 5);
+        assert_eq!(g.first, 3);
+        // Sin cambiar de tamaño, no toca lo que se ha movido con la rueda.
+        g.roll(-3);
+        g.place(PLANE, 5);
+        assert_eq!(g.first, 0);
     }
 
     #[test]
