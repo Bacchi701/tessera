@@ -455,6 +455,14 @@ pub fn has_mouse(h: HWND) -> bool {
     unsafe { GetCapture() == h }
 }
 
+/// Un aviso o una pregunta de Tessera, encima de todo. Se ve también si se está usando otro programa:
+/// entonces Windows no deja que nadie más se ponga delante, y a `MB_TOPMOST` tampoco le hace caso. Con
+/// `MB_SYSTEMMODAL`, la ventana nace ya encima.
+pub fn say(text: &str, how: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let how = how | MB_SYSTEMMODAL | MB_SETFOREGROUND;
+    unsafe { MessageBoxW(None, PCWSTR(wide(text).as_ptr()), w!("Tessera"), how) }
+}
+
 /// Enseña u oculta una ventana propia sin cambiar cuál tapa a cuál. `ShowWindow`, además de
 /// enseñarla, la pone delante de las demás.
 pub fn set_visible(h: HWND, on: bool) {

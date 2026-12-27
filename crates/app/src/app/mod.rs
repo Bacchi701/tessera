@@ -245,7 +245,7 @@ fn take_over(only: HANDLE) -> bool {
 }
 
 fn fatal(text: &str) {
-    unsafe { MessageBoxW(None, PCWSTR(wide(text).as_ptr()), w!("Tessera"), MB_ICONERROR | MB_OK) };
+    win::say(text, MB_ICONERROR | MB_OK);
 }
 
 struct App {
