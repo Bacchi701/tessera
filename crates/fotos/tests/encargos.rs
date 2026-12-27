@@ -1,5 +1,6 @@
 //! Lo que el visor le pide a Windows, cada cosa en un proceso que termina con ella. Cambia el fondo
-//! de pantalla y la Papelera de la cuenta con la que se prueba, y los deja como estaban.
+//! de pantalla y la Papelera de la cuenta con la que se prueba, y para un momento la cola de
+//! impresión, que pide ser administrador. Lo deja todo como estaba.
 #![cfg(windows)]
 
 #[path = "../../app/tests/comun/mod.rs"]
@@ -13,7 +14,9 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use tessera_app::win::{self, hwnd};
+use windows::Win32::Foundation::{HANDLE, NTSTATUS};
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::core::{HSTRING, PCWSTR};
@@ -51,6 +54,31 @@ impl Job {
     }
 }
 
+/// Un servicio parado, que sigue al soltarlo.
+struct Stopped(HANDLE);
+
+impl Stopped {
+    fn new(service: &str) -> Stopped {
+        let out = Command::new("sc").args(["queryex", service]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let pid = text.lines().find(|l| l.contains("PID")).and_then(|l| l.rsplit(':').next()?.trim().parse().ok());
+        unsafe {
+            let it = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid.unwrap_or_else(|| panic!("{text}"))).unwrap();
+            NtSuspendProcess(it).ok().unwrap();
+            Stopped(it)
+        }
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let _ = unsafe { NtResumeProcess(self.0) };
+    }
+}
+
+windows::core::link!("ntdll.dll" "system" fn NtSuspendProcess(process: HANDLE) -> NTSTATUS);
+windows::core::link!("ntdll.dll" "system" fn NtResumeProcess(process: HANDLE) -> NTSTATUS);
+
 fn seen() -> Vec<isize> {
     win::top_level().into_iter().map(win::id).filter(|h| visible(*h)).collect()
 }
@@ -70,6 +98,13 @@ fn encargos() {
     capture("e-imprimir");
     tap(VK_ESCAPE);
     assert_eq!(job.end().0, 0);
+    // Tampoco se queda esperando a una impresora que no contesta.
+    let job = Job::start("--imprimir", &photo);
+    job.window("el asistente otra vez");
+    let queue = Stopped::new("spooler");
+    tap(VK_ESCAPE);
+    assert_eq!(job.end().0, 0);
+    drop(queue);
 
     let job = Job::start("--abrir-con", &photo);
     job.window("con qué abrirla");
