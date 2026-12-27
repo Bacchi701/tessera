@@ -98,7 +98,10 @@ impl Desk {
         let on = self.at.filter(|at| w.at(*at).and_then(|c| self.act_of(c)) == Some(PLANE));
         let g = &mut self.c.graph;
         let was = (g.view, g.pointer);
-        if let (Some(from), Some(to)) = (self.grab, self.at) {
+        // El aviso puede ser el de haber llegado aquí, de justo antes de pulsar.
+        if let (Some(from), Some(to)) = (self.grab, self.at)
+            && from != to
+        {
             let (from, to) = (points(from), points(to));
             g.drag((to.0 - from.0, to.1 - from.1));
             (self.grab, self.dragged) = (self.at, true);

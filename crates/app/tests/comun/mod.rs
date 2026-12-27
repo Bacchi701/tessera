@@ -281,6 +281,28 @@ impl Aparte {
     pub fn view(&self) -> Value {
         view_of(self.hwnd, &self.dir, self.name)
     }
+    /// Espera a que lo que enseña sea así.
+    pub fn when(&self, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        let mut last = Value::Null;
+        until(what, || {
+            last = self.view();
+            f(&last)
+        });
+        last
+    }
+    /// Dónde está lo que hace eso, si se ve.
+    pub fn place(&self, act: &str) -> Option<Rect> {
+        let v = self.view();
+        let b = v["buttons"].as_array().unwrap().iter().find(|b| b["act"] == act && b["rect"].is_object());
+        b.map(|b| rect(&b["rect"]))
+    }
+    pub fn button(&self, act: &str) -> (i32, i32) {
+        self.place(act).unwrap_or_else(|| panic!("no está {act}")).center()
+    }
+    pub fn press(&self, act: &str) {
+        let (x, y) = self.button(act);
+        click(x, y);
+    }
     /// Pulsa un elemento de su menú.
     pub fn choose(&self, text: &str) {
         choose_in(|| self.view(), text);

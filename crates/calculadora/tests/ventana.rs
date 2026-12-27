@@ -5,54 +5,26 @@
 mod comun;
 
 use comun::*;
-use serde_json::Value;
 use std::path::Path;
 use tessera_app::clipboard;
 use tessera_app::win::{self, hwnd};
 use tessera_core::config::DEFAULT;
-use tessera_core::geom::Rect;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-struct Calculadora(Aparte);
+/// Espera a que lo escrito y lo que vale sean esos.
+fn shows(c: &Aparte, line: &str, value: &str) {
+    c.when(&format!("«{line}» = {value}"), |v| v["line"] == line && v["value"] == value);
+}
 
-impl Calculadora {
-    fn view(&self) -> Value {
-        self.0.view()
-    }
-    fn when(&self, what: &str, f: impl Fn(&Value) -> bool) -> Value {
-        let mut last = Value::Null;
-        until(what, || {
-            last = self.view();
-            f(&last)
-        });
-        last
-    }
-    /// Espera a que lo escrito y lo que vale sean esos.
-    fn shows(&self, line: &str, value: &str) {
-        self.when(&format!("«{line}» = {value}"), |v| v["line"] == line && v["value"] == value);
-    }
-    /// Dónde está lo que hace eso, si se ve.
-    fn place(&self, act: &str) -> Option<Rect> {
-        let v = self.view();
-        let b = v["buttons"].as_array().unwrap().iter().find(|b| b["act"] == act && b["rect"].is_object());
-        b.map(|b| rect(&b["rect"]))
-    }
-    fn button(&self, act: &str) -> (i32, i32) {
-        self.place(act).unwrap_or_else(|| panic!("no está {act}")).center()
-    }
-    fn press(&self, act: &str) {
-        let (x, y) = self.button(act);
-        click(x, y);
-    }
-    fn is_top(&self) -> bool {
-        win::style(hwnd(self.0.hwnd)).1.contains(WS_EX_TOPMOST)
-    }
-    fn size_to(&self, w: i32, h: i32) {
-        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
-        unsafe { SetWindowPos(hwnd(self.0.hwnd), None, 0, 0, w, h, flags) }.unwrap();
-    }
+fn is_top(c: &Aparte) -> bool {
+    win::style(hwnd(c.hwnd)).1.contains(WS_EX_TOPMOST)
+}
+
+fn size_to(c: &Aparte, w: i32, h: i32) {
+    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    unsafe { SetWindowPos(hwnd(c.hwnd), None, 0, 0, w, h, flags) }.unwrap();
 }
 
 /// Todo lo que hay escrito en una carpeta.
@@ -75,22 +47,22 @@ fn se_usa_con_el_raton_y_con_el_teclado() {
         std::env::set_var("TESSERA_STATE_DIR", &dir);
     }
 
-    let c = Calculadora(Aparte::calculadora(DEFAULT));
+    let c = Aparte::calculadora(DEFAULT);
     let v = c.when("la calculadora", |v| v["page"] == "standard" && v["line"] == "");
-    assert_eq!(front(), c.0.hwnd);
-    let first = win::window_rect(hwnd(c.0.hwnd)).unwrap();
+    assert_eq!(front(), c.hwnd);
+    let first = win::window_rect(hwnd(c.hwnd)).unwrap();
     println!("{}×{}, {} botones", first.w, first.h, v["buttons"].as_array().unwrap().len());
 
     // Con el teclado, y con el ratón.
     write("1+2*3");
-    c.shows("1 + 2 × 3", "7");
+    shows(&c, "1 + 2 × 3", "7");
     assert_eq!(c.view()["done"], false);
     tap(VK_RETURN);
     c.when("el resultado", |v| v["done"] == true && v["history"] == 1);
     for act in ["Key(Digit(7))", "Key(Op(Mul))", "Key(Digit(8))", "Key(Equals)"] {
         c.press(act);
     }
-    c.shows("7 × 8", "56");
+    shows(&c, "7 × 8", "56");
     glide((2, 2));
     capture("estandar");
     // Pulsado deprisa dos veces, son dos pulsaciones.
@@ -102,34 +74,34 @@ fn se_usa_con_el_raton_y_con_el_teclado() {
         press(flags);
         wait(20);
     }
-    c.shows("55", "55");
+    shows(&c, "55", "55");
     tap(VK_BACK);
-    c.shows("5", "5");
+    shows(&c, "5", "5");
 
     // El cursor se pone donde se pulse, y ahí se escribe.
     tap(VK_ESCAPE);
     write("12+34");
-    c.shows("12 + 34", "46");
+    shows(&c, "12 + 34", "46");
     c.press("Caret(1)");
     write("9");
-    c.shows("192 + 34", "226");
+    shows(&c, "192 + 34", "226");
 
     // El clic derecho, el portapapeles y las teclas de siempre.
     let (x, y) = c.button("Caret(1)");
     right_click(x, y);
     c.when("el menú", |v| v["menu"].is_array());
-    c.0.choose("Copiar la operación");
+    c.choose("Copiar la operación");
     until("copiado", || clipboard::paste(HWND::default()) == "192 + 34");
     chord(&[VK_CONTROL, VK_C]);
     until("copiado el resultado", || clipboard::paste(HWND::default()) == "226");
     // Lo pegado va donde esté el cursor.
     clipboard::copy(HWND::default(), "0*");
     chord(&[VK_CONTROL, VK_V]);
-    c.shows("190 × 2 + 34", "414");
+    shows(&c, "190 × 2 + 34", "414");
     tap(VK_ESCAPE);
     clipboard::copy(HWND::default(), "(2 + 3) * 4 =");
     chord(&[VK_CONTROL, VK_V]);
-    c.shows("(2 + 3) × 4", "20");
+    shows(&c, "(2 + 3) × 4", "20");
     clipboard::copy(HWND::default(), "hola");
     chord(&[VK_CONTROL, VK_V]);
     c.when("el aviso", |v| v["note"].is_string());
@@ -138,7 +110,7 @@ fn se_usa_con_el_raton_y_con_el_teclado() {
     // La tecla del menú saca el de lo escrito, en la ventana.
     tap(VK_APPS);
     let v = c.when("el menú con el teclado", |v| v["menu"].is_array());
-    let inside = win::window_rect(hwnd(c.0.hwnd)).unwrap();
+    let inside = win::window_rect(hwnd(c.hwnd)).unwrap();
     let at = rect(&v["menu"][0]["rect"]).center();
     assert!(inside.contains(at.0, at.1), "{at:?} de {inside:?}");
     tap(VK_ESCAPE);
@@ -154,24 +126,24 @@ fn se_usa_con_el_raton_y_con_el_teclado() {
     chord(&[VK_CONTROL, VK_M]);
     c.when("guardado", |v| v["memory"] == 1);
     // En ancho, al lado.
-    c.size_to(860, first.h);
+    size_to(&c, 860, first.h);
     until("al lado", || c.place("Recall(0)").is_some() && c.place("Key(Digit(7))").is_some());
     capture("ancha");
 
     // Siempre encima, y como una más.
-    assert!(!c.is_top());
+    assert!(!is_top(&c));
     c.press("Top(true)");
-    until("encima", || c.is_top());
+    until("encima", || is_top(&c));
     let other = window("Otra", false);
     unsafe { SetWindowPos(hwnd(other), Some(HWND_TOP), first.x, first.y, 700, 500, SWP_SHOWWINDOW) }.unwrap();
     let mut order = win::top_level().into_iter().map(win::id);
-    assert_eq!(order.find(|h| [c.0.hwnd, other].contains(h)), Some(c.0.hwnd));
+    assert_eq!(order.find(|h| [c.hwnd, other].contains(h)), Some(c.hwnd));
     close(other);
     c.press("Top(false)");
-    until("como una más", || !c.is_top());
+    until("como una más", || !is_top(&c));
 
     // Las páginas, con el menú y con Alt.
-    c.size_to(first.w, first.h);
+    size_to(&c, first.w, first.h);
     c.when("estrecha", |v| v["open"] == false);
     c.press("Menu(Pages)");
     let v = c.when("el menú de páginas", |v| v["menu"].as_array().is_some_and(|m| m.len() >= 16));
@@ -179,7 +151,7 @@ fn se_usa_con_el_raton_y_con_el_teclado() {
     let top = rect(&v["menu"][1]["rect"]);
     assert!(top.x.abs_diff(below.x) < 30 && top.y >= below.bottom() - 2, "{top:?} de {below:?}");
     capture("paginas");
-    c.0.choose("Longitud");
+    c.choose("Longitud");
     c.when("el conversor", |v| v["page"] == "length" && v["line"] == "1");
     write("12");
     let v = c.when("doce", |v| v["line"] == "12");
@@ -206,13 +178,14 @@ fn se_usa_con_el_raton_y_con_el_teclado() {
     tap(VK_ESCAPE);
     c.when("cerrada", |v| v["open"] == false);
 
-    for (key, page) in [(VK_2, "scientific"), (VK_3, "programmer"), (VK_4, "date calculation"), (VK_1, "standard")] {
+    let pages = [(VK_2, "scientific"), (VK_3, "graphing"), (VK_4, "programmer"), (VK_5, "date calculation")];
+    for (key, page) in pages.into_iter().chain([(VK_1, "standard")]) {
         chord(&[VK_MENU, key]);
         c.when(page, |v| v["page"] == page);
         glide((2, 2));
         capture(&page.replace(' ', "-"));
     }
-    chord(&[VK_MENU, VK_4]);
+    chord(&[VK_MENU, VK_5]);
     c.when("fechas", |v| v["page"] == "date calculation");
     c.press("Dates(Field(To))");
     tap(VK_RIGHT);
@@ -220,29 +193,32 @@ fn se_usa_con_el_raton_y_con_el_teclado() {
 
     // Se pueden tener dos.
     chord(&[VK_MENU, VK_3]);
+    write("4321987x");
+    c.when("una función", |v| v["graph"]["drawn"] == 1);
+    chord(&[VK_MENU, VK_4]);
     c.when("programador", |v| v["page"] == "programmer");
     write("4321987");
     c.when("escrito", |v| v["value"].as_str().is_some_and(|t| t.starts_with('4')));
-    let two = Calculadora(Aparte::calculadora(DEFAULT));
-    assert_ne!(two.0.hwnd, c.0.hwnd);
+    let two = Aparte::calculadora(DEFAULT);
+    assert_ne!(two.hwnd, c.hwnd);
     until("otra, vacía", || win::top_level().into_iter().filter(|h| win::class(*h) == CALCULADORA).count() == 2);
     drop(two);
 
     // Recuerda la página y las medidas, y nada de lo calculado.
-    unsafe { PostMessageW(Some(hwnd(c.0.hwnd)), WM_CLOSE, Default::default(), Default::default()) }.unwrap();
-    until("cerrada del todo", || !alive(c.0.child.id()));
+    unsafe { PostMessageW(Some(hwnd(c.hwnd)), WM_CLOSE, Default::default(), Default::default()) }.unwrap();
+    until("cerrada del todo", || !alive(c.child.id()));
     std::mem::forget(c);
     let text = written(&dir);
     assert!(text.contains("\"page\":\"programmer\""), "{text}");
     for secret in ["4321987", "4,321,987", "4.321.987", "hola"] {
         assert!(!text.contains(secret), "{secret} está escrito: {text}");
     }
-    let c = Calculadora(Aparte::calculadora(DEFAULT));
+    let c = Aparte::calculadora(DEFAULT);
     let v = c.when("la misma página", |v| v["page"] == "programmer");
     assert_eq!((&v["line"], &v["history"], &v["memory"]), (&"".into(), &0.into(), &0.into()));
     c.press("Menu(Pages)");
     c.when("el menú otra vez", |v| v["menu"].is_array());
-    c.0.choose("Longitud");
+    c.choose("Longitud");
     let v = c.when("la longitud", |v| v["page"] == "length");
     assert_eq!(v["units"][1], chosen);
     let log = std::fs::read_to_string(dir.join("tessera.log")).unwrap_or_default();
