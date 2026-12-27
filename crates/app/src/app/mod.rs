@@ -77,6 +77,8 @@ const WM_ICONS: u32 = WM_APP + 11;
 const WM_ANSWER: u32 = WM_APP + 12;
 /// Terminó de ponerse o quitarse el reemplazo de las herramientas de Windows.
 const WM_REPLACED: u32 = WM_APP + 13;
+/// Hay una respuesta de quien busca los archivos.
+const WM_FILES: u32 = WM_APP + 14;
 
 pub(crate) const CLASS_MAIN: PCWSTR = w!("TesseraMain");
 
@@ -99,6 +101,7 @@ const T_TUCK: usize = 16;
 const T_PREVIEW: usize = 17;
 const T_GLASS: usize = 18;
 const T_FRONT: usize = 19;
+const T_FILES: usize = 20;
 
 /// Lo que se da a un programa ocupado para enseñar u ocultar su ventana.
 const TURN: Duration = Duration::from_secs(5);
@@ -847,6 +850,7 @@ impl App {
                 self.activity_changed();
             }
             WM_ICONS => self.refresh_icons(),
+            WM_FILES => self.files_found(),
             WM_ANSWER => self.answered(wp as isize, (lp >= 0).then_some((lp as u16 as i32, (lp >> 16) as i32))),
             m if m == self.shell_hook => {
                 if wp as u32 == HSHELL_REDRAW | HSHELL_HIGHBIT {
@@ -931,6 +935,7 @@ impl App {
             T_TUCK => self.tuck_bars(),
             T_PREVIEW => self.preview_due(),
             T_GLASS => self.follow_glass(),
+            T_FILES => self.enter_now(),
             T_STAGE => self.end_transition(),
             T_VERIFY => {
                 self.stop_timer(T_VERIFY);

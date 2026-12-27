@@ -76,6 +76,8 @@ pub struct Start<'a> {
     pub height: f32,
     pub scroll: f32,
     pub spanish: bool,
+    /// Se buscan también archivos.
+    pub files: bool,
     /// Segundo clic pendiente para apagar o reiniciar.
     pub confirm: Option<Power>,
     pub loading: bool,
@@ -186,7 +188,11 @@ pub fn start(v: &Start, k: &Look, m: &dyn Measure) -> ((f32, f32), Scene) {
     let at = RectF::new(field.x + 48.0, field.y, INNER - 64.0, FIELD);
     let caret = |x: f32| RectF::new(x, at.y + 13.0, 1.5, FIELD - 26.0);
     if v.query.is_empty() {
-        let hint = tr("Busca un programa, una cuenta o en la web", "Search apps, sums or the web");
+        let hint = if v.files {
+            tr("Busca un programa, un archivo, una cuenta o en la web", "Search apps, files, sums or the web")
+        } else {
+            tr("Busca un programa, una cuenta o en la web", "Search apps, sums or the web")
+        };
         s.text(at, hint, &font, k.dim, Align::Left);
         s.rect(caret(at.x - 3.0), 0.0, k.accent);
     } else {
@@ -348,6 +354,7 @@ mod tests {
             height,
             scroll,
             spanish: true,
+            files: true,
             confirm: Some(Power::ShutDown),
             loading: false,
         };
