@@ -147,6 +147,15 @@ pub fn draw(c: &Calculator, room: (f32, f32), by: f32, k: &Look, m: &dyn Measure
     (v.s, v.acts)
 }
 
+/// Hasta dónde se baja la lista al abrirla, para que la medida elegida se vea en medio.
+pub fn start(c: &Calculator, drawn: &Scene) -> f32 {
+    let list = drawn.ops.iter().find_map(|o| if let crate::ui::Op::Scroll(s) = o { *s } else { None });
+    let (Some(list), Some((family, (from, to)))) = (list, c.family()) else { return 0.0 };
+    let high = list.long / family.units.len() as f32;
+    let middle = high * (if c.from { from } else { to } as f32 + 0.5);
+    (middle - list.clip.h / 2.0).min(list.long - list.clip.h).max(0.0)
+}
+
 impl View<'_> {
     fn say(&self, es: &'static str, en: &'static str) -> &'static str {
         self.c.say((es, en))
@@ -1054,6 +1063,7 @@ mod tests {
     use crate::calculator::{Shift, What};
     use crate::panels::tests::{Mono, inside, look};
     use crate::ui::{Hit, Op};
+    use crate::units::FAMILIES;
 
     const ES: Marks = Marks { point: ',', group: Some('.') };
     /// La más pequeña que puede ser, la de serie, estrechas y altas, y a los dos lados de donde cabe
@@ -1695,6 +1705,34 @@ mod tests {
     }
 
     /// Todo lo que se puede hacer con el teclado o con los menús está también a la vista.
+    #[test]
+    fn la_medida_elegida_se_ve_al_abrir_la_lista() {
+        for room in [MIN, SIZE, (WIDE, 500.0), (900.0, 700.0)] {
+            for n in 0..FAMILIES.len() {
+                for unit in 0..FAMILIES[n].units.len() {
+                    let mut c = new(Page::Units(n));
+                    c.units[n] = (usize::from(unit == 0), unit);
+                    c.act(Act::Choose(false));
+                    let first = draw(&c, room, 0.0, &look(), &Mono).0;
+                    let by = start(&c, &first);
+                    let (s, acts) = draw(&c, room, by, &look(), &Mono);
+                    let list = s.ops.iter().find_map(|o| if let Op::Scroll(Some(l)) = o { Some(*l) } else { None });
+                    let list = list.unwrap();
+                    assert!((0.0..=(list.long - list.clip.h).max(0.0)).contains(&by), "{by} de {list:?}");
+                    let hit = buttons(&s, &acts).find(|(_, a)| *a == Act::Unit(unit)).unwrap().0;
+                    let seen = hit.seen().map_or(0.0, |r| r.h);
+                    assert!(seen >= UNIT - 5.0, "{} de {} en {room:?}: {seen}", unit, FAMILIES[n].name.0);
+                }
+            }
+        }
+        // Las demás listas empiezan por lo último que se ha hecho.
+        let mut c = new(Page::Standard);
+        typed(&mut c, "1+1=");
+        c.act(Act::Tab(Tab::History));
+        assert_eq!(start(&c, &drawn(&c, SIZE).0), 0.0);
+        assert_eq!(start(&c, &Scene::default()), 0.0);
+    }
+
     #[test]
     fn cada_pagina_tiene_lo_suyo() {
         let has = |c: &Calculator, act: Act| {

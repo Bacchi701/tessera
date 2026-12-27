@@ -142,6 +142,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-calculadora"
+version = "0.10.0"
+dependencies = [
+ "serde_json",
+ "tessera",
+ "tessera-core",
+ "windows",
+ "winresource",
+]
+
+[[package]]
 name = "tessera-core"
 version = "0.10.0"
 dependencies = [

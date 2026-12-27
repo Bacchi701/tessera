@@ -250,6 +250,7 @@ pub struct Aparte {
 
 pub const FOTOS: &str = "TesseraFotos";
 pub const DISCO: &str = "TesseraDisco";
+pub const CALCULADORA: &str = "TesseraCalculadora";
 
 impl Aparte {
     /// El visor de fotos. Sin ninguna, se abre vacío.
@@ -259,6 +260,9 @@ impl Aparte {
     /// El mapa del disco. Sin ninguna carpeta, el del disco de Windows.
     pub fn disco(config: &str, dir: Option<&Path>) -> Self {
         Self::start("disco", DISCO, config, dir)
+    }
+    pub fn calculadora(config: &str) -> Self {
+        Self::start("calculadora", CALCULADORA, config, None)
     }
     fn start(name: &'static str, class: &str, config: &str, target: Option<&Path>) -> Self {
         let (dir, own) = place(config);

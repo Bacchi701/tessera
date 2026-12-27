@@ -265,8 +265,13 @@ impl Window {
 
     /// Vuelve al principio de una vez: lo que se enseña es otra cosa.
     pub fn top(&mut self) {
+        self.jump(0.0);
+    }
+
+    /// Lo mismo, pero con la lista ya bajada.
+    pub fn jump(&mut self, by: f32) {
         (self.focus, self.unseen, self.stale) = (None, false, true);
-        self.scroll = Track::new(0.0);
+        self.scroll = Track::new(by);
     }
 
     /// Mueve la lista lo que la rueda. Con tablero la rueda es del programa, y la usa si quiere.
@@ -459,6 +464,13 @@ impl Window {
 
     pub fn hwnd(&self) -> HWND {
         self.surface.hwnd
+    }
+
+    /// Siempre encima de las demás ventanas, o como una más.
+    pub fn stay_on_top(&self, on: bool) {
+        let place = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        let _ = unsafe { SetWindowPos(self.surface.hwnd, Some(place), 0, 0, 0, 0, flags) };
     }
 
     pub fn settings(&self) -> &Settings {
@@ -1238,8 +1250,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 SetCursor(None);
                 return LRESULT(1);
             }
-            // Alt+Intro lo atiende el programa: que Windows no pite.
-            WM_SYSCHAR if wp.0 as u16 == VK_RETURN.0 => {}
+            // Alt con una tecla lo atiende el programa: que Windows no pite. Con el espacio saca el menú
+            // de la ventana.
+            WM_SYSCHAR if wp.0 as u16 != VK_SPACE.0 => {}
             WM_DROPFILES => {}
             WM_ENTERSIZEMOVE => MODAL.set(true),
             WM_EXITSIZEMOVE => MODAL.set(false),
