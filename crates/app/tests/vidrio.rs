@@ -146,6 +146,57 @@ fn deja_ver_lo_de_detras() {
         until("el teclado vuelve del menú", || front() == a);
     }
 
+    // En la vista general se ve a través de la tira y de los menús lo que hay en ella, y no las
+    // ventanas de verdad, que siguen debajo en su sitio.
+    paint(a, 0x1010E0, false);
+    let warm_at = |(x, y): (i32, i32)| {
+        let c = pixel(x, y);
+        (c & 255) as i32 - (c >> 16 & 255) as i32
+    };
+    let card = || {
+        let all = state()["overview"]["windows"].as_array().cloned().unwrap_or_default();
+        all.iter().find(|w| w["window"] == a).map(|w| rect(&w["rect"]))
+    };
+    let _ = unsafe { SetCursorPos(full.w / 2, full.h - 4) };
+    chord(&[VK_LWIN, VK_TAB]);
+    until("vista general", || card().is_some());
+    wait(900);
+    // Un trozo de la tira sin nada escrito, encima de la ventana de verdad.
+    let new = t.button("Workspace(2)").unwrap();
+    let strip = (new.right() - 5, new.bottom() - 5);
+    assert!(win::visible_rect(hwnd(a)).unwrap().contains(strip.0, strip.1), "{strip:?}");
+    capture("v-vista");
+    println!("la tira se ve {} de roja", warm_at(strip));
+    assert!(warm_at(strip) < 20, "en la tira asoma una ventana que no está ahí");
+    // Lo que se lleva por debajo sí se ve, y al apartarlo deja de verse.
+    let from = card().unwrap().center();
+    glide(from);
+    press(MOUSEEVENTF_LEFTDOWN);
+    wait(60);
+    glide((strip.0, new.bottom() + 10));
+    until("pasa por debajo de la tira", || warm_at(strip) > 40);
+    capture("v-vista-arrastre");
+    glide(from);
+    until("se aparta de la tira", || warm_at(strip) < 20);
+    // Con Escape se deja de llevar, y soltar entonces el botón no elige nada.
+    tap(VK_ESCAPE);
+    press(MOUSEEVENTF_LEFTUP);
+    wait(600);
+    let (x, y) = card().unwrap().center();
+    right_click(x, y);
+    until("menú de la ventana", || t.item("Cerrar").is_some());
+    wait(500);
+    capture("v-vista-menu");
+    let menu = win::window_rect(hwnd(state()["menu"][0]["window"].as_i64().unwrap() as isize)).unwrap();
+    // Junto al puntero, salga hacia donde salga.
+    let near = (x.clamp(menu.x + 4, menu.right() - 4), y.clamp(menu.y + 20, menu.bottom() - 20));
+    println!("el menú se ve {} de rojo", warm_at(near));
+    assert!(warm_at(near) > 40, "el menú no enseña la ventana que tiene detrás");
+    tap(VK_ESCAPE);
+    until("sin menú de la ventana", || t.item("Cerrar").is_none());
+    tap(VK_ESCAPE);
+    until("fuera de la vista", || state()["overview"].is_null() && front() == a);
+
     // Quieto no trabaja nadie.
     wait(2500);
     let before = stats();

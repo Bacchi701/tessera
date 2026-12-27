@@ -73,6 +73,15 @@ fn opacity(h: HWND) -> u8 {
     if known.is_ok() && flags.contains(LWA_ALPHA) { alpha } else { 255 }
 }
 
+/// Lo que la vista general enseña en lugar de las ventanas de una pantalla, que siguen debajo.
+pub struct Scene {
+    /// Quién lo enseña, y la parte de la pantalla que tapa.
+    pub stage: isize,
+    pub area: Rect,
+    /// Las ventanas, de la de más arriba a la de más abajo, y dónde se ve cada una.
+    pub windows: Vec<(isize, Rect)>,
+}
+
 /// La imagen viva de una ventana.
 struct Shot {
     of: Sight,
@@ -124,6 +133,7 @@ pub struct View {
     panes: RefCell<Vec<(isize, Rect)>>,
     /// Alguna ventana no tiene imagen solo porque la tapa otra.
     covered: Cell<bool>,
+    scene: RefCell<Option<Scene>>,
 }
 
 impl View {
@@ -147,6 +157,7 @@ impl View {
                 shots: RefCell::default(),
                 panes: RefCell::default(),
                 covered: Cell::new(false),
+                scene: RefCell::default(),
             };
             Ok((compositor, view))
         }
@@ -227,13 +238,33 @@ impl View {
         if same { Ok(()) } else { self.commit() }
     }
 
-    /// Una ventana se ha movido o cambia de tamaño. Mientras se arrastra pasa en cada cuadro:
-    /// si se puede, solo se mira esa.
+    /// Se abre o cambia la vista general, o se cierra.
+    pub fn stage(&self, scene: Option<Scene>) -> Result<()> {
+        self.scene.replace(scene);
+        self.refresh()
+    }
+
+    /// Una ventana se ha movido o cambia de tamaño.
     pub fn moved(&self, h: HWND) -> Result<()> {
         let Some(at) = win::visible_rect(h).filter(|_| self.is_seen()) else { return Ok(()) };
+        if self.scene.borrow().is_some() { self.refresh() } else { self.follow(win::id(h), at) }
+    }
+
+    /// La vista general lleva una ventana agarrada con el ratón.
+    pub fn carry(&self, window: isize, at: Rect) -> Result<()> {
+        if let Some(s) = self.scene.borrow_mut().as_mut() {
+            s.windows.retain(|w| w.0 != window);
+            s.windows.insert(0, (window, at));
+        }
+        if self.is_seen() { self.follow(window, at) } else { Ok(()) }
+    }
+
+    /// Una ventana se ve ahora en otro sitio. Mientras se arrastra pasa en cada cuadro: si se
+    /// puede, solo se mira esa.
+    fn follow(&self, window: isize, at: Rect) -> Result<()> {
         let near = self.panes.borrow().iter().any(|(_, area)| area.overlap(&at).is_some());
         let mut shots = self.shots.borrow_mut();
-        match shots.iter_mut().find(|s| s.of.window == win::id(h)) {
+        match shots.iter_mut().find(|s| s.of.window == window) {
             Some(s) if s.of.at == at => return Ok(()),
             // Sigue detrás y no puede destapar a ninguna.
             Some(s) if near && !self.covered.get() => {
@@ -255,14 +286,22 @@ impl View {
         // aparte, los vidrios de Tessera: si uno viera al otro, se redibujarían los dos sin parar.
         let apart = unsafe { FindWindowW(crate::app::CLASS_MAIN, None) }.is_ok_and(|h| win::pid(h) != me);
         let own = |h| win::pid(h) == me || (apart && win::class(h) == "TesseraGlass");
-        let panes = self.panes.borrow();
+        let (panes, scene) = (self.panes.borrow(), self.scene.borrow());
         let (mut through, mut out) = (Through::default(), vec![]);
+        let mut hidden = None;
         for h in win::top_level() {
             if let Some((_, area)) = panes.iter().find(|(p, _)| *p == win::id(h)) {
                 through.pane(*area);
+            } else if let Some(s) = scene.as_ref().filter(|s| s.stage == win::id(h)) {
+                if unsafe { IsWindowVisible(h) }.as_bool() {
+                    let shown = s.windows.iter().filter(|(_, at)| through.window(*at, Some(*at)));
+                    out.extend(shown.map(|&(window, at)| Sight { window, at, alpha: 255 }));
+                    hidden = Some(s.area);
+                }
             } else if h != desktop
                 && !own(h)
                 && let Some((w, solid)) = sight(h)
+                && hidden.is_none_or(|area: Rect| area.overlap(&w.at).is_none())
                 && through.window(w.at, solid)
             {
                 out.push(w);

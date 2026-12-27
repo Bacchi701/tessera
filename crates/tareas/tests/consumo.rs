@@ -98,8 +98,10 @@ fn cumple_las_metas() {
     let _ = noise.kill();
     let _ = noise.wait();
     assert_eq!(read, 0, "lee aunque no se vea");
-    // Solo tiene sentido que ocupe su lugar si gasta menos.
-    assert!(list.own < theirs.own && list.ram < theirs.ram, "{list:?} frente a {theirs:?}");
+    // Solo tiene sentido que ocupe su lugar si gasta menos, contando lo que hace trabajar a
+    // Windows su vidrio.
+    let all = |c: &Cost| c.own + c.dwm;
+    assert!(all(&list) < all(&theirs) && list.ram < theirs.ram, "{list:?} frente a {theirs:?}");
     assert!(list.ram < 20.0 && meters.ram < 25.0, "{list:?} {meters:?}");
     assert!(list.own < 3.0 && meters.own < 5.0 && away.own < 0.1, "{list:?} {meters:?} {away:?}");
     assert!(best < 1000, "{best} ms");

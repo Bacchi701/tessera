@@ -98,6 +98,9 @@ impl App {
             self.patient = true;
             self.timer(T_STAGE, ms);
         }
+        if view.is_some() {
+            self.show_through();
+        }
         played.then_some(curtains)
     }
 

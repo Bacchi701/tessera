@@ -1682,6 +1682,9 @@ impl App {
         }
         let style = Style { kind: g.style, tone: self.settings.look.background, saturation: g.saturation };
         self.glazier.set((g.enabled && why.is_none()).then_some(style));
+        if self.overview.is_some() {
+            self.show_through();
+        }
         if self.glazier.glass.is_some() {
             // Para comprobar que se ha puesto bien; lo de detrás ya lo ha mirado.
             self.glass_due = false;
