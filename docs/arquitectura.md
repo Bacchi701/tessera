@@ -120,7 +120,7 @@ uno dormido, de menos de 1 MB.
   sesión bloqueada o la pantalla apagada. El ahorro de batería quita las animaciones.
 
 Los límites se comprueban en cada cambio: `crates/app/tests/consumo.rs` falla si el
-programa pasa de 16 MB o del 0,5 % de un núcleo en reposo, o si los paneles no devuelven
+programa pasa de 8 MB o del 0,5 % de un núcleo en reposo, o si los paneles no devuelven
 lo que ocuparon.
 
 ## Inicio
@@ -181,8 +181,9 @@ de Tessera solo con el reemplazo puesto.
   puede dejar el equipo sin responder. Finalizar un árbol de procesos enseña antes cuáles son.
 - **Ventana.** `frame.rs` es una ventana corriente con el marco de Windows, el dibujo de los
   paneles y el mismo vidrio. Entra en el mosaico como cualquier otra.
-- **Límites comprobados** (`crates/tareas/tests/consumo.rs`): 20 MB y 3 % de un núcleo con
-  cualquiera de las listas a la vista, 25 MB y 5 % con las gráficas, y 0,1 % sin verse.
+- **Límites comprobados** (`crates/tareas/tests/consumo.rs`): 12 MB con la lista de
+  procesos a la vista y 15 con las demás páginas; 3 % de un núcleo, 5 con las gráficas y 0,1 sin
+  verse.
 
 ## Visor de fotos
 
@@ -206,7 +207,7 @@ Es un programa aparte, con la misma ventana (`frame.rs`) que el Administrador de
 - **Con cuál se abren tus fotos** (`photos.rs`) lo eliges tú en la Configuración de Windows, que no
   deja que un programa lo cambie. Tessera solo se apunta en esa lista, en tu cuenta y sin permisos
   de administrador, y se borra de ella con `photos = false` o al dejar Windows como estaba.
-- **Límites comprobados** (`crates/fotos/tests/consumo.rs`): 16 MB y 0,1 % de un núcleo con una foto
+- **Límites comprobados** (`crates/fotos/tests/consumo.rs`): 8 MB y 0,1 % de un núcleo con una foto
   de 24 megapíxeles a la vista, y lo mismo minimizado.
 
 ## Mapa del disco
@@ -233,7 +234,7 @@ Papelera lo que se le pida.
 - **Lo que no se ofrece borrar**: lo de Windows, los programas, las carpetas de cada usuario y lo
   marcado como del sistema. Tampoco nada antes de haberlo leído todo, ni lo que tenga un nombre
   acabado en punto o en espacio: Windows se lo quita, y borraría otra cosa.
-- **Límites comprobados** (`crates/disco/tests/consumo.rs`): 24 MB y 0,1 % de un núcleo con la
+- **Límites comprobados** (`crates/disco/tests/consumo.rs`): 18 MB y 0,1 % de un núcleo con la
   carpeta de Windows entera ya leída, y lo mismo minimizado.
 
 ## Calculadora
@@ -253,7 +254,7 @@ Windows, y las que se escriben en el inicio de Tessera las hace el mismo código
   hasta donde se ve. Lo que pide el ratón se hace una vez por cuadro, aunque avise más veces.
 - **Comparada con otros programas**: las cuentas y las funciones, con `decimal` y `mpmath`, y los
   conversores, con `pint`, todos de Python.
-- **Límites comprobados** (`crates/calculadora/tests/consumo.rs`): 12 MB y 0,05 % de un núcleo
+- **Límites comprobados** (`crates/calculadora/tests/consumo.rs`): 6 MB y 0,05 % de un núcleo
   quieta, también con una gráfica a la vista, y lo mismo minimizada.
 
 ## En el lugar de las herramientas de Windows

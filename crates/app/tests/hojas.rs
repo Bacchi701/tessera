@@ -80,7 +80,7 @@ fn seen(what: &str, points: &[((f32, f32), Color)]) {
                 .zip(&now)
                 .map(|((p, c), n)| format!("{p:?} se ve {n:06x} y no {:06x}", screen(*c)))
                 .collect();
-            panic!("{what}: {bad:#?}");
+            panic!("{what}: {bad:#?}\n{}", on_screen());
         }
     }
 }
@@ -275,8 +275,12 @@ fn hosted() {
     let r = Renderer::new().unwrap();
     let mut s = Surface::framed(CLASS, "Botones", AT, 1.0, true).unwrap();
     let h = s.hwnd;
+    // Si lo último se pulsó en otro programa, Windows no hace caso de ponerla encima, y no lo dice.
+    // Quitarla antes, aunque no lo esté, basta para que sí.
     let up = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-    unsafe { SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, up) }.unwrap();
+    for order in [HWND_NOTOPMOST, HWND_TOPMOST] {
+        unsafe { SetWindowPos(h, Some(order), 0, 0, 0, 0, up) }.unwrap();
+    }
     let board = Rc::new(RefCell::new(Board::new(h).unwrap()));
     s.host(board.clone(), 9);
     {

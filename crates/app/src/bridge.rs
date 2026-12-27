@@ -61,9 +61,7 @@ pub fn run(key: &str) -> i32 {
         Err(e) if e == ERROR_CANCELLED => 0,
         Err(e) => {
             let why = std::io::Error::from_raw_os_error(e.0 as i32);
-            let text = wide(&format!("No se pudo abrir {}.\n\n{why}", own.original()));
-            let how = MB_OK | MB_ICONERROR | MB_SETFOREGROUND;
-            unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Tessera"), how) };
+            win::say(&format!("No se pudo abrir {}.\n\n{why}", own.original()), MB_OK | MB_ICONERROR);
             1
         }
     }

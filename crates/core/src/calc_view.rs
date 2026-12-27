@@ -183,6 +183,7 @@ pub fn draw(c: &mut Calculator, room: (f32, f32), by: f32, k: &Look, m: &dyn Mea
         c.graph.place(p.plane, p.rows);
     }
     let mut v = View { c, k, m, s: Scene::default(), acts: vec![], ems: BTreeMap::new() };
+    v.s.rect(RectF::new(0.0, 0.0, room.0, room.1), 0.0, k.background);
     if let Some(p) = parts {
         v.graph(&p, by);
         return (v.s, v.acts);
@@ -1779,6 +1780,19 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Sin él, lo que no tapa ningún botón se ve negro; y con un tema claro no se lee nada.
+    #[test]
+    fn todo_va_sobre_el_fondo_del_tema() {
+        for (what, c) in states() {
+            for room in ROOMS {
+                let (s, _) = drawn(&c, room);
+                let whole = RectF::new(0.0, 0.0, room.0, room.1);
+                let is_back = matches!(&s.ops[0], Op::Rect { rect, radius: 0.0, color } if *rect == whole && *color == look().background);
+                assert!(is_back, "{:?}, {what}, {room:?}: {:?}", c.page, s.ops[0]);
+            }
+        }
     }
 
     #[test]

@@ -75,6 +75,18 @@ fn se_usa_con_el_raton_y_con_el_teclado() {
         wait(20);
     }
     shows(&c, "55", "55");
+    // También si está ocupada y le llega junto todo menos soltar la segunda.
+    tap(VK_ESCAPE);
+    c.when("nada escrito", |v| v["line"] == "");
+    thread_of(hwnd(c.hwnd), true);
+    for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_LEFTDOWN] {
+        press(flags);
+        wait(20);
+    }
+    thread_of(hwnd(c.hwnd), false);
+    wait(200);
+    press(MOUSEEVENTF_LEFTUP);
+    shows(&c, "55", "55");
     tap(VK_BACK);
     shows(&c, "5", "5");
 
@@ -221,6 +233,18 @@ fn se_usa_con_el_raton_y_con_el_teclado() {
     c.choose("Longitud");
     let v = c.when("la longitud", |v| v["page"] == "length");
     assert_eq!(v["units"][1], chosen);
+    drop(c);
+
+    // En claro y sin vidrio, lo que no tapa ningún botón es del color del tema.
+    let plain = light_theme().replace("[glass]\nenabled = true", "[glass]\nenabled = false");
+    assert_ne!(plain, light_theme());
+    std::fs::write(dir.join("tessera.toml"), &plain).unwrap();
+    let c = Aparte::calculadora(&plain);
+    c.when("la longitud, en claro", |v| v["page"] == "length" && v["glass"].is_null());
+    glide((2, 2));
+    let key = c.place("Key(Digit(7))").unwrap();
+    until("el fondo del tema", || looks((key.x - 2, key.center().1), 0xF9F5F4));
+    capture("clara");
     let log = std::fs::read_to_string(dir.join("tessera.log")).unwrap_or_default();
     assert_eq!(log, "", "no tenía nada que contar");
     drop(c);

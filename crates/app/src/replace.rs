@@ -409,13 +409,6 @@ pub fn change(on: bool, owner: HWND) -> Outcome {
     }
 }
 
-pub fn say(text: &str, how: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    let text = wide(text);
-    // Encima de todo: Tessera está colocando ventanas y alguna la taparía.
-    let how = how | MB_SETFOREGROUND | MB_TOPMOST;
-    unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Tessera"), how) }
-}
-
 /// Lo ofrece una vez por herramienta al abrir la versión que la trae; después queda en el menú de
 /// Tessera. Si se quedó a medias, ofrece quitarlo, no repararlo: si el archivo lo borró un antivirus,
 /// volver a ponerlo sería insistir. Dice si preguntó algo.
@@ -424,8 +417,8 @@ pub fn offer() -> bool {
     let state = state();
     if state == State::Broken {
         let text = "Falta una pieza de Tessera y las herramientas de Windows a las que reemplaza no se abren.\n\n¿Quieres dejarlas como estaban? Windows te pedirá confirmación.";
-        if say(text, MB_YESNO | MB_ICONWARNING) == IDYES {
-            say(&change(false, HWND::default()).text(), MB_OK | MB_ICONINFORMATION);
+        if win::say(text, MB_YESNO | MB_ICONWARNING) == IDYES {
+            win::say(&change(false, HWND::default()).text(), MB_OK | MB_ICONINFORMATION);
         }
         return true;
     }
@@ -441,8 +434,8 @@ pub fn offer() -> bool {
     if paths::save(ASKED, &asked).is_err() {
         return false;
     }
-    if say(&question(&ready, state != State::Off), MB_YESNO | MB_ICONQUESTION) == IDYES {
-        say(&change(true, HWND::default()).text(), MB_OK | MB_ICONINFORMATION);
+    if win::say(&question(&ready, state != State::Off), MB_YESNO | MB_ICONQUESTION) == IDYES {
+        win::say(&change(true, HWND::default()).text(), MB_OK | MB_ICONINFORMATION);
     }
     true
 }
