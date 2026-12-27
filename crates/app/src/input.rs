@@ -1,10 +1,11 @@
-//! Tecla Windows, sus combinaciones, Alt+Tab y Ctrl+Mayús+Esc. Windows no deja registrarlas como
-//! atajos, así que hace falta un gancho de teclado. Se limita a ellas: las demás teclas
+//! Tecla Windows, sus combinaciones, Alt+Tab, Ctrl+Mayús+Esc y la tecla de la calculadora. Windows no
+//! deja registrarlas como atajos, así que hace falta un gancho de teclado. Se limita a ellas: las demás teclas
 //! pasan sin mirarse, no se guarda nada y vive en un hilo propio para no retrasar a
 //! nadie. Se puede desactivar en `[keyboard]` y se retira durante los juegos.
 
 use crate::app::WM_KEYS;
-use crate::{programs, win};
+use crate::programs::{self, CALCULATOR, TASKS};
+use crate::win;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::channel;
@@ -50,12 +51,20 @@ pub struct Watch {
     pub help: bool,
     /// Ctrl+Mayús+Esc abre el Administrador de tareas de Tessera.
     pub tasks: bool,
+    /// La tecla de la calculadora abre la de Tessera.
+    pub calculator: bool,
     pub shortcuts: Vec<Shortcut>,
 }
 
 static NOTIFY: AtomicIsize = AtomicIsize::new(0);
-static WATCH: RwLock<Watch> =
-    RwLock::new(Watch { win: false, alt_tab: false, help: false, tasks: false, shortcuts: Vec::new() });
+static WATCH: RwLock<Watch> = RwLock::new(Watch {
+    win: false,
+    alt_tab: false,
+    help: false,
+    tasks: false,
+    calculator: false,
+    shortcuts: Vec::new(),
+});
 /// La ventana activa está en el mosaico.
 pub static TILED: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
@@ -215,14 +224,19 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WIN_DOWN.store(false, Relaxed);
     }
     let alt = k.flags.contains(LLKHF_ALTDOWN);
-    if key == VK_ESCAPE && down && !alt && is_down(VK_CONTROL) && is_down(VK_SHIFT) && wanted(|w| w.tasks) {
-        // Desde aquí mismo: así responde aunque el resto de Tessera estuviera parado.
-        let windows = programs::task_manager();
-        if let Some(own) = programs::stand_in(&windows) {
-            HELD.store(k.vkCode, Relaxed);
-            programs::open_own(own, &[], windows);
-            return LRESULT(1);
-        }
+    let tasks = || key == VK_ESCAPE && !alt && is_down(VK_CONTROL) && is_down(VK_SHIFT) && wanted(|w| w.tasks);
+    let own = match down {
+        true if tasks() => Some(TASKS),
+        true if key == VK_LAUNCH_APP2 && wanted(|w| w.calculator) => Some(CALCULATOR),
+        _ => None,
+    };
+    // Desde aquí mismo: así responde aunque el resto de Tessera estuviera parado.
+    if let Some(own) = own
+        && let Some(exe) = own.path()
+    {
+        HELD.store(k.vkCode, Relaxed);
+        programs::open_own(exe, &[], own.original());
+        return LRESULT(1);
     }
     if SWITCHING.load(Relaxed) && down && !alt {
         // Alt se soltó sin que llegara el aviso, por ejemplo con Ctrl+Alt+Supr.

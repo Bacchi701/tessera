@@ -5,21 +5,26 @@
 //! hace «Replace Task Manager» en Process Explorer. Aquí apunta al puente ([`crate::bridge`]),
 //! una copia de este ejecutable en Archivos de programa, donde los demás no pueden cambiarla.
 //!
+//! El valor vale para todos los programas con ese nombre, estén donde estén. Si puede haberlos de
+//! otros, la clave se reparte según la ruta (`UseFilter`) y solo se cambian los de Windows.
+//!
 //! O queda entero o no queda nada, y lo que haya puesto otro programa no se toca.
 
-use crate::programs::{self, OWN, Own};
+use crate::programs::{OWN, Own, TASKS};
 use crate::win::{self, wide};
 use crate::{bridge, frame, helper, log, paths};
 use std::io::{Error, ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use tessera_core::bridge::{ORDER, PROBE, State, Whose, is_bridge, state as state_of, value, whose};
+use tessera_core::bridge::{
+    Found, ORDER, PROBE, Part, State, Whose, is_bridge, is_piece, piece, state as state_of, value,
+};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{PCWSTR, PWSTR, w};
 
 /// Lo pone. Las tres se ejecutan ya como administrador.
 pub const PUT: &str = "--sustituir";
@@ -29,25 +34,28 @@ pub const BACK: &str = "--devolver";
 pub const LEAVE: &str = "--dejar";
 
 /// El número sube cuando cambia lo que hace el puente.
-const FILE: &str = "puente-1.exe";
+const FILE: &str = "puente-2.exe";
 const KEYS: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
 const VALUE: PCWSTR = w!("Debugger");
+/// Con un 1, Windows mira las partes de la clave, y cada una habla de un solo archivo.
+const FILTER: PCWSTR = w!("UseFilter");
+const PATH: PCWSTR = w!("FilterFullPath");
 
 // ------------------------------------------------------------------- mirar
 
-fn key(own: &Own) -> Vec<u16> {
-    let name = own.replaces.rsplit('\\').next().unwrap_or(own.replaces).to_lowercase();
-    wide(&format!(r"{KEYS}\{name}"))
+fn key(own: &Own) -> String {
+    let path = own.original();
+    format!(r"{KEYS}\{}", path.rsplit('\\').next().unwrap_or(&path).to_lowercase())
 }
 
-/// Lo que hay puesto; vacío si nada.
-fn read(own: &Own) -> String {
-    let key = key(own);
+/// Un texto del registro; vacío si no está.
+fn text(key: &str, name: PCWSTR) -> String {
+    let key = wide(key);
     let mut buf = vec![0u16; 1024];
     let mut n = size_of_val(&buf[..]) as u32;
     let r = unsafe {
         let to = Some(buf.as_mut_ptr() as _);
-        RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), VALUE, RRF_RT_REG_SZ, None, to, Some(&mut n))
+        RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), name, RRF_RT_REG_SZ, None, to, Some(&mut n))
     };
     match r {
         ERROR_SUCCESS => String::from_utf16_lossy(&buf[..n as usize / 2]).trim_end_matches('\0').into(),
@@ -57,48 +65,90 @@ fn read(own: &Own) -> String {
     }
 }
 
-/// La clave reparte según la ruta del programa: la escribió alguien que sabe lo que quiere.
-fn filtered(own: &Own) -> bool {
-    let key = key(own);
-    let r = unsafe {
-        let key = PCWSTR(key.as_ptr());
-        RegGetValueW(HKEY_LOCAL_MACHINE, key, w!("UseFilter"), RRF_RT_ANY, None, None, None)
-    };
+fn has(key: &str, name: PCWSTR) -> bool {
+    let key = wide(key);
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), name, RRF_RT_ANY, None, None, None) };
     r != ERROR_FILE_NOT_FOUND
+}
+
+/// Los nombres de lo que hay dentro de una clave.
+fn inside(key: &str) -> Vec<String> {
+    let key = wide(key);
+    let mut out = vec![];
+    unsafe {
+        let mut k = HKEY::default();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), None, KEY_READ, &mut k) != ERROR_SUCCESS {
+            return out;
+        }
+        // Un nombre no pasa de 255 letras.
+        let mut name = [0u16; 256];
+        for i in 0..256 {
+            let mut n = name.len() as u32;
+            let to = Some(PWSTR(name.as_mut_ptr()));
+            if RegEnumKeyExW(k, i, to, &mut n, None, None, None, None) != ERROR_SUCCESS {
+                break;
+            }
+            out.push(String::from_utf16_lossy(&name[..n as usize]));
+        }
+        let _ = RegCloseKey(k);
+    }
+    out
+}
+
+/// Lo que hay puesto en el lugar de una herramienta.
+fn find(own: &Own) -> Found {
+    let key = key(own);
+    let part = |name: String| {
+        let at = format!(r"{key}\{name}");
+        Part { path: text(&at, PATH), value: text(&at, VALUE), name }
+    };
+    Found { value: text(&key, VALUE), filter: has(&key, FILTER), parts: inside(&key).into_iter().map(part).collect() }
+}
+
+/// Los archivos de los que se habla uno a uno. Ninguno: de todos los que se llamen así.
+fn files(own: &Own) -> Vec<String> {
+    if own.exact { own.originals() } else { vec![] }
 }
 
 fn folder() -> Option<(PathBuf, String)> {
     helper::dir().map(|d| (d.clone(), d.display().to_string()))
 }
 
+/// Las que Windows tiene.
+fn tools() -> impl Iterator<Item = &'static Own> {
+    OWN.iter().filter(|o| Path::new(&o.original()).is_file())
+}
+
+/// Lo que ha puesto otro programa en su lugar.
+fn theirs(own: &Own) -> Option<String> {
+    let dir = folder().map_or(String::new(), |(_, name)| name);
+    let other = |w| if let Whose::Other(v) = w { Some(v.to_string()) } else { None };
+    find(own).whose(&files(own), &dir, own.key).into_iter().find_map(other)
+}
+
 /// Nadie la reemplaza todavía.
 fn free(own: &Own) -> bool {
-    read(own).is_empty() && !filtered(own)
+    find(own).whose(&files(own), "", own.key).iter().all(|w| *w == Whose::Nobody)
 }
 
 /// El nombre del puente, si el que hay puesto es de Tessera.
 fn ours(own: &Own, dir: &str) -> Option<String> {
-    match whose(&read(own), dir, own.key) {
-        Whose::Ours(f) => Some(f.into()),
-        _ => None,
-    }
+    let file = |w| if let Whose::Ours(f) = w { Some(f.to_string()) } else { None };
+    find(own).whose(&files(own), dir, own.key).into_iter().find_map(file)
 }
 
 /// Cómo está. Se lee del registro cada vez: también pueden cambiarlo otros.
 pub fn state() -> State {
     let Some((dir, name)) = folder() else { return State::Off };
-    let values: Vec<String> = OWN.iter().map(|o| if filtered(o) { "?".into() } else { read(o) }).collect();
-    let mut tools = vec![];
-    for (own, v) in OWN.iter().zip(&values) {
-        let w = whose(v, &name, own.key);
-        tools.push((w, matches!(w, Whose::Ours(f) if dir.join(f).is_file())));
-    }
-    state_of(&tools, FILE)
+    let found: Vec<(&Own, Found)> = tools().map(|o| (o, find(o))).collect();
+    let places = found.iter().flat_map(|(own, f)| f.whose(&files(own), &name, own.key));
+    let there = |w| matches!(w, Whose::Ours(f) if dir.join(f).is_file());
+    state_of(&places.map(|w| (w, there(w))).collect::<Vec<_>>(), FILE)
 }
 
 /// El puente que Windows abre en lugar de este programa, si es de Tessera y está.
 pub fn bridge_for(path: &str) -> Option<(&'static Own, PathBuf)> {
-    let own = OWN.iter().find(|o| o.original().eq_ignore_ascii_case(path))?;
+    let own = OWN.iter().find(|o| o.originals().iter().any(|p| p.eq_ignore_ascii_case(path)))?;
     let (dir, name) = folder()?;
     let file = dir.join(ours(own, &name)?);
     file.is_file().then_some((own, file))
@@ -142,13 +192,39 @@ fn probed(process: HANDLE) -> Result<i32> {
 /// Abre la herramienta como lo haría cualquiera, a ver si contesta el puente.
 fn probe(own: &Own) -> Result<i32> {
     use std::os::windows::io::IntoRawHandle;
-    let child = patiently(Duration::from_secs(10), || Command::new(own.original()).arg(PROBE).spawn())?;
-    probed(HANDLE(child.into_raw_handle() as _))
+    let mut code = Err(ErrorKind::NotFound.into());
+    for path in own.originals().iter().filter(|p| Path::new(p).is_file()) {
+        let child = patiently(Duration::from_secs(10), || Command::new(path).arg(PROBE).spawn())?;
+        code = Ok(probed(HANDLE(child.into_raw_handle() as _))?);
+    }
+    code
+}
+
+fn write(key: &str, name: PCWSTR, kind: REG_VALUE_TYPE, data: &[u8]) -> Result<()> {
+    let key = wide(key);
+    let (from, n) = (Some(data.as_ptr() as _), data.len() as u32);
+    let r = unsafe { RegSetKeyValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), name, kind.0, from, n) };
+    r.ok().map_err(|_| failed(r))
+}
+
+fn write_text(key: &str, name: PCWSTR, text: &str) -> Result<()> {
+    write(key, name, REG_SZ, &wide(text).iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<_>>())
+}
+
+/// Borra un valor, o la clave entera si no se dice cuál. Lo que ya no está, borrado está.
+fn erase(key: &str, name: Option<PCWSTR>) -> Result<()> {
+    let key = wide(key);
+    let key = PCWSTR(key.as_ptr());
+    let r = match name {
+        Some(name) => unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key, name) },
+        None => unsafe { RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key, KEY_WOW64_64KEY.0, None) },
+    };
+    if [ERROR_SUCCESS, ERROR_FILE_NOT_FOUND].contains(&r) { Ok(()) } else { Err(failed(r)) }
 }
 
 pub fn put() -> Result<()> {
-    let (dir, name) = folder().ok_or(ErrorKind::NotFound)?;
-    let tools: Vec<&Own> = OWN.iter().filter(|o| free(o) || (ours(o, &name).is_some() && !filtered(o))).collect();
+    let (dir, _) = folder().ok_or(ErrorKind::NotFound)?;
+    let tools: Vec<&Own> = tools().filter(|o| theirs(o).is_none()).collect();
     if tools.is_empty() {
         return Err(failed(ERROR_ALREADY_ASSIGNED));
     }
@@ -179,14 +255,19 @@ fn put_all(tools: &[&Own], dir: &Path) -> Result<()> {
     // El archivo ya está comprobado: si ahora se va la luz, o está todo o no está el valor.
     for own in tools {
         let (key, text) = (key(own), value(&file.display().to_string(), own.key));
-        let data = wide(&text);
-        let r = unsafe {
-            let to = PCWSTR(key.as_ptr());
-            let (from, n) = (Some(data.as_ptr() as _), size_of_val(&data[..]) as u32);
-            RegSetKeyValueW(HKEY_LOCAL_MACHINE, to, VALUE, REG_SZ.0, from, n)
-        };
-        r.ok().map_err(|_| failed(r))?;
-        if read(own) != text {
+        for (i, path) in files(own).iter().enumerate() {
+            let part = format!(r"{key}\{}", piece(i));
+            write_text(&part, PATH, path)?;
+            write_text(&part, VALUE, &text)?;
+        }
+        if own.exact {
+            // Lo último: hasta aquí Windows no mira las partes.
+            write(&key, FILTER, REG_DWORD, &1u32.to_le_bytes())?;
+        } else {
+            write_text(&key, VALUE, &text)?;
+        }
+        let name = dir.display().to_string();
+        if !find(own).whose(&files(own), &name, own.key).iter().all(|w| *w == Whose::Ours(FILE)) {
             return Err(ErrorKind::PermissionDenied.into());
         }
         probe(own)?;
@@ -197,14 +278,26 @@ fn put_all(tools: &[&Own], dir: &Path) -> Result<()> {
 pub fn back() -> Result<()> {
     let (dir, name) = folder().ok_or(ErrorKind::NotFound)?;
     let mut done = Ok(());
-    for own in OWN.iter().filter(|o| ours(o, &name).is_some()) {
-        let key = key(own);
-        let key = PCWSTR(key.as_ptr());
-        let r = unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key, VALUE) };
-        if r != ERROR_SUCCESS {
-            done = Err(failed(r));
-        } else if win::is_hollow(HKEY_LOCAL_MACHINE, key) {
-            let _ = unsafe { RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key, KEY_WOW64_64KEY.0, None) };
+    for own in &OWN {
+        let (key, found) = (key(own), find(own));
+        let mut all = vec![];
+        if own.exact {
+            let parts: Vec<_> = found.parts.iter().filter(|p| is_piece(&p.name)).collect();
+            // Lo primero: sin él Windows deja de mirarlas.
+            if found.only_ours() {
+                all.push(erase(&key, Some(FILTER)));
+            }
+            all.extend(parts.iter().map(|p| erase(&format!(r"{key}\{}", p.name), None)));
+        } else if ours(own, &name).is_some() {
+            all.push(erase(&key, Some(VALUE)));
+        }
+        if all.is_empty() {
+            continue;
+        }
+        if let Some(e) = all.into_iter().find_map(Result::err) {
+            done = Err(e);
+        } else if win::is_hollow(HKEY_LOCAL_MACHINE, PCWSTR(wide(&key).as_ptr())) {
+            let _ = erase(&key, None);
         }
     }
     // Sin el puente y con el valor puesto no se abriría el de Windows.
@@ -235,14 +328,19 @@ pub fn leave() -> Result<()> {
 /// Con el reemplazo puesto, ¿se abren los dos? Sin permisos de administrador.
 pub fn check(owner: HWND) -> bool {
     let plain = if win::elevated() { bridge::PROBED_ADMIN } else { bridge::PROBED };
-    OWN.iter().filter(|o| bridge_for(&o.original()).is_some()).all(|o| {
-        // Windows también lo abre con permisos, y por ese camino ha de salir el suyo.
-        let raised = || match helper::as_admin(&o.original(), PROBE, owner) {
-            Ok(code) => code as i32 == bridge::PROBED_ADMIN,
-            Err(e) => e == ERROR_CANCELLED.0,
-        };
-        probe(o).is_ok_and(|c| c == plain) && (!win::split() || raised())
-    })
+    let put: Vec<&Own> = tools().filter(|o| bridge_for(&o.original()).is_some()).collect();
+    // El Administrador de tareas también lo abre Windows con permisos, y por ese camino ha de salir
+    // el suyo. Los demás, no: probarlo pediría otra confirmación para nada.
+    let raised = |o: &Own| match helper::as_admin(&o.original(), PROBE, owner) {
+        Ok(code) => code as i32 == bridge::PROBED_ADMIN,
+        Err(e) => e == ERROR_CANCELLED.0,
+    };
+    put.iter().all(|o| probe(o).is_ok_and(|c| c == plain) && (!win::split() || o.key != TASKS.key || raised(o)))
+}
+
+/// Cuáles son, y desde dónde sigue saliendo la de Windows.
+fn list(tools: &[&Own]) -> String {
+    tools.iter().map(|o| format!("\n• {}. {}", o.name.0, o.keeps)).collect()
 }
 
 /// Cómo acabó un cambio.
@@ -266,13 +364,20 @@ impl Outcome {
 
     pub fn text(self) -> String {
         match self {
-            Self::Put => "Listo: el Administrador de tareas de Tessera sale desde cualquier sitio. Con Ctrl+Alt+Supr sigue saliendo el de Windows.",
-            Self::Unfit => "No se puso: con él, el de Windows no se abría bien. Todo queda como estaba.",
-            Self::Left => "Está puesto, pero con él el de Windows no se abre bien. Quítalo en el menú de Tessera.",
-            Self::Back => "Vuelve a salir el de Windows.",
+            Self::Put => {
+                let set = frame::settings().tools;
+                let put = |o: &&Own| (o.enabled)(&set) && bridge_for(&o.original()).is_some();
+                let which = list(&tools().filter(put).collect::<Vec<_>>());
+                return format!("Listo: estas herramientas de Tessera ya salen desde otros programas.\n{which}");
+            }
+            Self::Unfit => "No se puso: con el cambio, las de Windows no se abrían bien. Todo queda como estaba.",
+            Self::Left => {
+                "Está puesto, pero con el cambio las de Windows no se abren bien. Quítalo en el menú de Tessera."
+            }
+            Self::Back => "Vuelven a salir las de Windows.",
             Self::Taken => {
-                let other = OWN.iter().map(read).find(|v| !v.is_empty()).unwrap_or_default();
-                return format!("Ya lo reemplaza otro programa. Quítalo allí primero. {other}").trim_end().into();
+                let other = OWN.iter().find_map(theirs).unwrap_or_default();
+                return format!("Ya las reemplaza otro programa. Quítalo allí primero. {other}").trim_end().into();
             }
             Self::Cancelled => "No se hizo ningún cambio.",
             Self::Failed => "No se pudo hacer el cambio.",
@@ -285,14 +390,14 @@ impl Outcome {
 pub fn change(on: bool, owner: HWND) -> Outcome {
     let Ok(me) = std::env::current_exe() else { return Outcome::Failed };
     let admin = |what| helper::as_admin(&me.display().to_string(), what, owner);
-    if on && state() == State::Off && !OWN.iter().any(free) {
+    if on && tools().all(|o| theirs(o).is_some()) {
         return Outcome::Taken;
     }
     match admin(if on { PUT } else { BACK }) {
         Ok(0) if !on => Outcome::Back,
         Ok(0) if check(owner) => Outcome::Put,
         Ok(0) => {
-            log::line("reemplazo: el de Windows no se abre bien con él");
+            log::line("reemplazo: las de Windows no se abren bien con él");
             if admin(BACK) == Ok(0) { Outcome::Unfit } else { Outcome::Left }
         }
         Ok(c) if c == ERROR_ALREADY_ASSIGNED.0 => Outcome::Taken,
@@ -311,34 +416,72 @@ pub fn say(text: &str, how: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Tessera"), how) }
 }
 
-/// Lo ofrece una vez al abrir la versión que lo trae; después queda en el menú de Tessera.
-/// Si se quedó a medias, ofrece quitarlo, no repararlo: si el archivo lo borró un antivirus,
+/// Lo ofrece una vez por herramienta al abrir la versión que la trae; después queda en el menú de
+/// Tessera. Si se quedó a medias, ofrece quitarlo, no repararlo: si el archivo lo borró un antivirus,
 /// volver a ponerlo sería insistir. Dice si preguntó algo.
 pub fn offer() -> bool {
     const ASKED: &str = "sustituir.json";
     let state = state();
     if state == State::Broken {
-        let text = "Falta una pieza de Tessera y el Administrador de tareas de Windows no se abre.\n\n¿Quieres dejarlo como estaba? Windows te pedirá confirmación.";
+        let text = "Falta una pieza de Tessera y las herramientas de Windows a las que reemplaza no se abren.\n\n¿Quieres dejarlas como estaban? Windows te pedirá confirmación.";
         if say(text, MB_YESNO | MB_ICONWARNING) == IDYES {
             say(&change(false, HWND::default()).text(), MB_OK | MB_ICONINFORMATION);
         }
         return true;
     }
-    let tools = frame::settings().tools;
-    let ready = |o: &&Own| bridge::enabled(o, &tools) && programs::stand_in(&o.original()).is_some() && free(o);
+    let set = frame::settings().tools;
+    let ready: Vec<&Own> = tools().filter(|o| (o.enabled)(&set) && o.path().is_some() && free(o)).collect();
     let mut asked: Vec<String> = paths::load(ASKED).unwrap_or_default();
-    let new: Vec<String> = OWN.iter().filter(ready).map(|o| o.key.to_string()).filter(|k| !asked.contains(k)).collect();
-    if state != State::Off || new.is_empty() {
+    let new: Vec<&Own> = ready.iter().copied().filter(|o| !asked.iter().any(|k| k == o.key)).collect();
+    if new.is_empty() {
         return false;
     }
-    asked.extend(new);
+    asked.extend(new.iter().map(|o| o.key.to_string()));
     // Si no se puede apuntar, tampoco se pregunta: se repetiría cada vez.
     if paths::save(ASKED, &asked).is_err() {
         return false;
     }
-    let text = "¿Quieres que el Administrador de tareas de Tessera ocupe el lugar del de Windows?\n\nSaldrá lo abras desde donde lo abras: el menú Inicio de Windows, un juego u otro programa. El de Windows sigue en tu equipo. Sale con Ctrl+Alt+Supr, con F12 y siempre que Tessera esté cerrada o falle.\n\nWindows te pedirá confirmación una vez. Puedes cambiarlo cuando quieras en el menú de Tessera.";
-    if say(text, MB_YESNO | MB_ICONQUESTION) == IDYES {
+    if say(&question(&ready, state != State::Off), MB_YESNO | MB_ICONQUESTION) == IDYES {
         say(&change(true, HWND::default()).text(), MB_OK | MB_ICONINFORMATION);
     }
     true
+}
+
+/// `also`: ya hay otras puestas.
+fn question(tools: &[&Own], also: bool) -> String {
+    let also = if also { " también" } else { "" };
+    let first = match tools {
+        [_] => format!("¿Quieres que esta herramienta de Tessera ocupe{also} el lugar de la de Windows?"),
+        _ => format!("¿Quieres que estas herramientas de Tessera ocupen{also} el lugar de las de Windows?"),
+    };
+    let which = list(tools);
+    format!(
+        "{first}\n{which}\n\nDesde los demás sitios sale lo de Tessera: el teclado, Windows+R, un juego u otro programa. Lo de Windows sigue en tu equipo, y sale siempre que Tessera esté cerrada o falle.\n\nWindows te pedirá confirmación una vez. Puedes cambiarlo cuando quieras en el menú de Tessera."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::programs::CALCULATOR;
+
+    #[test]
+    fn se_dice_que_se_reemplaza_y_que_no() {
+        let both = question(&[&TASKS, &CALCULATOR], false);
+        assert!(both.starts_with("¿Quieres que estas herramientas de Tessera ocupen el lugar de las de Windows?\n\n• Administrador de tareas. Con Ctrl+Alt+Supr"));
+        assert!(both.contains("\n• Calculadora. "));
+        let one = question(&[&CALCULATOR], true);
+        assert!(one.starts_with(
+            "¿Quieres que esta herramienta de Tessera ocupe también el lugar de la de Windows?\n\n• Calculadora. "
+        ));
+        assert!(!one.contains("Administrador"));
+    }
+
+    #[test]
+    fn donde_se_escribe() {
+        assert!(key(&TASKS).ends_with(r"Image File Execution Options\taskmgr.exe"));
+        assert!(key(&CALCULATOR).ends_with(r"Image File Execution Options\calc.exe"));
+        // Hay otros programas que se llaman calc.exe.
+        assert_eq!((files(&TASKS).len(), files(&CALCULATOR)), (0, CALCULATOR.originals()));
+    }
 }

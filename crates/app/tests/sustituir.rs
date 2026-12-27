@@ -183,7 +183,7 @@ fn sustituir() {
     everything(&through);
 
     assert!(run(replace::PUT).success());
-    let bridge = dir().join("puente-1.exe");
+    let bridge = dir().join("puente-2.exe");
     let ours = value(&bridge.display().to_string(), "taskmgr");
     assert_eq!(debugger(), Some(ours.clone()));
     assert!(replace::state() == State::On && replace::check(HWND::default()));
@@ -202,14 +202,14 @@ fn sustituir() {
     let t = Tessera::start_from(&broken.join("tessera.exe"), DEFAULT);
     windows("");
     until("el de Windows", || find(WINDOWS).is_some());
-    until("sin puentes", || !running("puente-1.exe"));
+    until("sin puentes", || !running("puente-2.exe"));
     gone(WINDOWS);
     drop(t);
     let _ = std::fs::remove_dir_all(broken);
 
     // Uno de otra versión se nota, y ponerlo otra vez lo cambia por el de esta.
     let old = dir().join("puente-0.exe");
-    std::fs::rename(&bridge, &old).unwrap();
+    std::fs::copy(&bridge, &old).unwrap();
     set_debugger(Some(&value(&old.display().to_string(), "taskmgr")));
     assert_eq!(replace::state(), State::Old);
     assert!(run(replace::PUT).success());
@@ -221,12 +221,13 @@ fn sustituir() {
     assert!(run(replace::BACK).success());
     assert_eq!((values(), replace::state(), dir().exists()), (before.clone(), State::Off, false));
 
-    // De otro programa: ninguna de las dos órdenes lo toca.
+    // De otro programa: ninguna de las dos órdenes lo toca, y lo demás se pone igual.
     let theirs = r#""C:\Tools\procexp64.exe""#;
     set_debugger(Some(theirs));
-    assert!(!run(replace::PUT).success() && run(replace::BACK).success());
+    assert!(run(replace::PUT).success() && replace::state() == State::On);
     assert_eq!(debugger().as_deref(), Some(theirs));
-    assert_eq!(replace::state(), State::Off);
+    assert!(run(replace::BACK).success() && replace::state() == State::Off);
+    assert_eq!(debugger().as_deref(), Some(theirs));
     set_debugger(None);
 
     // El archivo no se puede escribir: falla y no deja el valor.

@@ -4,13 +4,13 @@
 use std::ffi::OsStr;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tessera_core::bridge;
 use tessera_core::catalog::{Group, is_steam_game};
-use tessera_core::config::Program;
+use tessera_core::config::{Program, Tools};
 use tessera_core::files::discreet;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
@@ -137,38 +137,98 @@ pub fn errand(args: &[&OsStr]) -> (Option<i32>, Vec<u8>) {
 pub struct Own {
     /// Cómo se le nombra al pedirlo desde fuera.
     pub key: &'static str,
-    pub exe: &'static str,
-    /// Dentro de la carpeta de Windows.
-    pub replaces: &'static str,
+    exe: &'static str,
+    /// En español y en inglés.
+    pub name: (&'static str, &'static str),
+    /// Los de Windows, dentro de su carpeta. El primero es el que se abre si no sale el de Tessera.
+    windows: &'static [&'static str],
+    /// Solo esos archivos: hay programas de otros que se llaman igual.
+    pub exact: bool,
+    /// Cómo está el de Windows en la lista de programas, si es de la Tienda.
+    pub listed: Option<&'static str>,
+    /// El que está en la lista donde no hay Tienda, como en Windows Server.
+    older: Option<&'static str>,
+    /// Desde dónde sigue saliendo el de Windows cuando lo reemplaza.
+    pub keeps: &'static str,
+    /// Su nombre en `[tools]`, y si está encendido.
+    pub setting: &'static str,
+    pub enabled: fn(&Tools) -> bool,
 }
 
-pub const OWN: &[Own] = &[Own { key: "taskmgr", exe: "tessera-tareas.exe", replaces: r"System32\Taskmgr.exe" }];
+pub const TASKS: Own = Own {
+    key: "taskmgr",
+    exe: "tessera-tareas.exe",
+    name: ("Administrador de tareas", "Task Manager"),
+    windows: &[r"System32\Taskmgr.exe"],
+    exact: false,
+    listed: None,
+    older: None,
+    keeps: "Con Ctrl+Alt+Supr y con F12 sigue saliendo el de Windows.",
+    setting: "task_manager",
+    enabled: |t| t.task_manager,
+};
+
+/// El de Windows solo abre la aplicación de la Tienda, y hay otros `calc.exe`.
+pub const CALCULATOR: Own = Own {
+    key: "calc",
+    exe: "tessera-calculadora.exe",
+    name: ("Calculadora", "Calculator"),
+    windows: &[r"System32\calc.exe", r"SysWOW64\calc.exe"],
+    exact: true,
+    listed: Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+    older: Some(r"System32\win32calc.exe"),
+    keeps: "En el menú Inicio de Windows sigue saliendo la de Windows; en el de Tessera, no.",
+    setting: "calculator",
+    enabled: |t| t.calculator,
+};
+
+pub static OWN: [Own; 2] = [TASKS, CALCULATOR];
 
 impl Own {
-    pub fn original(&self) -> String {
-        win::windows_dir().join(self.replaces).display().to_string()
+    pub fn by_key(key: &str) -> Option<&'static Own> {
+        OWN.iter().find(|o| o.key == key)
     }
+
+    /// El que ocupa el lugar de ese programa de Windows, por su ruta o por su dirección en la lista
+    /// de programas.
+    pub fn instead_of(target: &str) -> Option<&'static Own> {
+        OWN.iter().find(|o| o.is_original(target.strip_prefix(LISTED).unwrap_or_default(), target))
+    }
+
+    /// Si el de Windows es ese, por su identificador en la lista de programas o por su ruta.
+    pub fn is_original(&self, id: &str, path: &str) -> bool {
+        let mut all = self.windows.iter().chain(&self.older).map(|p| in_windows(p));
+        self.listed.is_some_and(|l| l.eq_ignore_ascii_case(id)) || all.any(|p| p.eq_ignore_ascii_case(path))
+    }
+
+    /// El que es este ejecutable.
+    pub fn of(path: &str) -> Option<&'static Own> {
+        let dir = own_dir()?;
+        OWN.iter().find(|o| dir.join(o.exe).display().to_string().eq_ignore_ascii_case(path))
+    }
+
+    /// Dónde está, si está junto a `tessera.exe`.
+    pub fn path(&self) -> Option<PathBuf> {
+        Some(own_dir()?.join(self.exe)).filter(|p| p.is_file())
+    }
+
+    /// Los de Windows a los que reemplaza.
+    pub fn originals(&self) -> Vec<String> {
+        self.windows.iter().map(|p| in_windows(p)).collect()
+    }
+
+    /// El de Windows.
+    pub fn original(&self) -> String {
+        self.originals().swap_remove(0)
+    }
+}
+
+fn in_windows(path: &str) -> String {
+    win::windows_dir().join(path).display().to_string()
 }
 
 fn own_dir() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.to_path_buf())
-}
-
-/// El de Tessera que ocupa el lugar de este ejecutable, si está junto a `tessera.exe`.
-pub fn stand_in(path: &str) -> Option<PathBuf> {
-    stand_in_at(&own_dir()?, path)
-}
-
-fn stand_in_at(dir: &Path, path: &str) -> Option<PathBuf> {
-    let own = OWN.iter().find(|o| o.original().eq_ignore_ascii_case(path))?;
-    Some(dir.join(own.exe)).filter(|p| p.is_file())
-}
-
-/// Al revés: a cuál de Windows reemplaza, si es uno de los de Tessera.
-pub fn stands_for(path: &str) -> Option<String> {
-    let dir = own_dir()?;
-    let same = |o: &&Own| dir.join(o.exe).display().to_string().eq_ignore_ascii_case(path);
-    OWN.iter().find(same).map(Own::original)
 }
 
 /// Un programa de Tessera que no ocupa el lugar de ninguno: sale en el inicio con los demás.
@@ -196,7 +256,11 @@ const PHOTOS: Extra = Extra {
     group: Group::Media,
 };
 
-pub const EXTRA: [Extra; 2] = [DISK, PHOTOS];
+/// La Calculadora, cuando Windows no tiene la suya.
+const SPARE: Extra =
+    Extra { id: "tessera:calculadora", exe: CALCULATOR.exe, name: CALCULATOR.name, group: Group::Utilities };
+
+pub const EXTRA: [Extra; 3] = [DISK, PHOTOS, SPARE];
 
 impl Extra {
     /// Dónde está, si está junto a `tessera.exe`.
@@ -211,11 +275,6 @@ impl Extra {
         let dir = own_dir()?;
         EXTRA.into_iter().find(|e| dir.join(e.exe).display().to_string().eq_ignore_ascii_case(path))
     }
-}
-
-/// El Administrador de tareas de Windows.
-pub fn task_manager() -> String {
-    win::windows_dir().join(r"System32\Taskmgr.exe").display().to_string()
 }
 
 /// Abre uno de los de Tessera, desde un hilo corto para no parar a nadie. Si no se puede,
@@ -425,7 +484,36 @@ mod tests {
     }
 
     #[test]
-    fn los_de_tessera_se_abren_por_donde_estan() {
+    fn a_quien_reemplaza_cada_uno() {
+        let of = |target: &str| Own::instead_of(target).map(|o| o.key);
+        let windows = |p: &str| win::windows_dir().join(p).display().to_string();
+        assert_eq!(of(&windows(r"system32\TASKMGR.EXE")), Some("taskmgr"));
+        assert_eq!([of(&windows(r"System32\calc.exe")), of(&windows(r"syswow64\Calc.exe"))], [Some("calc"); 2]);
+        assert_eq!(of(r"shell:AppsFolder\microsoft.windowscalculator_8wekyb3d8bbwe!app"), Some("calc"));
+        assert_eq!(of(&windows(r"System32\win32calc.exe")), Some("calc"));
+        let notepad = windows(r"System32\notepad.exe");
+        for other in [notepad.as_str(), r"D:\otro\taskmgr.exe", r"D:\otro\calc.exe", "calc.exe", LISTED, ""] {
+            assert_eq!(of(other), None, "{other}");
+        }
+        assert_eq!(CALCULATOR.original(), windows(r"System32\calc.exe"));
+        let off = Tools { task_manager: false, ..Default::default() };
+        assert_eq!(OWN.each_ref().map(|o| (o.enabled)(&off)), [false, true]);
+    }
+
+    /// En una sola prueba, porque hay programas que están en las dos listas y corren a la vez.
+    #[test]
+    fn los_de_tessera_cuentan_si_esta_su_ejecutable() {
+        for own in &OWN {
+            assert_eq!(own.path(), None);
+            let path = own_dir().unwrap().join(own.exe);
+            std::fs::write(&path, "").unwrap();
+            let there = own.path();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(there, Some(path.clone()));
+            assert_eq!(Own::of(&path.display().to_string().to_uppercase()).map(|o| o.key), Some(own.key));
+        }
+        assert!(Own::of(r"D:\otra\tessera-tareas.exe").is_none());
+
         for e in EXTRA {
             assert_eq!(e.path(), None);
             let path = own_dir().unwrap().join(e.exe);
@@ -438,21 +526,5 @@ mod tests {
         assert!(Extra::of(r"D:\otra\tessera-disco.exe").is_none());
         assert_eq!(address("steam://rungameid/10"), "steam://rungameid/10");
         assert_eq!(address("Otro.Programa"), r"shell:AppsFolder\Otro.Programa");
-    }
-
-    #[test]
-    fn solo_reemplaza_si_el_ejecutable_esta() {
-        let dir = std::env::temp_dir().join(format!("tessera-propios-{}", std::process::id()));
-        let (with, empty) = (dir.join("con"), dir.join("sin"));
-        std::fs::create_dir_all(&with).unwrap();
-        std::fs::create_dir_all(&empty).unwrap();
-        std::fs::write(with.join("tessera-tareas.exe"), "").unwrap();
-        let windows = win::windows_dir().join(r"system32\TASKMGR.EXE").display().to_string();
-        assert_eq!(stand_in_at(&with, &windows), Some(with.join("tessera-tareas.exe")));
-        assert_eq!(stand_in_at(&empty, &windows), None);
-        for other in [r"C:\Windows\System32\notepad.exe", r"D:\otro\taskmgr.exe", ""] {
-            assert_eq!(stand_in_at(&with, other), None);
-        }
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

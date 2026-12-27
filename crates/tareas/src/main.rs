@@ -57,7 +57,7 @@ fn main() {
     if code == frame::STUCK {
         // El que hay abierto no contesta: que al menos salga uno. Quien lo pidió ya no tiene
         // que hacer nada.
-        let done = programs::open_windows(&programs::task_manager());
+        let done = programs::open_windows(&programs::TASKS.original());
         std::process::exit(done.is_err() as i32);
     }
     std::process::exit(code);

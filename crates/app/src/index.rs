@@ -3,9 +3,10 @@
 //! la lista y los iconos en dos archivos y el programa principal lee solo lo que
 //! enseña.
 
+use crate::programs::{self, Extra, Own};
 use crate::surface::Pixels;
 use crate::win::{self, wide};
-use crate::{frame, icons, paths, programs, steam};
+use crate::{frame, icons, paths, steam};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -98,17 +99,24 @@ impl Index {
         self.apps.iter().position(|a| a.plain && same(a)).or_else(any)
     }
 
+    /// El de Windows al que reemplaza uno de Tessera.
+    fn original(&self, own: &Own) -> Option<usize> {
+        let same = |a: &App| own.is_original(&a.id, &a.target);
+        self.apps.iter().position(|a| a.plain && same(a)).or_else(|| self.apps.iter().position(same))
+    }
+
     /// El programa al que pertenece una ventana, por cómo se identifica y por su ejecutable.
     pub fn owner(&self, id: &str, path: &str) -> Option<usize> {
         // Uno de Tessera cuenta como el de Windows al que reemplaza: mismo nombre y botón.
-        let own = programs::stands_for(path);
-        let path = own.as_deref().unwrap_or(path);
+        if let Some(i) = Own::of(path).and_then(|o| self.original(o)) {
+            return Some(i);
+        }
         // El Explorador es el único que no dice quién es.
         let shell = win::windows_dir().join("explorer.exe");
         if id.is_empty() && path.eq_ignore_ascii_case(&shell.display().to_string()) {
             return self.by_id("Microsoft.Windows.Explorer");
         }
-        let extra = || self.by_id(programs::Extra::of(path)?.id);
+        let extra = || self.by_id(Extra::of(path)?.id);
         let near = || housed(path, self.apps.iter().map(|a| a.target.as_str()));
         self.by_id(id).or_else(extra).or_else(|| self.by_target(path)).or_else(near)
     }
@@ -266,6 +274,11 @@ pub fn build(side: u32) -> windows::core::Result<()> {
     let spanish = frame::settings().spanish;
     for e in programs::EXTRA {
         let Some(path) = e.path() else { continue };
+        // El de Windows ya está, y al abrirlo sale el de Tessera.
+        let own = Own::of(&path.display().to_string());
+        if own.is_some_and(|o| found.iter().any(|(a, _)| o.is_original(&a.id, &a.target))) {
+            continue;
+        }
         let Some(item) = parse(&path) else { continue };
         let name = if spanish { e.name.0 } else { e.name.1 }.into();
         let app = App { name, id: e.id.into(), target: path.display().to_string(), plain: true, group: e.group };
@@ -325,4 +338,42 @@ fn pinned(index: &Index) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uno_de_tessera_tiene_el_boton_del_de_windows() {
+        let index = |apps: &[(&str, &str, bool)]| Index {
+            apps: apps
+                .iter()
+                .map(|(id, target, plain)| App {
+                    id: id.to_string(),
+                    target: target.to_string(),
+                    plain: *plain,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let here = |exe: &str| std::env::current_exe().unwrap().with_file_name(exe).display().to_string();
+        let (tasks, calculator) = (here("tessera-tareas.exe"), here("tessera-calculadora.exe"));
+        let taskmgr = programs::TASKS.original();
+        let store = programs::CALCULATOR.listed.unwrap();
+
+        let i = index(&[
+            ("otro", r"C:\otro.exe", true),
+            ("inicio", &taskmgr, false),
+            ("tareas", &taskmgr, true),
+            (store, "", true),
+        ]);
+        assert_eq!([i.owner("", &tasks), i.owner("", &calculator)], [Some(2), Some(3)]);
+        // La de Windows, abierta de verdad, va al mismo.
+        assert_eq!(i.owner(store, r"C:\Windows\System32\ApplicationFrameHost.exe"), Some(3));
+        // Windows no tiene la suya: la de Tessera sale con su propio nombre.
+        let i = index(&[("otro", r"C:\otro.exe", true), ("tessera:calculadora", &calculator, true)]);
+        assert_eq!([i.owner("", &calculator), i.owner("", &tasks)], [Some(1), None]);
+    }
 }

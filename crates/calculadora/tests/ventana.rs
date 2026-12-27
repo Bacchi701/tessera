@@ -122,6 +122,11 @@ fn se_usa_con_el_raton_y_con_el_teclado() {
     until("copiado", || clipboard::paste(HWND::default()) == "192 + 34");
     chord(&[VK_CONTROL, VK_C]);
     until("copiado el resultado", || clipboard::paste(HWND::default()) == "226");
+    // Lo pegado va donde esté el cursor.
+    clipboard::copy(HWND::default(), "0*");
+    chord(&[VK_CONTROL, VK_V]);
+    c.shows("190 × 2 + 34", "414");
+    tap(VK_ESCAPE);
     clipboard::copy(HWND::default(), "(2 + 3) * 4 =");
     chord(&[VK_CONTROL, VK_V]);
     c.shows("(2 + 3) × 4", "20");
@@ -182,12 +187,15 @@ fn se_usa_con_el_raton_y_con_el_teclado() {
     // La medida elegida se ve al abrir la lista, aunque sea de las últimas.
     c.press("Choose(false)");
     c.when("las medidas", |v| v["open"] == true);
-    glide((c.button("Unit(0)").0, c.button("Unit(0)").1 + 40));
-    for _ in 0..6 {
-        wheel(1.0);
+    let (first, last) = ("Unit(0)", "Unit(11)");
+    let shown = (0..12).find_map(|i| c.place(&format!("Unit({i})"))).unwrap();
+    glide((shown.center().0, shown.bottom() + 40));
+    for turn in [-1.0, 1.0] {
+        for _ in 0..6 {
+            wheel(turn);
+        }
+        until("hasta el final", || c.place(if turn < 0.0 { first } else { last }).is_some());
     }
-    let last = "Unit(11)";
-    until("la última", || c.place(last).is_some());
     c.press(last);
     let v = c.when("elegida", |v| v["open"] == false);
     let chosen = v["units"][1].clone();
