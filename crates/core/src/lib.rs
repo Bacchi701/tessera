@@ -46,6 +46,7 @@ pub mod rules;
 pub mod search;
 pub mod services;
 pub mod sheet;
+pub mod shelf;
 pub mod start;
 pub mod startup;
 pub mod table;

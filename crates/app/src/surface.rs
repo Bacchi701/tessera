@@ -5,7 +5,7 @@
 
 use crate::board::{self, Board, Picture, Place};
 use crate::glass::{Glass, Pane, Piece};
-use crate::letters::Letters;
+use crate::letters::{Letters, Setter};
 use crate::log;
 use crate::win::{self, wide};
 use std::cell::{Cell, RefCell};
@@ -73,8 +73,14 @@ impl Renderer {
         Ok(p)
     }
 
+    /// Quien coloca un texto en renglones con esa letra.
+    pub fn setter<'a>(&'a self, font: &'a Font, scale: f32) -> Setter<'a> {
+        self.letters.setter(font, scale)
+    }
+
     /// Vuelve a pintar unas zonas, en píxeles de la ventana. La imagen tiene de ella `area`.
     fn draw(&self, on: &mut Picture, area: Rect, ops: &[Op], scale: f32, zones: &[Rect]) {
+        self.letters.turn();
         let mut on = Paper { dots: on.pixels().as_chunks_mut().0, area };
         zones.iter().for_each(|z| paint(&mut on, ops, scale, *z, self));
     }
