@@ -12,10 +12,16 @@ use windows::Win32::System::SystemInformation::*;
 use windows::Win32::System::Threading::*;
 use windows::core::{Owned, PWSTR};
 
-/// A cada proceso se le pregunta una sola vez.
+/// Un alojador de servicios que Windows está preparando no contesta, ni sale en la lista de
+/// servicios. Pasado este tiempo, uno que no contesta no lo hará nunca. En unidades de 100 ns.
+const NEWBORN: u64 = 10 * 10_000_000;
+
+/// A cada proceso se le pregunta una sola vez, salvo que esté naciendo.
 #[derive(Default)]
 pub struct Owners {
     known: HashMap<Id, Owner>,
+    /// Cuándo se preguntó por última vez.
+    asked: u64,
     /// Cómo se llama cada cuenta, por su identificador.
     accounts: HashMap<Vec<u8>, String>,
     /// Para qué procesador es cada archivo.
@@ -25,7 +31,10 @@ pub struct Owners {
 
 impl Owners {
     pub fn of(&mut self, r: &Reading, names: &HashMap<Id, Named>) -> HashMap<Id, Owner> {
-        let new: Vec<&Process> = r.all.iter().filter(|p| !self.known.contains_key(&p.id)).collect();
+        let unsure = |p: &Process, o: &Owner| o.user.is_empty() && p.id.born + NEWBORN > self.asked;
+        let new = r.all.iter().filter(|p| self.known.get(&p.id).is_none_or(|o| unsure(p, o)));
+        let new: Vec<&Process> = new.collect();
+        self.asked = now();
         // Qué cuenta usa el servicio que corre en cada proceso. Solo si alguno no se deja preguntar.
         let mut services = None;
         for p in new {
@@ -90,6 +99,12 @@ impl Owners {
     }
 }
 
+/// La hora, contada como la de nacimiento de los procesos.
+fn now() -> u64 {
+    let t = unsafe { GetSystemTimeAsFileTime() };
+    u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)
+}
+
 fn is_from_windows(path: &str) -> bool {
     let dir = format!(r"{}\", win::windows_dir().display());
     path.is_empty() || path.get(..dir.len()).is_some_and(|p| p.eq_ignore_ascii_case(&dir))
@@ -148,6 +163,8 @@ fn machine_in(path: &str) -> Option<u16> {
 mod tests {
     use super::*;
     use crate::processes::{Names, read_once};
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Child, Command, Stdio};
 
     fn mine() -> String {
         std::env::var("USERNAME").unwrap()
@@ -155,9 +172,28 @@ mod tests {
 
     #[test]
     fn dice_de_quien_es_cada_uno() {
-        let (r, mut names) = (read_once().unwrap(), Names::default());
-        let names = r.all.iter().map(|p| (p.id, names.of(p))).collect();
-        let all = Owners::default().of(&r, &names);
+        let (mut names, mut owners) = (Names::default(), Owners::default());
+        let mut look = || {
+            let r = read_once().unwrap();
+            let names = r.all.iter().map(|p| (p.id, names.of(p))).collect();
+            let all = owners.of(&r, &names);
+            (r, all)
+        };
+        // Ningún alojador de servicios se queda sin cuenta. Uno que esté naciendo la tiene en la lectura siguiente.
+        let without = |(r, all): &(Reading, HashMap<Id, Owner>)| {
+            let host = |p: &&Process| p.file.eq_ignore_ascii_case("svchost.exe") && all[&p.id].user.is_empty();
+            r.all.iter().find(host).cloned()
+        };
+        let mut seen = look();
+        for _ in 0..20 {
+            if without(&seen).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            seen = look();
+        }
+        assert_eq!(without(&seen), None);
+        let (r, all) = seen;
         let of = |file: &str| {
             let p = r.all.iter().find(|p| p.file.eq_ignore_ascii_case(file)).unwrap();
             all[&p.id].clone()
@@ -172,14 +208,64 @@ mod tests {
             assert_eq!(of(file).user, system, "{file}");
         }
         assert_eq!(of("services.exe").bits, "x64");
-        // Ningún alojador de servicios se queda sin cuenta.
-        let without = |p: &&Process| p.file.eq_ignore_ascii_case("svchost.exe") && all[&p.id].user.is_empty();
-        assert_eq!(r.all.iter().find(without), None);
         let known = r.all.iter().filter(|p| p.id.pid != 0 && !all[&p.id].user.is_empty()).count();
         println!("{known} de {} con su cuenta", r.all.len() - 1);
         for p in r.all.iter().filter(|p| p.id.pid != 0 && all[&p.id].user.is_empty()) {
             println!("  sin cuenta: {}", p.file);
         }
+    }
+
+    /// Nadie puede preguntarle nada, o puede cualquiera. Lo primero es como están los alojadores de
+    /// servicios mientras Windows los prepara.
+    fn shut(p: &Child, shut: bool) {
+        let nobody = ACL { AclRevision: ACL_REVISION.0 as u8, AclSize: size_of::<ACL>() as u16, ..Default::default() };
+        let mut rules = SECURITY_DESCRIPTOR::default();
+        let to = PSECURITY_DESCRIPTOR(&mut rules as *mut _ as _);
+        unsafe {
+            InitializeSecurityDescriptor(to, 1).unwrap();
+            SetSecurityDescriptorDacl(to, true, shut.then_some(&nobody as *const _), false).unwrap();
+            SetKernelObjectSecurity(HANDLE(p.as_raw_handle()), DACL_SECURITY_INFORMATION, to).unwrap();
+        }
+    }
+
+    /// Con el permiso de depurar, que en algunas consolas viene encendido, se puede preguntar a
+    /// cualquiera. Se quita solo en este hilo.
+    fn without_privileges<T>(what: impl FnOnce() -> T) -> T {
+        unsafe {
+            ImpersonateSelf(SecurityImpersonation).unwrap();
+            let mut token = HANDLE::default();
+            OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, false, &mut token).unwrap();
+            AdjustTokenPrivileges(*Owned::new(token), true, None, 0, None, None).unwrap();
+            let out = what();
+            RevertToSelf().unwrap();
+            out
+        }
+    }
+
+    #[test]
+    fn a_uno_que_acaba_de_nacer_se_le_vuelve_a_preguntar() {
+        let mut child =
+            Command::new("cmd").args(["/c", "pause"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let p = read_once().unwrap().all.into_iter().find(|p| p.id.pid == child.id()).unwrap();
+        // El mismo, como si llevara abierto mucho tiempo.
+        let old = Process { id: Id { born: 1, ..p.id }, ..p.clone() };
+        let (new, old_id) = (p.id, old.id);
+        let r = Reading { at_ms: 0, all: vec![p, old] };
+        let mut owners = Owners::default();
+        let mut of = || {
+            let all = owners.of(&r, &HashMap::new());
+            [new, old_id].map(|id| all[&id].user.clone())
+        };
+        let [before, after] = without_privileges(|| {
+            [true, false].map(|closed| {
+                shut(&child, closed);
+                of()
+            })
+        });
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(before, ["", ""], "se dejan preguntar");
+        assert_eq!(after, [mine(), String::new()]);
     }
 
     #[test]
