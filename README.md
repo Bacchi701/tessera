@@ -11,6 +11,7 @@ lo demás, en un archivo de texto que se aplica al guardar.
 | Rainmeter | Barra y widgets declarativos con datos del sistema o de tus programas |
 | Windhawk | Vidrio, bordes, esquinas, barra de tareas propia y ajustes de Windows |
 | Administrador de tareas | El suyo, con las siete páginas del de Windows. Si quieres, ocupa su lugar; el de Windows sigue ahí y sale con Ctrl+Alt+Supr |
+| Fotos de Windows | Su visor, que se abre en un instante y no gasta nada mientras miras. Con cuál se abren tus fotos lo eliges en Windows |
 
 ## Qué no hace
 
@@ -67,10 +68,17 @@ escribir filtra y el botón derecho da lo que se puede hacer con cada fila: fina
 prioridad, procesadores, arrancar o parar un servicio, cerrar una sesión… `Ctrl` + `1`…`7` y
 `Ctrl` + `Tab` cambian de página, `Supr` finaliza lo elegido y `F12` abre el de Windows.
 
+El **visor de fotos** abre lo que Windows sepa leer: JPEG, PNG, GIF, WebP, HEIC, AVIF, TIFF y las
+de muchas cámaras. La rueda amplía hacia el puntero, arrastrar la mueve, dos clics la ponen a su
+tamaño y las flechas pasan a la siguiente de la carpeta, en el orden del Explorador. `R` la gira,
+`F11` la pone a pantalla completa, `Supr` la manda a la Papelera, y con el botón derecho se copia,
+se imprime, se pone de fondo o se abre con otro programa. Nunca cambia el archivo: girar solo
+cambia lo que ves.
+
 1. Descarga el zip de [Releases](https://github.com/Bacchi701/tessera/releases), extráelo
-   en una carpeta fija y abre `tessera.exe`. Aparece un icono junto al reloj. Los tres
-   ejecutables tienen que quedar en la misma carpeta. No están firmados, así que Windows
-   puede pedir confirmación la primera vez.
+   en una carpeta fija y abre `tessera.exe`. Aparece un icono junto al reloj. Los
+   cuatro ejecutables tienen que quedar en la misma carpeta. No están firmados, así que
+   Windows puede pedir confirmación la primera vez.
 2. Para que arranque con Windows, marca «Iniciar con Windows» en el menú de ese icono.
 3. Lo que no está en los menús se cambia con «Editar la configuración», en el mismo sitio.
    Se aplica al guardar.
@@ -79,6 +87,8 @@ prioridad, procesadores, arrancar o parar un servicio, cerrar una sesión… `Ct
    nuevo, te ofrece cambiarlo; Windows pedirá confirmación.
 5. Tessera te pregunta una vez si su Administrador de tareas debe salir lo abras desde donde
    lo abras. Se cambia en su menú, con «Ocupar el lugar de las herramientas de Windows».
+6. Para abrir tus fotos con Tessera, botón derecho en la barra, **Personalizar**, «Con qué se
+   abren las fotos». Se abre la pantalla de Windows, que es donde se elige, tipo por tipo.
 
 | Atajo | Acción |
 | --- | --- |
@@ -104,13 +114,15 @@ el tamaño con el ratón; las demás se van acomodando mientras tanto.
 
 En el menú de Tessera, «Salir y dejar Windows como estaba» muestra las ventanas ocultas,
 devuelve la barra de tareas y los ajustes de Windows a sus valores originales y quita el
-inicio automático, la tarea programada y, si los activaste, el ayudante de administrador y el
-reemplazo de las herramientas de Windows. Después solo queda borrar la carpeta. `tesserac
+inicio automático, la tarea programada, el sitio de Tessera entre los programas de fotos y, si
+los activaste, el ayudante de administrador y el reemplazo de las herramientas de Windows. Si
+habías elegido Tessera para tus fotos, Windows te preguntará con qué abrirlas. Después solo
+queda borrar la carpeta. `tesserac
 restore` hace lo mismo desde una terminal, salvo quitar esos dos, que piden permiso de
 administrador.
 
-Tessera es un único proceso. El Administrador de tareas es otro, solo mientras esté abierto, y
-el que busca tus archivos, solo mientras buscas en el inicio. Si Tessera se cierra de forma
+Tessera es un único proceso. El Administrador de tareas y el visor de fotos son otros, solo
+mientras estén abiertos, y el que busca tus archivos, solo mientras buscas en el inicio. Si Tessera se cierra de forma
 inesperada, Windows lo nota y devuelve las ventanas y la barra por sí solo: de eso se ocupa
 una tarea del Programador de tareas, sin horario ni permisos de administrador, que Tessera
 crea la primera vez que se abre.
@@ -127,7 +139,7 @@ crea la primera vez que se abre.
   licencia MIT/Apache-2.0.
 - Recibir los iconos de notificación y separar las herramientas de Windows se aprendió de
   [WinRust](https://github.com/HuhDept/WinRust) (MIT, © 2026 Lemxy). El Administrador de
-  tareas toma el suyo como referencia, sin copiar su código.
+  tareas y el visor de fotos toman los suyos como referencia, sin copiar su código.
 
 ## Compilar
 
@@ -136,5 +148,5 @@ cargo build --release
 ```
 
 La lógica (`crates/core`) se prueba en cualquier sistema con
-`cargo test -p tessera-core`. Las pruebas de `crates/app` y `crates/tareas` abren ventanas reales y
-necesitan una sesión de Windows y los ejecutables ya compilados.
+`cargo test -p tessera-core`. Las pruebas de `crates/app`, `crates/tareas` y `crates/fotos` abren
+ventanas reales y necesitan una sesión de Windows y los ejecutables ya compilados.

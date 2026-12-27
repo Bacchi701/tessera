@@ -23,6 +23,7 @@ jobs:
     outputs:
       tessera: ${{ steps.toca.outputs.tessera }}
       tareas: ${{ steps.toca.outputs.tareas }}
+      fotos: ${{ steps.toca.outputs.fotos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,18 +40,21 @@ jobs:
           ANTES: ${{ github.event.before }}
           AHORA: ${{ github.event.after }}
         run: |
-          tessera=si tareas=si
+          tessera=si tareas=si fotos=si
           if [ "$BORRADOR" = true ] && cambios=$(git diff --name-only "$ANTES" "$AHORA"); then
             codigo=$(grep -vE '^(docs/|README\.md$|LICENCIAS\.txt$)' <<< "$cambios" || true)
-            [ -n "$codigo" ] || tareas=no
-            grep -qvE '^(crates/tareas/|crates/core/src/(tasks|tasks_view|table|services|usage|startup)\.rs$|$)' <<< "$codigo" || tessera=no
+            solo() { ! grep -qvE "^crates/($1)" <<< "$codigo"; }
+            if [ -z "$codigo" ]; then tessera=no tareas=no fotos=no
+            elif solo 'tareas/|core/src/(tasks|tasks_view|table|services|usage|startup)\.rs$'; then tessera=no fotos=no
+            elif solo 'fotos/|core/src/(photo|photo_view)\.rs$'; then tessera=no tareas=no
+            fi
           fi
-          printf 'tessera=%s\ntareas=%s\n' $tessera $tareas | tee -a "$GITHUB_OUTPUT"
+          printf 'tessera=%s\ntareas=%s\nfotos=%s\n' $tessera $tareas $fotos | tee -a "$GITHUB_OUTPUT"
 
   windows:
     name: Windows
     needs: nucleo
-    if: needs.nucleo.outputs.tareas == 'si'
+    if: contains(join(needs.nucleo.outputs.*, ' '), 'si')
     runs-on: windows-2025
     timeout-minutes: 40
     steps:
@@ -64,7 +68,13 @@ jobs:
         id: compilar
         run: cargo build --locked --release
       - name: Pruebas del Administrador de tareas
+        if: needs.nucleo.outputs.tareas == 'si'
         run: cargo test --locked --release -p tessera-tareas --no-fail-fast -- --nocapture
+        env:
+          RUST_BACKTRACE: 1
+      - name: Pruebas del visor de fotos
+        if: ${{ !cancelled() && steps.compilar.outcome == 'success' && needs.nucleo.outputs.fotos == 'si' }}
+        run: cargo test --locked --release -p tessera-fotos --no-fail-fast -- --nocapture
         env:
           RUST_BACKTRACE: 1
       - name: Pruebas en el escritorio
@@ -82,4 +92,5 @@ jobs:
             target/release/tessera.exe
             target/release/tesserac.exe
             target/release/tessera-tareas.exe
+            target/release/tessera-fotos.exe
           if-no-files-found: warn
