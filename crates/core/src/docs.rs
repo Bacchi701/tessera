@@ -33,6 +33,11 @@ pub enum Trouble {
     Missing,
     /// No es de texto.
     Binary,
+    Folder,
+    /// Es más grande de lo que se puede abrir.
+    Big,
+    /// Es de solo lectura.
+    Locked,
     /// No está como tenía que estar.
     Changed,
     /// Tiene letras que no existen en esa codificación.

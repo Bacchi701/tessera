@@ -211,7 +211,9 @@ pub(crate) fn answer(a: Answer, d: &Doubt, spanish: bool) -> &'static str {
         (Answer::Create, _) => say("Crear", "Create"),
         (Answer::Reload, _) => say("Leer lo suyo", "Read theirs"),
         (Answer::Discard, _) => say("No guardar", "Don't save"),
-        (Answer::Cancel, Doubt::NoRead(Trouble::Other(_))) => say("Aceptar", "OK"),
+        (Answer::Cancel, Doubt::NoRead(Trouble::Missing | Trouble::Binary)) => say("Cancelar", "Cancel"),
+        // No hay otra cosa que hacer.
+        (Answer::Cancel, Doubt::NoRead(_)) => say("Aceptar", "OK"),
         (Answer::Cancel, _) => say("Cancelar", "Cancel"),
     }
 }
@@ -227,7 +229,10 @@ fn asked(d: &Doubt, name: &str, spanish: bool) -> (String, String) {
     let why = |t: &Trouble| match t {
         Trouble::Other(why) => why.clone(),
         Trouble::Missing => say("Su carpeta ya no está.", "Its folder is gone."),
-        _ => String::new(),
+        Trouble::Folder => say("Es una carpeta.", "It is a folder."),
+        Trouble::Big => say("Mide más de 1 GB.", "It is larger than 1 GB."),
+        Trouble::Locked => say("Es de solo lectura.", "It is read-only."),
+        Trouble::Binary | Trouble::Changed | Trouble::Letters => String::new(),
     };
     match d {
         Doubt::Unsaved => (
@@ -997,8 +1002,9 @@ pub(crate) mod tests {
         let ansi = Code { kind: Kind::Ansi(1252), mark: false };
         let no_write = |t| Doubt::NoWrite(t, "C:\\otra\\aquí.txt".into(), ansi);
         let mut all = vec![Doubt::Unsaved, Doubt::Damaged];
-        all.extend([Trouble::Missing, Trouble::Binary, other()].map(Doubt::NoRead));
-        all.extend([Trouble::Missing, Trouble::Changed, Trouble::Letters, other()].map(no_write));
+        let no_read = [Trouble::Missing, Trouble::Binary, Trouble::Folder, Trouble::Big, other()];
+        all.extend(no_read.map(Doubt::NoRead));
+        all.extend([Trouble::Missing, Trouble::Locked, Trouble::Changed, Trouble::Letters, other()].map(no_write));
         all
     }
 
@@ -1054,6 +1060,26 @@ pub(crate) mod tests {
         let first = filled(&mut d);
         d.key("right");
         assert!(first.is_some() && first != filled(&mut d));
+    }
+
+    #[test]
+    fn se_dice_por_que_no_se_puede() {
+        for doubt in doubts() {
+            let is_plain = matches!(doubt, Doubt::NoRead(_) | Doubt::NoWrite(..));
+            for spanish in [true, false] {
+                let (what, why) = asked(&doubt, "a.txt", spanish);
+                assert!(!what.is_empty() && !why.is_empty(), "{doubt:?}");
+                // Si no se puede hacer nada, no hay nada que cancelar.
+                let answers = Question { id: 1, doubt: doubt.clone() }.answers();
+                let cancel = if spanish { "Cancelar" } else { "Cancel" };
+                assert_eq!(answer(Answer::Cancel, &doubt, spanish) == cancel, answers.len() > 1, "{doubt:?}");
+                assert!(is_plain || answers.len() > 1);
+            }
+        }
+        let why = |t| asked(&Doubt::NoRead(t), "a.txt", true).1;
+        assert_eq!((why(Trouble::Folder), why(Trouble::Big)), ("Es una carpeta.".into(), "Mide más de 1 GB.".into()));
+        let locked = Doubt::NoWrite(Trouble::Locked, "C:\\a.txt".into(), Code::default());
+        assert_eq!(asked(&locked, "b.txt", true), ("No se puede guardar «a.txt»".into(), "Es de solo lectura.".into()));
     }
 
     #[test]
