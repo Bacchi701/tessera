@@ -5,7 +5,7 @@
 //! y Tessera no busca la vuelta. Todo queda en su cuenta, sin permisos de administrador.
 
 use crate::win::{self, wide};
-use crate::{frame, log, paths, programs, replace};
+use crate::{frame, log, paths, programs};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use windows::Win32::Foundation::*;
@@ -155,7 +155,7 @@ pub fn offer() {
         return;
     }
     let text = "¿Quieres abrir tus fotos con el visor de Tessera?\n\nWindows no deja que un programa lo cambie por ti. Si dices que sí se abrirá su pantalla: elige Tessera en cada tipo de foto que quieras (.jpg, .png…). También puedes hacerlo más tarde en el menú de Tessera, en Personalizar.";
-    if replace::say(text, MB_YESNO | MB_ICONQUESTION) == IDYES
+    if win::say(text, MB_YESNO | MB_ICONQUESTION) == IDYES
         && let Err(e) = programs::open(CHOOSE)
     {
         log::line(&e);

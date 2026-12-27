@@ -8,7 +8,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tessera_app::trash::{Doomed, End};
-use tessera_app::{frame, log, programs, replace, win};
+use tessera_app::{frame, log, programs, win};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
@@ -135,7 +135,7 @@ fn for_good(file: &str) -> bool {
     } else {
         format!("Delete “{name}” permanently?\n\nIt can't go to the Recycle Bin.")
     };
-    replace::say(&text, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK
+    win::say(&text, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK
 }
 
 /// Con el asistente de Windows para fotos, sea cual sea el programa con el que se abren.

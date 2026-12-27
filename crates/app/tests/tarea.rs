@@ -77,12 +77,19 @@ fn un_solo_proceso_que_windows_vigila() {
     // La primera vez, sin elevar, crea la tarea. Con la cuenta «Administrador» de Windows, que
     // es la de la máquina de pruebas, haría falta además estar en su grupo.
     let _ = guard::remove_task();
+    // Mientras se abre se sigue usando otro programa, y Windows no deja que nadie más se ponga delante.
+    let busy = open("ocupada", Shape { color: 0x181410, ..NORMAL });
+    until("la ocupada", || front() == busy);
+    let (x, y) = win::window_rect(win::hwnd(busy)).unwrap().center();
+    unsafe { SetCursorPos(x, y) }.unwrap();
     spawn_limited(exe.to_str().unwrap());
+    press(MOUSEEVENTF_LEFTDOWN);
+    press(MOUSEEVENTF_LEFTUP);
     until("en marcha", || request("query state").is_ok());
     // Ofrece una vez ocupar el lugar de las herramientas de Windows.
     let question = || find("#32770").filter(|h| win::title(win::hwnd(*h)) == "Tessera");
     until("la pregunta", || question().is_some());
-    // Y se ve: es casi blanca, y debajo está la Terminal, casi negra.
+    // Y se ve: es casi blanca, y las de debajo, casi negras.
     let shown = Instant::now();
     until("la pregunta a la vista", || {
         let r = question().and_then(|h| win::visible_rect(win::hwnd(h))).unwrap();
@@ -90,6 +97,7 @@ fn un_solo_proceso_que_windows_vigila() {
     });
     println!("a la vista a los {:?}", shown.elapsed());
     capture("t-ofrece");
+    close(busy);
     let answer = |with: MESSAGEBOX_RESULT| {
         let with = WPARAM(with.0 as usize);
         let _ = unsafe { PostMessageW(question().map(win::hwnd), WM_COMMAND, with, LPARAM(0)) };

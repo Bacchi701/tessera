@@ -867,7 +867,7 @@ impl Window {
                 self.raise_board();
             }
             WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => self.close_menu(),
-            WM_CAPTURECHANGED => self.release(p),
+            WM_CAPTURECHANGED if !win::has_mouse(self.surface.hwnd) => self.release(p),
             WM_MOUSEMOVE => {
                 self.moved_at = Some(Instant::now());
                 if self.dragging {

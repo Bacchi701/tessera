@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use tessera_app::programs::{self, How};
 use tessera_app::trash::{Doomed, End};
-use tessera_app::{frame, log, replace};
+use tessera_app::{frame, log, win};
 use tessera_core::disk::Guard;
 use tessera_core::disk_view::{question, refusal};
 use windows::Win32::System::Com::*;
@@ -75,7 +75,7 @@ fn ask(t: &Target) -> Result<End> {
     let long = std::fs::metadata(&t.path).map_or(0, |m| if m.is_file() { m.len() } else { 0 });
     let name = t.path.file_name().unwrap_or(t.path.as_os_str()).to_string_lossy();
     let spanish = frame::settings().spanish;
-    let yes = |text: &str| replace::say(text, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK;
+    let yes = |text: &str| win::say(text, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK;
     let Some(no) = own.refused(t.size.max(long)) else {
         let go = yes(&question(&name, t.size, t.files, spanish));
         return if go { own.bin() } else { Ok(End::Kept) };

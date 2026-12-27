@@ -134,11 +134,8 @@ pub fn offer() -> bool {
     if !outdated() || asked() || paths::save(ASKED, &FILE).is_err() {
         return false;
     }
-    let text = w!(
-        "El ayudante que coloca los programas de administrador es el de la versión anterior, que se queda abierto mientras los uses. El nuevo se cierra solo en cuanto termina.\n\n¿Quieres actualizarlo? Windows te pedirá confirmación. Si prefieres dejarlo para más tarde, está en el menú de Tessera."
-    );
-    let how = MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST;
-    if unsafe { MessageBoxW(None, text, w!("Tessera"), how) } == IDYES {
+    let text = "El ayudante que coloca los programas de administrador es el de la versión anterior, que se queda abierto mientras los uses. El nuevo se cierra solo en cuanto termina.\n\n¿Quieres actualizarlo? Windows te pedirá confirmación. Si prefieres dejarlo para más tarde, está en el menú de Tessera.";
+    if win::say(text, MB_YESNO | MB_ICONQUESTION) == IDYES {
         elevate(INSTALL, HWND::default());
     }
     true
