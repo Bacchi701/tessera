@@ -15,6 +15,7 @@ pub mod autostart;
 pub mod behind;
 pub mod bridge;
 pub mod clipboard;
+pub mod files;
 pub mod frame;
 pub mod glass;
 pub mod glazier;

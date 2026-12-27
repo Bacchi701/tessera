@@ -33,7 +33,7 @@ pub struct Answer {
 }
 
 /// Letras desde las que se busca.
-pub const FROM: usize = 2;
+const FROM: usize = 2;
 /// Filas que se enseñan.
 pub const SHOWN: usize = 8;
 /// Archivos por respuesta. Son más: al seguir escribiendo se eligen entre ellos mientras llega
@@ -47,6 +47,11 @@ const LEAST: i32 = 150;
 /// Lo que suma haberse cambiado ahora mismo, y en cuántos días se queda en la mitad.
 const RECENT: f64 = 60.0;
 const HALF: f64 = 30.0;
+
+/// Ya hay letras de sobra para buscar: con una sola saldría cualquier cosa.
+pub fn enough(text: &str) -> bool {
+    text.chars().filter(|c| c.is_alphanumeric()).count() >= FROM
+}
 
 /// La consulta para el índice, o nada si no queda ninguna palabra. Encuentra los nombres que
 /// tienen alguna que empiece por cada una de las escritas, fuera de las carpetas de `skip`.
@@ -150,6 +155,22 @@ pub fn rank(text: &str, all: &[Found], now: u64) -> Vec<usize> {
     out.into_iter().map(|(i, _)| i).collect()
 }
 
+/// Cómo se apunta en el registro lo que no se pudo abrir: ni lo que se buscó en la web ni el
+/// nombre de un archivo de nadie. De un programa, su ruta.
+pub fn discreet(target: &str) -> String {
+    if let Some((kind, rest)) = target.split_once("://") {
+        return format!("{kind}://{}/…", rest.split(['/', '?', '#']).next().unwrap_or_default());
+    }
+    if !matches!(target.as_bytes(), [_, b':', b'\\', ..]) {
+        return target.into();
+    }
+    match extension(name(target)) {
+        Some(e) if ["exe", "msc", "lnk"].iter().any(|p| e.eq_ignore_ascii_case(p)) => target.into(),
+        Some(e) => format!("un archivo .{e}"),
+        None => "un archivo o una carpeta".into(),
+    }
+}
+
 /// Su fila: nombre con extensión, las dos últimas carpetas y un símbolo.
 pub fn row(f: &Found) -> Item {
     let (folder, title) = f.path.rsplit_once('\\').unwrap_or(("", &f.path));
@@ -246,6 +267,21 @@ mod tests {
     fn una_tilde_escrita_aparte_es_la_misma_letra() {
         assert_eq!(rank("reunion", &[found("C:\\x\\Reunio\u{301}n.txt")], NOW), [0]);
         assert_eq!(rank("reunio\u{301}n", &[found(r"C:\x\Reunión.txt")], NOW), [0]);
+    }
+
+    #[test]
+    fn en_el_registro_no_queda_lo_que_se_busco() {
+        for (target, want) in [
+            ("https://www.google.com/search?q=algo+m%C3%ADo", "https://www.google.com/…"),
+            ("steam://rungameid/70", "steam://rungameid/…"),
+            (r"C:\Users\x\Documents\carta a Ana.docx", "un archivo .docx"),
+            (r"C:\Users\x\Documents\Mis cosas", "un archivo o una carpeta"),
+            (r"C:\Program Files\Cosa\cosa.EXE", r"C:\Program Files\Cosa\cosa.EXE"),
+            (r"shell:AppsFolder\Cosa_123!App", r"shell:AppsFolder\Cosa_123!App"),
+            ("ms-settings:sound", "ms-settings:sound"),
+        ] {
+            assert_eq!(discreet(target), want);
+        }
     }
 
     #[test]

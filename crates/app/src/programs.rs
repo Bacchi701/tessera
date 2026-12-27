@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tessera_core::bridge;
 use tessera_core::catalog::is_steam_game;
 use tessera_core::config::Program;
+use tessera_core::files::discreet;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::{GetProcessId, OpenProcess, PROCESS_TERMINATE, TerminateProcess};
@@ -104,7 +105,7 @@ pub fn open_as(how: How, target: &str) -> Result<(), String> {
         }
         c.spawn()
     };
-    let child = run().map_err(|e| format!("no se pudo abrir {target}: {e}"))?;
+    let child = run().map_err(|e| format!("no se pudo abrir {}: {e}", discreet(target)))?;
     // Quien recibió el clic es Tessera, y así lo que se abra puede ponerse delante.
     let _ = unsafe { AllowSetForegroundWindow(child.id()) };
     Ok(())
