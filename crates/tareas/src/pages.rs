@@ -626,8 +626,8 @@ impl Program for Tasks {
                     self.click(a, w);
                 }
             }
-            Input::Double(c) => {
-                if let Some(Act::Row(k)) = self.act_of(&c) {
+            Input::Double(on) => {
+                if let Some(Act::Row(k)) = on.and_then(|c| self.act_of(&c)) {
                     self.fold(&k, None, w);
                 }
             }
@@ -637,6 +637,8 @@ impl Program for Tasks {
             Input::Key(k, m) => self.key(k, m, w),
             Input::Text(t) if self.tab == Tab::Processes => self.filter(|f| f.push_str(&t), w),
             Input::Text(_) => {}
+            // Son de las ventanas con tablero.
+            Input::Pointer(_) | Input::Release | Input::Wheel { .. } | Input::Dropped(_) => {}
         }
     }
 

@@ -180,16 +180,15 @@ pub fn draw(s: &Shown, room: (f32, f32), k: &Look, m: &dyn Measure) -> (Scene, V
                 out.text(r, glyph(b.icon), &k.symbols(if b.w < BUTTON { 12.0 } else { 15.0 }), color, Align::Center);
             }
         }
-        if s.full && !s.name.is_empty() {
-            name(&mut out, s, room.0, k, m);
-        }
     }
+    let above = (top - 44.0).max(0.0);
     if !s.note.is_empty() {
         let font = k.font(13.0, 400);
-        let w = (m.text(&s.note, &font).0 + 32.0).min(room.0 - MARGIN).ceil();
-        let r = RectF::new(((room.0 - w) / 2.0).round(), (top - 44.0).max(0.0), w, 34.0);
+        let r = middle(room.0, above, m.text(&s.note, &font).0 + 32.0);
         card(&mut out, r, k);
         out.text(r, s.note.clone(), &font, k.text, Align::Center);
+    } else if s.bar && s.full && !s.name.is_empty() {
+        name(&mut out, s, room.0, above, k, m);
     }
     // A pantalla completa el fondo es negro, sea cual sea el tema.
     let white = Color { r: 255, g: 255, b: 255, a: 255 };
@@ -210,13 +209,19 @@ fn pick(s: &mut Scene, acts: &mut Vec<Act>, r: RectF, radius: f32, act: Act) {
     acts.push(act);
 }
 
-/// Cuál es, arriba, para cuando no hay título de ventana.
-fn name(out: &mut Scene, s: &Shown, room: f32, k: &Look, m: &dyn Measure) {
+/// El sitio de un letrero encima de los botones.
+fn middle(room: f32, y: f32, w: f32) -> RectF {
+    let w = w.min(room - MARGIN).ceil();
+    RectF::new(((room - w) / 2.0).round(), y, w, 34.0)
+}
+
+/// Cuál es, para cuando no hay título de ventana. Junto a los botones y no arriba: así todo lo
+/// que se dibuja es un trozo pequeño de la pantalla.
+fn name(out: &mut Scene, s: &Shown, room: f32, y: f32, k: &Look, m: &dyn Measure) {
     let (strong, plain) = (k.font(13.0, 600), k.font(13.0, 400));
     let place = s.position().unwrap_or_default();
     let side = if place.is_empty() { 0.0 } else { m.text(&place, &plain).0 + 12.0 };
-    let w = (m.text(&s.name, &strong).0 + side + 34.0).min(room - MARGIN).ceil();
-    let r = RectF::new(((room - w) / 2.0).round(), MARGIN, w, 36.0);
+    let r = middle(room, y, m.text(&s.name, &strong).0 + side + 34.0);
     card(out, r, k);
     let line = RectF::new(r.x + 16.0, r.y, r.w - 32.0, r.h);
     out.text(RectF { w: (line.w - side).max(0.0), ..line }, s.name.clone(), &strong, k.text, Align::Left);
@@ -367,7 +372,7 @@ mod tests {
     use super::*;
     use crate::menu::Does;
     use crate::panels::tests::{Mono, inside, look};
-    use crate::ui::Op;
+    use crate::ui::{Op, extent};
 
     const ROOM: (f32, f32) = (900.0, 600.0);
     const ALL: [Trouble; 6] =
@@ -472,6 +477,24 @@ mod tests {
         assert_eq!(title(&Shown { spanish: false, ..shown() }), "IMG_2031.jpg · 12 of 148");
         assert_eq!(title(&Shown { place: Some((1, 1)), ..shown() }), "IMG_2031.jpg");
         assert_eq!(title(&Shown { spanish: true, ..Shown::default() }), "Fotos");
+    }
+
+    /// Todo va junto abajo: lo que haya que dibujar y guardar es un trozo pequeño de la pantalla.
+    #[test]
+    fn lo_que_se_dibuja_ocupa_poco() {
+        let room = (1920.0, 1080.0);
+        for full in [false, true] {
+            for note in ["", "Copiada"] {
+                let s = Shown { full, note: note.into(), ..shown() };
+                let all = extent(&draw(&s, room, &look(), &Mono).0.ops).unwrap();
+                assert!(all.w < 480.0 && all.h < 110.0, "{all:?}");
+                assert!(all.bottom() < room.1 && all.x > 0.0);
+            }
+        }
+        // El aviso sale en el sitio del nombre, no encima de él.
+        let s = Shown { full: true, note: "Copiada".into(), ..shown() };
+        let text = texts(&draw(&s, room, &look(), &Mono).0);
+        assert!(text.contains("Copiada") && !text.contains("IMG_2031.jpg"), "{text}");
     }
 
     #[test]

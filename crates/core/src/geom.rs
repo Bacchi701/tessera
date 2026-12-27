@@ -40,6 +40,20 @@ impl Rect {
         (same(self.x, now.x) || same(self.right(), now.right()))
             && (same(self.y, now.y) || same(self.bottom(), now.bottom()))
     }
+    /// Se aparta en escalera de otros que ya estén en su sitio, sin salirse de `area`.
+    pub fn apart(&self, others: &[Rect], by: i32, area: Rect) -> Rect {
+        let taken = |r: &Rect| others.iter().any(|o| (o.x - r.x).abs() < by / 2 && (o.y - r.y).abs() < by / 2);
+        let mut at = *self;
+        // Más vueltas que ventanas no hacen falta: en alguna ya hay sitio.
+        for _ in others {
+            if !taken(&at) {
+                break;
+            }
+            let next = Rect { x: at.x + by, y: at.y + by, ..at };
+            at = if area.covers(&next) { next } else { Rect { x: area.x, y: area.y, ..at } };
+        }
+        at
+    }
     /// Amplía el rectángulo por cada lado.
     pub fn grow(&self, by: i32) -> Rect {
         Rect::new(self.x - by, self.y - by, self.w + 2 * by, self.h + 2 * by)
@@ -114,6 +128,26 @@ mod tests {
         let diagonal = Rect::new(110, 200, 100, 100);
         assert_eq!(neighbor(from, Dir::Right, &[diagonal, recta]), Some(1));
         assert_eq!(neighbor(from, Dir::Left, &[diagonal, recta]), None);
+    }
+
+    #[test]
+    fn una_ventana_igual_que_otra_sale_a_un_lado() {
+        let area = Rect::new(0, 0, 1000, 700);
+        let at = Rect::new(100, 80, 600, 400);
+        assert_eq!(at.apart(&[], 32, area), at);
+        assert_eq!(at.apart(&[Rect::new(300, 80, 600, 400)], 32, area), at, "la otra está en otro sitio");
+        let second = at.apart(&[at], 32, area);
+        assert_eq!(second, Rect::new(132, 112, 600, 400));
+        assert_eq!(at.apart(&[second, at], 32, area), Rect::new(164, 144, 600, 400));
+        // Al llegar al borde vuelve a empezar arriba a la izquierda, y acaba siempre.
+        let mut all = vec![at];
+        for _ in 0..40 {
+            let next = at.apart(&all, 32, area);
+            assert!(area.covers(&next), "{next:?}");
+            all.push(next);
+        }
+        // Tan grande como la pantalla no tiene a dónde apartarse.
+        assert_eq!(area.apart(&[area], 32, area), area);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! cambió. No se crea un dispositivo de GPU, que por sí solo ocuparía decenas de
 //! MB, y en reposo el coste es cero.
 
+use crate::board::{self, Board, Place};
 use crate::glass::{Glass, Pane, Piece};
 use crate::log;
 use crate::win::{self, wide};
@@ -185,7 +186,7 @@ impl Renderer {
         unsafe { self.dwrite.CreateTextLayout(&units, &self.format(f)?, w, h) }
     }
 
-    /// Vuelve a pintar unas zonas del lienzo, en píxeles.
+    /// Vuelve a pintar unas zonas del lienzo, en píxeles de la ventana.
     ///
     /// Atar el destino a un lienzo cuesta más que casi todo lo que se pinta. Con `stay` se
     /// ata entero y ahí sigue para los próximos cuadros, a cambio de otro tanto de memoria.
@@ -200,15 +201,14 @@ impl Renderer {
         if !stay {
             self.bound.set(0);
             return zones.iter().try_for_each(|z| {
-                t.BindDC(canvas.dc, &win::to_rect(*z))?;
+                t.BindDC(canvas.dc, &win::to_rect(canvas.own(*z)))?;
                 pass(&[*z], *z)
             });
         }
-        let all = Rect::new(0, 0, canvas.size.0, canvas.size.1);
         if self.bound.replace(0) != canvas.id {
-            t.BindDC(canvas.dc, &win::to_rect(all))?;
+            t.BindDC(canvas.dc, &win::to_rect(canvas.own(canvas.area)))?;
         }
-        pass(zones, all)?;
+        pass(zones, canvas.area)?;
         self.bound.set(canvas.id);
         Ok(())
     }
@@ -217,7 +217,7 @@ impl Renderer {
     fn leave(&self, canvas: &Canvas) {
         if self.bound.get() == canvas.id {
             self.bound.set(0);
-            let _ = unsafe { self.draw(canvas, &[], 1.0, &[Rect::new(0, 0, 1, 1)], false) };
+            let _ = unsafe { self.draw(canvas, &[], 1.0, &[Rect { w: 1, h: 1, ..canvas.area }], false) };
         }
     }
 
@@ -410,18 +410,19 @@ fn rectf(r: RectF) -> D2D_RECT_F {
     D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }
 }
 
-/// Mapa de bits del tamaño exacto de la superficie.
+/// Mapa de bits en el que se pinta la superficie, o un trozo de ella.
 struct Canvas {
     /// Distinto en cada uno, aunque Windows vuelva a dar el mismo `dc`.
     id: u64,
     dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
-    size: (i32, i32),
+    /// Lo que cubre de la ventana, en píxeles.
+    area: Rect,
 }
 
 impl Canvas {
-    fn new(w: i32, h: i32) -> Result<Self> {
+    fn new(area: Rect) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         unsafe {
@@ -432,8 +433,8 @@ impl Canvas {
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
+                    biWidth: area.w,
+                    biHeight: -area.h,
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -443,13 +444,18 @@ impl Canvas {
             };
             let mut bits = std::ptr::null_mut();
             match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(bitmap) => Ok(Self { id, dc, bitmap, old: SelectObject(dc, bitmap.into()), size: (w, h) }),
+                Ok(bitmap) => Ok(Self { id, dc, bitmap, old: SelectObject(dc, bitmap.into()), area }),
                 Err(e) => {
                     let _ = DeleteDC(dc);
                     Err(e)
                 }
             }
         }
+    }
+
+    /// Dónde cae en él una zona de la ventana.
+    fn own(&self, z: Rect) -> Rect {
+        Rect { x: z.x - self.area.x, y: z.y - self.area.y, ..z }
     }
 }
 
@@ -515,12 +521,55 @@ pub struct Surface {
     touched: Vec<Touched>,
     /// Queda algo por dibujar.
     stale: bool,
-    /// Lo que tiene Windows, que lo conserva, y de qué tamaño. Aún nada si es cero.
+    /// Lo que tiene Windows, que lo conserva, y qué trozo de la ventana es. Aún nada si es cero.
     drawn: Vec<Op>,
-    given: (i32, i32),
+    given: Rect,
     canvas: Option<Canvas>,
     /// Es una ventana corriente, con el marco de Windows, y no una capa.
     framed: bool,
+    host: Option<Host>,
+}
+
+/// El dibujo no va en la ventana, sino en una hoja de un tablero que está en ella, y ocupa solo
+/// el trozo en el que hay algo.
+struct Host {
+    board: Rc<RefCell<Board>>,
+    layer: u8,
+    /// La hoja y dónde empieza.
+    sheet: Cell<Option<(board::Id, i32, i32)>>,
+}
+
+impl Host {
+    /// Lo nuevo va siempre en otra hoja si cambia de sitio o de tamaño: así no se ve nunca lo
+    /// viejo donde va lo nuevo.
+    fn deliver(&self, canvas: Option<&Canvas>, zone: Option<Rect>, alpha: u8) -> Result<()> {
+        let mut b = self.board.borrow_mut();
+        let old = self.sheet.get();
+        let Some(c) = canvas else {
+            return old.map_or(Ok(()), |(id, x, y)| b.place(id, Place::at(x, y, alpha as f32 / 255.0)));
+        };
+        let (Rect { x, y, w, h }, opacity) = (c.area, alpha as f32 / 255.0);
+        if let (Some(z), Some(to)) = (zone, old.and_then(|(id, ..)| b.window(id))) {
+            return board::give(to, c.dc, (w, h), Some(c.own(z)));
+        }
+        let new = b.add(self.layer)?;
+        let given = b.window(new).map_or(Ok(()), |to| board::give(to, c.dc, (w, h), None));
+        let done = given.and_then(|_| b.filled(new, (w, h))).and_then(|_| b.place(new, Place::at(x, y, opacity)));
+        if done.is_err() {
+            b.remove(new);
+            return done;
+        }
+        if let Some((id, ..)) = self.sheet.replace(Some((new, x, y))) {
+            b.retire(id);
+        }
+        Ok(())
+    }
+
+    fn clear(&self) {
+        if let Some((id, ..)) = self.sheet.take() {
+            self.board.borrow_mut().remove(id);
+        }
+    }
 }
 
 impl Surface {
@@ -538,8 +587,8 @@ impl Surface {
     }
 
     /// Ventana corriente, con el marco de Windows. `at` es su zona de dibujo en la
-    /// pantalla. Se crea oculta.
-    pub fn framed(class: PCWSTR, title: &str, at: Rect, scale: f32) -> Result<Self> {
+    /// pantalla. Se crea oculta. Con `bare` no guarda dibujo propio: es para [`Surface::host`].
+    pub fn framed(class: PCWSTR, title: &str, at: Rect, scale: f32, bare: bool) -> Result<Self> {
         let title = wide(title);
         let mut all = win::to_rect(at);
         let hwnd = unsafe {
@@ -547,11 +596,17 @@ impl Surface {
             AdjustWindowRectExForDpi(&mut all, style, false, WINDOW_EX_STYLE(0), dpi)?;
             let r = win::from_rect(all);
             let (title, me) = (PCWSTR(title.as_ptr()), Some(win::instance()));
-            CreateWindowExW(WINDOW_EX_STYLE(0), class, title, style, r.x, r.y, r.w, r.h, None, None, me, None)?
+            let ex = if bare { WS_EX_NOREDIRECTIONBITMAP } else { WINDOW_EX_STYLE(0) };
+            CreateWindowExW(ex, class, title, style, r.x, r.y, r.w, r.h, None, None, me, None)?
         };
         let mut s = Self::around(hwnd, win::monitor_of(hwnd), scale);
         (s.lasting, s.framed, s.rect) = (true, true, at);
         Ok(s)
+    }
+
+    /// Desde ahora el dibujo va en una capa de ese tablero, que está en esta misma ventana.
+    pub fn host(&mut self, board: Rc<RefCell<Board>>, layer: u8) {
+        self.host = Some(Host { board, layer, sheet: Cell::new(None) });
     }
 
     fn create(monitor: isize, scale: f32, ex: WINDOW_EX_STYLE) -> Result<Self> {
@@ -598,9 +653,10 @@ impl Surface {
             touched: vec![],
             stale: false,
             drawn: vec![],
-            given: (0, 0),
+            given: Rect::default(),
             canvas: None,
             framed: false,
+            host: None,
         }
     }
 
@@ -763,17 +819,30 @@ impl Surface {
         let moving = self.touched.iter().any(|t| t.moves(now));
         self.touched.retain(|t| t.moves(now) || t.hover.goal() > 0.0);
 
-        let size = (self.rect.w.clamp(1, 16384), self.rect.h.clamp(1, 16384));
-        let all = Rect::new(0, 0, size.0, size.1);
-        let kept = self.canvas.as_ref().is_some_and(|c| c.size == size);
+        let whole = Rect::new(0, 0, self.rect.w.clamp(1, 16384), self.rect.h.clamp(1, 16384));
+        let all = match &self.host {
+            None => whole,
+            Some(host) => match ui::extent(&ops).and_then(|z| self.pixels(z, whole)) {
+                Some(used) => used,
+                // Nada que enseñar: ni hoja ni lienzo.
+                None => {
+                    host.clear();
+                    self.drop_canvas(r);
+                    self.drawn = ops;
+                    return Ok(std::mem::take(&mut self.given) != Rect::default());
+                }
+            },
+        };
+        let kept = self.canvas.as_ref().is_some_and(|c| c.area == all);
         // Lo que hay que pintar y lo que hay que entregar, que incluye lo que solo se movió;
         // ninguna zona es entero. En un lienzo recién hecho solo vale lo que se pinte ahora,
         // así que cada parte se entrega por su cuenta.
-        let (zones, give) = if self.given != size {
+        let (zones, give) = if self.given != all {
             (vec![all], vec![None])
         } else {
             // Solo los paneles tienen pintado el lienzo entero, que es lo que se puede mover.
-            let (list, mut parts) = if kept && self.lasting { self.shift(&ops) } else { (None, vec![]) };
+            let shifts = kept && self.lasting && self.host.is_none();
+            let (list, mut parts) = if shifts { self.shift(&ops) } else { (None, vec![]) };
             ui::changed(&self.drawn, &ops).into_iter().for_each(|z| ui::add_zone(&mut parts, z));
             let px = |z: RectF| self.pixels(z, all);
             let zones: Vec<Rect> = parts.iter().copied().filter_map(px).collect();
@@ -785,22 +854,23 @@ impl Surface {
         };
         if !kept && !zones.is_empty() {
             self.drop_canvas(r);
-            self.canvas = Some(Canvas::new(all.w, all.h)?);
+            self.canvas = Some(Canvas::new(all)?);
         }
         if let Some(c) = self.canvas.as_ref().filter(|_| !zones.is_empty()) {
             // La barra solo conserva el lienzo mientras se mueve: si ya lo tenía, va a pintar
             // más veces. Un panel lo tiene siempre, y ahí importa más la memoria.
             if let Err(e) = unsafe { r.draw(c, &ops, self.scale, &zones, kept && !self.lasting) } {
                 self.drop_canvas(r);
-                self.given = (0, 0);
+                self.given = Rect::default();
                 return Err(e);
             }
         }
         let drawn = !give.is_empty();
+        self.given = all;
         for zone in give {
-            self.deliver(Some(zone))?;
+            self.deliver(Some(zone)).inspect_err(|_| self.given = Rect::default())?;
         }
-        (self.drawn, self.given) = (ops, size);
+        self.drawn = ops;
         self.stale = moving;
         self.rest(r);
         Ok(drawn)
@@ -808,7 +878,7 @@ impl Surface {
 
     /// La próxima vez se entrega entera, por si Windows ha perdido lo que tenía.
     pub fn renew(&mut self) {
-        (self.given, self.stale) = ((0, 0), true);
+        (self.given, self.stale) = (Rect::default(), true);
     }
 
     /// Suelta el lienzo si no va a hacer falta enseguida.
@@ -865,10 +935,9 @@ impl Surface {
 
     /// Pasa una zona de puntos a píxeles enteros, sin salirse de `all`.
     fn pixels(&self, z: RectF, all: Rect) -> Option<Rect> {
-        let (x, y) = (((z.x * self.scale).floor() as i32).max(0), ((z.y * self.scale).floor() as i32).max(0));
-        let right = ((z.right() * self.scale).ceil() as i32).min(all.w);
-        let bottom = ((z.bottom() * self.scale).ceil() as i32).min(all.h);
-        (right > x && bottom > y).then(|| Rect::new(x, y, right - x, bottom - y))
+        let (x, y) = ((z.x * self.scale).floor() as i32, (z.y * self.scale).floor() as i32);
+        let (right, bottom) = ((z.right() * self.scale).ceil() as i32, (z.bottom() * self.scale).ceil() as i32);
+        Rect::new(x, y, right - x, bottom - y).overlap(&all)
     }
 
     /// Aplica la opacidad y el sitio actuales sin volver a copiar el dibujo.
@@ -879,9 +948,13 @@ impl Surface {
     /// Entrega a Windows el dibujo, entero o solo una zona, o nada más que su
     /// sitio y su opacidad.
     fn deliver(&self, picture: Option<Option<Rect>>) -> Result<()> {
+        if let Some(host) = &self.host {
+            let canvas = self.canvas.as_ref().filter(|_| picture.is_some());
+            host.deliver(canvas, picture.flatten(), self.alpha)?;
+        }
         if self.framed {
-            if let (Some(zone), Some(c)) = (picture, &self.canvas) {
-                let zone = zone.unwrap_or(Rect::new(0, 0, c.size.0, c.size.1));
+            if let (Some(zone), Some(c), None) = (picture, &self.canvas, &self.host) {
+                let zone = zone.unwrap_or(c.area);
                 let dc = unsafe { GetDC(Some(self.hwnd)) };
                 self.expose(dc, zone);
                 unsafe { ReleaseDC(Some(self.hwnd), dc) };
@@ -906,7 +979,7 @@ impl Surface {
         };
         let (mut size, zero, mut dirty) = (SIZE::default(), POINT::default(), RECT::default());
         if let (Some(zone), Some(c)) = (picture, &self.canvas) {
-            size = SIZE { cx: c.size.0, cy: c.size.1 };
+            size = SIZE { cx: c.area.w, cy: c.area.h };
             info.hdcSrc = c.dc;
             info.pptSrc = &zero;
             info.psize = &size;
@@ -925,6 +998,9 @@ impl Surface {
 
     /// Repone una zona desde el lienzo. Lo pide `WM_PAINT`. Devuelve si había de dónde.
     pub fn expose(&self, dc: HDC, zone: Rect) -> bool {
+        if self.host.is_some() {
+            return true;
+        }
         let Some(c) = &self.canvas else { return false };
         let (from, at) = (Some(c.dc), (zone.x, zone.y));
         unsafe { BitBlt(dc, at.0, at.1, zone.w, zone.h, from, at.0, at.1, SRCCOPY) }.is_ok()
@@ -992,14 +1068,12 @@ mod tests {
         unsafe {
             let _ = GdiFlush();
             GetObjectW(c.bitmap.into(), size_of::<DIBSECTION>() as i32, Some(&mut d as *mut _ as _));
-            std::slice::from_raw_parts(d.dsBm.bmBits as *const [u8; 4], (c.size.0 * c.size.1) as usize).to_vec()
+            std::slice::from_raw_parts(d.dsBm.bmBits as *const [u8; 4], (c.area.w * c.area.h) as usize).to_vec()
         }
     }
 
-    /// Pintar por trozos lo que cambia tiene que dar lo mismo que pintarlo todo.
-    #[test]
-    fn por_zonas_queda_igual_que_entero() {
-        let r = Renderer::new().unwrap();
+    /// Una isla de la barra con un poco de todo.
+    fn island(r: &Renderer) -> Scene {
         r.add_image(7, &Pixels { side: 24, data: (0..24 * 24 * 4).map(|i| (i % 97) as u8).collect() });
         let c = |r, g, b, a| Color { r, g, b, a };
         let (tint, light) = (c(16, 20, 30, 77), c(235, 238, 245, 255));
@@ -1011,16 +1085,24 @@ mod tests {
         s.rect(RectF::new(32.3, 39.5, 14.0, 3.0), 1.5, light);
         let f = Font { family: "Segoe UI Variable Text".into(), size: 13.0, weight: 500 };
         s.text(RectF::new(80.0, 14.0, 200.0, 20.0), "sáb 26 dic, 04:19", &f, light, Align::Right);
+        s
+    }
+
+    /// Pintar por trozos lo que cambia tiene que dar lo mismo que pintarlo todo.
+    #[test]
+    fn por_zonas_queda_igual_que_entero() {
+        let r = Renderer::new().unwrap();
+        let s = island(&r);
         for scale in [1.0, 1.25, 1.5] {
             let (w, h) = ((300.0 * scale) as i32, (56.0 * scale) as i32);
-            let whole = Canvas::new(w, h).unwrap();
+            let whole = Canvas::new(Rect::new(0, 0, w, h)).unwrap();
             unsafe { r.draw(&whole, &s.ops, scale, &[Rect::new(0, 0, w, h)], false) }.unwrap();
             let a = pixels(&whole);
             assert!(a.iter().any(|p| p[3] > 200), "se pintó algo");
             let cell = |x, y| Rect::new(x, y, 37.min(w - x), 11.min(h - y));
             let row = |y| (0..w).step_by(37).map(|x| cell(x, y)).collect::<Vec<_>>();
             for stay in [false, true] {
-                let parts = Canvas::new(w, h).unwrap();
+                let parts = Canvas::new(Rect::new(0, 0, w, h)).unwrap();
                 for y in (0..h).step_by(11) {
                     unsafe { r.draw(&parts, &s.ops, scale, &row(y), stay) }.unwrap();
                 }
@@ -1031,6 +1113,30 @@ mod tests {
                 let wrong: Vec<_> = (0..a.len()).filter(off).map(show).collect();
                 let some = &wrong[..wrong.len().min(8)];
                 assert!(wrong.is_empty(), "a {scale}, {stay}: {} puntos, {some:?}", wrong.len());
+            }
+        }
+    }
+
+    /// Un lienzo que solo cubre un trozo de la ventana tiene lo mismo que ese trozo del entero.
+    #[test]
+    fn un_trozo_suelto_queda_igual_que_en_el_entero() {
+        let r = Renderer::new().unwrap();
+        let s = island(&r);
+        let (all, part) = (Rect::new(0, 0, 450, 84), Rect::new(17, 9, 260, 61));
+        let whole = Canvas::new(all).unwrap();
+        // Con el mismo corte, para comparar solo el sitio.
+        unsafe { r.draw(&whole, &s.ops, 1.5, &[part], false) }.unwrap();
+        let a = pixels(&whole);
+        for stay in [false, true] {
+            let alone = Canvas::new(part).unwrap();
+            unsafe { r.draw(&alone, &s.ops, 1.5, &[part], stay) }.unwrap();
+            let b = pixels(&alone);
+            r.leave(&alone);
+            assert!(b.iter().any(|p| p[3] > 200), "se pintó algo");
+            for (i, now) in b.iter().enumerate() {
+                let (x, y) = (part.x + i as i32 % part.w, part.y + i as i32 / part.w);
+                let want = a[(y * all.w + x) as usize];
+                assert!(want.iter().zip(now).all(|(p, q)| p.abs_diff(*q) <= 1), "({x}, {y}): {want:?} y {now:?}");
             }
         }
     }

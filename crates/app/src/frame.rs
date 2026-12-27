@@ -4,6 +4,7 @@
 //! Como en [`crate::app`], el procedimiento de ventana solo encola. La excepción es mover
 //! o cambiar de tamaño: Windows entra entonces en su propio bucle y se atiende desde él.
 
+use crate::board::{self, Board};
 use crate::glass::Style;
 use crate::glazier::{Glazier, NoGlass};
 use crate::surface::{self, Renderer, Surface};
@@ -11,8 +12,10 @@ use crate::win::{self, wheel_lines, wide};
 use crate::{animator, log, paths, sample};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 use tessera_core::anim::Track;
 use tessera_core::command::Command;
@@ -20,7 +23,7 @@ use tessera_core::config::{DEFAULT, Settings};
 use tessera_core::geom::Rect;
 use tessera_core::menu::{self, Does, Item};
 use tessera_core::panels::Look;
-use tessera_core::ui::{Op, RectF, Scene, Scroll};
+use tessera_core::ui::{Color, Op, RectF, Scene, Scroll};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -32,6 +35,7 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -45,6 +49,17 @@ const WM_OTHER: u32 = WM_APP + 3;
 const SEE_THROUGH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(39);
 /// Reloj que mira qué hay detrás del vidrio.
 const T_BEHIND: usize = 1;
+/// El que pide el programa con [`Window::wake_in`].
+const T_PROGRAM: usize = 2;
+/// El tablero se perdió con el compositor de Windows, y hay que volver a hacerlo.
+const T_BOARD: usize = 3;
+
+/// Las capas del tablero: el fondo, lo que ponga el programa entre las dos, y el dibujo.
+const BACK_LAYER: u8 = 0;
+const FRONT_LAYER: u8 = 255;
+
+/// Lo que se aparta una ventana de otra igual que ya está en su sitio, en puntos.
+const CASCADE: f32 = 32.0;
 
 /// Lo que avanza una lista por cada renglón de los que mueve la rueda, en puntos.
 const LINE: f32 = 32.0;
@@ -66,6 +81,11 @@ pub struct Options {
     pub memory: &'static str,
     /// Lo que se pide al abrirla, para [`Input::Asked`]. Cero, nada.
     pub ask: usize,
+    /// Lo suyo son imágenes que mueve el compositor, en [`Window::board`], y el dibujo va encima
+    /// ocupando solo su trozo.
+    pub board: bool,
+    /// Puede haber varias abiertas.
+    pub many: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -96,7 +116,7 @@ pub enum Input {
         right: bool,
     },
     Click(Command),
-    Double(Command),
+    Double(Option<Command>),
     /// Clic derecho o tecla Menú: dónde saldría el menú, en píxeles de la pantalla.
     Menu((i32, i32)),
     /// Elemento elegido del menú abierto con [`Window::menu`].
@@ -108,12 +128,31 @@ pub enum Input {
     Woken,
     /// Se abrió, o se volvió a abrir, para algo concreto: [`Options::ask`].
     Asked(usize),
+    /// Con tablero, por dónde va el puntero, en píxeles de la ventana. Llega también antes de
+    /// cada [`Input::Press`].
+    Pointer(Option<(i32, i32)>),
+    /// Con tablero, se suelta el botón, o Windows le da el ratón a otra ventana.
+    Release,
+    /// Con tablero, la rueda: hacia delante, positivo.
+    Wheel {
+        turns: f32,
+        at: (i32, i32),
+        mods: Mods,
+    },
+    /// Con tablero, se sueltan archivos encima.
+    Dropped(Vec<PathBuf>),
 }
 
 pub trait Program {
     /// Qué se ve en un hueco de `room` puntos con la lista subida `by`.
     fn draw(&mut self, room: (f32, f32), by: f32, look: &Look, r: &Renderer) -> Scene;
     fn on(&mut self, e: Input, w: &mut Window);
+    /// Con tablero, coloca lo suyo como va en este instante. Se llama antes de enseñar la
+    /// ventana, después de atender lo que pase y en cada cuadro mientras algo se mueva. Devuelve
+    /// si lo suyo sigue moviéndose.
+    fn step(&mut self, _w: &mut Window, _now: f64) -> bool {
+        false
+    }
     /// Lo que quiere recordar para la próxima vez.
     fn keep(&self) -> Value;
     /// Para las pruebas.
@@ -139,6 +178,14 @@ struct Memory {
     own: Value,
 }
 
+/// El tablero de la ventana, con la hoja de su fondo.
+struct Desk {
+    board: Rc<RefCell<Board>>,
+    back: board::Id,
+    /// De qué color está el fondo, si ya lo está.
+    painted: Option<Color>,
+}
+
 struct Menu {
     surface: Surface,
     items: Vec<Item<usize>>,
@@ -153,6 +200,12 @@ pub struct Window {
     /// El aspecto con el que se dibuja: el de la configuración, o el que va sobre vidrio.
     look: Look,
     glazier: Glazier,
+    desk: Option<Desk>,
+    /// El programa tiene algo moviéndose.
+    lively: bool,
+    /// A pantalla completa, cómo estaba antes.
+    full: Option<WINDOWPLACEMENT>,
+    title: String,
     /// Mientras se ve el vidrio: si cambia la ventana activa o se arrastra alguna.
     others: Vec<Hook>,
     /// Los pasos de la que se arrastra.
@@ -233,6 +286,95 @@ impl Window {
         self.quit = true;
     }
 
+    /// Donde pone sus imágenes un programa que pidió [`Options::board`].
+    pub fn board(&self) -> Option<RefMut<'_, Board>> {
+        self.desk.as_ref().map(|d| d.board.borrow_mut())
+    }
+
+    /// Lo que mide el hueco, en píxeles, y cuántos hay por punto.
+    pub fn size(&self) -> (i32, i32) {
+        (self.surface.rect.w, self.surface.rect.h)
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.surface.scale
+    }
+
+    /// Dónde empieza el hueco en la pantalla.
+    pub fn origin(&self) -> (i32, i32) {
+        (self.surface.rect.x, self.surface.rect.y)
+    }
+
+    /// Manda [`Input::Woken`] dentro de un rato. Cada vez vale solo la última que se pida.
+    pub fn wake_in(&self, ms: u32) {
+        unsafe { SetTimer(Some(self.surface.hwnd), T_PROGRAM, ms, None) };
+    }
+
+    /// Lo que se ve el dibujo, de 0 a 1, sin volver a hacerlo.
+    pub fn veil(&mut self, opacity: f32) {
+        let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if std::mem::replace(&mut self.surface.alpha, alpha) != alpha
+            && let Err(e) = self.surface.place()
+        {
+            log::line(&format!("dibujo: {}", e.message()));
+        }
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        if self.title != title {
+            self.title = title.into();
+            let text = wide(title);
+            let _ = unsafe { SetWindowTextW(self.surface.hwnd, PCWSTR(text.as_ptr())) };
+        }
+    }
+
+    /// Esconde el puntero mientras esté sobre la ventana.
+    pub fn hide_pointer(&self, on: bool) {
+        if HIDDEN.replace(on) != on {
+            let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.ok();
+            unsafe { SetCursor(arrow.filter(|_| !on)) };
+        }
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.full.is_some()
+    }
+
+    /// Ocupa toda la pantalla, sin marco, o vuelve a donde estaba. Es la manera de
+    /// devblogs.microsoft.com/oldnewthing/20100412-00/?p=14353.
+    pub fn set_full(&mut self, on: bool) {
+        if on == self.is_full() {
+            return;
+        }
+        self.menu = None;
+        let h = self.surface.hwnd;
+        let frame = WS_OVERLAPPEDWINDOW | WS_MAXIMIZE;
+        let style = win::style(h).0;
+        let flags = SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
+        if let Some(was) = self.full.take() {
+            unsafe {
+                SetWindowLongPtrW(h, GWL_STYLE, (style | WS_OVERLAPPEDWINDOW).0 as isize);
+                let _ = SetWindowPlacement(h, &was);
+                let still = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+                let _ = SetWindowPos(h, None, 0, 0, 0, 0, flags | still);
+            }
+        } else {
+            let mut was = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            let screens = win::screens();
+            let Some(area) = screens.iter().find(|s| s.id == win::monitor_of(h)).map(|s| s.full) else { return };
+            unsafe {
+                if GetWindowPlacement(h, &mut was).is_err() {
+                    return;
+                }
+                self.full = Some(was);
+                SetWindowLongPtrW(h, GWL_STYLE, (style & !frame).0 as isize);
+                let _ = SetWindowPos(h, Some(HWND_TOP), area.x, area.y, area.w, area.h, flags);
+            }
+        }
+        self.glaze();
+        self.stale = true;
+    }
+
     pub fn hwnd(&self) -> HWND {
         self.surface.hwnd
     }
@@ -286,12 +428,54 @@ impl Window {
     fn moving(&self) -> bool {
         self.seen
             && (self.surface.busy()
+                || self.lively
+                || self.desk.as_ref().is_some_and(|d| d.board.borrow().busy())
                 || self.scroll.moves(self.now())
                 || self.menu.as_ref().is_some_and(|m| m.surface.busy()))
     }
 
+    /// Con tablero: el programa coloca lo suyo, y eso y el dibujo salen en el mismo cuadro.
+    fn advance(&mut self, p: &mut dyn Program) {
+        if self.desk.is_none() || !self.seen {
+            return;
+        }
+        let now = self.now();
+        self.lively = p.step(self, now);
+        self.lay_back();
+        let Some(d) = &self.desk else { return };
+        let done = d.board.borrow_mut().commit();
+        if let Err(e) = done {
+            self.lost(&e);
+        }
+    }
+
+    /// El fondo, del color que toque y de lado a lado.
+    fn lay_back(&mut self) {
+        let black = Color { r: 0, g: 0, b: 0, a: 255 };
+        let color = if self.is_full() { black } else { self.look.background };
+        let size = (self.surface.rect.w as f32, self.surface.rect.h as f32);
+        let Some(d) = &mut self.desk else { return };
+        let mut b = d.board.borrow_mut();
+        let ready = d.painted == Some(color) || b.paint(d.back, color).is_ok();
+        d.painted = ready.then_some(color);
+        let _ = b.place(d.back, Board::stretched((0.0, 0.0), size, 1.0));
+    }
+
+    /// El tablero no contesta: casi siempre es que Windows está reiniciando su compositor.
+    fn lost(&self, e: &windows::core::Error) {
+        log::line(&format!("tablero: {}", e.message()));
+        unsafe { SetTimer(Some(self.surface.hwnd), T_BOARD, 500, None) };
+    }
+
+    fn raise_board(&mut self) {
+        let _ = unsafe { KillTimer(Some(self.surface.hwnd), T_BOARD) };
+        if let Some(Err(e)) = self.desk.as_ref().map(|d| d.board.borrow_mut().revive()) {
+            self.lost(&e);
+        }
+    }
+
     /// Un cuadro de lo que se esté moviendo.
-    fn step(&mut self) {
+    fn step(&mut self, p: &mut dyn Program) {
         let now = self.now();
         let by = self.scroll.at(now);
         self.surface.scroll(by, self.scroll.moves(now), now);
@@ -305,6 +489,7 @@ impl Window {
         if let Some(m) = &mut self.menu {
             let _ = m.surface.draw(&self.renderer, now);
         }
+        self.advance(p);
     }
 
     fn count(&mut self, drawn: windows::core::Result<bool>) {
@@ -315,7 +500,8 @@ impl Window {
     }
 
     fn draw(&mut self, p: &mut dyn Program) {
-        let waits = self.held.is_some() && !self.dragging;
+        // Lo que se arrastra en un tablero no es del dibujo.
+        let waits = self.held.as_ref().is_some_and(|on| on.is_some() || self.desk.is_none()) && !self.dragging;
         if !self.stale || !self.seen || waits || self.surface.rect.w <= 0 || self.surface.rect.h <= 0 {
             return;
         }
@@ -366,7 +552,7 @@ impl Window {
                 }
             }
             self.surface.monitor = win::monitor_of(h);
-            if !unsafe { IsZoomed(h) }.as_bool() {
+            if !self.is_full() && !unsafe { IsZoomed(h) }.as_bool() {
                 self.normal = rect;
             }
         }
@@ -404,8 +590,9 @@ impl Window {
         let h = self.surface.hwnd;
         // Hace falta que Windows respete la opacidad de lo dibujado en una ventana corriente.
         let on = 1u32;
-        let clear = || unsafe { DwmSetWindowAttribute(h, SEE_THROUGH, (&raw const on).cast(), 4) }.is_ok();
-        let can = g.enabled && NoGlass::now(sample::battery_saver()).is_none() && clear();
+        let bare = self.desk.is_some();
+        let clear = || bare || unsafe { DwmSetWindowAttribute(h, SEE_THROUGH, (&raw const on).cast(), 4) }.is_ok();
+        let can = g.enabled && !self.is_full() && NoGlass::now(sample::battery_saver()).is_none() && clear();
         let style = Style { kind: g.style, tone: self.settings.look.background, saturation: g.saturation };
         self.glazier.set(can.then_some(style));
         let glass = self.glazier.glass.clone();
@@ -478,7 +665,10 @@ impl Window {
     }
 
     fn remember(&self, own: Value) {
-        let zoomed = unsafe { IsZoomed(self.surface.hwnd) }.as_bool();
+        let zoomed = match &self.full {
+            Some(was) => was.showCmd == SW_SHOWMAXIMIZED.0 as u32,
+            None => unsafe { IsZoomed(self.surface.hwnd) }.as_bool(),
+        };
         if let Err(e) = paths::save(self.options.memory, &Memory { rect: self.normal, zoomed, own }) {
             log::line(&e);
         }
@@ -510,7 +700,7 @@ impl Window {
                 self.settle(p);
             }
             // Había que reponer algo y no se pudo en el momento.
-            WM_PAINT => {
+            WM_PAINT if self.desk.is_none() => {
                 self.surface.renew();
                 self.stale = true;
             }
@@ -525,20 +715,26 @@ impl Window {
             WM_ACTIVATE => {
                 if wp & 0xFFFF == WA_INACTIVE as usize {
                     self.menu = None;
-                    self.let_go();
+                    self.release(p);
                 } else {
                     self.reload();
                 }
                 self.look_behind();
             }
             WM_TIMER if wp == T_BEHIND => self.look_behind(),
+            WM_TIMER if wp == T_PROGRAM => {
+                let _ = unsafe { KillTimer(Some(self.surface.hwnd), T_PROGRAM) };
+                p.on(Input::Woken, self);
+            }
+            WM_TIMER if wp == T_BOARD => self.raise_board(),
             WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE => self.glaze(),
             WM_DWMCOMPOSITIONCHANGED => {
                 self.glazier.fell();
                 self.glaze();
+                self.raise_board();
             }
             WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => self.menu = None,
-            WM_CAPTURECHANGED => self.let_go(),
+            WM_CAPTURECHANGED => self.release(p),
             WM_MOUSEMOVE => {
                 self.moved_at = Some(Instant::now());
                 if self.dragging {
@@ -552,10 +748,16 @@ impl Window {
                     ..Default::default()
                 };
                 let _ = unsafe { TrackMouseEvent(&mut t) };
+                if self.desk.is_some() {
+                    p.on(Input::Pointer(Some((x, y))), self);
+                }
             }
             WM_MOUSELEAVE => {
                 self.moved_at = None;
                 self.surface.point(None, now);
+                if self.desk.is_some() {
+                    p.on(Input::Pointer(None), self);
+                }
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
                 if self.menu.take().is_some() && msg != WM_RBUTTONDOWN {
@@ -570,15 +772,18 @@ impl Window {
                 }
                 self.surface.point(Some((x, y)), now);
                 self.surface.press(true, now);
+                if self.desk.is_some() {
+                    p.on(Input::Pointer(Some((x, y))), self);
+                }
                 p.on(Input::Press { on: on.clone(), right: msg == WM_RBUTTONDOWN }, self);
-                if let Some(c) = on.filter(|_| msg == WM_LBUTTONDBLCLK) {
-                    p.on(Input::Double(c), self);
+                if msg == WM_LBUTTONDBLCLK {
+                    p.on(Input::Double(on), self);
                 }
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
-                let Some(on) = self.held.take() else { return };
+                let Some(on) = self.held.clone() else { return };
                 let dragged = self.dragging;
-                self.let_go();
+                self.release(p);
                 if dragged {
                     return;
                 }
@@ -590,6 +795,19 @@ impl Window {
                     }
                     Some(c) if msg == WM_LBUTTONUP && same => p.on(Input::Click(c), self),
                     _ => {}
+                }
+            }
+            WM_MOUSEWHEEL if self.desk.is_some() => {
+                self.menu = None;
+                let (turns, at) = ((wp >> 16) as i16 as f32 / WHEEL_DELTA as f32, self.surface.rect);
+                let mods = Mods { ctrl: wp & 0x8 != 0, shift: wp & 0x4 != 0, alt: false };
+                p.on(Input::Wheel { turns, at: (x - at.x, y - at.y), mods }, self);
+            }
+            WM_DROPFILES => {
+                let files = dropped(HDROP(wp as _));
+                if self.desk.is_some() && !files.is_empty() {
+                    win::to_front(self.surface.hwnd);
+                    p.on(Input::Dropped(files), self);
                 }
             }
             WM_MOUSEWHEEL => {
@@ -661,6 +879,15 @@ impl Window {
                 }
             },
             _ => {}
+        }
+    }
+
+    /// Se suelta el botón, y el programa se entera si lo suyo es el tablero.
+    fn release(&mut self, p: &mut dyn Program) {
+        let held = self.held.is_some();
+        self.let_go();
+        if held && self.desk.is_some() {
+            p.on(Input::Release, self);
         }
     }
 
@@ -740,6 +967,8 @@ thread_local! {
     /// Tamaño mínimo, con el marco, y color del fondo.
     static MIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static BACK: Cell<u32> = const { Cell::new(0) };
+    /// El puntero no se ve sobre la ventana.
+    static HIDDEN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Mensaje con el que otra copia pide que esta se ponga delante.
@@ -765,7 +994,21 @@ fn attend() {
             window.handle(e, program.as_mut());
         }
         window.draw(program.as_mut());
+        window.advance(program.as_mut());
     });
+}
+
+/// Los archivos que se han soltado encima.
+fn dropped(all: HDROP) -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let file = |i: u32| unsafe {
+        let mut name = vec![0; DragQueryFileW(all, i, None) as usize + 1];
+        let n = DragQueryFileW(all, i, Some(&mut name)) as usize;
+        PathBuf::from(std::ffi::OsString::from_wide(&name[..n]))
+    };
+    let files = (0..unsafe { DragQueryFileW(all, u32::MAX, None) }).map(file).collect();
+    unsafe { DragFinish(all) };
+    files
 }
 
 /// Un aviso sobre las ventanas de otros programas. Al soltarlo deja de llegar.
@@ -825,6 +1068,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let r = win::from_rect(*(lp.0 as *const RECT));
                 let _ = SetWindowPos(h, None, r.x, r.y, r.w, r.h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
+            WM_SETCURSOR if HIDDEN.get() && lp.0 as u16 as u32 == HTCLIENT => {
+                SetCursor(None);
+                return LRESULT(1);
+            }
+            // Alt+Intro lo atiende el programa: que Windows no pite.
+            WM_SYSCHAR if wp.0 as u16 == VK_RETURN.0 => {}
+            WM_DROPFILES => {}
             WM_ENTERSIZEMOVE => MODAL.set(true),
             WM_EXITSIZEMOVE => MODAL.set(false),
             WM_CLOSE | WM_DESCRIBE | WM_WAKE => {}
@@ -901,19 +1151,34 @@ fn place(o: &Options, kept: Option<&Memory>) -> Option<(Rect, f32)> {
     Some((Rect::new(x - w / 2, y - h / 2, w, h), s.scale))
 }
 
-/// Abre la ventana y no vuelve hasta que se cierra. Solo hay una de cada clase: si ya
-/// estaba abierta, la trae delante; devuelve [`STUCK`] si no contesta.
+/// Dónde están las demás ventanas de la misma clase, sin su marco.
+fn siblings(class: PCWSTR) -> Vec<Rect> {
+    let class = unsafe { class.to_string() }.unwrap_or_default();
+    let client = |h: HWND| {
+        let (mut r, mut at) = (RECT::default(), POINT::default());
+        let known = unsafe { GetClientRect(h, &mut r).is_ok() && ClientToScreen(h, &mut at).as_bool() };
+        known.then(|| Rect::new(at.x, at.y, r.right, r.bottom))
+    };
+    win::top_level().into_iter().filter(|h| win::class(*h) == class).filter_map(client).collect()
+}
+
+/// Abre la ventana y no vuelve hasta que se cierra. Solo hay una de cada clase, salvo con
+/// [`Options::many`]: si ya estaba abierta, la trae delante; devuelve [`STUCK`] si no contesta.
 pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i32 {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let only = wide(&format!(r"Local\Tessera.{}", o.memory));
-        let Ok(only) = CreateMutexW(None, true, PCWSTR(only.as_ptr())) else { return 1 };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            match call(o.class, o.ask, only) {
-                Other::Answered => return 0,
-                Other::Stuck => return STUCK,
-                Other::Gone => {}
+        let mut only = None;
+        if !o.many {
+            let name = wide(&format!(r"Local\Tessera.{}", o.memory));
+            let Ok(mine) = CreateMutexW(None, true, PCWSTR(name.as_ptr())) else { return 1 };
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                match call(o.class, o.ask, mine) {
+                    Other::Answered => return 0,
+                    Other::Stuck => return STUCK,
+                    Other::Gone => {}
+                }
             }
+            only = Some(mine);
         }
         let _ = std::fs::create_dir_all(paths::state_dir());
         for (class, style) in [(o.class, CS_DBLCLKS), (surface::CLASS, WNDCLASS_STYLES(0))] {
@@ -930,11 +1195,16 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         }
         let kept: Option<Memory> = paths::load(o.memory);
         let (stamp, settings) = (stamp(), settings());
-        let Some((at, scale)) = place(&o, kept.as_ref()) else { return 1 };
+        let Some((mut at, scale)) = place(&o, kept.as_ref()) else { return 1 };
+        if o.many
+            && let Some(area) = win::screen_at(at)
+        {
+            at = at.apart(&siblings(o.class), (CASCADE * scale).round() as i32, area);
+        }
         let title = if settings.spanish { o.title.0 } else { o.title.1 };
         set_min(&o, scale);
-        let opened = Renderer::new().and_then(|r| Ok((r, Surface::framed(o.class, title, at, scale)?)));
-        let (renderer, surface) = match opened {
+        let opened = Renderer::new().and_then(|r| Ok((r, Surface::framed(o.class, title, at, scale, o.board)?)));
+        let (renderer, mut surface) = match opened {
             Ok(o) => o,
             Err(e) => {
                 log::line(&format!("no se pudo abrir la ventana: {}", e.message()));
@@ -942,10 +1212,25 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             }
         };
         let hwnd = surface.hwnd;
+        let desk = match o.board.then(|| desk(hwnd)).transpose() {
+            Ok(d) => d,
+            Err(e) => {
+                log::line(&format!("sin tablero no hay ventana: {}", e.message()));
+                return 1;
+            }
+        };
+        if let Some(d) = &desk {
+            surface.host(d.board.clone(), FRONT_LAYER);
+            DragAcceptFiles(hwnd, true);
+        }
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let mut window = Window {
             look: settings.look.clone(),
-            glazier: Glazier::new("vidrio-tareas.json"),
+            glazier: Glazier::new(&format!("vidrio-{}", o.memory)),
+            desk,
+            lively: false,
+            full: None,
+            title: title.into(),
             others: vec![],
             dragged: None,
             options: o,
@@ -978,6 +1263,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             program.on(Input::Asked(window.options.ask), &mut window);
         }
         window.draw(program.as_mut());
+        window.advance(program.as_mut());
         FRAME.with(|f| *f.borrow_mut() = Some(Frame { window, program }));
         let _ = ShowWindow(hwnd, if zoomed { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
         // Si la abrió un atajo, nadie le ha cedido el primer plano.
@@ -989,7 +1275,9 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             f.window.remember(f.program.keep());
             f.window.glazier.forget();
             // Quien la vuelva a abrir ya no tiene que esperar a que termine este proceso.
-            let _ = ReleaseMutex(only);
+            if let Some(only) = only {
+                let _ = ReleaseMutex(only);
+            }
             // No queda nada por guardar. Recoger el vidrio pieza a pieza ha llegado a tardar
             // más de segundo y medio sin tarjeta gráfica; Windows lo hace de una vez.
             let _ = TerminateProcess(GetCurrentProcess(), 0);
@@ -998,13 +1286,18 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
     0
 }
 
+fn desk(hwnd: HWND) -> windows::core::Result<Desk> {
+    let mut b = Board::new(hwnd)?;
+    let back = b.add(BACK_LAYER)?;
+    Ok(Desk { board: Rc::new(RefCell::new(b)), back, painted: None })
+}
+
 unsafe fn pump() {
-    let ask =
-        |f: &dyn Fn(&mut Window) -> bool| FRAME.with(|w| w.borrow_mut().as_mut().is_some_and(|w| f(&mut w.window)));
+    let ask = |f: &dyn Fn(&mut Frame) -> bool| FRAME.with(|w| w.borrow_mut().as_mut().is_some_and(f));
     let mut clock: Option<animator::Clock> = None;
     let mut boosted = false;
-    while !ask(&|w| w.quit) {
-        let moving = ask(&|w| w.moving());
+    while !ask(&|f| f.window.quit) {
+        let moving = ask(&|f| f.window.moving());
         if moving || boosted {
             let clock = clock.get_or_insert_with(animator::Clock::new);
             if moving != boosted {
@@ -1013,8 +1306,8 @@ unsafe fn pump() {
             }
             if moving {
                 clock.tick();
-                ask(&|w| {
-                    w.step();
+                ask(&|f| {
+                    f.window.step(f.program.as_mut());
                     true
                 });
             }

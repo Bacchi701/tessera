@@ -53,7 +53,7 @@ pub struct Glazier {
     /// Última señal de que el compositor se reiniciaba.
     restart: Option<Instant>,
     /// Dónde se apunta: cada programa en el suyo.
-    note: &'static str,
+    note: String,
     tries: u32,
     /// No se puede contar con el líquido.
     broken: bool,
@@ -64,12 +64,13 @@ pub struct Glazier {
 }
 
 impl Glazier {
-    pub fn new(note: &'static str) -> Self {
+    pub fn new(note: &str) -> Self {
         let kept = paths::load::<(String, u32)>(note);
         let tries = kept.filter(|(v, _)| v == env!("CARGO_PKG_VERSION")).map_or(0, |(_, n)| n);
         if tries >= 2 {
             log::line("el vidrio líquido no llegó a ponerse las últimas veces: se usa el esmerilado");
         }
+        let note = note.into();
         Self { glass: None, gone: None, restart: None, note, tries, broken: tries >= 2, since: None, falls: 0 }
     }
 
@@ -153,7 +154,7 @@ impl Glazier {
     }
 
     fn save(&self) {
-        if let Err(e) = paths::save(self.note, &(env!("CARGO_PKG_VERSION"), self.tries)) {
+        if let Err(e) = paths::save(&self.note, &(env!("CARGO_PKG_VERSION"), self.tries)) {
             log::line(&e);
         }
     }
@@ -161,7 +162,7 @@ impl Glazier {
     pub fn forget(&mut self) {
         if self.tries > 0 && !self.broken {
             self.tries = 0;
-            let _ = std::fs::remove_file(paths::state_dir().join(self.note));
+            let _ = std::fs::remove_file(paths::state_dir().join(&self.note));
         }
     }
 }

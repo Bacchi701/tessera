@@ -13,6 +13,7 @@ pub mod app;
 pub mod audio;
 pub mod autostart;
 pub mod behind;
+pub mod board;
 pub mod bridge;
 pub mod clipboard;
 pub mod files;
