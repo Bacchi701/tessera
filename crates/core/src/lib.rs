@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anim;
+pub mod bits;
 pub mod bridge;
 pub mod calc;
 pub mod catalog;
@@ -42,5 +43,6 @@ pub mod tasks_view;
 pub mod template;
 pub mod treemap;
 pub mod ui;
+pub mod units;
 pub mod usage;
 pub mod wm;

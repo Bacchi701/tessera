@@ -1,6 +1,7 @@
 //! La operación que se escribe en la calculadora: una lista de pulsaciones que se puede corregir por
 //! cualquier sitio, lo que vale mientras se escribe y lo que vale al final.
 
+use crate::bits::{Base, Bits, figure};
 use crate::math::Angle;
 use crate::number::{Fault, Num, Out, Style};
 use std::ops::Range;
@@ -24,6 +25,17 @@ pub enum Op {
     Root,
     /// 8 logᵧ 2: el logaritmo de 8 en base 2.
     Log,
+    // Las de los enteros.
+    And,
+    Or,
+    Xor,
+    Nand,
+    Nor,
+    Shl,
+    /// Entran copias del signo.
+    Shr,
+    /// Entran ceros.
+    ShrLogical,
 }
 
 /// Lo que va detrás de un número.
@@ -67,6 +79,13 @@ pub enum Func {
         inverse: bool,
         hyperbolic: bool,
     },
+    // Las de los enteros.
+    Not,
+    RotateLeft,
+    RotateRight,
+    /// Entra el bit que se salió la vez anterior.
+    CarryLeft,
+    CarryRight,
 }
 
 /// Una pulsación.
@@ -127,10 +146,22 @@ pub struct Marks {
     pub group: Option<char>,
 }
 
+/// Cómo se escriben los números y los nombres.
+#[derive(Clone, Copy, Debug)]
+pub struct Format {
+    pub digits: usize,
+    pub style: Style,
+    pub marks: Marks,
+    pub spanish: bool,
+    pub bits: Option<Bits>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub pieces: Vec<Piece>,
     pub value: Num,
+    /// La base y los bits con los que se escribió.
+    pub bits: Option<Bits>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -144,6 +175,9 @@ pub struct Calc {
     pub angle: Angle,
     /// Las cifras que se pueden escribir en un número, y las que se enseñan.
     pub digits: usize,
+    pub style: Style,
+    /// Solo enteros, en esa base y con esos bits.
+    bits: Option<Bits>,
     /// La última, la primera.
     pub memory: Vec<Num>,
     pub history: Vec<Entry>,
@@ -176,6 +210,11 @@ fn opens(p: Piece) -> bool {
 
 fn closes(p: Piece) -> bool {
     matches!(p, Piece::Close | Piece::MinusEnd)
+}
+
+/// Las que se escriben elevando: e^(, 10^( y 2^(.
+fn is_power(f: Func) -> bool {
+    matches!(f, Func::Exp | Func::Ten | Func::Two)
 }
 
 /// Delante de esto puede haber un número, o detrás.
@@ -244,11 +283,31 @@ fn run(pieces: &[Piece], at: usize) -> Option<Range<usize>> {
 }
 
 /// Lo que significa un nombre, en minúsculas y sin tildes.
-fn named(word: &str) -> Option<Piece> {
+fn named(word: &str, whole: bool) -> Option<Piece> {
+    if whole {
+        return Some(match word {
+            "and" => Piece::Op(Op::And),
+            "or" => Piece::Op(Op::Or),
+            "xor" => Piece::Op(Op::Xor),
+            "nand" => Piece::Op(Op::Nand),
+            "nor" => Piece::Op(Op::Nor),
+            "mod" => Piece::Op(Op::Mod),
+            "lsh" | "shl" => Piece::Op(Op::Shl),
+            "rsh" | "shr" => Piece::Op(Op::Shr),
+            "not" => Piece::Func(Func::Not),
+            "rol" => Piece::Func(Func::RotateLeft),
+            "ror" => Piece::Func(Func::RotateRight),
+            "rolc" => Piece::Func(Func::CarryLeft),
+            "rorc" => Piece::Func(Func::CarryRight),
+            _ => return None,
+        });
+    }
     let func = match word {
         "pi" | "π" => return Some(Piece::Pi),
         "e" => return Some(Piece::E),
         "mod" => return Some(Piece::Op(Op::Mod)),
+        "ʸ√" => return Some(Piece::Op(Op::Root)),
+        "logᵧ" => return Some(Piece::Op(Op::Log)),
         "⁻¹" => return Some(Piece::Post(Post::Inverse)),
         "raiz" | "sqrt" | "√" => Func::Sqrt,
         "cbrt" | "∛" => Func::Cbrt,
@@ -285,13 +344,13 @@ fn angle(word: &str) -> Option<(Trig, bool)> {
 }
 
 /// Lo que significan unas letras seguidas, que pueden ser varios nombres: «pisen».
-fn words(letters: &[char]) -> Option<Vec<Piece>> {
+fn words(letters: &[char], whole: bool) -> Option<Vec<Piece>> {
     if letters.is_empty() {
         return Some(vec![]);
     }
     (1..=letters.len().min(8)).rev().find_map(|n| {
-        let first = named(&letters[..n].iter().collect::<String>())?;
-        let mut rest = words(&letters[n..])?;
+        let first = named(&letters[..n].iter().collect::<String>(), whole)?;
+        let mut rest = words(&letters[n..], whole)?;
         rest.insert(0, first);
         Some(rest)
     })
@@ -323,6 +382,93 @@ impl Calc {
         (&self.pieces, self.at)
     }
 
+    pub fn format(&self, marks: Marks, spanish: bool) -> Format {
+        Format { digits: self.digits, style: self.style, marks, spanish, bits: self.bits }
+    }
+
+    pub fn bits(&self) -> Option<Bits> {
+        self.bits
+    }
+
+    /// Cambia de base o de bits, y con ellos lo que hay escrito.
+    pub fn set_bits(&mut self, to: Bits) {
+        let Some(from) = self.bits else {
+            // Lo que haya puede llevar comas o porcentajes, que aquí no dicen nada.
+            *self = Calc { bits: Some(to), ..Calc::new(self.digits) };
+            return;
+        };
+        // Unas letras a medio escribir tampoco, y en hexadecimal parecerían cifras.
+        while let Some(i) = self.pieces.iter().position(|p| matches!(p, Piece::Letter(_))) {
+            self.remove(i);
+        }
+        self.neaten();
+        self.bits = Some(to);
+        (self.pieces, self.at) = respell(&self.pieces, self.at, from, to);
+        self.again = respell(&self.again, 0, from, to).0;
+        if let Some(Ok(v)) = &mut self.out {
+            *v = to.fit(*v);
+        }
+    }
+
+    fn rules(&self) -> Rules {
+        Rules { angle: self.angle, bits: self.bits }
+    }
+
+    /// Si esa tecla significa algo con los números que hay.
+    fn knows(&self, key: Key) -> bool {
+        use Op::*;
+        match (key, self.bits) {
+            (Key::Digit(d), b) => u32::from(d) < b.map_or(10, |b| b.base.radix()),
+            (Key::Point | Key::Exp | Key::Pi | Key::E | Key::Post(_), b) => b.is_none(),
+            (Key::Op(Add | Sub | Mul | Div | Mod), _) => true,
+            (Key::Op(op), b) => b.is_some() != matches!(op, Pow | Root | Log),
+            (Key::Func(f), b) => {
+                use Func::*;
+                b.is_some() == matches!(f, Not | RotateLeft | RotateRight | CarryLeft | CarryRight)
+            }
+            _ => true,
+        }
+    }
+
+    /// El número que toca el cursor, con el signo que le haya puesto el botón.
+    fn current(&self) -> Option<Range<usize>> {
+        if let Some(r) = run(&self.pieces, self.at) {
+            let signed = r.start > 0
+                && self.pieces[r.start - 1] == Piece::Minus
+                && self.pieces.get(r.end) == Some(&Piece::MinusEnd);
+            return Some(if signed { r.start - 1..r.end + 1 } else { r });
+        }
+        match self.before()? {
+            Piece::Value(_) => Some(self.at - 1..self.at),
+            Piece::MinusEnd if self.signed_number() => Some(opening(&self.pieces, self.at - 1)?..self.at),
+            _ => None,
+        }
+    }
+
+    /// El número que toca el cursor, o el resultado.
+    pub fn shown(&self) -> Option<Num> {
+        match (self.out, self.current()) {
+            (Some(out), _) => out.ok(),
+            (None, Some(r)) => eval(&self.pieces[r], self.rules()).ok(),
+            (None, None) => self.value().or(Some(Num::ZERO)),
+        }
+    }
+
+    /// Cambia un bit del número que se ve.
+    pub fn toggle(&mut self, bit: u32) {
+        let Some(b) = self.bits.filter(|b| bit < b.width) else { return };
+        if let Some(n) = self.shown().and_then(Num::whole) {
+            self.press(Key::Value(Num::int(b.wrap(n ^ 1 << bit))));
+        }
+    }
+
+    /// Con el cursor en medio de un número, lo que se le haga es a todo él.
+    fn grab(&mut self) {
+        if let Some(r) = run(&self.pieces, self.at).filter(|r| r.start < self.at) {
+            self.at = r.end;
+        }
+    }
+
     pub fn put_caret(&mut self, at: usize) {
         self.out = None;
         self.at = at.min(self.pieces.len());
@@ -332,20 +478,11 @@ impl Calc {
         self.at.checked_sub(1).map(|i| self.pieces[i])
     }
 
-    /// Pone una pulsación en el cursor, con el «×» que se da por supuesto.
+    /// Pone una pulsación en el cursor.
     fn put(&mut self, p: Piece) {
-        if self.pieces.len() >= MOST {
-            return;
-        }
-        let one = |a: Piece| matches!(a, Piece::Digit(_) | Piece::Point | Piece::Exp);
-        if starts(p) && self.before().is_some_and(|b| ends(b) && !(one(b) && one(p))) {
-            self.pieces.insert(self.at, Piece::Op(Op::Mul));
+        if self.pieces.len() < MOST {
+            self.pieces.insert(self.at, p);
             self.at += 1;
-        }
-        self.pieces.insert(self.at, p);
-        self.at += 1;
-        if ends(p) && self.pieces.get(self.at).is_some_and(|n| starts(*n) && !(one(*n) && one(p))) {
-            self.pieces.insert(self.at, Piece::Op(Op::Mul));
         }
     }
 
@@ -373,6 +510,10 @@ impl Calc {
         (0..self.at).rev().find(is).map_or(0, |i| i + 1)..self.at
     }
 
+    fn letters_in(&self) -> usize {
+        self.pieces.iter().filter(|p| matches!(p, Piece::Letter(_))).count()
+    }
+
     /// Cambia por lo que significan las letras que se acaban de escribir. Dice si eran una función,
     /// que ya lleva su paréntesis.
     fn settle(&mut self, next: Next) -> bool {
@@ -384,14 +525,14 @@ impl Calc {
         if letters.is_empty() {
             return false;
         }
-        if letters == ['e'] && next != Next::Other {
+        if letters == ['e'] && next != Next::Other && self.bits.is_none() {
             let number = run(&self.pieces, r.start).filter(|n| n.start < r.start);
             if number.is_some_and(|n| !self.pieces[n].contains(&Piece::Exp)) {
                 self.pieces[r.start] = Piece::Exp;
                 return false;
             }
         }
-        let Some(all) = words(&letters) else { return false };
+        let Some(all) = words(&letters, self.bits.is_some()) else { return false };
         self.cut(r);
         for p in &all {
             match p {
@@ -402,13 +543,15 @@ impl Calc {
         matches!(all.last(), Some(Piece::Func(_)))
     }
 
-    /// Lo que queda abierto delante del cursor, y en total.
+    /// Los paréntesis abiertos en el cursor, y cuántos de ellos no cierra nadie más adelante.
     fn open(&self) -> (usize, usize) {
-        let count = |p: &[Piece]| {
-            let of = |f: fn(Piece) -> bool| p.iter().filter(|p| f(**p)).count();
-            of(opens).saturating_sub(of(closes))
-        };
-        (count(&self.pieces[..self.at]), count(&self.pieces))
+        let mut depth = 0;
+        let mut depths = self.pieces.iter().map(|p| {
+            depth = (depth + usize::from(opens(*p))).saturating_sub(closes(*p).into());
+            depth
+        });
+        let here = depths.by_ref().take(self.at).last().unwrap_or(0);
+        (here, depths.fold(here, usize::min))
     }
 
     /// Antes de nada, tras un «=»: seguir con lo que ha dado, corregir la operación o empezar otra.
@@ -428,11 +571,18 @@ impl Calc {
         if key == Key::Equals {
             return self.equals();
         }
+        if !self.knows(key) {
+            return;
+        }
         let done = self.out.is_some();
         self.resume(key);
         match key {
             Key::Digit(_) | Key::Point => {
                 self.settle(if key == Key::Point { Next::Other } else { Next::Digit });
+                // Detrás de un número recuperado de la memoria empieza otro, en su lugar.
+                if let Some(Piece::Value(_)) = self.before() {
+                    self.cut(self.at - 1..self.at);
+                }
                 // (−3) y otra cifra: es el mismo número.
                 let inside = usize::from(self.signed_number());
                 self.at -= inside;
@@ -456,7 +606,9 @@ impl Calc {
             Key::Op(op) => self.operator(op),
             Key::Post(p) => {
                 self.settle(Next::Other);
+                self.grab();
                 if self.before().is_some_and(ends) {
+                    self.enclose();
                     self.put(Piece::Post(p));
                 }
             }
@@ -468,8 +620,7 @@ impl Calc {
             }
             Key::Close => {
                 self.settle(Next::Other);
-                let (here, all) = self.open();
-                if here > 0 && all > 0 && self.before().is_some_and(ends) {
+                if self.open().1 > 0 && self.before().is_some_and(ends) {
                     self.put(Piece::Close);
                 } else if self.pieces.get(self.at) == Some(&Piece::Close) {
                     self.at += 1;
@@ -478,19 +629,17 @@ impl Calc {
             Key::Sign => self.sign(),
             Key::Value(v) => {
                 self.settle(Next::Other);
-                let number = |p: &Piece| matches!(p, Piece::Digit(_) | Piece::Value(_));
-                if let Some(r) =
-                    operand(&self.pieces, self.at).filter(|r| self.pieces[r.clone()].last().is_some_and(number))
-                {
+                if let Some(r) = self.current() {
                     self.cut(r);
                 }
-                self.put(Piece::Value(v));
+                self.put(Piece::Value(self.bits.map_or(v, |b| b.fit(v))));
             }
             Key::Back if done => {}
             Key::Back => self.back(),
             Key::Delete if self.at < self.pieces.len() => self.remove(self.at),
             Key::Delete | Key::ClearEntry => {
                 let letters = self.letters();
+                self.grab();
                 if let Some(r) = operand(&self.pieces, self.at).or(Some(letters)) {
                     self.cut(r);
                 }
@@ -503,17 +652,80 @@ impl Calc {
             Key::End => self.at = self.pieces.len(),
             Key::Equals => {}
         }
+        self.neaten();
+    }
+
+    /// Deja la línea como se lee: entre dos valores hay un «×»; un menos es una resta si tiene algo
+    /// delante, y si no, un signo; los ceros de delante sobran, lo mismo que las cifras que no caben, y un
+    /// exponente sin cifras solo se queda mientras se está escribiendo.
+    fn neaten(&mut self) {
+        let mut i = 0;
+        while i < self.pieces.len() {
+            let before = i.checked_sub(1).map(|i| self.pieces[i]);
+            let after = before.is_some_and(ends);
+            match self.pieces[i] {
+                p if after && starts(p) && !(in_number(&self.pieces, i) && in_number(&self.pieces, i - 1)) => {
+                    self.pieces.insert(i, Piece::Op(Op::Mul));
+                    self.at += usize::from(self.at > i);
+                }
+                Piece::Neg if after && before != Some(Piece::Exp) => self.pieces[i] = Piece::Op(Op::Sub),
+                Piece::Op(Op::Sub) if !after => self.pieces[i] = Piece::Neg,
+                Piece::Digit(0) if matches!(self.pieces.get(i + 1), Some(Piece::Digit(_))) => {
+                    if !before.is_some_and(|p| matches!(p, Piece::Digit(_) | Piece::Point | Piece::Exp)) {
+                        self.pieces.remove(i);
+                        self.at -= usize::from(self.at > i);
+                        continue;
+                    }
+                }
+                // Al borrar lo que había entre dos números se juntan: se queda con las cifras que caben.
+                Piece::Digit(_) if !matches!(before, Some(Piece::Digit(_))) => {
+                    if let Some(r) = run(&self.pieces, i).filter(|_| self.bits.is_some()) {
+                        let fits = |end: &usize| self.fits(i, &self.pieces[i..*end]);
+                        let end = (i + 1..=r.end).rev().find(fits).unwrap_or(r.end);
+                        self.pieces.drain(end..r.end);
+                        self.at = self.at.min(end.max(self.at.saturating_sub(r.end - end)));
+                    }
+                }
+                Piece::Exp => {
+                    let end = i + 1 + usize::from(self.pieces.get(i + 1) == Some(&Piece::Neg));
+                    if !matches!(self.pieces.get(end), Some(Piece::Digit(_))) && !(i + 1..=end).contains(&self.at) {
+                        self.pieces.drain(i..end);
+                        self.at -= if self.at > i { end - i } else { 0 };
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
     }
 
     /// Un carácter del teclado. Falso si no sirve para nada.
     pub fn typed(&mut self, c: char) -> bool {
+        let whole = self.bits.is_some();
+        let figure = c.to_digit(self.bits.map_or(10, |b| b.base.radix()));
+        // 0xFF: la x no dice nada que no se sepa.
+        if matches!(c, 'x' | 'X') && self.bits.is_some_and(|b| b.base == Base::Hex) {
+            let r = run(&self.pieces, self.at).filter(|r| self.pieces[r.clone()] == [Piece::Digit(0)]);
+            if r.is_some() && self.out.is_none() {
+                return true;
+            }
+        }
         let key = match c {
-            '0'..='9' => Key::Digit(c as u8 - b'0'),
+            _ if figure.is_some() => Key::Digit(figure.unwrap_or(0) as u8),
+            '0'..='9' => return false,
+            '%' if whole => Key::Op(Op::Mod),
+            '^' if whole => Key::Op(Op::Xor),
+            '&' => Key::Op(Op::And),
+            '|' => Key::Op(Op::Or),
+            '<' => Key::Op(Op::Shl),
+            '>' => Key::Op(Op::Shr),
+            '~' => Key::Func(Func::Not),
             '.' | ',' => Key::Point,
             '+' => Key::Op(Op::Add),
             '-' | '−' | '–' => Key::Op(Op::Sub),
             '*' | '×' | '·' | '⋅' => Key::Op(Op::Mul),
-            'x' | 'X' if self.letters().is_empty() => Key::Op(Op::Mul),
+            'x' | 'X' if !whole && self.letters().is_empty() => Key::Op(Op::Mul),
             '/' | '÷' => Key::Op(Op::Div),
             '^' => Key::Op(Op::Pow),
             '%' => Key::Post(Post::Percent),
@@ -528,22 +740,37 @@ impl Calc {
                 self.settle(Next::Other);
                 return true;
             }
-            c if c.is_alphabetic() || matches!(c, '√' | '∛' | '⁻' | '¹') => {
+            c if c.is_alphabetic() || !whole && matches!(c, '√' | '∛' | '⁻' | '¹') => {
                 self.resume(Key::Pi);
-                if self.pieces.len() < MOST {
-                    self.pieces.insert(self.at, Piece::Letter(simple(c)));
-                    self.at += 1;
-                }
+                self.letter(c);
                 return true;
             }
             _ => return false,
         };
+        let known = self.knows(key);
         self.press(key);
-        true
+        known
+    }
+
+    fn letter(&mut self, c: char) {
+        self.put(Piece::Letter(simple(c)));
+    }
+
+    /// Si esas cifras caben ahí en los bits elegidos. Con un signo delante cabe uno más: en 8 bits, el
+    /// más alto es 127 y el más bajo, −128.
+    fn fits(&self, start: usize, digits: &[Piece]) -> bool {
+        let Some(b) = self.bits else { return true };
+        let signed = start.checked_sub(1).is_some_and(|i| matches!(self.pieces[i], Piece::Neg | Piece::Minus));
+        whole(digits, b.base) <= u128::from(b.most()) + u128::from(signed && b.base == Base::Dec)
     }
 
     fn digit(&mut self, d: u8) {
         if let Some(r) = run(&self.pieces, self.at) {
+            let mut new = self.pieces[r.clone()].to_vec();
+            new.insert(self.at - r.start, Piece::Digit(d));
+            if !self.fits(r.start, &new) {
+                return;
+            }
             let number = &self.pieces[r.clone()];
             let exp = number.iter().position(|p| *p == Piece::Exp).map_or(r.end, |i| r.start + i);
             let figures = |p: &[Piece]| p.iter().filter(|p| matches!(p, Piece::Digit(_))).count();
@@ -557,8 +784,9 @@ impl Calc {
                 return;
             } else {
                 let zero = |p: &&Piece| matches!(p, Piece::Digit(0) | Piece::Point);
-                let whole = &self.pieces[r.start..exp];
-                if figures(whole) - figures(&whole[..whole.iter().take_while(zero).count()]) >= self.digits {
+                let before = &self.pieces[r.start..exp];
+                let some = figures(before) - figures(&before[..before.iter().take_while(zero).count()]);
+                if some >= self.digits && self.bits.is_none() {
                     return;
                 }
             }
@@ -621,13 +849,31 @@ impl Calc {
                     self.put(Piece::Neg);
                 }
             }
-            Some(_) => self.put(Piece::Op(op)),
+            Some(_) => {
+                if op == Op::Pow {
+                    self.enclose();
+                }
+                self.put(Piece::Op(op));
+            }
+        }
+    }
+
+    /// 10^(3) al cuadrado es (10^(3))²: sin el paréntesis se lee 10^(3²).
+    fn enclose(&mut self) {
+        let power = |p| matches!(p, Piece::Func(f) if is_power(f));
+        if let Some(r) = operand(&self.pieces, self.at).filter(|r| power(self.pieces[r.start]))
+            && self.pieces.len() + 3 <= MOST
+        {
+            self.pieces.insert(self.at, Piece::Close);
+            self.pieces.insert(r.start, Piece::Open);
+            self.at += 2;
         }
     }
 
     /// Un botón de función va con el número que se acaba de escribir; si no hay, espera al siguiente.
     fn function(&mut self, f: Func) {
         self.settle(Next::Other);
+        self.grab();
         if self.open().0 >= DEEPEST || self.pieces.len() + 2 > MOST {
             return;
         }
@@ -663,6 +909,7 @@ impl Calc {
             }
             return;
         }
+        self.grab();
         let Some(r) = operand(&self.pieces, self.at) else {
             match self.before() {
                 Some(Piece::Neg) => self.remove(self.at - 1),
@@ -671,8 +918,17 @@ impl Calc {
             }
             return;
         };
+        // El más bajo no tiene opuesto: sin el signo no cabría.
+        let digits = run(&self.pieces, r.start + usize::from(self.pieces[r.start] == Piece::Minus));
+        if let (Some(b), Some(d)) = (self.bits, digits)
+            && whole(&self.pieces[d], b.base) > b.most().into()
+        {
+            return;
+        }
         match self.pieces[r.start] {
-            Piece::Value(v) if r.len() == 1 => self.pieces[r.start] = Piece::Value(-v),
+            Piece::Value(v) if r.len() == 1 => {
+                self.pieces[r.start] = Piece::Value(self.bits.map_or(-v, |b| b.fit(-v)));
+            }
             Piece::Minus if self.pieces[r.end - 1] == Piece::MinusEnd => self.remove(r.start),
             _ if r.start > 0 && self.pieces[r.start - 1] == Piece::Neg => self.remove(r.start - 1),
             _ if self.pieces.len() + 2 > MOST => {}
@@ -699,20 +955,18 @@ impl Calc {
     /// Lo escrito, con las letras ya cambiadas por lo que significan y sin lo que se ha quedado a
     /// medias al final. Nada si hay letras que no significan nada.
     fn ready(&self) -> Option<Vec<Piece>> {
-        let mut c = Calc { pieces: self.pieces.clone(), ..Calc::default() };
+        let mut c = Calc { pieces: self.pieces.clone(), bits: self.bits, ..Calc::default() };
         while let Some(i) = c.pieces.iter().rposition(|p| matches!(p, Piece::Letter(_))) {
-            let left = c.pieces.iter().filter(|p| matches!(p, Piece::Letter(_))).count();
+            let left = c.letters_in();
             c.at = i + 1;
             c.settle(Next::Other);
-            if c.pieces.iter().filter(|p| matches!(p, Piece::Letter(_))).count() >= left {
+            if c.letters_in() >= left {
                 return None;
             }
         }
-        while let Some(i) = c.pieces.len().checked_sub(1) {
-            let half = opens(c.pieces[i]) || matches!(c.pieces[i], Piece::Op(_) | Piece::Neg);
-            if !half || in_number(&c.pieces, i) {
-                break;
-            }
+        c.at = c.pieces.len();
+        c.neaten();
+        while c.pieces.last().is_some_and(|p| opens(*p) || matches!(p, Piece::Op(_) | Piece::Neg | Piece::Exp)) {
             c.pieces.pop();
         }
         Some(c.pieces)
@@ -721,14 +975,14 @@ impl Calc {
     /// Lo que vale lo escrito hasta ahora, si es algo más que un número.
     pub fn preview(&self) -> Option<Num> {
         let ready = self.ready().filter(|p| self.out.is_none() && is_operation(p))?;
-        eval(&ready, self.angle).ok()
+        eval(&ready, self.rules()).ok()
     }
 
     /// El número que se ve.
     pub fn value(&self) -> Option<Num> {
         match self.out {
             Some(out) => out.ok(),
-            None => eval(&self.ready()?, self.angle).ok(),
+            None => eval(&self.ready()?, self.rules()).ok(),
         }
     }
 
@@ -743,6 +997,7 @@ impl Calc {
         self.out = None;
         self.at = self.pieces.len();
         self.settle(Next::Other);
+        self.neaten();
         // «5 ×» y nada más: con el mismo número.
         if let [.., Piece::Op(_)] = self.pieces[..]
             && let Some(r) = operand(&self.pieces, self.pieces.len() - 1)
@@ -752,7 +1007,7 @@ impl Calc {
         let Some(mut pieces) = self.ready().filter(|p| !p.is_empty()) else { return };
         let open = pieces.iter().filter(|p| opens(**p)).count() - pieces.iter().filter(|p| closes(**p)).count();
         pieces.extend(std::iter::repeat_n(Piece::Close, open));
-        let out = match eval(&pieces, self.angle) {
+        let out = match eval(&pieces, self.rules()) {
             Ok(v) => Ok(v),
             Err(Wrong::Fault(e)) => Err(e),
             Err(Wrong::Unfinished) => return,
@@ -761,7 +1016,7 @@ impl Calc {
         if let Ok(value) = out
             && is_operation(&self.pieces)
         {
-            self.history.insert(0, Entry { pieces: self.pieces.clone(), value });
+            self.history.insert(0, Entry { pieces: self.pieces.clone(), value, bits: self.bits });
             self.history.truncate(REMEMBERED);
         }
     }
@@ -778,9 +1033,11 @@ impl Calc {
 
     /// Vuelve a una operación del historial.
     pub fn recall(&mut self, n: usize) {
-        if let Some(e) = self.history.get(n).cloned() {
-            self.finish(e.pieces, Ok(e.value));
-        }
+        let Some(e) = self.history.get(n).cloned() else { return };
+        let (Some(from), Some(to)) = (e.bits, self.bits) else { return self.finish(e.pieces, Ok(e.value)) };
+        let pieces = respell(&e.pieces, 0, from, to).0;
+        let out = eval(&pieces, self.rules()).unwrap_or(to.fit(e.value));
+        self.finish(pieces, Ok(out));
     }
 
     /// Guarda en la memoria el número que se ve.
@@ -795,7 +1052,7 @@ impl Calc {
     pub fn add_to(&mut self, n: usize, minus: bool) {
         let Some(v) = self.value().map(|v| if minus { -v } else { v }) else { return };
         match self.memory.get_mut(n) {
-            Some(m) => *m = (*m + v).fit().unwrap_or(*m),
+            Some(m) => *m = self.bits.map_or((*m + v).fit().unwrap_or(*m), |b| b.fit(*m + v)),
             None => self.memory.push(v),
         }
     }
@@ -803,16 +1060,175 @@ impl Calc {
     /// Pone en el cursor una operación copiada de otro sitio, con los números escritos como sea.
     /// Falso, y no toca nada, si no es una operación.
     pub fn paste(&mut self, text: &str, marks: Marks) -> bool {
-        let Some(text) = tidy(text, marks) else { return false };
         let mut new = self.clone();
-        let ok = text.chars().all(|c| new.typed(c));
+        let ok = match self.bits {
+            Some(bits) => new.paste_whole(text, marks, bits),
+            None => tidy(text, marks).is_some_and(|t| !t.is_empty() && t.chars().all(|c| new.pasted(c))),
+        };
         new.settle(Next::Other);
-        let ok = ok && new.letters().is_empty() && !text.is_empty();
+        let ok = ok && new.letters().is_empty();
         if ok {
             *self = new;
         }
         ok
     }
+
+    /// Un carácter de un texto pegado: ahí un menos detrás de otra operación es de un número.
+    fn pasted(&mut self, c: char) -> bool {
+        if matches!(c, '-' | '−' | '–') {
+            self.settle(Next::Sign);
+            if let Some(Piece::Op(_) | Piece::Neg) = self.before() {
+                self.put(Piece::Neg);
+                return true;
+            }
+        }
+        self.typed(c)
+    }
+
+    fn paste_whole(&mut self, text: &str, marks: Marks, bits: Bits) -> bool {
+        let text = join_groups(text.trim().trim_end_matches('='), bits.base);
+        if text.is_empty() || text.len() > 10_000 {
+            return false;
+        }
+        let mut rest = text.as_str();
+        // Dos números seguidos no son una operación.
+        let mut after = false;
+        while let Some(c) = rest.chars().next() {
+            let end = rest.find(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | ',' | '_')).unwrap_or(rest.len());
+            if end == 0 {
+                let long = [(">>>", Op::ShrLogical), (">>", Op::Shr), ("<<", Op::Shl)];
+                let long = long.into_iter().find(|(sign, _)| rest.starts_with(sign));
+                match long {
+                    Some((_, op)) => self.press(Key::Op(op)),
+                    None if c != ' ' && !self.pasted(c) => return false,
+                    None => {}
+                }
+                after &= c == ' ';
+                rest = &rest[long.map_or(c.len_utf8(), |(sign, _)| sign.len())..];
+                continue;
+            }
+            let read = |w: &str| integer(w, marks, bits).filter(|n| *n <= bits.raw(-1));
+            let Some(words) = split(&rest[..end], after, &read) else { return false };
+            for word in words {
+                let n = read(word);
+                after = n.is_some();
+                match n {
+                    Some(n) if n > bits.most() => self.press(Key::Value(Num::int(bits.wrap(n.into())))),
+                    Some(n) => bits.digits(n).into_iter().for_each(|d| self.press(Key::Digit(d))),
+                    None => word.chars().for_each(|c| self.letter(c)),
+                }
+            }
+            rest = &rest[end..];
+        }
+        true
+    }
+}
+
+/// Separa números y nombres que van pegados: «5and3» son tres cosas. Detrás de un número no puede ir
+/// otro.
+fn split<'a>(word: &'a str, after: bool, read: &dyn Fn(&str) -> Option<u64>) -> Option<Vec<&'a str>> {
+    if word.is_empty() {
+        return Some(vec![]);
+    }
+    let cuts: Vec<usize> = word.char_indices().map(|(i, _)| i).skip(1).chain([word.len()]).collect();
+    cuts.into_iter().rev().find_map(|i| {
+        let (first, rest) = word.split_at(i);
+        let number = read(first).is_some();
+        if number && after || !number && named(&first.to_lowercase(), true).is_none() {
+            return None;
+        }
+        let mut all = split(rest, number, read)?;
+        all.insert(0, first);
+        Some(all)
+    })
+}
+
+/// Quita los huecos que separan las cifras de un mismo número: «1010 0101» es uno solo.
+fn join_groups(text: &str, base: Base) -> String {
+    let figures = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_digit(base.radix()));
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        let last = out.rsplit(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+        let first = word.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+        let same = base != Base::Dec && figures(last) && figures(first) && first.len() == base.group();
+        if !out.is_empty() && !same {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// Un entero escrito en su base, o en otra si lo dice: 0xFF, 0b101, 0o17.
+fn integer(word: &str, marks: Marks, bits: Bits) -> Option<u64> {
+    let word = word.to_lowercase().replace('_', "");
+    for (prefix, radix) in [("0x", 16), ("0b", 2), ("0o", 8)] {
+        if let Some(n) = word.strip_prefix(prefix).and_then(|w| u64::from_str_radix(w, radix).ok()) {
+            return Some(n);
+        }
+    }
+    if bits.base == Base::Dec && word.starts_with(|c: char| c.is_ascii_digit()) {
+        return plain(&word, marks)?.parse().ok();
+    }
+    u64::from_str_radix(&word, bits.base.radix()).ok()
+}
+
+/// Lo que valen unas cifras seguidas.
+fn whole(digits: &[Piece], base: Base) -> u128 {
+    digits.iter().fold(0, |n: u128, p| {
+        let d = if let Piece::Digit(d) = p { *d } else { 0 };
+        n.saturating_mul(base.radix().into()).saturating_add(d.into())
+    })
+}
+
+/// Lo escrito en una base, en otra. También dice dónde queda el cursor.
+fn respell(pieces: &[Piece], at: usize, from: Bits, to: Bits) -> (Vec<Piece>, usize) {
+    let (mut out, mut caret, mut i) = (vec![], 0, 0);
+    while i < pieces.len() {
+        // Lo que queda del número detrás del cursor, si sigue igual.
+        let mut rest = 0;
+        let end = match pieces[i] {
+            Piece::Value(v) => {
+                out.push(Piece::Value(to.fit(v)));
+                i + 1
+            }
+            Piece::Digit(_) | Piece::Minus => {
+                let minus = usize::from(pieces[i] == Piece::Minus);
+                let r = run(pieces, i + minus).unwrap_or(i..i);
+                let n = whole(&pieces[r.clone()], from.base);
+                // (−5) en decimal es un solo número: en las otras bases el signo va en los bits.
+                let signed = minus == 1 && from.base == Base::Dec && pieces.get(r.end) == Some(&Piece::MinusEnd);
+                let below = signed || i > 0 && from.base == Base::Dec && pieces[i - 1] == Piece::Neg;
+                if minus == 1 && !signed {
+                    out.push(pieces[i]);
+                    i + 1
+                } else if from.base == to.base && n <= u128::from(to.most()) + u128::from(below) {
+                    let end = r.end + minus;
+                    out.extend_from_slice(&pieces[i..end]);
+                    rest = end.saturating_sub(at);
+                    end
+                } else {
+                    let n = from.wrap(n as i128);
+                    let n = to.wrap(if signed { -i128::from(n) } else { n.into() });
+                    let below = to.base == Base::Dec && n < 0;
+                    let raw = if below { n.unsigned_abs() } else { to.raw(n) };
+                    out.extend(below.then_some(Piece::Minus));
+                    out.extend(to.digits(raw).into_iter().map(Piece::Digit));
+                    out.extend(below.then_some(Piece::MinusEnd));
+                    r.end + minus
+                }
+            }
+            p => {
+                out.push(p);
+                i + 1
+            }
+        };
+        if at > i {
+            caret = out.len() - rest;
+        }
+        i = end;
+    }
+    (out, caret)
 }
 
 /// Un texto con los números escritos solo con cifras y punto. Nada si hay alguno que no se entiende.
@@ -881,8 +1297,15 @@ fn is_operation(pieces: &[Piece]) -> bool {
     pieces.iter().any(|p| matches!(p, Op(_) | Post(_) | Func(_) | Pi | E))
 }
 
-fn eval(pieces: &[Piece], angle: Angle) -> Result<Num, Wrong> {
-    let mut r = Reader { pieces, i: 0, angle };
+/// Con qué números se opera.
+#[derive(Clone, Copy)]
+struct Rules {
+    angle: Angle,
+    bits: Option<Bits>,
+}
+
+fn eval(pieces: &[Piece], rules: Rules) -> Result<Num, Wrong> {
+    let mut r = Reader { pieces, i: 0, rules, carry: false };
     let out = r.read(0)?;
     if r.i < pieces.len() { Err(Wrong::Unfinished) } else { Ok(out.value) }
 }
@@ -890,7 +1313,9 @@ fn eval(pieces: &[Piece], angle: Angle) -> Result<Num, Wrong> {
 struct Reader<'a> {
     pieces: &'a [Piece],
     i: usize,
-    angle: Angle,
+    rules: Rules,
+    /// El bit que se salió la última vez que se giró con él.
+    carry: bool,
 }
 
 /// Lo que vale un trozo. 10 % vale 0,1, pero sumado a otro número es el 10 % de ese número.
@@ -900,12 +1325,18 @@ struct Part {
     percent: bool,
 }
 
+/// Lo que manda el signo de delante: menos que elevar, y −2^2 es −4.
+const MINUS: u8 = 5;
+
 /// Lo que manda cada operación: 2 + 3 × 4 es 14. La que manda más se hace antes.
 fn rank(op: Op) -> u8 {
     match op {
-        Op::Add | Op::Sub => 1,
-        Op::Mul | Op::Div | Op::Mod => 2,
-        Op::Pow | Op::Root | Op::Log => 4,
+        Op::Or | Op::Xor => 1,
+        Op::And | Op::Nand | Op::Nor => 2,
+        Op::Add | Op::Sub => 3,
+        Op::Mul | Op::Div | Op::Mod | Op::Shl | Op::Shr | Op::ShrLogical => 4,
+        Op::Root | Op::Log => 6,
+        Op::Pow => 7,
     }
 }
 
@@ -926,7 +1357,7 @@ impl Reader<'_> {
                 }
                 Piece::Op(op) => op,
                 p if closes(p) => break,
-                _ => Op::Mul,
+                _ => return Err(Wrong::Unfinished),
             };
             if rank(op) < least {
                 break;
@@ -934,8 +1365,9 @@ impl Reader<'_> {
             self.i += usize::from(p == Piece::Op(op));
             // 2^3^2 es 2^(3^2), y −2^2, −(2^2).
             let right = self.read(rank(op) + u8::from(op != Op::Pow))?;
-            let by = if right.percent && rank(op) == 1 { left.value * right.value } else { right.value };
-            left = Part { value: binary(op, left.value, by)?, percent: false };
+            let part = right.percent && matches!(op, Op::Add | Op::Sub);
+            let by = if part { left.value * right.value } else { right.value };
+            left = Part { value: self.binary(op, left.value, by)?, percent: false };
         }
         Ok(left)
     }
@@ -955,15 +1387,26 @@ impl Reader<'_> {
             }
             Piece::Func(f) => {
                 let first = self.first()?;
-                function(f, self.inside(first)?.value, self.angle)?
+                let mut of = self.inside(first)?.value;
+                if is_power(f) {
+                    // 10^(3)² es 10^9, como se lee.
+                    of = self.follow(Part { value: of, percent: false }, rank(Op::Pow))?.value;
+                }
+                match self.rules.bits {
+                    Some(b) => Num::int(b.function(f, b.wrap(of.whole().unwrap_or(0)), &mut self.carry)?),
+                    None => function(f, of, self.rules.angle)?,
+                }
             }
             Piece::Value(v) => v,
             Piece::Pi => Num::PI,
             Piece::E => Num::E,
-            Piece::Digit(_) => {
+            Piece::Digit(_) | Piece::Point => {
                 let r = run(self.pieces, self.i).unwrap_or(self.i..self.i);
                 self.i = r.end;
-                number(&self.pieces[r]).ok_or(Wrong::Unfinished)?
+                match self.rules.bits {
+                    Some(b) => Num::int(b.wrap(whole(&self.pieces[r], b.base) as i128)),
+                    None => number(&self.pieces[r]).ok_or(Wrong::Unfinished)?,
+                }
             }
             _ => return Err(Wrong::Unfinished),
         };
@@ -971,8 +1414,14 @@ impl Reader<'_> {
     }
 
     fn minus(&mut self) -> Result<Part, Wrong> {
-        let of = self.read(3)?;
-        Ok(Part { value: -of.value, ..of })
+        let of = self.read(MINUS)?;
+        Ok(Part { value: self.rules.bits.map_or(-of.value, |b| b.fit(-of.value)), ..of })
+    }
+
+    fn binary(&self, op: Op, a: Num, b: Num) -> Out {
+        let Some(bits) = self.rules.bits else { return binary(op, a, b) };
+        let whole = |n: Num| bits.wrap(n.whole().unwrap_or(0));
+        bits.binary(op, whole(a), whole(b)).map(Num::int)
     }
 
     /// Lo que hay hasta que se cierra, o hasta el final.
@@ -1009,6 +1458,7 @@ fn binary(op: Op, a: Num, b: Num) -> Out {
         Op::Pow => a.pow(b),
         Op::Root => a.root(b),
         Op::Log => a.log(b),
+        _ => Err(Fault::Undefined),
     }
 }
 
@@ -1062,122 +1512,154 @@ fn function(f: Func, n: Num, unit: Angle) -> Out {
             }?;
             if inverse { Ok(out) } else { turned(out) }
         }
+        _ => Err(Fault::Undefined),
     }
 }
 
-/// Cómo se lee, y dónde cae cada pulsación en el texto.
-pub fn write(pieces: &[Piece], digits: usize, marks: Marks, spanish: bool) -> (String, Vec<usize>) {
-    let say = |es: &'static str, en: &'static str| if spanish { es } else { en };
-    // El signo de lo primero no necesita paréntesis, si es de una sola cosa y no se eleva a nada.
-    let bare = pieces.first().filter(|p| **p == Piece::Minus).and_then(|_| closing(pieces, 0)).filter(|end| {
-        let tight = |p: &Piece| matches!(p, Piece::Post(_) | Piece::Op(Op::Pow | Op::Root | Op::Log));
-        operand(pieces, *end) == Some(1..*end) && !pieces.get(end + 1).is_some_and(tight)
-    });
-    let mut out = String::new();
-    let mut places = vec![0];
-    let mut i = 0;
-    while i < pieces.len() {
-        if in_number(pieces, i) {
-            let r = run(pieces, i).unwrap_or(i..i + 1);
-            let whole = pieces[r.clone()].iter().take_while(|p| matches!(p, Piece::Digit(_))).count();
-            for (n, p) in pieces[r.clone()].iter().enumerate() {
-                match p {
-                    Piece::Digit(d) => {
-                        if let Some(g) = marks.group.filter(|_| n > 0 && n < whole && (whole - n) % 3 == 0) {
-                            out.push(g);
-                        }
-                        out.push(char::from(b'0' + d));
-                    }
-                    Piece::Point => out.push(marks.point),
-                    Piece::Exp if pieces.get(r.start + n + 1) == Some(&Piece::Neg) => out.push('e'),
-                    Piece::Exp => out.push_str("e+"),
-                    _ => out.push('−'),
-                }
-                places.push(out.len());
-            }
-            i = r.end;
-            continue;
+impl Format {
+    pub fn number(&self, n: Num) -> String {
+        match self.bits {
+            Some(b) => b.text(b.wrap(n.whole().unwrap_or(0)), self.marks.group),
+            None => self.marks.dress(&n.text(self.digits, self.style)),
         }
-        let trig;
-        let text = match pieces[i] {
-            Piece::Value(v) => {
-                let text = marks.dress(&v.text(digits, Style::Auto));
-                trig = if v.is_negative() && i > 0 { format!("({text})") } else { text };
-                &trig
-            }
-            Piece::Pi => "π",
-            Piece::E => "e",
-            Piece::Neg => "−",
-            Piece::Open => "(",
-            Piece::Close => ")",
-            Piece::Minus => {
-                if bare.is_some() && i == 0 {
-                    "−"
-                } else {
-                    "(−"
+    }
+
+    /// Cómo se lee, y dónde cae cada pulsación en el texto.
+    pub fn line(&self, pieces: &[Piece]) -> (String, Vec<usize>) {
+        let marks = self.marks;
+        let (gap, group) = match self.bits {
+            Some(b) if b.base != Base::Dec => (Some(' '), b.base.group()),
+            _ => (marks.group, 3),
+        };
+        let say = |es: &'static str, en: &'static str| if self.spanish { es } else { en };
+        // El signo de lo primero no necesita paréntesis, si es de una sola cosa y no se eleva a nada.
+        let raised = |i: usize| matches!(pieces.get(i), Some(Piece::Post(_) | Piece::Op(Op::Pow | Op::Root | Op::Log)));
+        let bare = pieces
+            .first()
+            .filter(|p| **p == Piece::Minus)
+            .and_then(|_| closing(pieces, 0))
+            .filter(|end| operand(pieces, *end) == Some(1..*end) && !raised(end + 1));
+        let mut out = String::new();
+        let mut places = vec![0];
+        let mut i = 0;
+        while i < pieces.len() {
+            if in_number(pieces, i) {
+                let r = run(pieces, i).unwrap_or(i..i + 1);
+                let whole = pieces[r.clone()].iter().take_while(|p| matches!(p, Piece::Digit(_))).count();
+                for (n, p) in pieces[r.clone()].iter().enumerate() {
+                    match p {
+                        Piece::Digit(d) => {
+                            if let Some(g) = gap.filter(|_| n > 0 && n < whole && (whole - n) % group == 0) {
+                                out.push(g);
+                            }
+                            out.push(figure(*d));
+                        }
+                        Piece::Point => out.push(marks.point),
+                        Piece::Exp if pieces.get(r.start + n + 1) == Some(&Piece::Neg) => out.push('e'),
+                        Piece::Exp => out.push_str("e+"),
+                        _ => out.push('−'),
+                    }
+                    places.push(out.len());
                 }
+                i = r.end;
+                continue;
             }
-            Piece::MinusEnd => {
-                if bare == Some(i) {
-                    ""
-                } else {
-                    ")"
-                }
-            }
-            Piece::Letter(c) => {
-                trig = c.to_string();
-                &trig
-            }
-            Piece::Op(op) => match op {
-                Op::Add => " + ",
-                Op::Sub => " − ",
-                Op::Mul => " × ",
-                Op::Div => " ÷ ",
-                Op::Mod => " mod ",
-                Op::Pow => "^",
-                Op::Root => " ʸ√ ",
-                Op::Log => " logᵧ ",
-            },
-            Piece::Post(p) => match p {
-                Post::Percent => "%",
-                Post::Square => "²",
-                Post::Cube => "³",
-                Post::Inverse => "⁻¹",
-                Post::Factorial => "!",
-            },
-            Piece::Func(f) => match f {
-                Func::Sqrt => "√(",
-                Func::Cbrt => "∛(",
-                Func::Ln => "ln(",
-                Func::Log => "log(",
-                Func::Exp => "e^(",
-                Func::Ten => "10^(",
-                Func::Two => "2^(",
-                Func::Abs => "abs(",
-                Func::Floor => say("piso(", "floor("),
-                Func::Ceil => say("techo(", "ceil("),
-                Func::ToDms => say("gms(", "dms("),
-                Func::FromDms => say("grados(", "deg("),
-                Func::Trig { of, inverse, hyperbolic } => {
-                    let name = match of {
-                        Trig::Sin => say("sen", "sin"),
-                        Trig::Cos => "cos",
-                        Trig::Tan => "tan",
-                        Trig::Sec => "sec",
-                        Trig::Csc => "csc",
-                        Trig::Cot => "cot",
-                    };
-                    trig = format!("{name}{}{}(", if hyperbolic { "h" } else { "" }, if inverse { "⁻¹" } else { "" });
+            let trig;
+            let text = match pieces[i] {
+                Piece::Value(v) => {
+                    let text = self.number(v);
+                    let apart = text.starts_with('−') && (i > 0 || raised(1));
+                    trig = if apart { format!("({text})") } else { text };
                     &trig
                 }
-            },
-            Piece::Digit(_) | Piece::Point | Piece::Exp => "",
-        };
-        out.push_str(text);
-        places.push(out.len());
-        i += 1;
+                Piece::Pi => "π",
+                Piece::E => "e",
+                Piece::Neg => "−",
+                Piece::Open => "(",
+                Piece::Close => ")",
+                Piece::Minus => {
+                    if bare.is_some() && i == 0 {
+                        "−"
+                    } else {
+                        "(−"
+                    }
+                }
+                Piece::MinusEnd => {
+                    if bare == Some(i) {
+                        ""
+                    } else {
+                        ")"
+                    }
+                }
+                Piece::Letter(c) => {
+                    trig = c.to_string();
+                    &trig
+                }
+                Piece::Op(op) => match op {
+                    Op::Add => " + ",
+                    Op::Sub => " − ",
+                    Op::Mul => " × ",
+                    Op::Div => " ÷ ",
+                    Op::Mod => " mod ",
+                    Op::Pow => "^",
+                    Op::Root => " ʸ√ ",
+                    Op::Log => " logᵧ ",
+                    Op::And => " AND ",
+                    Op::Or => " OR ",
+                    Op::Xor => " XOR ",
+                    Op::Nand => " NAND ",
+                    Op::Nor => " NOR ",
+                    Op::Shl => " << ",
+                    Op::Shr => " >> ",
+                    Op::ShrLogical => " >>> ",
+                },
+                Piece::Post(p) => match p {
+                    Post::Percent => "%",
+                    Post::Square => "²",
+                    Post::Cube => "³",
+                    Post::Inverse => "⁻¹",
+                    Post::Factorial => "!",
+                },
+                Piece::Func(f) => match f {
+                    Func::Sqrt => "√(",
+                    Func::Cbrt => "∛(",
+                    Func::Ln => "ln(",
+                    Func::Log => "log(",
+                    Func::Exp => "e^(",
+                    Func::Ten => "10^(",
+                    Func::Two => "2^(",
+                    Func::Abs => "abs(",
+                    Func::Floor => say("piso(", "floor("),
+                    Func::Ceil => say("techo(", "ceil("),
+                    Func::ToDms => say("gms(", "dms("),
+                    Func::FromDms => say("grados(", "deg("),
+                    Func::Not => "NOT(",
+                    Func::RotateLeft => "RoL(",
+                    Func::RotateRight => "RoR(",
+                    Func::CarryLeft => "RoLC(",
+                    Func::CarryRight => "RoRC(",
+                    Func::Trig { of, inverse, hyperbolic } => {
+                        let name = match of {
+                            Trig::Sin => say("sen", "sin"),
+                            Trig::Cos => "cos",
+                            Trig::Tan => "tan",
+                            Trig::Sec => "sec",
+                            Trig::Csc => "csc",
+                            Trig::Cot => "cot",
+                        };
+                        trig =
+                            format!("{name}{}{}(", if hyperbolic { "h" } else { "" }, if inverse { "⁻¹" } else { "" });
+                        &trig
+                    }
+                },
+                Piece::Digit(_) | Piece::Point | Piece::Exp => "",
+            };
+            out.push_str(text);
+            places.push(out.len());
+            i += 1;
+        }
+        (out, places)
     }
-    (out, places)
 }
 
 impl Marks {
@@ -1203,6 +1685,7 @@ impl Marks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bits::Base;
     use crate::math::Angle;
 
     const ES: Marks = Marks { point: ',', group: Some('.') };
@@ -1249,19 +1732,22 @@ mod tests {
     }
 
     fn text(c: &Calc) -> String {
-        write(c.line().0, c.digits, ES, true).0
+        c.format(ES, true).line(c.line().0).0
     }
 
     /// Lo que se ve: lo escrito, y el resultado, de antes de «=» o de después.
     fn seen(what: &str) -> (String, String) {
-        let c = c(what);
-        let number = |n: Num| ES.dress(&n.text(c.digits, Style::Auto));
+        shown(&c(what))
+    }
+
+    fn shown(c: &Calc) -> (String, String) {
+        let number = |n: Num| c.format(ES, true).number(n);
         let out = match c.out() {
             Some(Ok(n)) => format!("= {}", number(n)),
             Some(Err(e)) => format!("{e:?}"),
             None => c.preview().map(number).unwrap_or_default(),
         };
-        (text(&c), out)
+        (text(c), out)
     }
 
     #[track_caller]
@@ -1303,6 +1789,8 @@ mod tests {
             ("7mod3=", "7 mod 3", "= 1"),
             ("32 RAÍZ 5+1=", "32 ʸ√ 5 + 1", "= 3"),
             ("8 LOGB 2*2=", "8 logᵧ 2 × 2", "= 6"),
+            ("64 RAÍZ 3^1=", "64 ʸ√ 3^1", "= 4"),
+            ("2^6 RAÍZ 3=", "2^6 ʸ√ 3", "= 4"),
             ("2(3+4)=", "2 × (3 + 4)", "= 14"),
             ("(1+2)(3+4)=", "(1 + 2) × (3 + 4)", "= 21"),
             ("(2+3)4=", "(2 + 3) × 4", "= 20"),
@@ -1354,6 +1842,9 @@ mod tests {
             ("16= √", "√(16)", "4"),
             ("3=²", "3²", "9"),
             ("5+3= ±", "−8", ""),
+            ("3-5=^2", "(−2)^2", "4"),
+            ("3-5=²", "(−2)²", "4"),
+            ("3-5=+1", "−2 + 1", "−1"),
             // Borrar vuelve a la operación, para corregirla.
             ("5+3= ⌫", "5 + 3", "8"),
             ("5+3= ⌫ ⌫ 4", "5 + 4", "9"),
@@ -1375,6 +1866,10 @@ mod tests {
             ("30 SEN", "sen(30)", "0,5"),
             ("0.5 ASEN", "sen⁻¹(0,5)", "30"),
             ("3 10ˣ", "10^(3)", "1.000"),
+            // Lo que se le haga a 10^(3) va a todo, y no al 3: por eso el paréntesis.
+            ("3 10ˣ ²", "(10^(3))²", "1.000.000"),
+            ("3 10ˣ ^2", "(10^(3))^2", "1.000.000"),
+            ("10^(3)²", "10^(3)²", "1.000.000.000"),
             ("√ 9)+1", "√(9) + 1", "4"),
         ]);
     }
@@ -1494,6 +1989,9 @@ mod tests {
             ("2)", "2", ""),
             ("(2+)3", "(2 + 3", "5"),
             ("()", "(", ""),
+            // Uno que ya está cerrado no se cierra otra vez, aunque más adelante quede otro abierto.
+            ("(7)*(5 ← ← ← ← )1", "(7) × 1 × (5", "35"),
+            ("((7*5) ← ← ← )", "((7) × 5)", "35"),
         ]);
     }
 
@@ -1523,8 +2021,25 @@ mod tests {
             ("12+34 ← ← ⌫ *", "12 × 34", "408"),
             ("12 ← +", "1 + 2", "3"),
             ("(3) INICIO 2", "2 × (3)", "6"),
+            // Entre dos valores siempre se ve el «×»: borrarlo solo pasa el cursor al otro lado.
+            ("5*(3) ← ← ← ⌫", "5 × (3)", "15"),
+            ("5*(3) ← ← ← ⌫ 6", "56 × (3)", "168"),
             ("12+34 INICIO FIN 5", "12 + 345", "357"),
             ("12+34 ← ← → 5", "12 + 354", "366"),
+            // Un menos es una resta si tiene algo delante, y si no, un signo.
+            ("-3 INICIO 5", "5 − 3", "2"),
+            ("5*-3 ← ← ⌫", "5 − 3", "2"),
+            ("5-3 INICIO SUPR", "−3", ""),
+            ("5*2-3 ← ← ⌫", "5 × −3", "−15"),
+            // Ni un cero delante, que en 0.702 se leería otra cosa.
+            ("702 INICIO 0", "702", ""),
+            ("702 INICIO 0,", "0,702", ""),
+            ("1000 INICIO SUPR", "0", ""),
+            // Un exponente a medias no se queda por ahí.
+            ("12 EXP 5+6 ← ← ⌫", "12e+ + 6", "18"),
+            ("12 EXP 5+6 ← ← ⌫ →", "12 + 6", "18"),
+            ("12 EXP *2", "12 × 2", "24"),
+            ("12 EXP ± =", "12", "= 12"),
         ]);
         assert_eq!(c("12+34 ← ←").line().1, 3);
     }
@@ -1552,6 +2067,8 @@ mod tests {
             ("0.125", "0,125"),
             ("√(16)+1", "√(16) + 1"),
             ("sen⁻¹(0,5) × 4⁻¹", "sen⁻¹(0,5) × 4⁻¹"),
+            ("8 - -7", "8 − −7"),
+            ("−−0,382", "−−0,382"),
         ] {
             assert_eq!(pasted(given).as_deref(), Some(shown), "{given}");
         }
@@ -1578,10 +2095,13 @@ mod tests {
         go(&mut c, "C 100-");
         c.press(Key::Value(c.memory[1]));
         assert_eq!((text(&c).as_str(), c.preview()), ("100 − 8", Some(Num::int(92))));
-        // En lugar del número a medio escribir.
+        // En lugar del número a medio escribir; y otra cifra empieza otro en lugar de él.
         go(&mut c, "C 100+7");
         c.press(Key::Value(c.memory[1]));
         assert_eq!(text(&c), "100 + 8");
+        go(&mut c, "5");
+        assert_eq!(text(&c), "100 + 5");
+        c.press(Key::Value(c.memory[1]));
         // Sumar sin nada guardado lo guarda.
         c.memory.clear();
         c.add_to(0, true);
@@ -1596,10 +2116,8 @@ mod tests {
     fn el_historial() {
         let mut c = c("5+3=*2=7=");
         let shown = |c: &Calc| -> Vec<String> {
-            c.history
-                .iter()
-                .map(|e| format!("{} = {}", write(&e.pieces, 16, ES, true).0, e.value.text(16, Style::Auto)))
-                .collect()
+            let f = |e: &Entry| Format { bits: e.bits, ..c.format(ES, true) };
+            c.history.iter().map(|e| format!("{} = {}", f(e).line(&e.pieces).0, f(e).number(e.value))).collect()
         };
         // Un número suelto no es una operación.
         assert_eq!(shown(&c), ["8 × 2 = 16", "5 + 3 = 8"]);
@@ -1625,7 +2143,7 @@ mod tests {
     #[test]
     fn cada_pulsacion_tiene_su_sitio_en_el_texto() {
         let c = c("1234.5+sen(30)");
-        let (text, places) = write(c.line().0, 16, ES, true);
+        let (text, places) = c.format(ES, true).line(c.line().0);
         assert_eq!(text, "1.234,5 + sen(30)");
         let cut: Vec<&str> = places.windows(2).map(|w| &text[w[0]..w[1]]).collect();
         assert_eq!(cut, ["1", ".2", "3", "4", ",", "5", " + ", "sen(", "3", "0", ")"]);
@@ -1648,8 +2166,12 @@ mod tests {
             c.typed(if i % 2 == 0 { '+' } else { '^' });
             c.preview();
         }
-        // Teclas al azar, siempre las mismas.
-        let keys: Vec<char> = "0123456789.,+-*/^%!()=e²√πsinlogmd".chars().collect();
+    }
+
+    /// Teclas al azar, siempre las mismas. Lo que se ve, pegado en otra, vale lo mismo: nunca se lee
+    /// una cosa y se calcula otra.
+    #[test]
+    fn lo_que_se_ve_es_lo_que_se_calcula() {
         let mut seed = 7u64;
         let mut roll = move |n: usize| {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -1667,20 +2189,333 @@ mod tests {
             Key::Equals,
             Key::Func(Func::Sqrt),
             Key::Func(Func::Ten),
+            Key::Func(Func::Not),
+            Key::Func(Func::CarryLeft),
+            Key::Op(Op::Root),
+            Key::Op(Op::Log),
+            Key::Op(Op::ShrLogical),
+            Key::Value(Num::int(-7)),
         ];
-        let mut c = Calc::new(16);
-        for _ in 0..60_000 {
-            if roll(3) == 0 {
-                c.press(buttons[roll(buttons.len())])
+        for whole in [false, true] {
+            let mut words: Vec<&str> = "0 1 2 3 4 5 6 7 8 9 0 1 2 3 + - * / ^ % ( ) =".split(' ').collect();
+            words.extend(if whole {
+                "a b c d f & | ~ < > xor nand rol(".split(' ')
             } else {
-                c.typed(keys[roll(keys.len())]);
+                ". , ! ² √ sen( ln( log( abs( piso( pi e mod asen( x".split(' ')
+            });
+            let mut c = Calc::new(16);
+            let mut seen = 0;
+            for step in 0..40_000 {
+                match roll(4) {
+                    _ if step % 40 == 0 => c.press(Key::Clear),
+                    _ if whole && step % 25 == 0 => {
+                        c.set_bits(Bits { base: Base::ALL[roll(4)], width: 8 << roll(4) });
+                        c.toggle(roll(64) as u32);
+                    }
+                    _ if step % 25 == 0 => c.angle = [Angle::Degrees, Angle::Radians, Angle::Gradians][roll(3)],
+                    0 => c.press(buttons[roll(buttons.len())]),
+                    _ => words[roll(words.len())].chars().for_each(|ch| {
+                        c.typed(ch);
+                    }),
+                }
+                let (pieces, at) = c.line();
+                assert!(at <= pieces.len());
+                let (text, places) = c.format(ES, true).line(pieces);
+                assert!(places.len() == pieces.len() + 1 && places.iter().all(|p| text.is_char_boundary(*p)), "{text}");
+                let mut depth = 0;
+                let mut closed = |p: &Piece| {
+                    depth += i32::from(opens(*p)) - i32::from(closes(*p));
+                    depth >= 0
+                };
+                assert!(pieces.iter().all(&mut closed), "sobra un paréntesis: {text}");
+                // Un exponente a medio escribir, con su signo o sin él.
+                let half = |i: usize| {
+                    let then = i + 1 + (pieces.get(i + 1) == Some(&Piece::Neg)) as usize;
+                    pieces[i] == Piece::Exp && !matches!(pieces.get(then), Some(Piece::Digit(_)))
+                };
+                let half = (0..pieces.len()).any(half);
+                // Un resultado se opera con todas sus cifras y sabiendo si es exacto, y no solo con lo
+                // que se ve.
+                let hidden = |p: &Piece| match p {
+                    Piece::Value(v) => !v.is_exact() || Num::parse(&v.text(16, Style::Auto)) != Some(*v),
+                    _ => false,
+                };
+                let half = half || pieces.iter().any(hidden);
+                let complete = pieces.last().is_some_and(|p| ends(*p)) && c.letters_in() == 0 && !half;
+                let Some(value) = c.preview().filter(|_| complete) else { continue };
+                let mut other = Calc::new(16);
+                (other.bits, other.angle) = (c.bits, c.angle);
+                assert!(other.paste(&text, ES), "{text}");
+                let again = other.preview().map(|n| n.text(12, Style::Auto));
+                assert_eq!(again, Some(value.text(12, Style::Auto)), "{text}");
+                seen += 1;
             }
-            let (pieces, at) = c.line();
-            assert!(at <= pieces.len());
-            let (text, places) = write(pieces, 16, ES, true);
-            assert!(places.len() == pieces.len() + 1 && places.iter().all(|p| text.is_char_boundary(*p)), "{text}");
-            c.preview();
+            assert!(seen > 3000, "{seen}");
         }
+    }
+
+    fn bits(base: Base, width: u32) -> Bits {
+        Bits { base, width }
+    }
+
+    fn p(base: Base, width: u32, what: &str) -> Calc {
+        let mut c = Calc::new(16);
+        c.set_bits(bits(base, width));
+        go(&mut c, what);
+        c
+    }
+
+    #[track_caller]
+    fn all_in(base: Base, width: u32, cases: &[(&str, &str, &str)]) {
+        let bad: Vec<String> = cases
+            .iter()
+            .map(|(keys, line, out)| (keys, shown(&p(base, width, keys)), (line.to_string(), out.to_string())))
+            .filter(|(_, got, want)| got != want)
+            .map(|(keys, got, want)| format!("«{keys}»: {got:?} y no {want:?}"))
+            .collect();
+        assert!(bad.is_empty(), "\n{}\n", bad.join("\n"));
+    }
+
+    #[test]
+    fn en_programador_se_escribe_en_la_base_elegida() {
+        all_in(
+            Base::Hex,
+            8,
+            &[
+                ("FF+1", "FF + 1", "0"),
+                ("fff", "FF", ""),
+                ("7F+1=", "7F + 1", "= 80"),
+                ("0xF", "F", ""),
+                ("F xor 1", "F XOR 1", "E"),
+            ],
+        );
+        all_in(Base::Hex, 64, &[("deadbeef", "DEAD BEEF", ""), ("0-1", "0 − 1", "FFFF FFFF FFFF FFFF")]);
+        all_in(
+            Base::Dec,
+            8,
+            &[
+                ("127+1", "127 + 1", "−128"),
+                ("128", "12", ""),
+                ("007", "7", ""),
+                ("7/2=", "7 ÷ 2", "= 3"),
+                ("5 ±", "−5", ""),
+                ("-128+0", "−128 + 0", "−128"),
+                ("-128 ±", "−128", ""),
+                ("-129", "−12", ""),
+                ("-128 INICIO SUPR", "12", ""),
+                ("1-128", "1 − 12", "−11"),
+                ("5/0=", "5 ÷ 0", "ByZero"),
+                ("5+3==", "8 + 3", "= 11"),
+            ],
+        );
+        all_in(Base::Bin, 64, &[("101+11", "101 + 11", "1000"), ("10101010", "1010 1010", "")]);
+        all_in(Base::Oct, 64, &[("7+1", "7 + 1", "10"), ("1234567", "1 234 567", "")]);
+        // Al borrar lo que había entre dos números se juntan, hasta donde caben sus cifras.
+        all_in(
+            Base::Dec,
+            8,
+            &[("1+27 ← ← ⌫", "127", ""), ("1+28 ← ← ⌫", "12", ""), ("3-1+28 ← ← ⌫ ←", "3 − 12", "−9")],
+        );
+        all_in(Base::Oct, 8, &[("1*221 ← ← ← ← SUPR", "122", "")]);
+        all_in(Base::Dec, 8, &[("81q4 ← CE", "81", ""), ("1q27 ← ← ⌫", "127", "")]);
+        // Unas letras a medio escribir no se convierten en cifras al cambiar de base.
+        let mut c = p(Base::Dec, 8, "81+f1");
+        c.set_bits(bits(Base::Hex, 8));
+        assert_eq!(shown(&c), ("51 + 1".into(), "52".into()));
+        // Lo que no hay en esa base, o no es entero, no se escribe.
+        for (base, no) in [(Base::Bin, "2.,!²"), (Base::Oct, "8"), (Base::Dec, ".,²√")] {
+            let mut c = p(base, 64, "1");
+            assert!(no.chars().all(|ch| !c.typed(ch)), "{base:?}");
+            for key in
+                [Key::Digit(15), Key::Point, Key::Exp, Key::Pi, Key::E, Key::Post(Post::Square), Key::Func(Func::Sqrt)]
+            {
+                c.press(key);
+            }
+            assert_eq!(text(&c), "1", "{base:?}");
+        }
+    }
+
+    #[test]
+    fn en_programador_se_opera_bit_a_bit() {
+        all_in(
+            Base::Dec,
+            64,
+            &[
+                ("12&10", "12 AND 10", "8"),
+                ("12|10", "12 OR 10", "14"),
+                ("12^10", "12 XOR 10", "6"),
+                ("12and10", "12 AND 10", "8"),
+                ("12 or 10", "12 OR 10", "14"),
+                ("12nand10", "12 NAND 10", "−9"),
+                ("12nor10", "12 NOR 10", "−15"),
+                ("~5", "NOT(5", "−6"),
+                ("not(5)", "NOT(5)", "−6"),
+                ("1<4", "1 << 4", "16"),
+                ("16>2", "16 >> 2", "4"),
+                ("16lsh2rsh1", "16 << 2 >> 1", "32"),
+                ("5%3", "5 mod 3", "2"),
+                ("5mod3", "5 mod 3", "2"),
+                // Lo que manda más: * antes que +, + antes que AND, y AND antes que OR.
+                ("1|2&3", "1 OR 2 AND 3", "3"),
+                ("4+1&6", "4 + 1 AND 6", "4"),
+                ("1<2+1", "1 << 2 + 1", "5"),
+                ("-1&255", "−1 AND 255", "255"),
+            ],
+        );
+        let mut c = p(Base::Dec, 8, "5");
+        c.press(Key::Func(Func::Not));
+        assert_eq!(shown(&c), ("NOT(5)".into(), "−6".into()));
+        // El bit que se sale al girar entra en el giro siguiente.
+        let mut c = p(Base::Bin, 8, "10000000");
+        c.press(Key::Func(Func::CarryLeft));
+        assert_eq!(shown(&c), ("RoLC(1000 0000)".into(), "0".into()));
+        c.press(Key::Func(Func::CarryLeft));
+        assert_eq!(shown(&c), ("RoLC(RoLC(1000 0000))".into(), "1".into()));
+    }
+
+    #[test]
+    fn cambiar_de_base_o_de_bits_reescribe_lo_que_hay() {
+        let mut c = p(Base::Dec, 64, "255+1");
+        c.set_bits(bits(Base::Hex, 64));
+        assert_eq!((shown(&c), c.line().1), (("FF + 1".into(), "100".into()), 4));
+        c.set_bits(bits(Base::Bin, 64));
+        assert_eq!(shown(&c).0, "1111 1111 + 1");
+        go(&mut c, "← ←");
+        c.set_bits(bits(Base::Dec, 64));
+        go(&mut c, "0");
+        assert_eq!(shown(&c).0, "2.550 + 1", "el cursor sigue detrás del primero");
+
+        let turn = |base, width, keys: &str, to: Bits| {
+            let mut c = p(base, width, keys);
+            c.set_bits(to);
+            shown(&c)
+        };
+        let line = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(turn(Base::Hex, 8, "FF", bits(Base::Dec, 8)), line("−1", ""));
+        assert_eq!(turn(Base::Dec, 8, "1 ±", bits(Base::Hex, 8)), line("FF", ""));
+        assert_eq!(turn(Base::Hex, 8, "3+FF", bits(Base::Dec, 8)), line("3 + (−1)", "2"));
+        // El más bajo no tiene opuesto: 128 no cabe en 8 bits.
+        let mut c = p(Base::Hex, 8, "3+80");
+        c.set_bits(bits(Base::Dec, 8));
+        assert_eq!(shown(&c), line("3 + (−128)", "−125"));
+        go(&mut c, "±");
+        assert_eq!(shown(&c), line("3 + (−128)", "−125"));
+        go(&mut c, "⌫");
+        assert_eq!(shown(&c), line("3 + (−12)", "−9"));
+        // Con más bits, lo escrito sigue igual; con menos, se queda en los que caben.
+        assert_eq!(turn(Base::Hex, 8, "FF", bits(Base::Hex, 16)), line("FF", ""));
+        assert_eq!(turn(Base::Hex, 16, "1FF", bits(Base::Hex, 8)), line("FF", ""));
+        assert_eq!(turn(Base::Dec, 16, "300", bits(Base::Dec, 8)), line("44", ""));
+        assert_eq!(turn(Base::Dec, 16, "200+100=", bits(Base::Dec, 8)), line("−56 + 100", "= 44"));
+        assert_eq!(turn(Base::Dec, 16, "200 ±", bits(Base::Dec, 8)), line("56", ""));
+        assert_eq!(turn(Base::Dec, 16, "-128+1", bits(Base::Dec, 8)), line("−128 + 1", "−127"));
+        let mut c = p(Base::Dec, 64, "1234 ± ← ← ←");
+        c.set_bits(bits(Base::Dec, 32));
+        go(&mut c, "9");
+        assert_eq!(shown(&c).0, "−12.934", "el cursor sigue en medio");
+        assert_eq!(turn(Base::Dec, 8, "100+100=", bits(Base::Hex, 8)), line("64 + 64", "= C8"));
+
+        // Lo que se dejó con comas o con porcentajes no vale para bits: se empieza de cero.
+        let mut c = Calc::new(16);
+        go(&mut c, "8%×7= C 2.5×");
+        c.set_bits(bits(Base::Bin, 64));
+        assert_eq!((shown(&c), c.history.len()), (line("", ""), 0));
+
+        // El historial se queda como se escribió, y al volver a él se escribe en la base de ahora.
+        let mut c = p(Base::Dec, 64, "200+55=");
+        c.set_bits(bits(Base::Hex, 64));
+        let e = c.history[0].clone();
+        let f = Format { bits: e.bits, ..c.format(ES, true) };
+        assert_eq!((f.line(&e.pieces).0.as_str(), f.number(e.value).as_str()), ("200 + 55", "255"));
+        go(&mut c, "C");
+        c.recall(0);
+        assert_eq!(shown(&c), line("C8 + 37", "= FF"));
+        go(&mut c, "=");
+        assert_eq!(shown(&c), line("FF + 37", "= 136"));
+    }
+
+    #[test]
+    fn los_bits_se_pulsan() {
+        let after = |keys: &str, bit| {
+            let mut c = p(Base::Dec, 8, keys);
+            c.toggle(bit);
+            (text(&c), c.shown().and_then(Num::whole))
+        };
+        assert_eq!(after("", 3), ("8".into(), Some(8)));
+        assert_eq!(after("5", 1), ("7".into(), Some(7)));
+        assert_eq!(after("5", 7), ("−123".into(), Some(-123)));
+        assert_eq!(after("5 ±", 0), ("−6".into(), Some(-6)));
+        assert_eq!(after("12 ←", 0), ("13".into(), Some(13)));
+        // Detrás de un operador empieza otro número, a partir del que se ve.
+        assert_eq!(after("5+", 1), ("5 + 7".into(), Some(7)));
+        assert_eq!(after("5+3", 2), ("5 + 7".into(), Some(7)));
+        assert_eq!(after("5+3=", 0), ("9".into(), Some(9)));
+        assert_eq!(after("5", 8), ("5".into(), Some(5)), "no hay tantos bits");
+        let mut c = p(Base::Dec, 8, "5");
+        c.toggle(1);
+        c.toggle(1);
+        assert_eq!(text(&c), "5");
+    }
+
+    #[test]
+    fn en_programador_tambien_se_pega() {
+        let pasted = |base, t: &str| {
+            let mut c = p(base, 64, "");
+            c.paste(t, ES).then(|| text(&c))
+        };
+        for (base, given, shown) in [
+            (Base::Hex, "FF AND 0F", "FF AND F"),
+            (Base::Hex, "dead beef", "DEAD BEEF"),
+            (Base::Hex, "0b101", "5"),
+            (Base::Dec, "0xFF + 1", "255 + 1"),
+            (Base::Dec, "1.234", "1.234"),
+            (Base::Dec, "NOT(5) << 2 =", "NOT(5) << 2"),
+            (Base::Dec, "−8 >>> 1 >> 1", "−8 >>> 1 >> 1"),
+            (Base::Dec, "5 mod 3 * 2", "5 mod 3 × 2"),
+            (Base::Hex, "5and3", "5 AND 3"),
+            (Base::Bin, "101RoL(1)", "101 × RoL(1)"),
+            (Base::Bin, "1010 0101 xor 1", "1010 0101 XOR 1"),
+        ] {
+            assert_eq!(pasted(base, given).as_deref(), Some(shown), "{given}");
+        }
+        for (base, wrong) in [
+            (Base::Dec, "1,5"),
+            (Base::Dec, "hola"),
+            (Base::Dec, "FF"),
+            (Base::Bin, "123"),
+            (Base::Dec, "99999999999999999999"),
+            (Base::Hex, "5 & & 3 $"),
+            (Base::Dec, ""),
+        ] {
+            assert_eq!(pasted(base, wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn la_memoria_de_programador_no_se_sale_de_sus_bits() {
+        let mut c = p(Base::Dec, 8, "100");
+        c.store();
+        c.add_to(0, false);
+        assert_eq!(c.memory, [Num::int(-56)]);
+        c.set_bits(bits(Base::Hex, 8));
+        go(&mut c, "C 1+");
+        c.press(Key::Value(c.memory[0]));
+        assert_eq!(shown(&c), ("1 + C8".into(), "C9".into()));
+    }
+
+    #[test]
+    fn el_numero_que_toca_el_cursor_va_entero() {
+        all(&[
+            ("12+34 ← √", "12 + √(34)", "17,8309518948453"),
+            ("16 ← √", "√(16)", "4"),
+            ("16 ← ²", "16²", "256"),
+            ("34 ← ±", "−34", ""),
+            ("12+34 ← CE", "12 + ", ""),
+            ("0,5+1 INICIO SUPR", ",5 + 1", "1,5"),
+        ]);
+        let mut c = c("100+78 ←");
+        c.press(Key::Value(Num::int(3)));
+        assert_eq!(text(&c), "100 + 3");
     }
 
     #[test]

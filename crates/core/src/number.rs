@@ -36,9 +36,10 @@ pub struct Num {
 }
 
 /// Cuándo se escribe como 1,5e+20.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Style {
     /// Cuando no cabe de otra manera.
+    #[default]
     Auto,
     Always,
 }

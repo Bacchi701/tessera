@@ -145,7 +145,7 @@ fn sinh_cosh(x: Num) -> Result<(Num, Num), Fault> {
 /// La raíz n-ésima de un número mayor que cero.
 fn root(x: Num, n: Num) -> Out {
     let near = exp(ln(x).per(n))?;
-    let Some(k) = n.whole().filter(|k| k.abs() < 100_000) else { return Ok(near) };
+    let Some(k) = n.whole().filter(|k| k.abs() < 100_000 && !near.is_zero()) else { return Ok(near) };
     // Un paso de Newton recupera las cifras que se pierden en los números grandes.
     Ok(near + near * (x.per(near.power(k)) - Num::ONE).per(n))
 }
@@ -337,7 +337,8 @@ impl Num {
             by = by * z;
             z = z + Num::ONE;
         }
-        exp(ln_gamma(z))?.per(by).fit()
+        // Al lado de un entero negativo no tiene valor.
+        if by.is_zero() { Err(Fault::Undefined) } else { exp(ln_gamma(z))?.per(by).fit() }
     }
 
     pub fn sin(self, unit: Angle) -> Out {
@@ -354,27 +355,23 @@ impl Num {
     }
 
     pub fn asin(self, unit: Angle) -> Out {
-        let x = self;
-        let out = match x.abs() {
-            a if a > Num::ONE => return Err(Fault::Undefined),
-            a if a == Num::ONE => QUARTER_TURN,
-            a => atan(a.per(sqrt((Num::ONE - a) * (Num::ONE + a))?)),
+        let a = self.abs();
+        let out = match Num::ONE - a {
+            rest if rest.is_negative() => return Err(Fault::Undefined),
+            rest if rest.is_zero() => QUARTER_TURN,
+            rest => atan(a.per(sqrt(rest * (Num::ONE + a))?)),
         };
-        from_radians(out, unit).signed_like(x)
+        from_radians(out, unit).signed_like(self)
     }
 
     pub fn acos(self, unit: Angle) -> Out {
-        let x = self;
-        if x.abs() > Num::ONE {
-            return Err(Fault::Undefined);
-        }
-        let out = if x == -Num::ONE {
-            QUARTER_TURN + QUARTER_TURN
-        } else {
-            let of = atan(sqrt((Num::ONE - x).per(Num::ONE + x))?);
-            of + of
+        let (below, above) = (Num::ONE - self, Num::ONE + self);
+        let half = match above {
+            _ if below.is_negative() || above.is_negative() => return Err(Fault::Undefined),
+            _ if above.is_zero() => QUARTER_TURN,
+            _ => atan(sqrt(below.per(above))?),
         };
-        from_radians(out, unit).fit()
+        from_radians(half + half, unit).fit()
     }
 
     pub fn atan(self, unit: Angle) -> Out {
@@ -409,10 +406,12 @@ impl Num {
     }
 
     pub fn atanh(self) -> Out {
-        if self.abs() >= Num::ONE {
+        let a = self.abs();
+        let rest = Num::ONE - a;
+        if rest.is_negative() || rest.is_zero() {
             return Err(Fault::Undefined);
         }
-        (ln_1p((self + self).per(Num::ONE - self)) * HALF).fit()
+        (ln_1p((a + a).per(rest)) * HALF).signed_like(self)
     }
 
     /// De grados con decimales a grados, minutos y segundos escritos como GG,MMSS.
@@ -638,6 +637,48 @@ mod tests {
             ("-5000.5!", n("-5000.5").factorial(), "0"),
         ]);
         assert!(n("20").factorial().unwrap().is_exact());
+    }
+
+    /// Lo que se distingue de 1 solo en lo que se pierde al redondear cuenta como 1.
+    #[test]
+    fn casi_uno_es_uno() {
+        let near = n("10").pow(n("-1.8e-35")).unwrap();
+        assert!(near < Num::ONE && (Num::ONE - near).is_zero(), "{near:?}");
+        all(&[
+            ("asen(~1)", near.asin(Degrees), "90"),
+            ("asen(~-1)", (-near).asin(Degrees), "-90"),
+            ("acos(~1)", near.acos(Degrees), "0"),
+            ("acos(~-1)", (-near).acos(Degrees), "180"),
+            ("atanh(~1)", near.atanh(), "Undefined"),
+            ("log_~1(8)", n("8").log(near), "ByZero"),
+            ("(~-3)!", (near - n("4")).factorial(), "Undefined"),
+        ]);
+    }
+
+    /// Lo más raro que se puede escribir, por todas las funciones: que den algo o digan que no.
+    #[test]
+    fn ninguna_se_cae() {
+        let near = n("10").pow(n("-1.8e-35")).unwrap();
+        let third = Num::ONE.over(n("3")).unwrap();
+        let mut odd: Vec<Num> = "0 1 2 3 0.5 1e-38 1e-37 1e-20 1e-5000 1e-9999 1e-10000 1e37 1e38 1e5000 1e9999 1e10000 89 90 \
+                                 45 270 0.99999999999999999999999999999999999999 1.0000000000000000000000000000000000001 \
+                                 99999999999999999999999999999999999999 100000 3249.5 170.5 23025.85 23030"
+            .split_whitespace()
+            .map(n)
+            .collect();
+        odd.extend([near, near.rounded(), third, Num::PI, Num::E, near - Num::ONE, near + n("2"), third * n("3")]);
+        odd.extend(odd.clone().into_iter().map(|n| -n));
+        for x in &odd {
+            for unit in [Degrees, Radians, Gradians] {
+                let _ = [x.sin(unit), x.cos(unit), x.tan(unit), x.asin(unit), x.acos(unit), x.atan(unit)];
+            }
+            let _ = [x.sqrt(), x.cbrt(), x.exp(), x.ln(), x.log10(), x.factorial(), x.to_dms(), x.from_dms()];
+            let _ = [x.sinh(), x.cosh(), x.tanh(), x.asinh(), x.acosh(), x.atanh()];
+            for y in &odd {
+                let _ = [x.pow(*y), x.root(*y), x.log(*y), x.over(*y), x.modulo(*y)];
+                let _ = [(*x + *y).fit(), (*x - *y).fit(), (*x * *y).fit()];
+            }
+        }
     }
 
     #[test]
