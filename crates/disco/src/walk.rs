@@ -1,8 +1,8 @@
 //! Recorre una carpeta, o un disco entero, en varios hilos. Solo mira: ni abre los archivos ni sigue
 //! los enlaces a otras carpetas, que se contarían dos veces, y no hace bajar nada de la nube.
 
-use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -33,6 +33,10 @@ pub struct State {
     pub done: bool,
     /// La que se pidió ya no está, o el disco no contesta.
     pub missing: bool,
+    /// De las carpetas que llevan a la que se quiere ver, la última que se ha encontrado, y los
+    /// nombres de las que faltan.
+    pub here: Id,
+    toward: VecDeque<Box<[u8]>>,
     /// Las que faltan por leer, y las que se dejan para cuando no quede ninguna otra.
     todo: Vec<Id>,
     last: Vec<Id>,
@@ -45,6 +49,11 @@ pub struct State {
 }
 
 impl State {
+    /// Ya se sabe cuál es la que se quiere ver, o que no está.
+    pub fn is_settled(&self) -> bool {
+        self.toward.is_empty()
+    }
+
     pub fn path(&self, id: Id) -> PathBuf {
         exact(self.tree.path(id))
     }
@@ -76,17 +85,20 @@ pub struct Walk {
 }
 
 impl Walk {
-    pub fn new(root: &Path, ready: impl Fn() + Send + Sync + 'static) -> Walk {
-        Walk::from(root, PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default()), ready)
+    /// `toward` lleva, desde la raíz, a la carpeta que se quiere ver: se leen antes que las demás.
+    pub fn new(root: &Path, toward: Vec<Box<[u8]>>, ready: impl Fn() + Send + Sync + 'static) -> Walk {
+        Walk::from(root, PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default()), toward, ready)
     }
 
-    fn from(root: &Path, windows: PathBuf, ready: impl Fn() + Send + Sync + 'static) -> Walk {
+    fn from(root: &Path, windows: PathBuf, toward: Vec<Box<[u8]>>, ready: impl Fn() + Send + Sync + 'static) -> Walk {
         let state = State {
             tree: Tree::new(root.as_os_str().as_encoded_bytes()),
             largest: Largest::new(LARGEST),
             denied: 0,
             done: false,
             missing: false,
+            here: ROOT,
+            toward: toward.into(),
             todo: vec![ROOT],
             last: vec![],
             seen: HashMap::new(),
@@ -172,7 +184,21 @@ impl Shared {
             size += of.saturating_sub(*known);
             *known = (*known).max(*of);
         }
-        for new in s.tree.read(id, &found.folders, found.files, size) {
+        let mut new: Vec<Id> = s.tree.read(id, &found.folders, found.files, size).collect();
+        if id == s.here
+            && let Some(name) = s.toward.pop_front()
+        {
+            match new.iter().position(|c| s.tree.name(*c).eq_ignore_ascii_case(&name)) {
+                // La última es la primera que se lee.
+                Some(n) => {
+                    let next = new.remove(n);
+                    s.here = next;
+                    new.push(next);
+                }
+                None => s.toward.clear(),
+            }
+        }
+        for new in new {
             // Guarda otro nombre de casi todo lo de Windows: al final, lo que ya se ha contado
             // donde se usa no se le cuenta a ella.
             let store = found.shared && s.tree.name(new).eq_ignore_ascii_case(b"WinSxS");
@@ -370,7 +396,16 @@ impl Drop for Handle {
 
 /// Con este principio las rutas pueden ser tan largas como haga falta.
 fn long(path: &Path) -> Vec<u16> {
-    OsStr::new(r"\\?\").encode_wide().chain(path.as_os_str().encode_wide()).chain([0]).collect()
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let start = |s: &str| wide.iter().copied().take(s.len()).eq(s.encode_utf16());
+    let (with, skip) = if start(r"\\?\") {
+        ("", 0)
+    } else if start(r"\\") {
+        (r"\\?\UNC", 1)
+    } else {
+        (r"\\?\", 0)
+    };
+    with.encode_utf16().chain(wide[skip..].iter().copied()).chain([0]).collect()
 }
 
 /// Abre una carpeta para ver qué hay en ella, y nada más.
@@ -430,7 +465,7 @@ pub mod tests {
 
     /// La recorre entera.
     fn walked(root: &Path) -> Walk {
-        done(Walk::new(root, || {}))
+        done(Walk::new(root, vec![], || {}))
     }
 
     fn done(walk: Walk) -> Walk {
@@ -568,7 +603,7 @@ pub mod tests {
         };
         twice("a.dll", 300_000);
         let measure = || {
-            let walk = done(Walk::from(&p.0, p.0.join("WINDOWS"), || {}));
+            let walk = done(Walk::from(&p.0, p.0.join("WINDOWS"), vec![], || {}));
             let s = walk.state();
             let inside = s.tree.children(s.tree.children(ROOT).next().unwrap());
             let mut all: Vec<_> = inside.map(|c| (s.tree.name(c).to_vec(), s.tree.files(c), s.tree.size(c))).collect();
@@ -617,8 +652,41 @@ pub mod tests {
     }
 
     #[test]
+    fn sabe_donde_esta_la_que_se_quiere_ver() {
+        let p = Place::new("hacia");
+        p.dir(r"uno\Dentro\hondo");
+        p.dir(r"dos\dentro");
+        p.put(r"uno\Dentro\a.bin", 90_000);
+        let toward = |names: &[&str]| names.iter().map(|n| n.as_bytes().into()).collect::<Vec<Box<[u8]>>>();
+        for (names, found) in [
+            (&[][..], &p.0.clone()),
+            (&["uno", "dentro"], &p.0.join(r"uno\Dentro")),
+            // Lo que ya no está se queda en la que lo tenía.
+            (&["uno", "no está", "hondo"], &p.0.join("uno")),
+        ] {
+            let walk = done(Walk::new(&p.0, toward(names), || {}));
+            let s = walk.state();
+            assert!(s.is_settled());
+            assert_eq!(&s.path(s.here), found);
+        }
+    }
+
+    #[test]
+    fn las_rutas_largas_van_con_su_principio() {
+        for (path, to) in [
+            (r"C:\", r"\\?\C:\"),
+            (r"D:\Juegos", r"\\?\D:\Juegos"),
+            (r"\\servidor\compartida\x", r"\\?\UNC\servidor\compartida\x"),
+            (r"\\?\D:\ya", r"\\?\D:\ya"),
+        ] {
+            let long = long(Path::new(path));
+            assert_eq!(String::from_utf16_lossy(&long[..long.len() - 1]), to);
+        }
+    }
+
+    #[test]
     fn se_para_al_soltarlo() {
-        let walk = Walk::new(Path::new(r"C:\"), || {});
+        let walk = Walk::new(Path::new(r"C:\"), vec![], || {});
         std::thread::sleep(Duration::from_millis(50));
         let shared = std::sync::Arc::downgrade(&walk.shared);
         drop(walk);

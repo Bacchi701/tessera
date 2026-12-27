@@ -174,7 +174,7 @@ fn make(r: &Renderer, walk: &Walk, ask: Ask, files: &mut Files) -> Result<Made> 
         top.push(Item { what: What::Hidden, name: Box::default(), size: ask.hidden, files: 0 });
     }
     top.sort_by(|a, b| (Reverse(a.size), &a.name).cmp(&(Reverse(b.size), &b.name)));
-    let rows = rows(&top);
+    let rows = rows(ask.id, &top);
     let cells = treemap::nest(RectF::new(0.0, 0.0, ask.room.0, ask.room.1), top, &mut inside);
     let px = |v: f32| ((v * ask.scale).round() as i32).max(1);
     let ops = disk_view::map(&cells, ask.spanish, &ask.look, r);
@@ -182,15 +182,9 @@ fn make(r: &Renderer, walk: &Walk, ask: Ask, files: &mut Files) -> Result<Made> 
     Ok(Made { ask, cells, rows, picture })
 }
 
-/// Las de la lista, que van de más a menos.
-fn rows(all: &[Item]) -> Vec<Row> {
-    let row = |i: &Item| Row {
-        what: i.what,
-        name: String::from_utf8_lossy(&i.name).into_owned(),
-        note: String::new(),
-        size: i.size,
-        files: i.files,
-    };
+/// Las de la lista de una carpeta, que van de más a menos.
+fn rows(at: Id, all: &[Item]) -> Vec<Row> {
+    let row = |i: &Item| Row { item: i.clone(), at, note: String::new() };
     if all.len() <= LIST {
         return all.iter().map(row).collect();
     }
@@ -237,8 +231,12 @@ mod tests {
         }
     }
 
+    fn name(r: &Row) -> String {
+        String::from_utf8_lossy(&r.item.name).into()
+    }
+
     fn walked(root: &std::path::Path) -> Arc<Walk> {
-        let walk = Walk::new(root, || {});
+        let walk = Walk::new(root, vec![], || {});
         while !walk.state().done {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -257,8 +255,8 @@ mod tests {
         painter.ask(&walk, ask(ROOT));
         let mut m = wait(&painter);
         assert_eq!((m.ask.id, *told.lock().unwrap()), (ROOT, 1));
-        let rows: Vec<_> = m.rows.iter().map(|r| (r.name.as_str(), r.files)).collect();
-        assert_eq!(rows, [("dentro", 1), ("cosas.zip", 1), ("vacío.txt", 1)]);
+        let rows: Vec<_> = m.rows.iter().map(|r| (name(r), r.item.files)).collect();
+        assert_eq!(rows, [("dentro".into(), 1), ("cosas.zip".into(), 1), ("vacío.txt".into(), 1)]);
         assert_eq!(m.picture.size, (600, 450));
         // La carpeta va abierta, y se ve de qué es cada cosa.
         let look = look();
@@ -289,7 +287,7 @@ mod tests {
         while last.ask.id != inside {
             last = wait(&painter);
         }
-        assert_eq!(last.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["a.bin"]);
+        assert_eq!(last.rows.iter().map(name).collect::<Vec<_>>(), ["a.bin"]);
         std::thread::sleep(Duration::from_millis(100));
         assert!(painter.take().is_none(), "sigue dibujando las de antes");
     }
@@ -319,9 +317,9 @@ mod tests {
         let (painter, _) = painter();
         painter.ask(&walk, Ask { hidden: 1 << 30, ..ask(ROOT) });
         let m = wait(&painter);
-        assert_eq!((m.rows[0].what, m.rows[0].size), (What::Hidden, 1 << 30));
+        assert_eq!((m.rows[0].item.what, m.rows[0].item.size), (What::Hidden, 1 << 30));
         assert_eq!(m.rows.len(), LIST);
-        let rest = m.rows.last().unwrap();
+        let rest = &m.rows.last().unwrap().item;
         assert_eq!((rest.what, rest.files), (What::Rest, 22));
         assert!(m.cells.iter().any(|c| c.item.what == What::Hidden));
     }
