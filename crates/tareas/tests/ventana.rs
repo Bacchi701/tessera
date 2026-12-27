@@ -130,12 +130,7 @@ fn ventana() {
 
     // Vuelve a una pantalla que existe, y en claro.
     let kept = r#"{"rect":{"x":-9000,"y":-9000,"w":800,"h":600},"own":{"page":"performance"}}"#;
-    let light = DEFAULT.replace(
-        "fondo = \"#11131AF2\", panel = \"#1A1D27CC\", texto = \"#E6E8EF\"",
-        "fondo = \"#F4F5F9F2\", panel = \"#FFFFFFCC\", texto = \"#1B1D26\"",
-    );
-    assert_ne!(light, DEFAULT);
-    let t = Tareas::start_after(&light, kept);
+    let t = Tareas::start_after(&light_theme(), kept);
     let r = win::visible_rect(hwnd(t.hwnd)).unwrap();
     let (x, y) = r.center();
     assert!(win::screens()[0].work.contains(x, y), "{r:?}");

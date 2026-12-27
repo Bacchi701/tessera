@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 use tessera_app::win::{self, hwnd, id};
+use tessera_core::config::DEFAULT;
 use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -599,6 +600,14 @@ pub fn pixel(x: i32, y: i32) -> u32 {
         ReleaseDC(None, dc);
         c
     }
+}
+
+/// La configuración de serie con un tema claro, de fondo `#F4F5F9`.
+pub fn light_theme() -> String {
+    let dark = "fondo = \"#11131AF2\", panel = \"#1A1D27CC\", texto = \"#E6E8EF\"";
+    let light = "fondo = \"#F4F5F9F2\", panel = \"#FFFFFFCC\", texto = \"#1B1D26\"";
+    assert_eq!(DEFAULT.matches(dark).count(), 1);
+    DEFAULT.replace(dark, light)
 }
 
 /// Un punto de la pantalla se ve de un color. Al encoger, el compositor redondea un poco.
