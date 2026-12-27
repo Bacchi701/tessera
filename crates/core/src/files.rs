@@ -49,21 +49,25 @@ const RECENT: f64 = 60.0;
 const HALF: f64 = 30.0;
 
 /// La consulta para el índice, o nada si no queda ninguna palabra. Encuentra los nombres que
-/// tienen alguna que empiece por cada una de las escritas.
-pub fn sql(text: &str) -> Option<String> {
+/// tienen alguna que empiece por cada una de las escritas, fuera de las carpetas de `skip`.
+pub fn sql(text: &str, skip: &[String]) -> Option<String> {
+    let quoted = |s: &str| s.replace('\'', "''");
     let words: Vec<String> = text
         .split_whitespace()
         // Las comillas y el asterisco son de la consulta.
         .map(|w| w.replace(|c: char| c == '"' || c == '*' || c.is_control(), ""))
         .filter(|w| w.chars().any(char::is_alphanumeric))
         .take(WORDS)
-        .map(|w| format!("\"{}*\"", w.replace('\'', "''")))
+        .map(|w| format!("\"{}*\"", quoted(&w)))
         .collect();
-    // El 2 son los ocultos.
+    let skip: String =
+        skip.iter().map(|f| format!(" AND NOT scope='file:{}'", quoted(&f.replace('\\', "/")))).collect();
+    // El 2 son los ocultos. El 0 es el idioma, ninguno: cada uno parte las palabras a su manera, y
+    // en inglés «l'été» no se encuentra.
     (!words.is_empty()).then(|| {
         format!(
-            "SELECT TOP 200 System.ItemUrl, System.DateModified FROM SystemIndex WHERE scope='file:' \
-             AND System.FileAttributes <> SOME BITWISE 2 AND CONTAINS(System.FileName, '{}') \
+            "SELECT TOP 200 System.ItemUrl, System.DateModified FROM SystemIndex WHERE scope='file:'{skip} \
+             AND System.FileAttributes <> SOME BITWISE 2 AND CONTAINS(System.FileName, '{}', 0) \
              ORDER BY System.DateModified DESC",
             words.join(" AND ")
         )
@@ -193,8 +197,9 @@ mod tests {
 
     #[test]
     fn la_consulta_no_se_sale_de_sus_comillas() {
+        let sql = |text: &str| sql(text, &[]);
         let has = |text: &str, part: &str| assert!(sql(text).unwrap().contains(part), "{text}: {:?}", sql(text));
-        has("informe  - marzo", r#"System.FileName, '"informe*" AND "marzo*"')"#);
+        has("informe  - marzo", r#"System.FileName, '"informe*" AND "marzo*"', 0)"#);
         has("l'été", r#"'"l''été*"'"#);
         has("a\" OR \"b*", r#"'"a*" AND "OR*" AND "b*"'"#);
         has("a\0b", r#"'"ab*"'"#);
@@ -202,6 +207,8 @@ mod tests {
         for text in ["", "  ", "\"", "* - *"] {
             assert_eq!(sql(text), None);
         }
+        let without = super::sql("a", &[r"C:\Users\O'Neil\AppData".into()]).unwrap();
+        assert!(without.contains("scope='file:' AND NOT scope='file:C:/Users/O''Neil/AppData' AND "), "{without}");
     }
 
     #[test]
