@@ -6,7 +6,7 @@ use crate::command::Command;
 use crate::disk::{Id, Kind};
 use crate::menu::Item;
 use crate::panels::{Look, glyph};
-use crate::treemap::{Cell, TITLE, What};
+use crate::treemap::{Cell, Item as Piece, TITLE, What};
 use crate::ui::{Align, Color, Font, Measure, Op, RectF, Scene, Scroll};
 use std::ops::Range;
 
@@ -51,12 +51,10 @@ pub struct Disk {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
-    pub what: What,
-    pub name: String,
-    /// Dónde está.
+    pub item: Piece,
+    /// En qué carpeta está, y su ruta si hay que decirla.
+    pub at: Id,
     pub note: String,
-    pub size: u64,
-    pub files: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -91,6 +89,8 @@ pub struct Shown<'a> {
     pub chosen: Option<usize>,
     /// La caja del mapa que hay bajo el puntero, y lo que es.
     pub under: Option<(RectF, Row)>,
+    /// La de lo elegido en la lista.
+    pub marked: Option<RectF>,
     /// Lo que acaba de pasar, como que se ha borrado algo.
     pub note: String,
     pub spanish: bool,
@@ -254,17 +254,11 @@ pub fn draw(v: &Shown, room: (f32, f32), by: f32, k: &Look, m: &dyn Measure) -> 
     let (mut s, mut acts) = (Scene::default(), vec![]);
     let at = spots(room);
     let hole = at.map;
-    let back = Color { a: 255, ..k.background };
-    for r in [
-        RectF::new(0.0, 0.0, room.0, hole.y),
-        RectF::new(0.0, hole.bottom(), room.0, room.1 - hole.bottom()),
-        RectF::new(0.0, hole.y, hole.x, hole.h),
-        RectF::new(hole.right(), hole.y, room.0 - hole.right(), hole.h),
-    ] {
-        s.rect(r, 0.0, back);
-    }
     s.area(hole, Command::Pick(acts.len()));
     acts.push(Act::Map);
+    if let Some(cell) = v.marked {
+        s.edge(cell, 4.0, 2.0, k.accent.shades([1.0; 4]));
+    }
     if let Some((cell, _)) = &v.under {
         s.rect(*cell, 4.0, k.text.faded(0.1));
         s.edge(*cell, 4.0, 2.0, k.text.shades([1.0; 4]));
@@ -400,7 +394,7 @@ fn rows(s: &mut Scene, acts: &mut Vec<Act>, v: &Shown, list: RectF, by: f32, k: 
         return;
     }
     s.list(Scroll { clip: area, by, long: tall(v.tab) * v.rows.len() as f32 });
-    let most = v.rows[0].size.max(1);
+    let most = v.rows[0].item.size.max(1);
     // Solo las que se ven y las de alrededor, que asoman al moverse la lista antes de que se vuelva
     // a dibujar.
     for n in between(v, by - area.h / 2.0, 2.0 * area.h) {
@@ -409,17 +403,17 @@ fn rows(s: &mut Scene, acts: &mut Vec<Act>, v: &Shown, list: RectF, by: f32, k: 
         pick(s, acts, r, 6.0, Act::Row(n));
         s.rect(r, 6.0, if v.chosen == Some(n) { k.text.faded(0.1) } else { Color::default() });
         let line = RectF::new(r.x, r.y + 3.0, r.w, 22.0);
-        let color = mark(s, row, RectF::new(r.x + 4.0, line.y, 24.0, line.h), k);
-        let (size, strong) = (amount(row.size, v.spanish), k.font(12.5, 600));
+        let color = mark(s, row.item.what, RectF::new(r.x + 4.0, line.y, 24.0, line.h), k);
+        let (size, strong) = (amount(row.item.size, v.spanish), k.font(12.5, 600));
         let sw = m.text(&size, &strong).0.ceil() + 2.0;
         let x = r.x + 32.0;
         let right = r.right() - 8.0;
         s.text(RectF::new(right - sw, line.y, sw, line.h), size, &strong, k.text, Align::Right);
         let name = RectF::new(x, line.y, right - sw - 8.0 - x, line.h);
-        s.text(name, title(row, v.spanish), &k.font(13.0, 400), k.text, Align::Left);
+        s.text(name, title(&row.item, v.spanish), &k.font(13.0, 400), k.text, Align::Left);
         if v.tab == Tab::Here {
             let track = RectF::new(x, r.y + 28.0, right - x, 3.0);
-            let part = (row.size as f64 / most as f64) as f32;
+            let part = (row.item.size as f64 / most as f64) as f32;
             s.rect(track, 1.5, k.text.faded(0.08));
             s.rect(RectF { w: (track.w * part).max(1.0), ..track }, 1.5, color);
         } else {
@@ -432,18 +426,18 @@ fn rows(s: &mut Scene, acts: &mut Vec<Act>, v: &Shown, list: RectF, by: f32, k: 
 }
 
 /// Lo que se lee de una fila o de una caja.
-fn title(row: &Row, spanish: bool) -> String {
+pub fn title(i: &Piece, spanish: bool) -> String {
     let say = |es: &str, en: &str| String::from(if spanish { es } else { en });
-    match row.what {
-        What::Rest => format!("{} {}", count(row.files, spanish), say("más", "more")),
+    match i.what {
+        What::Rest => format!("{} {}", count(i.files, spanish), say("más", "more")),
         What::Hidden => say("Lo que Windows no deja ver", "What Windows doesn’t show"),
-        _ => row.name.clone(),
+        _ => String::from_utf8_lossy(&i.name).into_owned(),
     }
 }
 
 /// El símbolo de una carpeta o el color de un archivo. Devuelve con qué color va su barra.
-fn mark(s: &mut Scene, row: &Row, r: RectF, k: &Look) -> Color {
-    let icon = match row.what {
+fn mark(s: &mut Scene, what: What, r: RectF, k: &Look) -> Color {
+    let icon = match what {
         What::File(kind) => {
             let color = Group::of(kind).color(k);
             s.rect(RectF::new(r.x + 6.0, r.y + (r.h - 12.0) / 2.0, 12.0, 12.0), 3.0, color);
@@ -495,10 +489,10 @@ fn foot(s: &mut Scene, v: &Shown, r: RectF, k: &Look, m: &dyn Measure) {
     let text = if !v.note.is_empty() {
         color = k.text;
         v.note.clone()
-    } else if let Some((_, row)) = &v.under {
+    } else if let Some((_, Row { item, .. })) = &v.under {
         color = k.text;
-        let detail = match row.what {
-            What::Folder(_) => format!("{} {}", count(row.files, v.spanish), v.say("archivos", "files")),
+        let detail = match item.what {
+            What::Folder(_) => format!("{} {}", count(item.files, v.spanish), v.say("archivos", "files")),
             What::File(of) => v.say(kind(of).0, kind(of).1).into(),
             What::Rest => v.say("Demasiado pequeño para dibujarlo", "Too small to draw").into(),
             What::Hidden => v
@@ -508,7 +502,7 @@ fn foot(s: &mut Scene, v: &Shown, r: RectF, k: &Look, m: &dyn Measure) {
                 )
                 .into(),
         };
-        format!("{} · {} · {detail}", title(row, v.spanish), amount(row.size, v.spanish))
+        format!("{} · {} · {detail}", title(item, v.spanish), amount(item.size, v.spanish))
     } else {
         match v.stage {
             Stage::Missing => v.say("Lo que se quería mirar ya no está", "What you wanted to see is gone").into(),
@@ -560,14 +554,7 @@ pub fn map(cells: &[Cell], spanish: bool, k: &Look, m: &dyn Measure) -> Vec<Op> 
         if inner.w < 30.0 || inner.h < 16.0 {
             continue;
         }
-        let row = Row {
-            what: c.item.what,
-            name: String::from_utf8_lossy(&c.item.name).into_owned(),
-            note: String::new(),
-            size: c.item.size,
-            files: c.item.files,
-        };
-        let (name, size) = (title(&row, spanish), amount(row.size, spanish));
+        let (name, size) = (title(&c.item, spanish), amount(c.item.size, spanish));
         let sw = m.text(&size, &plain).0.ceil() + 2.0;
         let line = RectF { h: TITLE - 1.0, ..inner };
         if c.open {
@@ -607,8 +594,30 @@ pub fn zoom(cell: RectF, room: (f32, f32), t: f32) -> [RectF; 2] {
     ]
 }
 
+/// Por dónde se pasa de un mapa a otro.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way {
+    /// En el sitio.
+    Fade,
+    /// Entrando por esa caja del mapa que se deja, o saliendo por ella al nuevo.
+    In(RectF),
+    Out(RectF),
+}
+
+/// De cada mapa, su carpeta con todas las que la contienen, desde la raíz, y sus cajas.
+pub fn way(from: (&[Id], &[Cell]), to: (&[Id], &[Cell])) -> Way {
+    // La caja más honda de las que llevan de una a la otra.
+    let gate = |(outer, cells): (&[Id], &[Cell]), inner: &[Id]| {
+        let on = inner.strip_prefix(outer)?;
+        let on = |c: &&Cell| matches!(c.item.what, What::Folder(id) if on.contains(&id));
+        cells.iter().rev().find(on).map(|c| c.rect)
+    };
+    let (enter, leave) = (gate(from, to.0), gate(to, from.0));
+    enter.map(Way::In).or(leave.map(Way::Out)).unwrap_or(Way::Fade)
+}
+
 /// Lo que se puede hacer con una fila o con una caja. `delete` es si se puede borrar.
-pub fn menu(row: &Row, tab: Tab, delete: bool, spanish: bool) -> (Vec<Item<usize>>, Vec<Act>) {
+pub fn menu(what: What, tab: Tab, delete: bool, spanish: bool) -> (Vec<Item<usize>>, Vec<Act>) {
     let mut acts = vec![];
     let mut item = |icon, es: &str, en: &str, act, keys: (&str, &str)| {
         acts.push(act);
@@ -616,7 +625,7 @@ pub fn menu(row: &Row, tab: Tab, delete: bool, spanish: bool) -> (Vec<Item<usize
     };
     let enter = ("Intro", "Enter");
     let mut all = vec![];
-    match row.what {
+    match what {
         What::Folder(_) => {
             all.push(item("forward", "Entrar", "Go in", Act::Enter, enter));
             all.push(item("folder", "Abrir en el Explorador", "Open in Explorer", Act::Folder, ("", "")));
@@ -639,6 +648,49 @@ pub fn menu(row: &Row, tab: Tab, delete: bool, spanish: bool) -> (Vec<Item<usize
     (all, acts)
 }
 
+/// Lo que se pregunta antes de mandar algo a la Papelera. `files`, los que lleva una carpeta.
+pub fn question(name: &str, size: u64, files: Option<u32>, spanish: bool) -> String {
+    let size = amount(size, spanish);
+    let holds = files.map(|n| (count(n, spanish), n == 1));
+    if spanish {
+        let holds = holds
+            .map_or(String::new(), |(n, one)| format!(" y tiene {n} {}", if one { "archivo" } else { "archivos" }));
+        format!(
+            "¿Mandar «{name}» a la Papelera?\n\nOcupa {size}{holds}. El espacio se libera al vaciar la Papelera, y hasta entonces se puede recuperar."
+        )
+    } else {
+        let holds =
+            holds.map_or(String::new(), |(n, one)| format!(" and has {n} {}", if one { "file" } else { "files" }));
+        format!(
+            "Move “{name}” to the Recycle Bin?\n\nIt takes up {size}{holds}. The space is freed when the Recycle Bin is emptied, and until then it can be restored."
+        )
+    }
+}
+
+/// Lo que se dice si no puede ir. `most` es lo que admite la Papelera, si es que la hay.
+pub fn refusal(name: &str, size: u64, most: Option<u64>, spanish: bool) -> String {
+    let room = most.map(|m| (amount(size, spanish), amount(m, spanish)));
+    if spanish {
+        let why = match room {
+            Some((size, most)) => {
+                format!("«{name}» no cabe en la Papelera: ocupa {size}, y en la de ese disco caben {most}.")
+            }
+            None => format!("«{name}» no puede ir a la Papelera: está apagada, o ese disco no tiene."),
+        };
+        format!(
+            "{why}\n\nDesde aquí no se borra nada para siempre. ¿Abrir su carpeta en el Explorador para hacerlo desde allí?"
+        )
+    } else {
+        let why = match room {
+            Some((size, most)) => format!(
+                "“{name}” doesn’t fit in the Recycle Bin: it takes up {size}, and that drive’s bin holds {most}."
+            ),
+            None => format!("“{name}” can’t go to the Recycle Bin: it’s turned off, or that drive has none."),
+        };
+        format!("{why}\n\nNothing is deleted permanently from here. Open its folder in File Explorer to do it there?")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,12 +711,10 @@ mod tests {
 
     fn rows(n: usize) -> Vec<Row> {
         (0..n)
-            .map(|i| Row {
-                what: if i % 3 == 0 { What::Folder(i as Id + 10) } else { What::File(Kind::Video) },
-                name: format!("cosa {i}"),
-                note: r"C:\Users\ana\Videos".into(),
-                size: (n - i) as u64 * GB,
-                files: 4,
+            .map(|i| {
+                let what = if i % 3 == 0 { What::Folder(i as Id + 10) } else { What::File(Kind::Video) };
+                let (name, size) = (format!("cosa {i}").into_bytes().into(), (n - i) as u64 * GB);
+                Row { item: Piece { what, name, size, files: 4 }, at: 2, note: r"C:\Users\ana\Videos".into() }
             })
             .collect()
     }
@@ -751,31 +801,16 @@ mod tests {
         }
     }
 
-    /// Al entrar en una carpeta el mapa se amplía más allá de su hueco, y va por debajo de esto.
+    /// El mapa va por debajo de todo esto, y se tiene que ver.
     #[test]
-    fn alrededor_del_mapa_esta_tapado_y_su_hueco_no() {
+    fn en_el_hueco_del_mapa_no_se_dibuja_nada() {
         let (disks, rows) = (disks(), rows(50));
         for room in [(420.0, 320.0), ROOM, (1900.0, 1000.0)] {
             let (s, acts) = draw(&shown(&disks, &rows), room, 0.0, &look(), &Mono);
             inside(&s, room);
             let hole = spots(room).map;
-            let solid: Vec<RectF> = s
-                .ops
-                .iter()
-                .filter_map(|o| match o {
-                    Op::Rect { rect, radius: 0.0, color } if color.a == 255 => Some(*rect),
-                    _ => None,
-                })
-                .collect();
-            for i in 0..=40 {
-                for j in 0..=40 {
-                    let (x, y) = (room.0 * i as f32 / 40.0, room.1 * j as f32 / 40.0);
-                    let (x, y) = (x.min(room.0 - 0.5), y.min(room.1 - 0.5));
-                    let covered = solid.iter().any(|r| r.contains(x, y));
-                    assert_eq!(covered, !hole.contains(x, y), "{room:?} {x} {y}");
-                }
-            }
-            assert!(s.ops.iter().all(|o| !matches!(o, Op::Text { rect, .. } if rect.meets(&hole))), "{room:?}");
+            // Con lo que se le deja a las letras para salirse de su caja.
+            assert!(s.ops.iter().all(|o| !o.bounds().inset(4.0).meets(&hole)), "{room:?}");
             assert_eq!(act(&s, &acts, hole.x + 9.0, hole.y + 9.0), Some(Act::Map));
         }
     }
@@ -845,11 +880,18 @@ mod tests {
         let disks = disks();
         let at = spots(ROOM).map;
         let cell = RectF::new(at.x + 20.0, at.y + 30.0, 120.0, 80.0);
-        let row = Row { name: "viaje.mp4".into(), files: 1, ..rows(2)[1].clone() };
+        let mut row = rows(2).remove(1);
+        row.item.name = b"viaje.mp4".as_slice().into();
         let v = Shown { under: Some((cell, row)), ..shown(&disks, &[]) };
         let (s, _) = draw(&v, ROOM, 0.0, &look(), &Mono);
         assert!(s.ops.iter().any(|o| matches!(o, Op::Edge { rect, .. } if *rect == cell)));
         assert!(says(&s, "viaje.mp4") && says(&s, "Vídeo") && says(&s, "1,00 GB"), "{:?}", texts(&s));
+        // La que se ha elegido en la lista, con otro color y sin decir nada.
+        let v = Shown { marked: Some(cell), ..shown(&disks, &[]) };
+        let (s, _) = draw(&v, ROOM, 0.0, &look(), &Mono);
+        let accent = look().accent;
+        assert!(s.ops.iter().any(|o| matches!(o, Op::Edge { rect, light, .. } if *rect == cell && light[0] == accent)));
+        assert!(!says(&s, "viaje.mp4"));
     }
 
     #[test]
@@ -953,6 +995,33 @@ mod tests {
     }
 
     #[test]
+    fn de_una_carpeta_a_otra_se_pasa_por_su_caja() {
+        // En la raíz se ven la 1, que va abierta, y la 2; dentro de la 1, la 5.
+        let dir = |id, size| Piece { what: What::Folder(id), name: b"c".as_slice().into(), size, files: 1 };
+        let whole = RectF::new(0.0, 0.0, 700.0, 480.0);
+        let root = treemap::nest(whole, vec![dir(1, 600), dir(2, 300)], &mut |id| match id {
+            1 => vec![dir(5, 500), dir(6, 100)],
+            _ => vec![],
+        });
+        let deep = treemap::nest(whole, vec![dir(8, 10)], &mut |_| vec![]);
+        let cell = |id| root.iter().find(|c| c.item.what == What::Folder(id)).unwrap().rect;
+        let go = |from: &[Id], to: &[Id]| {
+            let of = |chain: &[Id]| if chain.len() == 1 { root.clone() } else { deep.clone() };
+            way((from, &of(from)), (to, &of(to)))
+        };
+        assert_eq!(go(&[0], &[0, 2]), Way::In(cell(2)));
+        assert_eq!(go(&[0], &[0, 1, 5]), Way::In(cell(5)));
+        assert_eq!(go(&[0, 2], &[0]), Way::Out(cell(2)));
+        // Más adentro de lo que se ve: por la última que se vea.
+        assert_eq!(go(&[0], &[0, 1, 5, 77]), Way::In(cell(5)));
+        assert_eq!(go(&[0, 1, 5, 77], &[0]), Way::Out(cell(5)));
+        // Una que no se ve, otra que no tiene que ver, o la misma vuelta a dibujar.
+        assert_eq!(go(&[0], &[0, 3]), Way::Fade);
+        assert_eq!(go(&[0, 2], &[0, 1]), Way::Fade);
+        assert_eq!(go(&[0], &[0]), Way::Fade);
+    }
+
+    #[test]
     fn el_color_dice_de_que_es_y_se_lee_encima() {
         let near =
             |a: Color, b: Color| [a.r.abs_diff(b.r), a.g.abs_diff(b.g), a.b.abs_diff(b.b)].iter().all(|d| *d < 25);
@@ -987,7 +1056,7 @@ mod tests {
     }
 
     fn usable(row: &Row, tab: Tab, delete: bool) -> Vec<Act> {
-        let (items, acts) = menu(row, tab, delete, true);
+        let (items, acts) = menu(row.item.what, tab, delete, true);
         let act = |i: &Item<usize>| if let Does::Act(n) = i.does { Some(acts[n]) } else { None };
         items.iter().filter_map(act).collect()
     }
@@ -1002,7 +1071,23 @@ mod tests {
         // Lo que Windows necesita no se ofrece borrarlo.
         assert!(!usable(dir, Tab::Here, false).contains(&Act::Delete));
         // De lo que va junto, o no se ve, no hay nada que hacer.
-        let rest = Row { what: What::Rest, ..file.clone() };
+        let mut rest = file.clone();
+        rest.item.what = What::Rest;
         assert!(usable(&rest, Tab::Here, true).is_empty());
+    }
+
+    #[test]
+    fn antes_de_borrar_se_dice_que_es_y_adonde_va() {
+        let t = question("Juegos viejos", 12 * GB + GB / 2, Some(1_234), true);
+        for part in ["«Juegos viejos»", "Papelera", "12,5 GB", "1.234 archivos"] {
+            assert!(t.contains(part), "{part}: {t}");
+        }
+        let t = question("disco.iso", 5 * GB, None, false);
+        assert!(t.contains("“disco.iso”") && t.contains("5.00 GB") && !t.contains("files"), "{t}");
+        // Si no cabe se dice cuánto cabe; si no hay Papelera, no.
+        let t = refusal("copia.vhdx", 45 * GB, Some(13 * GB), true);
+        assert!(t.contains("45,0 GB") && t.contains("13,0 GB") && t.contains("para siempre"), "{t}");
+        let t = refusal("copia.vhdx", 45 * GB, None, true);
+        assert!(!t.contains("GB") && t.contains("para siempre"), "{t}");
     }
 }
