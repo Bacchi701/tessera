@@ -4,15 +4,68 @@ use std::ops::Range;
 
 use crate::command::Command;
 use crate::panels::{Look, glyph};
-use crate::tasks::{Key, List, Load, Row, Sort, View, bytes, percent};
+use crate::table::{Column, Key, List, Row, Sheet, Sort, View};
 use crate::ui::{Align, HISTORY, Measure, Op, RectF, Scene, Scroll};
+use crate::{services, tasks, usage};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Tab {
     #[default]
     Processes,
     Performance,
+    History,
     Startup,
+    Users,
+    Details,
+    Services,
+}
+
+impl Tab {
+    /// En el orden de la columna, que es el de Windows.
+    pub const ALL: [Tab; 7] =
+        [Tab::Processes, Tab::Performance, Tab::History, Tab::Startup, Tab::Users, Tab::Details, Tab::Services];
+
+    /// Con qué nombre se recuerda.
+    pub fn name(self) -> &'static str {
+        match self {
+            Tab::Processes => "processes",
+            Tab::Performance => "performance",
+            Tab::History => "history",
+            Tab::Startup => "startup",
+            Tab::Users => "users",
+            Tab::Details => "details",
+            Tab::Services => "services",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Tab> {
+        Tab::ALL.into_iter().find(|t| t.name() == name)
+    }
+
+    /// Las columnas de las que son una lista.
+    pub fn sheet(self) -> Option<&'static Sheet> {
+        match self {
+            Tab::Processes => Some(&tasks::PROCESSES),
+            Tab::History => Some(&usage::SHEET),
+            Tab::Users => Some(&tasks::USERS),
+            Tab::Details => Some(&tasks::DETAILS),
+            Tab::Services => Some(&services::SHEET),
+            Tab::Performance | Tab::Startup => None,
+        }
+    }
+
+    /// Su símbolo, y cómo se llama en español y en inglés.
+    fn label(self) -> (&'static str, (&'static str, &'static str)) {
+        match self {
+            Tab::Processes => ("list", ("Procesos", "Processes")),
+            Tab::Performance => ("tasks", ("Rendimiento", "Performance")),
+            Tab::History => ("history", ("Historial", "App history")),
+            Tab::Startup => ("run", ("Inicio", "Startup")),
+            Tab::Users => ("people", ("Usuarios", "Users")),
+            Tab::Details => ("details", ("Detalles", "Details")),
+            Tab::Services => ("service", ("Servicios", "Services")),
+        }
+    }
 }
 
 /// Lo que responde a [`Command::Pick`], por posición.
@@ -21,21 +74,35 @@ pub enum Act {
     Tab(Tab),
     Sort(Sort),
     Row(Key),
-    /// Despliega o pliega un programa.
+    /// Despliega o pliega una fila.
     Fold(Key),
-    End,
-    Section(usize),
+    /// El botón de arriba.
+    Main,
     Switch(usize),
     Link(&'static str),
 }
 
-pub struct Processes<'a> {
+/// Lo que hace el botón de arriba con la fila elegida.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Button {
+    pub icon: &'static str,
+    pub text: &'static str,
+    pub danger: bool,
+    pub on: bool,
+}
+
+/// Una página que es una lista con columnas.
+pub struct Table<'a> {
+    pub tab: Tab,
+    pub sheet: &'a Sheet,
     pub list: &'a List,
     pub view: &'a View,
     pub selected: Option<&'a Key>,
+    pub button: Button,
     /// Lo que se cuenta abajo.
     pub note: &'a str,
-    pub spanish: bool,
+    /// Qué se dice mientras no hay nada que enseñar.
+    pub empty: &'a str,
     /// El icono de un programa por su ruta, si ya se tiene.
     pub images: &'a dyn Fn(&str) -> Option<u64>,
 }
@@ -58,68 +125,50 @@ fn side(w: f32) -> f32 {
     if w < WIDE { 48.0 } else { 176.0 }
 }
 
-/// El hueco de la lista de procesos.
+/// El hueco de la lista.
 fn clip(room: (f32, f32)) -> RectF {
     let x = side(room.0) + PAD;
     let y = TOP + HEAD;
     RectF::new(x, y, (room.0 - x - MARGIN).max(0.0), (room.1 - y - FOOT).max(0.0))
 }
 
-/// Dónde va cada fila y cada título, sin contar lo que se haya desplazado.
-struct Places {
-    titles: [f32; 2],
-    rows: Vec<f32>,
-    long: f32,
+/// Lo que hay por encima de una fila.
+fn above(l: &List, n: usize) -> f32 {
+    ROW * n as f32 + TITLE * l.titles.iter().filter(|(at, _)| *at <= n).count() as f32
 }
 
-fn places(l: &List, top: f32) -> Places {
-    let mut p = Places { titles: [top; 2], rows: Vec::with_capacity(l.apps.len() + l.back.len()), long: 0.0 };
-    let mut y = top;
-    for (i, rows) in [&l.apps, &l.back].into_iter().enumerate() {
-        p.titles[i] = y;
-        if !rows.is_empty() {
-            y += TITLE;
-            p.rows.extend((0..rows.len()).map(|n| y + ROW * n as f32));
-            y += ROW * rows.len() as f32;
-        }
-    }
-    p.long = y - top;
-    p
-}
-
-/// Todas las filas, como salen: primero las aplicaciones.
-pub fn rows(l: &List) -> impl Iterator<Item = &Row> {
-    l.apps.iter().chain(&l.back)
+fn place(l: &List, n: usize, c: RectF) -> RectF {
+    RectF::new(c.x, c.y + above(l, n), c.w, ROW)
 }
 
 /// Dónde está una fila dentro de la lista.
 pub fn place_of(l: &List, n: usize, room: (f32, f32)) -> Option<RectF> {
-    let c = clip(room);
-    Some(RectF::new(c.x, *places(l, c.y).rows.get(n)?, c.w, ROW))
+    (n < l.rows.len()).then(|| place(l, n, clip(room)))
+}
+
+/// Las filas que asoman por un hueco que empieza en `from` y mide `high`.
+fn between(l: &List, from: f32, high: f32) -> Range<usize> {
+    let n = l.rows.len();
+    let start = (0..n).find(|i| above(l, *i) + ROW > from).unwrap_or(n);
+    let end = (start..n).find(|i| above(l, *i) >= from + high).unwrap_or(n);
+    start..end
 }
 
 /// Las filas que se ven, para pedir solo sus iconos.
 pub fn seen(l: &List, room: (f32, f32), by: f32) -> Range<usize> {
-    let c = clip(room);
-    let p = places(l, c.y);
-    let start = p.rows.partition_point(|y| y + ROW - by <= c.y);
-    let end = p.rows.partition_point(|y| y - by < c.bottom());
-    start..end.max(start)
+    between(l, by, clip(room).h)
 }
 
 /// El fondo de la ventana y la columna de páginas.
 pub fn pages(tab: Tab, room: (f32, f32), spanish: bool, k: &Look, acts: &mut Vec<Act>) -> Scene {
     let mut s = Scene::default();
     s.rect(RectF::new(0.0, 0.0, room.0, room.1), 0.0, k.background);
-    let tr = |es: &'static str, en: &'static str| if spanish { es } else { en };
     let w = side(room.0);
-    let all = [
-        (Tab::Processes, "list", tr("Procesos", "Processes")),
-        (Tab::Performance, "tasks", tr("Rendimiento", "Performance")),
-        (Tab::Startup, "run", tr("Inicio", "Startup")),
-    ];
-    for (i, (page, icon, label)) in all.into_iter().enumerate() {
-        let r = RectF::new(6.0, PAD + 40.0 * i as f32, w - 12.0, 36.0);
+    // En una ventana baja se juntan un poco.
+    let pitch = ((room.1 - 2.0 * PAD) / Tab::ALL.len() as f32).clamp(24.0, 40.0);
+    for (i, page) in Tab::ALL.into_iter().enumerate() {
+        let (icon, label) = page.label();
+        let r = RectF::new(6.0, PAD + pitch * i as f32, w - 12.0, pitch - 4.0);
         pick(&mut s, acts, r, 8.0, Act::Tab(page));
         if page == tab {
             s.rect(r, 8.0, k.text.faded(0.08));
@@ -127,6 +176,7 @@ pub fn pages(tab: Tab, room: (f32, f32), spanish: bool, k: &Look, acts: &mut Vec
         }
         s.text(RectF::new(r.x, r.y, 36.0, r.h), glyph(icon), &k.symbols(15.0), k.text, Align::Center);
         if w > 100.0 {
+            let label = if spanish { label.0 } else { label.1 };
             s.text(RectF::new(r.x + 42.0, r.y, r.w - 46.0, r.h), label, &k.font(13.0, 400), k.text, Align::Left);
         }
     }
@@ -138,39 +188,35 @@ fn pick(s: &mut Scene, acts: &mut Vec<Act>, r: RectF, radius: f32, act: Act) {
     acts.push(act);
 }
 
-/// Las columnas de cifras que caben, de izquierda a derecha.
-fn columns(w: f32) -> Vec<(Sort, f32)> {
-    let mut c = vec![(Sort::Cpu, 74.0)];
-    if w >= 420.0 {
-        c.push((Sort::Memory, 100.0));
+/// Dónde se escribe en una columna: las cifras a la derecha, y lo demás a la izquierda.
+fn within(c: &Column, x: f32) -> (RectF, Align) {
+    if c.figure {
+        (RectF::new(x + 4.0, 0.0, c.wide - 12.0, 0.0), Align::Right)
+    } else {
+        (RectF::new(x + 12.0, 0.0, c.wide - 16.0, 0.0), Align::Left)
     }
-    if w >= 560.0 {
-        c.push((Sort::Disk, 100.0));
-    }
-    c
 }
 
-pub fn processes(p: &Processes, room: (f32, f32), by: f32, k: &Look, m: &dyn Measure) -> (Scene, Vec<Act>) {
+pub fn table(t: &Table, room: (f32, f32), by: f32, k: &Look, m: &dyn Measure) -> (Scene, Vec<Act>) {
     let mut acts = Vec::new();
-    let mut s = pages(Tab::Processes, room, p.spanish, k, &mut acts);
-    let tr = |es: &'static str, en: &'static str| if p.spanish { es } else { en };
+    let mut s = pages(t.tab, room, t.view.spanish, k, &mut acts);
     let area = clip(room);
 
     // Filtro y botón.
+    let b = t.button;
     let short = room.0 < 560.0;
-    let label = tr("Finalizar tarea", "End task");
     let font = k.font(13.0, 500);
-    let bw = if short { 38.0 } else { m.text(label, &font).0 + 50.0 };
+    let bw = if short { 38.0 } else { m.text(b.text, &font).0 + 50.0 };
     let button = RectF::new(area.right() - bw, 10.0, bw, 36.0);
-    let ready = p.selected.is_some();
-    if ready {
-        pick(&mut s, &mut acts, button, 8.0, Act::End);
+    if b.on {
+        pick(&mut s, &mut acts, button, 8.0, Act::Main);
     }
-    s.rect(button, 8.0, if ready { k.danger.faded(0.2) } else { k.card });
-    let color = if ready { k.danger } else { k.dim.faded(0.6) };
-    s.text(RectF::new(button.x, button.y, 38.0, 36.0), glyph("stop"), &k.symbols(13.0), color, Align::Center);
+    let strong = if b.danger { k.danger } else { k.text };
+    s.rect(button, 8.0, if b.on && b.danger { k.danger.faded(0.2) } else { k.card });
+    let color = if b.on { strong } else { k.dim.faded(0.6) };
+    s.text(RectF::new(button.x, button.y, 38.0, 36.0), glyph(b.icon), &k.symbols(13.0), color, Align::Center);
     if !short {
-        s.text(RectF::new(button.x + 36.0, button.y, bw - 44.0, 36.0), label, &font, color, Align::Left);
+        s.text(RectF::new(button.x + 36.0, button.y, bw - 44.0, 36.0), b.text, &font, color, Align::Left);
     }
     let field = RectF::new(area.x, 10.0, (button.x - 10.0 - area.x).min(420.0), 36.0);
     s.rect(field, 8.0, k.card);
@@ -178,10 +224,9 @@ pub fn processes(p: &Processes, room: (f32, f32), by: f32, k: &Look, m: &dyn Mea
     s.text(icon, glyph("search"), &k.symbols(13.0), k.dim, Align::Center);
     let at = RectF::new(field.x + 38.0, field.y, field.w - 48.0, field.h);
     let font = k.font(13.0, 400);
-    let mut shown = p.view.filter.as_str();
+    let mut shown = t.view.filter.as_str();
     if shown.is_empty() {
-        let hint = tr("Escribe para filtrar por nombre o número", "Type to filter by name or number");
-        s.text(at, hint, &font, k.dim, Align::Left);
+        s.text(at, t.view.tr(t.sheet.hint), &font, k.dim, Align::Left);
     } else {
         // Se ve siempre el final, que es donde se escribe.
         while m.text(shown, &font).0 > at.w {
@@ -194,133 +239,122 @@ pub fn processes(p: &Processes, room: (f32, f32), by: f32, k: &Look, m: &dyn Mea
         s.rect(RectF::new(x, at.y + 10.0, 1.5, at.h - 20.0), 0.0, k.accent);
     }
 
-    // Cabecera: el total y por qué se ordena.
-    let columns = columns(room.0);
-    let figures: f32 = columns.iter().map(|c| c.1).sum();
-    let name_w = area.w - figures;
+    // Cabecera: por qué se ordena y, si suma algo, el total.
+    let columns = t.sheet.shown(room.0);
+    let name_w = area.w - columns.iter().map(|(_, c)| c.wide).sum::<f32>();
     let head = |x: f32, w: f32| RectF::new(x, TOP, w, HEAD - 6.0);
     let mark = |s: &mut Scene, sort: Sort, r: RectF| {
-        if p.view.sort == sort {
+        if t.view.sort == sort {
             let at = RectF::new(r.x + (r.w - 12.0) / 2.0, r.y - 1.0, 12.0, 8.0);
-            s.text(at, glyph(if p.view.up { "up" } else { "down" }), &k.symbols(7.0), k.ink(), Align::Center);
+            s.text(at, glyph(if t.view.up { "up" } else { "down" }), &k.symbols(7.0), k.ink(), Align::Center);
         }
     };
     let r = head(area.x, name_w);
     pick(&mut s, &mut acts, r, 6.0, Act::Sort(Sort::Name));
     mark(&mut s, Sort::Name, r);
     let line = RectF::new(r.x + 34.0, r.y + 19.0, r.w - 38.0, 18.0);
-    s.text(line, tr("Nombre", "Name"), &k.font(12.0, 400), k.dim, Align::Left);
+    s.text(line, t.view.tr(t.sheet.name), &k.font(12.0, 400), k.dim, Align::Left);
     let mut x = area.x + name_w;
-    for &(sort, w) in &columns {
-        let r = head(x, w);
-        pick(&mut s, &mut acts, r, 6.0, Act::Sort(sort));
-        mark(&mut s, sort, r);
-        let half = |dy: f32| RectF::new(r.x + 4.0, r.y + dy, r.w - 12.0, 18.0);
-        s.text(half(4.0), figure(&p.list.total, sort, p.spanish), &k.font(12.5, 600), k.text, Align::Right);
-        let label = match sort {
-            Sort::Cpu => "CPU",
-            Sort::Memory => tr("Memoria", "Memory"),
-            _ => tr("Disco", "Disk"),
-        };
-        s.text(half(19.0), label, &k.font(12.0, 400), k.dim, Align::Right);
-        x += w;
+    for (i, c) in &columns {
+        let r = head(x, c.wide);
+        pick(&mut s, &mut acts, r, 6.0, Act::Sort(c.sort));
+        mark(&mut s, c.sort, r);
+        let (at, align) = within(c, x);
+        let line = |dy: f32| RectF { y: r.y + dy, h: 18.0, ..at };
+        if let Some(total) = t.list.totals.get(*i).filter(|t| !t.is_empty()) {
+            s.text(line(4.0), total.as_str(), &k.font(12.5, 600), k.text, align);
+        }
+        s.text(line(19.0), t.view.tr(c.title), &k.font(12.0, 400), k.dim, align);
+        x += c.wide;
     }
     s.rect(RectF::new(area.x, TOP + HEAD - 3.0, area.w, 1.0), 0.0, k.text.faded(0.08));
 
-    // Filas.
-    if p.list.apps.is_empty() && p.list.back.is_empty() {
-        let text = if p.view.filter.is_empty() {
-            tr("Leyendo los procesos…", "Reading processes…")
-        } else {
-            tr("Sin resultados", "No results")
-        };
+    // Filas: solo las que se ven y las de alrededor, que asoman al moverse la lista antes de que
+    // se vuelva a dibujar.
+    let l = t.list;
+    if l.rows.is_empty() {
+        let text = if t.view.filter.is_empty() { t.empty } else { t.view.tr(("Sin resultados", "No results")) };
         let r = RectF::new(area.x, area.y, area.w, 60.0f32.min(area.h));
         s.text(r, text, &k.font(14.0, 400), k.dim, Align::Center);
     } else {
-        let at = places(p.list, area.y);
-        s.list(Scroll { clip: area, by, long: at.long });
-        let titles = [tr("Aplicaciones", "Apps"), tr("Procesos en segundo plano", "Background processes")];
-        for ((rows, title), y) in [&p.list.apps, &p.list.back].into_iter().zip(titles).zip(at.titles) {
-            if !rows.is_empty() {
-                let n = rows.iter().filter(|r| r.depth == 0).count();
-                let r = RectF::new(area.x + 8.0, y, area.w - 16.0, TITLE);
-                s.text(r, format!("{title} ({n})"), &k.font(12.5, 600), k.text.faded(0.85), Align::Left);
-            }
+        s.list(Scroll { clip: area, by, long: above(l, l.rows.len()) });
+        let near = between(l, by - area.h / 2.0, 2.0 * area.h);
+        for (n, title) in l.titles.iter().filter(|(n, _)| near.contains(n)) {
+            let r = RectF::new(area.x + 8.0, place(l, *n, area).y - TITLE, area.w - 16.0, TITLE);
+            s.text(r, title.as_str(), &k.font(12.5, 600), k.text.faded(0.85), Align::Left);
         }
-        for (row, y) in rows(p.list).zip(at.rows) {
-            draw_row(&mut s, &mut acts, p, row, RectF::new(area.x, y, area.w, ROW), &columns, k);
+        for n in near {
+            row(&mut s, &mut acts, t, &l.rows[n], place(l, n, area), &columns, k);
         }
         s.end_list(k.text.faded(0.25));
     }
     let foot = RectF::new(area.x + 8.0, room.1 - FOOT, area.w - 16.0, FOOT);
-    s.text(foot, p.note, &k.font(12.0, 400), k.dim, Align::Left);
+    s.text(foot, t.note, &k.font(12.0, 400), k.dim, Align::Left);
     (s, acts)
 }
 
-fn draw_row(s: &mut Scene, acts: &mut Vec<Act>, p: &Processes, row: &Row, r: RectF, columns: &[(Sort, f32)], k: &Look) {
+/// Una fila. Dibuja siempre la misma cantidad de piezas, aunque algunas no se vean: así, de una
+/// lectura a otra solo se repinta lo que cambia.
+fn row(s: &mut Scene, acts: &mut Vec<Act>, t: &Table, row: &Row, r: RectF, columns: &[(usize, Column)], k: &Look) {
     let cell = RectF::new(r.x, r.y + 1.0, r.w, r.h - 2.0);
     pick(s, acts, cell, 6.0, Act::Row(row.key.clone()));
-    if p.selected == Some(&row.key) {
-        s.rect(cell, 6.0, k.accent.faded(0.24));
-    }
-    let indent = 22.0 * row.depth as f32;
-    if row.depth == 0 && row.ids.len() > 1 {
-        let arrow = RectF::new(r.x + 2.0, r.y + 3.0, 24.0, r.h - 6.0);
+    s.rect(cell, 6.0, k.accent.faded(if t.selected == Some(&row.key) { 0.24 } else { 0.0 }));
+    let arrow = RectF::new(r.x + 2.0, r.y + 3.0, 24.0, r.h - 6.0);
+    let folds = row.depth == 0 && row.ids.len() > 1;
+    if folds {
         pick(s, acts, arrow, 6.0, Act::Fold(row.key.clone()));
-        s.text(arrow, glyph(if row.open { "down" } else { "forward" }), &k.symbols(9.0), k.dim, Align::Center);
     }
-    let icon = RectF::new(r.x + 30.0 + indent, r.y + (r.h - 18.0) / 2.0, 18.0, 18.0);
-    match (p.images)(&row.path) {
+    let shape = if !folds {
+        ""
+    } else if row.open {
+        "down"
+    } else {
+        "forward"
+    };
+    s.text(arrow, glyph(shape), &k.symbols(9.0), k.dim, Align::Center);
+    let icon = RectF::new(r.x + 30.0 + 22.0 * row.depth as f32, r.y + (r.h - 18.0) / 2.0, 18.0, 18.0);
+    match (t.images)(&row.path) {
         Some(image) => s.ops.push(Op::Image { rect: icon, image, alpha: 1.0 }),
-        None => s.text(icon, glyph("window"), &k.symbols(13.0), k.dim, Align::Center),
+        None => {
+            let (shape, color) = match row.key {
+                Key::Session(_) => ("user", k.text),
+                Key::Service(_) if row.faint => ("service", k.dim),
+                Key::Service(_) => ("service", k.ink()),
+                _ => ("window", k.dim),
+            };
+            s.text(icon, glyph(shape), &k.symbols(13.0), color, Align::Center);
+        }
     }
-    let figures: f32 = columns.iter().map(|c| c.1).sum();
+    let figures: f32 = columns.iter().map(|(_, c)| c.wide).sum();
     let x = icon.right() + 10.0;
     let mut name = row.name.clone();
     if row.ids.len() > 1 {
         name += &format!(" ({})", row.ids.len());
     }
     if row.hung {
-        name += if p.spanish { " · No responde" } else { " · Not responding" };
+        name += t.view.tr((" · No responde", " · Not responding"));
     }
     let label = RectF::new(x, r.y, (r.right() - figures - x - 4.0).max(0.0), r.h);
-    s.text(label, name, &k.font(13.0, 400), if row.hung { k.danger } else { k.text }, Align::Left);
+    let color = if row.hung {
+        k.danger
+    } else if row.faint {
+        k.dim
+    } else {
+        k.text
+    };
+    s.text(label, name, &k.font(13.0, 400), color, Align::Left);
     let mut x = r.right() - figures;
-    for &(sort, w) in columns {
-        let heat = heat(&row.load, sort);
-        if heat > 0.0 {
-            s.rect(RectF::new(x + 2.0, r.y + 3.0, w - 4.0, r.h - 6.0), 5.0, k.accent.faded(0.06 + 0.36 * heat));
-        }
-        let at = RectF::new(x + 4.0, r.y, w - 12.0, r.h);
+    for (i, c) in columns {
+        let cell = row.cells.get(*i);
+        let heat = cell.map_or(0.0, |c| c.heat);
+        let strength = if heat > 0.0 { 0.06 + 0.36 * heat } else { 0.0 };
+        s.rect(RectF::new(x + 2.0, r.y + 3.0, c.wide - 4.0, r.h - 6.0), 5.0, k.accent.faded(strength));
+        let (at, align) = within(c, x);
         let color = if heat > 0.0 { k.text } else { k.dim };
-        s.text(at, figure(&row.load, sort, p.spanish), &k.font(12.5, 400), color, Align::Right);
-        x += w;
+        let text = cell.map_or("", |c| c.text.as_str());
+        s.text(RectF { y: r.y, h: r.h, ..at }, text, &k.font(12.5, 400), color, align);
+        x += c.wide;
     }
-}
-
-fn figure(l: &Load, sort: Sort, spanish: bool) -> String {
-    match sort {
-        Sort::Memory => bytes(l.memory, spanish),
-        Sort::Disk => bytes(l.io, spanish) + "/s",
-        _ => percent(l.cpu, spanish),
-    }
-}
-
-/// Cuánto llama la atención una cifra, de 0 a 1 y en pasos, para que un cambio
-/// que no se nota no obligue a repintar.
-fn heat(l: &Load, sort: Sort) -> f32 {
-    let mega = 1_048_576.0;
-    let part = match sort {
-        Sort::Memory => l.memory as f32 / (2048.0 * mega),
-        Sort::Disk => l.io as f32 / (100.0 * mega),
-        _ => l.cpu / 60.0,
-    };
-    let seen = match sort {
-        Sort::Memory => l.memory as f32 >= 50.0 * mega,
-        Sort::Disk => l.io as f32 >= 0.05 * mega,
-        _ => l.cpu >= 0.05,
-    };
-    if seen { (part.min(1.0).sqrt() * 10.0).ceil() / 10.0 } else { 0.0 }
 }
 
 /// Un medidor de la página Rendimiento.
@@ -456,47 +490,80 @@ pub fn startup(all: &[Entry], note: &str, room: (f32, f32), by: f32, spanish: bo
 mod tests {
     use super::*;
     use crate::panels::tests::{Mono, inside, look};
+    use crate::table::Cell;
     use crate::tasks::Id;
+    use crate::ui::Color;
 
-    fn row(pid: u32, depth: u8) -> Row {
-        let id = Id { pid, born: 1 };
+    fn a_row(n: u32, depth: u8, cells: usize) -> Row {
+        let id = Id { pid: n, born: 1 };
+        let key = if depth == 0 { Key::Back(n.to_string()) } else { Key::One(id) };
+        let cell = Cell { text: "9.999.999,9 MB/s".into(), rank: None, heat: 1.0 };
         Row {
-            key: if depth == 0 { Key::Back(pid.to_string()) } else { Key::One(id) },
-            name: "Un programa con un nombre larguísimo que no cabe en ningún sitio".into(),
-            path: String::new(),
             depth,
             ids: vec![id; if depth == 0 { 3 } else { 1 }],
-            load: Load { cpu: 100.0, memory: 9 << 30, io: 900 << 20 },
-            hung: pid.is_multiple_of(2),
-            open: pid.is_multiple_of(3),
+            hung: n.is_multiple_of(2),
+            open: n.is_multiple_of(3),
+            cells: vec![cell; cells],
+            ..Row::new(key, "Un programa con un nombre larguísimo que no cabe en ningún sitio")
         }
     }
 
     fn many(n: u32) -> List {
-        let all: Vec<Row> = (0..n).map(|i| row(i, (i % 4 == 1) as u8)).collect();
-        let (apps, back) = all.split_at(n as usize / 10);
-        List { apps: apps.into(), back: back.into(), total: Load { cpu: 100.0, memory: 40 << 30, io: 2 << 30 } }
+        List {
+            rows: (0..n).map(|i| a_row(i, (i % 4 == 1) as u8, 8)).collect(),
+            titles: vec![(0, "Aplicaciones".into()), (n as usize / 10, "Lo demás".into())],
+            totals: vec!["100,0 %".into(); 8],
+        }
     }
 
-    fn draw(l: &List, v: &View, selected: Option<&Key>, room: (f32, f32)) -> (Scene, Vec<Act>) {
-        let p = Processes { list: l, view: v, selected, note: "312 procesos", spanish: true, images: &|_| Some(1) };
-        processes(&p, room, 0.0, &look(), &Mono)
+    const LISTS: [Tab; 5] = [Tab::Processes, Tab::History, Tab::Users, Tab::Details, Tab::Services];
+
+    fn draw(tab: Tab, l: &List, v: &View, chosen: Option<&Key>, room: (f32, f32), by: f32) -> (Scene, Vec<Act>) {
+        let button = Button { icon: "stop", text: "Finalizar tarea", danger: true, on: chosen.is_some() };
+        let sheet = tab.sheet().unwrap();
+        let t = Table {
+            tab,
+            sheet,
+            list: l,
+            view: v,
+            selected: chosen,
+            button,
+            note: "312 procesos",
+            empty: "Leyendo…",
+            images: &|_| Some(1),
+        };
+        table(&t, room, by, &look(), &Mono)
     }
 
     #[test]
     fn en_un_hueco_estrecho_no_se_pisa_nada() {
         let (l, view) = (many(300), View { filter: "un filtro que no termina nunca".repeat(9), ..View::default() });
-        for w in [360.0, 419.0, 560.0, 719.0, 720.0, 1200.0] {
-            for l in [&l, &List::default()] {
-                let (s, acts) =
-                    draw(l, &view, Some(&l.back.first().map_or(Key::App("x".into()), |r| r.key.clone())), (w, 500.0));
-                inside((w, 500.0), &s);
-                // Ningún hueco negativo, y cada pulsación tiene su respuesta.
-                for o in &s.ops {
-                    let r = o.bounds();
-                    assert!(r.w >= 0.0 && r.h >= 0.0, "{w}: {o:?}");
+        let key = &l.rows[0].key;
+        for tab in LISTS {
+            for w in [360.0, 419.0, 560.0, 719.0, 720.0, 980.0, 1200.0, 1900.0] {
+                for l in [&l, &List::default()] {
+                    let (s, acts) = draw(tab, l, &view, Some(key), (w, 500.0), 0.0);
+                    inside((w, 500.0), &s);
+                    // Ningún hueco negativo, y cada pulsación tiene su respuesta.
+                    for o in &s.ops {
+                        let r = o.bounds();
+                        assert!(r.w >= 0.0 && r.h >= 0.0, "{tab:?} {w}: {o:?}");
+                    }
+                    assert!(s.hits.iter().all(|h| !matches!(h.command, Command::Pick(n) if n >= acts.len())));
                 }
-                assert!(s.hits.iter().all(|h| !matches!(h.command, Command::Pick(n) if n >= acts.len())));
+            }
+        }
+    }
+
+    #[test]
+    fn el_nombre_se_lee_con_cualquier_ancho() {
+        // Lo que dejan las columnas basta para saber qué es cada fila.
+        for tab in LISTS {
+            let sheet = tab.sheet().unwrap();
+            for w in (360..2000).step_by(10).map(|w| w as f32) {
+                let columns: f32 = sheet.shown(w).iter().map(|(_, c)| c.wide).sum();
+                let name = clip((w, 500.0)).w - columns;
+                assert!(name >= if w < 500.0 { 150.0 } else { 200.0 }, "{tab:?} a {w}: {name}");
             }
         }
     }
@@ -511,23 +578,78 @@ mod tests {
         let r = place_of(&l, at.start, room).unwrap();
         assert!(r.y - 2000.0 <= clip(room).y && r.bottom() - 2000.0 > clip(room).y);
         assert!(seen(&List::default(), room, 0.0).is_empty());
+        assert_eq!(place_of(&l, 300, room), None);
+    }
+
+    #[test]
+    fn dibuja_lo_que_se_ve_y_lo_que_puede_asomar() {
+        let (l, room) = (many(1000), (900.0, 600.0));
+        let v = View::default();
+        let rows = |by: f32| -> Vec<usize> {
+            let acts = draw(Tab::Details, &l, &v, None, room, by).1;
+            acts.iter().filter_map(|a| if let Act::Row(k) = a { l.place(k) } else { None }).collect()
+        };
+        for by in [0.0, 3000.0, 31_000.0] {
+            let (drawn, high) = (rows(by), clip(room).h);
+            // Hasta un tercio de página en cualquier sentido no hace falta volver a dibujar.
+            for moved in [-high / 3.0, 0.0, high / 3.0] {
+                let need = seen(&l, room, (by + moved).max(0.0));
+                assert!(need.clone().all(|n| drawn.contains(&n)), "{by} {moved}: {need:?}");
+            }
+            assert!(drawn.len() < 60, "{}", drawn.len());
+        }
+    }
+
+    #[test]
+    fn de_una_lectura_a_otra_solo_cambia_lo_que_cambia() {
+        let (before, room) = (many(40), (1200.0, 600.0));
+        let mut after = before.clone();
+        after.rows[3].cells[0] = Cell::default();
+        after.rows[5].ids.truncate(1);
+        let v = View::default();
+        let ops = |l: &List, k| draw(Tab::Details, l, &v, k, room, 0.0).0.ops;
+        let (a, b) = (ops(&before, None), ops(&after, None));
+        let c = ops(&after, Some(&after.rows[4].key));
+        assert_eq!((a.len(), a.len()), (b.len(), c.len()));
+        assert!(a.iter().zip(&b).filter(|(a, b)| a != b).count() <= 4);
+        // Una fila sin nada marcado no pinta nada de más.
+        let clear = |o: &&Op| matches!(o, Op::Rect { color: Color { a: 0, .. }, .. });
+        assert!(b.iter().filter(clear).count() > 10);
     }
 
     #[test]
     fn se_pulsa_lo_que_se_ve() {
         let (l, room) = (many(40), (900.0, 600.0));
-        let (s, acts) = draw(&l, &View::default(), None, room);
+        let (s, acts) = draw(Tab::Processes, &l, &View::default(), None, room, 0.0);
         let on = |x: f32, y: f32| match s.at(x, y).map(|i| &s.hits[i].command) {
             Some(Command::Pick(n)) => Some(acts[*n].clone()),
             _ => None,
         };
         let r = place_of(&l, 2, room).unwrap();
-        let key = l.apps[2].key.clone();
+        let key = l.rows[2].key.clone();
         assert_eq!(on(r.x + 200.0, r.y + 10.0), Some(Act::Row(key.clone())));
         assert_eq!(on(r.x + 12.0, r.y + 16.0), Some(Act::Fold(key.clone())));
-        // Sin nada elegido, «Finalizar tarea» no responde.
-        assert!(!acts.contains(&Act::End));
-        assert!(draw(&l, &View::default(), Some(&key), room).1.contains(&Act::End));
+        // Lo que va dentro de otra no se despliega.
+        let r = place_of(&l, 1, room).unwrap();
+        assert_eq!(on(r.x + 12.0, r.y + 16.0), Some(Act::Row(l.rows[1].key.clone())));
+        // Sin nada elegido, el botón no responde.
+        assert!(!acts.contains(&Act::Main));
+        assert!(draw(Tab::Processes, &l, &View::default(), Some(&key), room, 0.0).1.contains(&Act::Main));
+        // Las siete páginas.
+        assert!(Tab::ALL.iter().all(|t| acts.contains(&Act::Tab(*t))));
+    }
+
+    #[test]
+    fn la_columna_de_paginas_cabe_en_la_ventana_mas_pequena() {
+        for high in [280.0, 300.0, 680.0] {
+            let mut acts = vec![];
+            let s = pages(Tab::Services, (360.0, high), true, &look(), &mut acts);
+            inside((360.0, high), &s);
+            let tops: Vec<f32> = s.hits.iter().map(|h| h.rect.y).collect();
+            assert!(tops.windows(2).all(|p| p[1] >= p[0] + 30.0), "{tops:?}");
+        }
+        assert!(Tab::ALL.iter().all(|t| Tab::named(t.name()) == Some(*t)));
+        assert!(Tab::ALL.iter().all(|t| !glyph(t.label().0).is_empty()));
     }
 
     #[test]

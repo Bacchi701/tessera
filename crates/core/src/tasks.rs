@@ -1,10 +1,10 @@
 //! Administrador de tareas: de dos lecturas de los procesos a una lista que
 //! se puede ordenar, agrupar y filtrar.
 
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::search::fold;
+use crate::table::{Cell, Column, Key, List, Row, Sheet, Sort, View, ordered};
 
 /// Quien aloja las páginas web de otros programas. Sus procesos se cuentan
 /// con el programa que los abrió.
@@ -28,6 +28,9 @@ pub struct Process {
     pub memory: u64,
     /// Bytes leídos y escritos desde que nació.
     pub io: u64,
+    pub session: u32,
+    /// Windows lo tiene parado: ninguno de sus hilos corre.
+    pub asleep: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -86,56 +89,38 @@ pub struct Named {
     pub path: String,
 }
 
-/// Qué representa una fila. Los programas, por su ruta en minúsculas o, si no
-/// se sabe, por su archivo.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Key {
-    App(String),
-    Back(String),
-    One(Id),
+const fn figure(sort: Sort, title: (&'static str, &'static str), wide: f32, from: f32) -> Column {
+    Column { sort, title, wide, from, figure: true }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Sort {
-    Name,
-    #[default]
-    Cpu,
-    Memory,
-    Disk,
+const fn words(sort: Sort, title: (&'static str, &'static str), wide: f32, from: f32) -> Column {
+    Column { sort, title, wide, from, figure: false }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct View {
-    pub sort: Sort,
-    /// De menos a más.
-    pub up: bool,
-    pub filter: String,
-    /// Los programas desplegados.
-    pub open: HashSet<Key>,
-    /// Orden que no debe cambiar mientras se usa la lista.
-    pub held: Option<Vec<Key>>,
-}
+pub const PROCESSES: Sheet = Sheet {
+    name: ("Nombre", "Name"),
+    columns: &[
+        figure(Sort::Cpu, ("CPU", "CPU"), 74.0, 0.0),
+        figure(Sort::Memory, ("Memoria", "Memory"), 100.0, 420.0),
+        figure(Sort::Disk, ("Disco", "Disk"), 100.0, 560.0),
+    ],
+    hint: ("Escribe para filtrar por nombre o número", "Type to filter by name or number"),
+};
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Row {
-    pub key: Key,
-    pub name: String,
-    pub path: String,
-    /// 0, un programa; 1, uno de sus procesos.
-    pub depth: u8,
-    pub ids: Vec<Id>,
-    pub load: Load,
-    pub hung: bool,
-    pub open: bool,
-}
+pub const USERS: Sheet = Sheet { name: ("Usuario", "User"), ..PROCESSES };
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct List {
-    pub apps: Vec<Row>,
-    pub back: Vec<Row>,
-    /// Lo que gastan todos, también los que el filtro deja fuera.
-    pub total: Load,
-}
+pub const DETAILS: Sheet = Sheet {
+    columns: &[
+        figure(Sort::Pid, ("PID", "PID"), 64.0, 0.0),
+        words(Sort::State, ("Estado", "Status"), 110.0, 760.0),
+        words(Sort::User, ("Usuario", "User name"), 130.0, 900.0),
+        figure(Sort::Cpu, ("CPU", "CPU"), 74.0, 0.0),
+        figure(Sort::Memory, ("Memoria", "Memory"), 100.0, 520.0),
+        words(Sort::Bits, ("Arquitectura", "Architecture"), 100.0, 1000.0),
+        words(Sort::About, ("Descripción", "Description"), 240.0, 1240.0),
+    ],
+    ..PROCESSES
+};
 
 /// El programa que abrió este alojador web, si se puede saber. Un padre que
 /// nació después que su hijo es otro proceso con el número reutilizado.
@@ -154,105 +139,232 @@ fn host_of<'a>(p: &Process, by_pid: &HashMap<u32, &'a Process>) -> Option<&'a Pr
     None
 }
 
-/// Las filas, agrupadas por programa y ya ordenadas.
-pub fn list(
+/// Un programa: cómo se llama y sus procesos.
+type Program<'a> = (Named, Vec<&'a Process>);
+
+/// Los programas, por su ruta en minúsculas o, si no se sabe, por su archivo.
+fn programs<'a>(all: &[&'a Process], named: &dyn Fn(&Process) -> Named) -> HashMap<String, Program<'a>> {
+    let by_pid: HashMap<u32, &Process> = all.iter().map(|p| (p.id.pid, *p)).collect();
+    let mut out: HashMap<String, Program> = HashMap::new();
+    for p in all {
+        let host = p.file.eq_ignore_ascii_case(WEBVIEW).then(|| host_of(p, &by_pid)).flatten();
+        let n = named(host.unwrap_or(p));
+        let path = if n.path.is_empty() { &host.unwrap_or(p).file } else { &n.path };
+        out.entry(path.to_lowercase()).or_insert_with(|| (n, Vec::new())).1.push(p);
+    }
+    out.values_mut().for_each(|(_, members)| members.sort_by_key(|p| p.id.pid));
+    out
+}
+
+/// El número 0 es el tiempo libre del procesador, no un programa.
+fn real(now: &Reading) -> Vec<&Process> {
+    now.all.iter().filter(|p| p.id.pid != 0).collect()
+}
+
+/// Por nombre, por archivo o por número. `filter` ya pasado por [`fold`].
+fn found(filter: &str, name: &str, members: &[&Process]) -> bool {
+    filter.is_empty()
+        || fold(name).contains(filter)
+        || members.iter().any(|p| fold(&p.file).contains(filter) || p.id.pid.to_string() == filter)
+}
+
+/// Lo que se lee del gasto, en las columnas de [`PROCESSES`].
+fn spent(l: &Load, spanish: bool) -> [Cell; 3] {
+    let cpu = Cell::figure(percent(l.cpu, spanish), tenths(l.cpu as f64));
+    let memory = Cell::figure(bytes(l.memory, spanish), megas(l.memory));
+    let disk = Cell::figure(bytes(l.io, spanish) + "/s", megas(l.io));
+    let mega = 1_048_576.0;
+    [
+        Cell { heat: heat(l.cpu, 0.05, 60.0), ..cpu },
+        Cell { heat: heat(l.memory as f32, 50.0 * mega, 2048.0 * mega), ..memory },
+        Cell { heat: heat(l.io as f32, 0.05 * mega, 100.0 * mega), ..disk },
+    ]
+}
+
+/// Cuánto llama la atención una cifra, de 0 a 1 y en pasos, para que un cambio
+/// que no se nota no obligue a repintar.
+pub(crate) fn heat(v: f32, from: f32, most: f32) -> f32 {
+    if v >= from { ((v / most).min(1.0).sqrt() * 10.0).ceil() / 10.0 } else { 0.0 }
+}
+
+/// Lo que gastan unos procesos entre todos.
+fn sum(loads: &HashMap<Id, Load>, members: &[&Process]) -> Load {
+    members.iter().fold(Load::default(), |t, p| t.add(loads.get(&p.id).copied().unwrap_or_default()))
+}
+
+/// La fila de unos procesos que van juntos.
+fn row(key: Key, n: Named, members: &[&Process], loads: &HashMap<Id, Load>, wins: &[Win], v: &View) -> Row {
+    let load = sum(loads, members);
+    Row {
+        path: n.path,
+        ids: members.iter().map(|p| p.id).collect(),
+        load,
+        hung: members.iter().any(|p| wins.iter().any(|w| w.hung && w.pid == p.id.pid)),
+        open: members.len() > 1 && v.open.contains(&key),
+        cells: spent(&load, v.spanish).into(),
+        ..Row::new(key, n.name)
+    }
+}
+
+/// Los procesos, agrupados por programa.
+pub fn processes(
     now: &Reading,
     loads: &HashMap<Id, Load>,
     wins: &[Win],
     named: &dyn Fn(&Process) -> Named,
     v: &View,
 ) -> List {
-    // El número 0 es el tiempo libre del procesador, no un programa.
-    let all: Vec<&Process> = now.all.iter().filter(|p| p.id.pid != 0).collect();
-    let by_pid: HashMap<u32, &Process> = all.iter().map(|p| (p.id.pid, *p)).collect();
-    let load = |id: Id| loads.get(&id).copied().unwrap_or_default();
-
-    let mut groups: HashMap<String, (Named, Vec<&Process>)> = HashMap::new();
-    for p in &all {
-        let host = p.file.eq_ignore_ascii_case(WEBVIEW).then(|| host_of(p, &by_pid)).flatten();
-        let n = named(host.unwrap_or(p));
-        let path = if n.path.is_empty() { &host.unwrap_or(p).file } else { &n.path };
-        groups.entry(path.to_lowercase()).or_insert_with(|| (n, Vec::new())).1.push(p);
-    }
-
+    let all = real(now);
     let filter = fold(v.filter.trim());
-    let mut out = List { total: all.iter().fold(Load::default(), |t, p| t.add(load(p.id))), ..List::default() };
     let (mut apps, mut back) = (Vec::new(), Vec::new());
-    for (path, (n, mut members)) in groups {
-        let found = filter.is_empty()
-            || fold(&n.name).contains(&filter)
-            || members.iter().any(|p| fold(&p.file).contains(&filter) || p.id.pid.to_string() == filter);
-        if !found {
+    for (path, (n, members)) in programs(&all, named) {
+        if !found(&filter, &n.name, &members) {
             continue;
         }
-        members.sort_by_key(|p| p.id.pid);
-        let own = |pid: u32| wins.iter().filter(move |w| w.pid == pid);
-        let is_app = members.iter().any(|p| own(p.id.pid).next().is_some());
+        let is_app = members.iter().any(|p| wins.iter().any(|w| w.pid == p.id.pid));
         let key = if is_app { Key::App(path) } else { Key::Back(path) };
-        let open = members.len() > 1 && v.open.contains(&key);
-        let row = Row {
-            name: n.name,
-            path: n.path,
-            depth: 0,
-            ids: members.iter().map(|p| p.id).collect(),
-            load: members.iter().fold(Load::default(), |t, p| t.add(load(p.id))),
-            hung: members.iter().any(|p| own(p.id.pid).any(|w| w.hung)),
-            open,
-            key,
+        let whole = row(key, n, &members, loads, wins, v);
+        let part = |p: &&Process| {
+            let n = named(p);
+            // Con ventana, su título dice mejor cuál es.
+            let title = wins.iter().find(|w| w.pid == p.id.pid && !w.title.is_empty());
+            let name = title.map_or(n.name, |w| w.title.clone());
+            Row { depth: 1, ..row(Key::One(p.id), Named { name, ..n }, &[*p], loads, wins, v) }
         };
-        let mut parts: Vec<Row> = Vec::new();
-        if open {
-            parts.extend(members.iter().map(|p| {
-                let n = named(p);
-                // Con ventana, su título dice mejor cuál es.
-                let title = own(p.id.pid).map(|w| w.title.as_str()).find(|t| !t.is_empty());
-                Row {
-                    key: Key::One(p.id),
-                    name: title.map_or(n.name, str::to_string),
-                    path: n.path,
-                    depth: 1,
-                    ids: vec![p.id],
-                    load: load(p.id),
-                    hung: own(p.id.pid).any(|w| w.hung),
-                    open: false,
-                }
-            }));
-        }
-        if is_app { &mut apps } else { &mut back }.push((row, parts));
+        let parts = if whole.open { members.iter().map(part).collect() } else { vec![] };
+        if is_app { &mut apps } else { &mut back }.push((whole, parts));
     }
-
-    let place: Option<HashMap<&Key, usize>> =
-        v.held.as_ref().map(|h| h.iter().enumerate().map(|(i, k)| (k, i)).collect());
-    let order = |a: &Row, b: &Row| {
-        let held = |r: &Row| place.as_ref().map_or(0, |p| p.get(&r.key).copied().unwrap_or(usize::MAX));
-        held(a).cmp(&held(b)).then_with(|| compare(a, b, v))
-    };
-    let flat = |mut rows: Vec<(Row, Vec<Row>)>| {
-        rows.sort_by(|a, b| order(&a.0, &b.0));
-        let mut out = Vec::new();
-        for (row, mut parts) in rows {
-            parts.sort_by(order);
-            out.push(row);
-            out.append(&mut parts);
+    let totals = spent(&sum(loads, &all), v.spanish).map(|c| c.text).into();
+    let mut out = List { totals, ..List::default() };
+    let titles = [("Aplicaciones", "Apps"), ("Procesos en segundo plano", "Background processes")];
+    for (groups, title) in [apps, back].into_iter().zip(titles) {
+        if !groups.is_empty() {
+            out.titles.push((out.rows.len(), format!("{} ({})", v.tr(title), groups.len())));
+            out.rows.extend(ordered(groups, &PROCESSES, v));
         }
-        out
-    };
-    out.apps = flat(apps);
-    out.back = flat(back);
+    }
     out
 }
 
-/// Se compara lo que se lee, en décimas: si no, las filas a «0 %» cambiarían
-/// de sitio en cada lectura.
-fn compare(a: &Row, b: &Row, v: &View) -> Ordering {
-    let name = || fold(&a.name).cmp(&fold(&b.name));
-    let main = match v.sort {
-        Sort::Name => name(),
-        Sort::Cpu => tenths(a.load.cpu as f64).cmp(&tenths(b.load.cpu as f64)),
-        Sort::Memory => megas(a.load.memory).cmp(&megas(b.load.memory)),
-        Sort::Disk => megas(a.load.io).cmp(&megas(b.load.io)),
-    };
-    if v.up { main } else { main.reverse() }.then_with(name).then_with(|| a.ids.cmp(&b.ids))
+/// Alguien que tiene la sesión abierta en este equipo.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Session {
+    pub id: u32,
+    pub user: String,
+    /// Sigue abierta, pero nadie la está viendo.
+    pub away: bool,
+}
+
+/// Las sesiones, cada una con sus programas.
+pub fn users(
+    now: &Reading,
+    loads: &HashMap<Id, Load>,
+    wins: &[Win],
+    named: &dyn Fn(&Process) -> Named,
+    sessions: &[Session],
+    v: &View,
+) -> List {
+    let all = real(now);
+    let filter = fold(v.filter.trim());
+    let mut groups = Vec::new();
+    for s in sessions {
+        let own: Vec<&Process> = all.iter().filter(|p| p.session == s.id).copied().collect();
+        let name =
+            if s.away { format!("{} · {}", s.user, v.tr(("Desconectada", "Disconnected"))) } else { s.user.clone() };
+        let whole = row(Key::Session(s.id), Named { name, path: String::new() }, &own, loads, wins, v);
+        // Al buscar a alguien salen todos sus programas, y al buscar un programa, quién lo tiene.
+        let filter = if fold(&whole.name).contains(&filter) { "" } else { &filter };
+        let open = whole.open || !v.filter.trim().is_empty();
+        let mut parts = Vec::new();
+        for (path, (n, members)) in programs(&own, named) {
+            if found(filter, &n.name, &members) {
+                parts.push(Row { depth: 1, ..row(Key::Within(s.id, path), n, &members, loads, wins, v) });
+            }
+        }
+        if filter.is_empty() || !parts.is_empty() {
+            groups.push((Row { open, ..whole }, if open { parts } else { vec![] }));
+        }
+    }
+    let totals = spent(&sum(loads, &all), v.spanish).map(|c| c.text).into();
+    List { rows: ordered(groups, &USERS, v), totals, ..List::default() }
+}
+
+/// Lo que hay que preguntarle a cada proceso, y no todos dejan.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Owner {
+    pub user: String,
+    pub bits: &'static str,
+}
+
+/// Todos los procesos, uno por fila.
+pub fn details(
+    now: &Reading,
+    loads: &HashMap<Id, Load>,
+    wins: &[Win],
+    named: &dyn Fn(&Process) -> Named,
+    owner: &dyn Fn(&Process) -> Owner,
+    v: &View,
+) -> List {
+    let all = real(now);
+    let filter = fold(v.filter.trim());
+    let known = |text: &str| Cell::text(if text.is_empty() { "–" } else { text });
+    let mut rows = Vec::new();
+    for p in &all {
+        let (n, who) = (named(p), owner(p));
+        if !found(&filter, &n.name, &[*p]) {
+            continue;
+        }
+        let whole = row(Key::One(p.id), Named { name: p.file.clone(), path: n.path }, &[*p], loads, wins, v);
+        let state = if whole.hung {
+            ("No responde", "Not responding")
+        } else if p.asleep {
+            ("Suspendido", "Suspended")
+        } else {
+            ("En ejecución", "Running")
+        };
+        let [cpu, memory, _] = spent(&whole.load, v.spanish);
+        let cells = vec![
+            Cell::figure(p.id.pid.to_string(), p.id.pid as u64),
+            Cell::text(v.tr(state)),
+            known(&who.user),
+            cpu,
+            memory,
+            known(who.bits),
+            Cell::text(n.name),
+        ];
+        rows.push((Row { faint: p.asleep, cells, ..whole }, vec![]));
+    }
+    let [cpu, memory, _] = spent(&sum(loads, &all), v.spanish).map(|c| c.text);
+    let none = String::new;
+    let totals = vec![none(), none(), none(), cpu, memory, none(), none()];
+    List { rows: ordered(rows, &DETAILS, v), totals, ..List::default() }
+}
+
+/// La cuenta de los procesos de Windows que no dejan preguntarla. Siempre es la misma; `system`
+/// es cómo se llama la del sistema en este equipo. Vacío si no se sabe.
+pub fn keeper(file: &str, session: u32, system: &str) -> String {
+    const SYSTEM: [&str; 11] = [
+        "System",
+        "Registry",
+        "Secure System",
+        "Memory Compression",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "services.exe",
+        "lsass.exe",
+        "LsaIso.exe",
+    ];
+    if SYSTEM.iter().any(|n| n.eq_ignore_ascii_case(file)) {
+        system.into()
+    } else if file.eq_ignore_ascii_case("dwm.exe") {
+        format!("DWM-{session}")
+    } else if file.eq_ignore_ascii_case("fontdrvhost.exe") {
+        format!("UMFD-{session}")
+    } else {
+        String::new()
+    }
 }
 
 fn tenths(v: f64) -> u64 {
@@ -373,6 +485,7 @@ pub fn disks(idle: &[(String, f64)], read: &[(String, f64)], written: &[(String,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn la_tarjeta_vale_lo_que_su_motor_mas_ocupado() {
@@ -433,8 +546,16 @@ mod tests {
         rows.iter().map(|r| r.name.as_str()).collect()
     }
 
+    fn keys(l: &List) -> Vec<Key> {
+        l.rows.iter().map(|r| r.key.clone()).collect()
+    }
+
     fn back(pid: u32) -> Key {
         Key::Back(format!(r"c:\p{pid}.exe"))
+    }
+
+    fn list(now: &Reading, loads: &HashMap<Id, Load>, wins: &[Win], v: &View) -> List {
+        processes(now, loads, wins, &plain, v)
     }
 
     #[test]
@@ -467,23 +588,22 @@ mod tests {
             named_file(11, 9, 0, "otro.exe"),
             named_file(30, 3, 11, "msedgewebview2.exe"),
         ];
-        let l = list(&reading(0, all), &HashMap::new(), &[win(10)], &plain, &View::default());
-        assert_eq!(l.apps.len(), 1);
-        assert_eq!(l.apps[0].ids, [id(10, 1), id(20, 2), id(21, 3)]);
-        let alone = l.back.iter().find(|r| r.name == "msedgewebview2").unwrap();
-        assert_eq!(alone.ids, [id(30, 3)]);
+        let l = list(&reading(0, all), &HashMap::new(), &[win(10)], &View::default());
+        assert_eq!(names(&l.rows), ["teams", "msedgewebview2", "otro"]);
+        assert_eq!(l.rows[0].ids, [id(10, 1), id(20, 2), id(21, 3)]);
+        assert_eq!(l.rows[1].ids, [id(30, 3)]);
     }
 
     #[test]
     fn los_padres_en_circulo_no_cuelgan() {
         let all = [named_file(5, 1, 6, WEBVIEW), named_file(6, 1, 5, WEBVIEW)];
-        assert_eq!(list(&reading(0, all), &HashMap::new(), &[], &plain, &View::default()).back.len(), 1);
+        assert_eq!(list(&reading(0, all), &HashMap::new(), &[], &View::default()).rows.len(), 1);
     }
 
     #[test]
     fn lo_que_se_lee_igual_no_se_mueve() {
         let now = reading(0, [p(1, 1), p(2, 1), p(3, 1)]);
-        let show = |l| names(&list(&now, &cpu(l), &[], &plain, &View::default()).back).join(" ");
+        let show = |l| names(&list(&now, &cpu(l), &[], &View::default()).rows).join(" ");
         assert_eq!(show(&[(1, 0.01), (2, 0.04), (3, 7.0)]), "p3 p1 p2");
         assert_eq!(show(&[(1, 0.04), (2, 0.01), (3, 7.0)]), "p3 p1 p2");
     }
@@ -492,23 +612,24 @@ mod tests {
     fn con_el_orden_retenido_nada_salta() {
         let now = reading(0, [p(1, 1), p(2, 1), p(3, 1)]);
         let held = Some(vec![back(2), back(1), back(9)]);
-        let l = list(&now, &cpu(&[(1, 5.0), (2, 1.0), (3, 90.0)]), &[], &plain, &View { held, ..View::default() });
-        assert_eq!(l.back.iter().map(|r| r.key.clone()).collect::<Vec<_>>(), [back(2), back(1), back(3)]);
+        let l = list(&now, &cpu(&[(1, 5.0), (2, 1.0), (3, 90.0)]), &[], &View { held, ..View::default() });
+        assert_eq!(keys(&l), [back(2), back(1), back(3)]);
     }
 
     #[test]
     fn se_despliega_en_sus_procesos() {
         let all = [named_file(1, 1, 0, "a.exe"), named_file(2, 1, 1, "a.exe"), named_file(3, 1, 0, "b.exe")];
         let app = Key::App(r"c:\a.exe".into());
-        let v = View { open: HashSet::from([app.clone()]), ..View::default() };
-        let l = list(&reading(0, all), &cpu(&[(1, 1.0), (2, 3.0)]), &[win(1)], &plain, &v);
-        assert_eq!(
-            l.apps.iter().map(|r| r.key.clone()).collect::<Vec<_>>(),
-            [app, Key::One(id(2, 1)), Key::One(id(1, 1))]
-        );
-        assert_eq!(l.apps[0].load.cpu, 4.0);
-        assert_eq!(names(&l.apps), ["a", "a", "Ventana 1"]);
-        assert_eq!(l.total.cpu, 4.0);
+        let v = View { open: HashSet::from([app.clone()]), spanish: true, ..View::default() };
+        let l = list(&reading(0, all), &cpu(&[(1, 1.0), (2, 3.0)]), &[win(1)], &v);
+        let b = Key::Back(r"c:\b.exe".into());
+        assert_eq!(keys(&l), [app, Key::One(id(2, 1)), Key::One(id(1, 1)), b]);
+        assert_eq!((l.rows[0].load.cpu, l.rows[0].open), (4.0, true));
+        assert_eq!(names(&l.rows), ["a", "a", "Ventana 1", "b"]);
+        assert_eq!(l.totals, ["4,0 %", "0 MB", "0 MB/s"]);
+        // Las aplicaciones y lo demás, cada cosa con su título y cuántas son.
+        let titles = [(0, "Aplicaciones (1)".to_string()), (3, "Procesos en segundo plano (1)".to_string())];
+        assert_eq!(l.titles, titles);
     }
 
     #[test]
@@ -516,21 +637,95 @@ mod tests {
         let now = reading(0, [named_file(4321, 1, 0, "spotify.exe"), named_file(43210, 1, 0, "b.exe")]);
         for q in ["musica", "spotify.exe", " 4321 "] {
             let v = View { filter: q.into(), ..View::default() };
-            assert_eq!(names(&list(&now, &HashMap::new(), &[], &plain, &v).back), ["Música"], "{q}");
+            assert_eq!(names(&list(&now, &HashMap::new(), &[], &v).rows), ["Música"], "{q}");
+            assert_eq!(names(&details(&now, &HashMap::new(), &[], &plain, &owner, &v).rows), ["spotify.exe"], "{q}");
         }
     }
 
     #[test]
     fn el_tiempo_libre_no_es_un_programa() {
         let now = reading(0, [p(0, 0), p(4, 0)]);
-        let l = list(
-            &now,
-            &HashMap::from([(id(0, 0), Load { cpu: 97.0, ..Load::default() })]),
-            &[],
-            &plain,
-            &View::default(),
-        );
-        assert_eq!((names(&l.back), l.total.cpu), (vec!["p4"], 0.0));
+        let free = HashMap::from([(id(0, 0), Load { cpu: 97.0, ..Load::default() })]);
+        let l = list(&now, &free, &[], &View::default());
+        assert_eq!((names(&l.rows), l.totals[0].as_str()), (vec!["p4"], "0%"));
+        assert_eq!(details(&now, &free, &[], &plain, &owner, &View::default()).rows.len(), 1);
+    }
+
+    #[test]
+    fn llama_la_atencion_lo_que_gasta() {
+        let heats = |l: Load| spent(&l, true).iter().map(|c| c.heat).collect::<Vec<_>>();
+        assert_eq!(heats(Load { cpu: 0.04, memory: 40 << 20, io: 1000 }), [0.0; 3]);
+        assert_eq!(heats(Load { cpu: 100.0, memory: 9 << 30, io: 1 << 30 }), [1.0; 3]);
+        // Un cambio pequeño se ve igual.
+        assert_eq!(heats(Load { cpu: 10.0, ..Load::default() }), heats(Load { cpu: 10.4, ..Load::default() }));
+    }
+
+    fn of(pid: u32, session: u32, file: &str) -> Process {
+        Process { session, ..named_file(pid, 1, 0, file) }
+    }
+
+    fn session(id: u32, user: &str) -> Session {
+        Session { id, user: user.into(), away: false }
+    }
+
+    #[test]
+    fn cada_usuario_con_sus_programas() {
+        let all = [of(1, 0, "lsass.exe"), of(2, 1, "a.exe"), of(3, 1, "a.exe"), of(4, 1, "b.exe"), of(5, 2, "a.exe")];
+        let now = reading(0, all);
+        let who = [session(1, "Ana"), Session { away: true, ..session(2, "Bea") }];
+        let loads = cpu(&[(1, 50.0), (2, 1.0), (3, 2.0), (4, 4.0), (5, 1.0)]);
+        let see = |v: &View| users(&now, &loads, &[], &plain, &who, v);
+        let v = View { open: HashSet::from([Key::Session(1)]), spanish: true, ..View::default() };
+        let l = see(&v);
+        // Lo que es de Windows no es de nadie, pero cuenta en el total.
+        assert_eq!(names(&l.rows), ["Ana", "b", "a", "Bea · Desconectada"]);
+        assert_eq!(l.rows[2].key, Key::Within(1, r"c:\a.exe".into()));
+        assert_eq!((l.rows[0].load.cpu, l.rows[2].load.cpu), (7.0, 3.0));
+        assert_eq!(l.rows.iter().map(|r| r.depth).collect::<Vec<_>>(), [0, 1, 1, 0]);
+        assert_eq!(l.rows[0].ids.len(), 3);
+        assert_eq!((l.totals[0].as_str(), l.titles.len()), ("58,0 %", 0));
+
+        // Al filtrar, se despliega lo que tiene algo que enseñar.
+        let find = |q: &str| names(&see(&View { filter: q.into(), ..v.clone() }).rows).join(", ");
+        assert_eq!(find("b.exe"), "Ana, b");
+        assert_eq!(find("bea"), "Bea · Desconectada, a");
+        assert_eq!(find("lsass"), "");
+    }
+
+    fn owner(p: &Process) -> Owner {
+        let user = if p.id.pid == 9 { String::new() } else { format!("U{}", p.id.pid) };
+        Owner { user, bits: "x64" }
+    }
+
+    #[test]
+    fn detalles_de_cada_proceso() {
+        let asleep = Process { asleep: true, ..named_file(7, 1, 0, "calma.exe") };
+        let now = reading(0, [named_file(30, 1, 0, "spotify.exe"), asleep, p(9, 1)]);
+        let hung = Win { hung: true, ..win(9) };
+        let loads = HashMap::from([(id(30, 1), Load { cpu: 12.0, memory: 200 << 20, io: 5 })]);
+        let v = View { sort: Sort::Pid, up: true, spanish: true, ..View::default() };
+        let l = details(&now, &loads, &[win(30), hung], &plain, &owner, &v);
+        assert_eq!(names(&l.rows), ["calma.exe", "p9.exe", "spotify.exe"]);
+        let read = |n: usize| l.rows[n].cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>();
+        assert_eq!(read(2), ["30", "En ejecución", "U30", "12,0 %", "200,0 MB", "x64", "Música"]);
+        assert_eq!((read(0)[1], read(1)[1]), ("Suspendido", "No responde"));
+        // De quién es, si no se sabe, no se inventa.
+        assert_eq!(read(1)[2], "–");
+        assert_eq!((l.rows[0].faint, l.rows[1].hung, l.rows[2].faint), (true, true, false));
+        assert_eq!(l.rows[2].key, Key::One(id(30, 1)));
+        assert_eq!(l.rows[2].path, r"C:\spotify.exe");
+        assert_eq!(l.totals, ["", "", "", "12,0 %", "200,0 MB", "", ""]);
+        assert!(l.rows.iter().all(|r| r.cells.len() == DETAILS.columns.len()));
+    }
+
+    #[test]
+    fn de_quien_son_los_que_no_se_dejan_preguntar() {
+        for f in ["System", "Registry", "csrss.exe", "LSASS.EXE", "services.exe"] {
+            assert_eq!(keeper(f, 0, "SYSTEM"), "SYSTEM", "{f}");
+        }
+        assert_eq!((keeper("dwm.exe", 1, "x"), keeper("fontdrvhost.exe", 0, "x")), ("DWM-1".into(), "UMFD-0".into()));
+        // De los demás no se inventa nada.
+        assert_eq!(keeper("svchost.exe", 0, "SYSTEM"), "");
     }
 
     #[test]
