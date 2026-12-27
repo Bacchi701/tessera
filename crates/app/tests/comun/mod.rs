@@ -381,6 +381,18 @@ pub fn spawn_limited(exe: &str) -> u32 {
     }
 }
 
+/// Lo que hay a la vista, de delante atrás: al fallar algo, qué tapaba a qué.
+pub fn on_screen() -> String {
+    let line = |h: HWND| {
+        let r = win::window_rect(h).filter(|r| r.w > 0 && r.h > 0 && visible(id(h)))?;
+        let top = if win::style(h).1.contains(WS_EX_TOPMOST) { ", siempre encima" } else { "" };
+        let hidden = if win::is_cloaked(h) { ", tapada por Windows" } else { "" };
+        let at = format!("{}x{} en {}, {}", r.w, r.h, r.x, r.y);
+        Some(format!("  {} «{}» {at}{top}{hidden}\n", win::class(h), win::title(h)))
+    };
+    win::top_level().into_iter().filter_map(line).collect()
+}
+
 pub fn until(what: &str, f: impl FnMut() -> bool) {
     until_ms(10_000, what, f);
 }
@@ -390,7 +402,7 @@ pub fn until_ms(ms: u64, what: &str, mut f: impl FnMut() -> bool) {
     while !f() {
         if start.elapsed() > Duration::from_millis(ms) {
             let h = unsafe { GetForegroundWindow() };
-            println!("al frente: {} {} «{}»", id(h), win::class(h), win::title(h));
+            println!("al frente: {} {} «{}»\n{}", id(h), win::class(h), win::title(h), on_screen());
             capture("fallo");
             panic!("no se cumplió: {what}");
         }

@@ -96,11 +96,11 @@ fn cumple_las_metas() {
     // Windows su vidrio.
     let all = |c: &Cost| c.own + c.dwm;
     assert!(all(&list) < all(&theirs) && list.ram < theirs.ram, "{list:?} frente a {theirs:?}");
-    assert!(list.ram < 20.0 && meters.ram < 25.0, "{list:?} {meters:?}");
+    assert!(list.ram < 12.0 && meters.ram < 15.0, "{list:?} {meters:?}");
     assert!(list.own < 3.0 && meters.own < 5.0 && away.own < 0.1, "{list:?} {meters:?} {away:?}");
     // Ninguna gasta más que la lista de siempre del de Windows.
     for (name, c) in &pages {
-        assert!(all(c) < all(&theirs) && c.own < 3.0 && c.ram < 20.0, "{name}: {c:?} frente a {theirs:?}");
+        assert!(all(c) < all(&theirs) && c.own < 3.0 && c.ram < 15.0, "{name}: {c:?} frente a {theirs:?}");
     }
     assert!(best < 1000, "{best} ms");
 }

@@ -156,11 +156,12 @@ fn cumple_las_metas() {
         away();
         // Solo tiene sentido que ocupe su lugar si gasta menos. Quietas, ninguna de las dos hace nada.
         assert!(still.ram < resting.ram && typing.own < busy.own, "{still:?} {typing:?} {resting:?} {busy:?}");
-        assert!(drawn.ram < stays.ram && swaying.ram < there.ram, "{drawn:?} {stays:?} {swaying:?} {there:?}");
+        assert!(drawn.ram < stays.ram && reading.ram < reads.ram, "{drawn:?} {stays:?} {reading:?} {reads:?}");
+        assert!(swaying.own < there.own && swaying.ram < there.ram, "{swaying:?} {there:?}");
         assert!(best < fastest, "{best} ms frente a {fastest} ms");
     }
-    assert!(still.own <= 0.05 && still.ram <= 12.0, "{still:?}");
-    assert!(drawn.own <= 0.05 && drawn.ram <= 12.0, "{drawn:?}");
-    assert!(hidden.own <= 0.05 && hidden.ram <= 12.0, "{hidden:?}");
+    assert!(still.own <= 0.05 && still.ram <= 6.0, "{still:?}");
+    assert!(drawn.own <= 0.05 && drawn.ram <= 6.0, "{drawn:?}");
+    assert!(hidden.own <= 0.05 && hidden.ram <= 6.0, "{hidden:?}");
     assert!(best < 1000, "{best} ms");
 }
