@@ -416,8 +416,6 @@ impl Notes {
             let end = w.text().len();
             w.pick(end..end);
             w.put(&date);
-            let end = w.text().len();
-            d.pad.recall(end, end);
         }
     }
 
@@ -554,8 +552,6 @@ impl Notes {
     }
 
     fn show_tool(&mut self, tool: Tool, kit: &Kit) {
-        // Los campos se ajustan con la barra ya puesta.
-        self.seek.tool = Some(tool);
         self.fit(kit);
         self.seek.open(tool, &self.docs.now().pad, kit.field);
     }
@@ -718,10 +714,7 @@ impl Notes {
         match *on {
             Act::Sheet => {
                 (self.seek.focus, self.grip) = (None, Grip::Pad(None));
-                let d = self.docs.now();
-                if d.is_ready() {
-                    d.pad.press(within(&p.sheet, at), many, shift, kit.page);
-                }
+                self.docs.now().pad.press(within(&p.sheet, at), many, shift, kit.page);
             }
             Act::Field(i) => {
                 self.seek.enter(i, &self.docs.now().pad);
@@ -925,12 +918,12 @@ fn stamp(f: &Font) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::codec::{Code, Contents};
+    use crate::codec::{Code, Contents, Kind};
     use crate::command::Command;
     use crate::docs::{self, Mark};
     use crate::keys;
     use crate::menu::{Does, Item};
-    use crate::page::tests::Tens;
+    use crate::page::tests::{Eights, Tens};
     use crate::panels::tests::{Mono, look};
     use crate::seek::WHAT;
     use crate::text::{Eol, tests::Dice};
@@ -979,7 +972,7 @@ pub(crate) mod tests {
         }
 
         pub fn kit(&self) -> Kit<'static> {
-            let (page, field, measure) = (&Tens, &Tens, &Mono);
+            let (page, field, measure) = (&Tens, &Eights, &Mono);
             let Self { look, room, scale, now, moves, .. } = *self;
             Kit { page, field, measure, look, scale, room, now, moves }
         }
@@ -1176,6 +1169,17 @@ pub(crate) mod tests {
         assert_eq!(d.head(), 16);
         d.key("shift+enter");
         assert_eq!(d.head(), 4);
+        // Distinguir mayúsculas, o buscar palabras enteras, vuelve a buscar.
+        d.key("ctrl+home");
+        d.key("ctrl+f");
+        d.write("L");
+        assert_eq!(d.head(), 3);
+        d.act(Act::Case);
+        assert_eq!((d.picked().as_str(), d.head()), ("", 2));
+        d.act(Act::Case);
+        assert_eq!((d.picked().as_str(), d.head()), ("l", 3));
+        d.key("ctrl+a");
+        d.write("la");
         // Al cerrarla se sigue escribiendo en la hoja, encima de lo encontrado.
         d.key("esc");
         d.write("y");
@@ -1189,6 +1193,41 @@ pub(crate) mod tests {
         d.write("?");
         assert_eq!(d.field(WHAT).len(), 3);
         assert_eq!(d.text(), "hoy! mundo, hola");
+    }
+
+    #[test]
+    fn buscar_el_siguiente_sin_haber_buscado_nada() {
+        let mut d = Desk::new();
+        for key in ["f3", "shift+f3"] {
+            d.key(key);
+            assert_eq!((d.n.seek.tool, d.n.seek.focus), (Some(Tool::Find), Some(WHAT)));
+            d.key("esc");
+        }
+        // Después, la que sigue, aunque la barra esté cerrada.
+        d.write("a b a");
+        d.keys("ctrl+home ctrl+f");
+        d.write("a");
+        d.keys("esc f3");
+        assert_eq!((d.head(), d.n.seek.tool), (5, None));
+    }
+
+    #[test]
+    fn lo_elegido_se_busca_y_se_ve_el_final() {
+        let mut d = Desk::new();
+        d.write(&"largo".repeat(12));
+        d.keys("ctrl+a ctrl+f");
+        let r = d.n.fit(&d.kit()).fields[WHAT];
+        let c = d.n.caret(&d.kit()).unwrap();
+        assert!(c.x > r.right() - 20.0 && c.x <= r.right(), "{c:?} en {r:?}");
+    }
+
+    #[test]
+    fn se_puede_empezar_por_ir_a_una_linea() {
+        let mut n = Notes::new(Prefs::default(), here(), 100);
+        let d = Desk::new();
+        n.act(Act::Tool(Tool::Line), &d.kit());
+        let r = n.fit(&d.kit()).fields[LINE];
+        assert_eq!(n.caret(&d.kit()).map(|c| (c.x, c.y)), Some((r.x + 8.0, r.y)));
     }
 
     #[test]
@@ -1222,6 +1261,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn las_teclas_en_un_campo() {
+        let mut d = Desk::new();
+        d.write("a1 a2 a3 a4");
+        d.keys("ctrl+home ctrl+h");
+        d.write("a");
+        // Intro busca la que sigue y, con Mayús, la de antes.
+        d.keys("enter enter");
+        assert_eq!(d.head(), 7);
+        d.key("shift+enter");
+        assert_eq!(d.head(), 4);
+        // El tabulador pasa al otro campo y, en él, Intro cambia esa.
+        d.key("tab");
+        assert_eq!(d.n.seek.focus, Some(WITH));
+        d.write("b");
+        d.key("enter");
+        assert_eq!((d.text().as_str(), d.head()), ("a1 b2 a3 a4", 7));
+        d.key("tab");
+        assert_eq!((d.n.seek.focus, d.field(WHAT).as_str()), (Some(WHAT), "a"));
+        // Pasar página es de la hoja.
+        assert!(!d.key("pagedown") && !d.key("shift+pageup"));
+        assert_eq!(d.head(), 7);
+    }
+
+    #[test]
+    fn pasar_pagina() {
+        let mut d = Desk::new();
+        d.open("a.txt", &"uno\n".repeat(200));
+        let rows = (d.n.fit(&d.kit()).sheet.h / 20.0) as usize;
+        let line = |d: &mut Desk| d.head() / 4;
+        d.keys("pagedown pagedown pageup");
+        assert_eq!(line(&mut d), rows - 1);
+        d.key("shift+pagedown");
+        assert_eq!((line(&mut d), d.picked().len()), (2 * (rows - 1), 4 * (rows - 1)));
+        // Llega poco a poco.
+        d.moves = true;
+        d.key("pagedown");
+        assert!(d.step());
+        d.wait(1.0);
+        assert!(!d.step());
+    }
+
+    #[test]
+    fn quitar_sin_nada_elegido_no_quita_nada() {
+        let mut d = Desk::new();
+        d.write("uno");
+        d.key("home");
+        d.n.cut(&d.kit());
+        d.act(Act::Erase);
+        assert_eq!(d.text(), "uno");
+        d.key("shift+right");
+        d.act(Act::Erase);
+        assert_eq!(d.text(), "no");
+    }
+
+    #[test]
     fn altgr_escribe_y_el_teclado_numerico_cuenta() {
         let mut d = Desk::new();
         let mut press = |vk, ctrl, alt| d.n.key(vk, ctrl, false, alt, &d.kit());
@@ -1235,6 +1329,14 @@ pub(crate) mod tests {
         assert_eq!(d.n.prefs.zoom, 100);
         // Sin Ctrl son letras, que llegan aparte.
         assert!(!d.n.key(0x60, false, false, false, &d.kit()));
+        // Con Alt no se borra ni se mueve nada, salvo deshacer como se hacía antes.
+        d.write("uno dos");
+        for vk in [BACK, DELETE, LEFT, ENTER, TAB] {
+            assert!(!d.n.key(vk, true, false, true, &d.kit()), "{vk}");
+        }
+        assert_eq!((d.text().as_str(), d.head()), ("uno dos", 7));
+        assert!(d.key("alt+backspace"));
+        assert_eq!(d.text(), "uno ");
     }
 
     #[test]
@@ -1299,6 +1401,18 @@ pub(crate) mod tests {
         d.keys("ctrl+shift+w");
         d.serve();
         assert!(d.is_closed);
+    }
+
+    #[test]
+    fn cerrar_las_de_la_derecha_deja_esa() {
+        let mut d = Desk::new();
+        ["a", "b", "c", "d"].iter().for_each(|name| d.open(name, name));
+        let id = d.n.docs.all()[1].id;
+        d.act(Act::CloseAfter(id));
+        assert_eq!(d.names(), ["a", "b"]);
+        // Si ya no está, ninguna.
+        d.act(Act::CloseAfter(9999));
+        assert_eq!(d.names(), ["a", "b"]);
     }
 
     #[test]
@@ -1367,9 +1481,16 @@ pub(crate) mod tests {
 
     #[test]
     fn dos_respuestas_que_empiezan_igual() {
-        let mut d = Desk::new();
+        let mut d = Desk::with(Prefs { recent: vec!["C:\\no está.txt".into()], ..Prefs::default() });
         d.n.open(vec!["C:\\no está.txt".into()]);
+        d.now += 9.0;
         d.serve();
+        // Sale sola: con Intro o Esc a la vez no se contesta.
+        for key in ["enter", "esc"] {
+            d.now += 0.1;
+            d.key(key);
+            assert_eq!(d.answers().len(), 2, "{key}");
+        }
         d.now += 1.0;
         // Crear y Cancelar: de una a otra, sin contestar ninguna.
         assert_eq!(d.answers(), [Answer::Create, Answer::Cancel]);
@@ -1380,8 +1501,19 @@ pub(crate) mod tests {
         d.write("x");
         assert_eq!(d.n.asked().map(|a| a.1), Some(0));
         d.now += 1.0;
+        // Ninguna de las dos cosas deja contestar enseguida: se estaba tecleando.
+        for t in ["C", "C", "x"] {
+            d.now += 0.6;
+            d.write(t);
+            d.now += 0.2;
+            d.key("enter");
+            assert_eq!(d.answers().len(), 2, "{t}");
+        }
+        d.now += 1.0;
         d.key("enter");
         assert_eq!((d.answers(), d.names()), (vec![], vec!["no está.txt".to_string()]));
+        // Al crearlo sigue entre los recientes, si estaba.
+        assert_eq!(d.n.prefs.recent, ["C:\\no está.txt"]);
     }
 
     #[test]
@@ -1401,9 +1533,15 @@ pub(crate) mod tests {
         d.write("x");
         d.key("ctrl+s");
         let Some(docs::Ask::Write { turn, .. }) = d.n.docs.asks.pop() else { panic!() };
+        d.now += 9.0;
         d.n.docs.written(turn, Err(Trouble::Changed));
         d.step();
         assert_eq!(d.answers(), [Answer::Anyway, Answer::Reload, Answer::Cancel]);
+        // Se estaba quieto, y justo entonces se pulsa algo.
+        let since = d.now;
+        d.now += 0.1;
+        d.key("enter");
+        assert_eq!((d.answers().len(), d.n.awake), (3, since + 0.1));
         // Se seguía escribiendo.
         for _ in 0..20 {
             d.now += 0.2;
@@ -1459,6 +1597,12 @@ pub(crate) mod tests {
         }
         d.key("f5");
         assert!(d.text().ends_with("\r\n10:32 27/12/2026"));
+        // En un campo no se escribe.
+        d.keys("ctrl+f f5");
+        assert_eq!(d.field(WHAT), "");
+        // Si es largo, se ve el final, que es donde se escribe.
+        d.open("c.txt", &format!(".LOG{}", "\r\nuno".repeat(100)));
+        assert!(d.n.caret(&d.kit()).is_some());
     }
 
     #[test]
@@ -1506,6 +1650,153 @@ pub(crate) mod tests {
         assert_eq!(d.n.aim(&Act::Tab(id), (0.0, 0.0), &d.kit()), Some(Menu::Tab(id)));
         assert_eq!(d.n.aim(&Act::Close(Some(id)), (0.0, 0.0), &d.kit()), Some(Menu::Tab(id)));
         assert_eq!(d.n.aim(&Act::New, (0.0, 0.0), &d.kit()), None);
+        for on in [Act::Strip, Act::Menu(Menu::Tabs)] {
+            assert_eq!(d.n.aim(&on, (0.0, 0.0), &d.kit()), Some(Menu::Tabs));
+        }
+        // En un campo, lo mismo.
+        d.key("ctrl+f");
+        d.write("largo");
+        let r = d.n.fit(&d.kit()).fields[WHAT];
+        d.n.aim(&Act::Field(WHAT), (r.x + 17.0, r.y + 5.0), &d.kit());
+        d.write("-");
+        assert_eq!(d.field(WHAT), "la-rgo");
+    }
+
+    #[test]
+    fn cambiar_de_pestaña_suelta_lo_cogido_con_el_raton() {
+        let mut d = Desk::new();
+        ["a", "b"].iter().for_each(|name| d.open(name, &format!("uno dos {name}")));
+        // Se estaba eligiendo en una: ni ella ni la otra siguen al ratón.
+        d.press(0.0, 0.0, false);
+        d.key("ctrl+tab");
+        let to = d.at(5.0, 0.0);
+        d.n.moved(to, &d.kit());
+        d.step();
+        assert_eq!((d.text().as_str(), d.picked().as_str()), ("uno dos a", ""));
+        d.key("ctrl+tab");
+        d.n.moved(to, &d.kit());
+        d.step();
+        assert_eq!((d.text().as_str(), d.picked().as_str()), ("uno dos b", ""));
+        // Tampoco una pestaña, que vuelve a su sitio.
+        let id = d.n.docs.now().id;
+        let r = d.find(&Act::Tab(id)).unwrap();
+        let at = (r.x + 9.0, r.y + 9.0);
+        d.n.press(&Act::Tab(id), at, false, &d.kit());
+        d.n.moved((at.0 - 30.0, at.1), &d.kit());
+        d.step();
+        assert_eq!(d.find(&Act::Tab(id)).map(|r| r.x), Some(r.x - 30.0));
+        d.key("ctrl+tab");
+        d.n.moved((r.x - 300.0, r.y), &d.kit());
+        assert_eq!((d.names(), d.find(&Act::Tab(id)).map(|r| r.x)), (vec!["a".into(), "b".into()], Some(r.x)));
+    }
+
+    #[test]
+    fn esc_suelta_lo_que_lleve_el_raton() {
+        let mut d = Desk::new();
+        d.open("a.txt", &"uno dos\n".repeat(100));
+        // Un trozo que se estaba llevando se queda donde estaba.
+        d.keys("shift+ctrl+right");
+        d.press(1.0, 0.0, false);
+        let to = d.at(6.0, 3.0);
+        d.n.moved(to, &d.kit());
+        assert!(d.key("esc"));
+        d.n.release(false, &d.kit());
+        assert!(d.n.doc().is_clean());
+        // Y lo que se elige tirando hacia abajo deja de correr.
+        d.press(1.0, 0.0, false);
+        let to = d.at(1.0, 50.0);
+        d.n.moved(to, &d.kit());
+        assert!(d.step());
+        d.key("esc");
+        assert!(!d.step());
+        // También en un campo.
+        d.keys("ctrl+f");
+        d.write(&"largo".repeat(12));
+        let r = d.n.fit(&d.kit()).fields[WHAT];
+        assert!(d.n.press(&Act::Field(WHAT), (r.x + 1.0, r.y + 1.0), false, &d.kit()));
+        d.n.moved((r.right() + 200.0, r.y), &d.kit());
+        assert!(d.step());
+        d.key("esc");
+        // Aún queda contar lo que se busca.
+        d.wait(5.0);
+        assert!(!d.step() && !d.step() && d.n.seek.tool.is_some());
+        // Otra vez, y se cierra la barra.
+        d.key("esc");
+        assert!(d.n.seek.tool.is_none());
+    }
+
+    #[test]
+    fn llevarse_un_trozo_o_una_copia() {
+        let mut d = Desk::new();
+        d.write("uno dos");
+        for copy in [true, false] {
+            d.now += 1.0;
+            d.key("ctrl+a");
+            d.n.paste("uno dos", &d.kit());
+            d.keys("home shift+ctrl+right");
+            d.press(1.0, 0.0, false);
+            let to = d.at(7.0, 0.0);
+            d.n.moved(to, &d.kit());
+            d.n.release(copy, &d.kit());
+            let says = if copy { "uno dosuno " } else { "dosuno " };
+            assert_eq!(d.text(), says);
+        }
+        // En el campo de buscar, además, se busca lo que queda.
+        d.key("ctrl+a");
+        d.n.paste("ab ba", &d.kit());
+        d.keys("home ctrl+f");
+        d.write("ab");
+        assert_eq!(d.picked(), "ab");
+        d.keys("home shift+right");
+        let r = d.n.fit(&d.kit()).fields[WHAT];
+        d.n.press(&Act::Field(WHAT), (r.x + 3.0, r.y + 9.0), false, &d.kit());
+        d.n.moved((r.x + 20.0, r.y + 9.0), &d.kit());
+        d.n.release(false, &d.kit());
+        assert_eq!((d.field(WHAT).as_str(), d.picked().as_str()), ("ba", "ba"));
+    }
+
+    #[test]
+    fn dos_clics_en_cosas_distintas_no_son_dobles() {
+        let mut d = Desk::new();
+        let p = d.n.fit(&d.kit());
+        let at = (p.strip.right() - 5.0, p.strip.bottom());
+        let mut press = |on: Act| {
+            d.n.press(&on, at, false, &d.kit());
+            d.n.release(false, &d.kit());
+            d.step();
+            d.names().len()
+        };
+        assert_eq!([Act::Sheet, Act::Strip].map(&mut press), [1, 1]);
+        // Tres seguidos son dos y otro más.
+        assert_eq!([Act::Strip, Act::Strip].map(&mut press), [2, 2]);
+    }
+
+    #[test]
+    fn lo_que_tapa_una_pregunta_no_se_pulsa() {
+        let mut d = Desk::new();
+        d.write("uno");
+        d.key("ctrl+w");
+        assert!(d.n.press(&Act::Veil, (9.0, 9.0), false, &d.kit()));
+        d.n.release(false, &d.kit());
+        assert_eq!(d.answers().len(), 3);
+        d.click(Act::Answer(Answer::Discard));
+        assert!(d.answers().is_empty());
+    }
+
+    #[test]
+    fn mientras_se_abre_no_se_toca() {
+        let mut d = Desk::new();
+        d.files.insert("C:\\a.txt".into(), ("uno\nuno".into(), 1));
+        d.n.open(vec!["C:\\a.txt".into()]);
+        d.step();
+        let (code, eol) = (d.n.doc().code, d.n.doc().pad.writer.eol());
+        d.write("x");
+        d.n.paste("y", &d.kit());
+        d.act(Act::Eol(Eol::Cr));
+        d.act(Act::Code(Code { kind: Kind::Utf16Be, mark: true }));
+        assert_eq!((d.text().as_str(), d.n.doc().code, d.n.doc().pad.writer.eol()), ("", code, eol));
+        d.serve();
+        assert_eq!((d.text().as_str(), d.n.title().as_str()), ("uno\nuno", "a.txt - Bloc de notas"));
     }
 
     #[test]
@@ -1530,10 +1821,19 @@ pub(crate) mod tests {
         d.n.release(false, &d.kit());
         d.n.moved((x, bar.bottom()), &d.kit());
         assert_eq!(line(&mut d), 0);
-        // Cogiendo la marca, no salta.
-        d.n.press(&Act::Down, (x, bar.y + 10.0), false, &d.kit());
-        assert_eq!(line(&mut d), 0);
+        // Cogiendo la marca, no salta, sea por donde sea.
+        d.n.press(&Act::Down, (x, bar.y + 200.0), false, &d.kit());
         d.n.release(false, &d.kit());
+        let was = line(&mut d);
+        let mark = {
+            let p = d.n.fit(&d.kit());
+            d.n.marks(&p, &d.kit()).0
+        };
+        for y in [mark.y + 2.0, mark.bottom() - 2.0] {
+            d.n.press(&Act::Down, (x, y), false, &d.kit());
+            assert!(line(&mut d).abs_diff(was) <= 1, "{} y era {was}", line(&mut d));
+            d.n.release(false, &d.kit());
+        }
         // Hacia los lados.
         assert!(d.find(&Act::Across).is_none());
         d.room.0 = 420.0;
@@ -1545,6 +1845,22 @@ pub(crate) mod tests {
         assert_eq!(d.n.docs.now().pad.view(kit.page).left(), 0.0);
         d.n.moved((bar.right(), 0.0), &d.kit());
         assert!(d.n.docs.now().pad.view(kit.page).left() > 200.0);
+        d.n.moved((bar.x + bar.w / 2.0, 0.0), &d.kit());
+        d.n.release(false, &d.kit());
+        let left = |d: &mut Desk| {
+            let kit = d.kit();
+            d.n.docs.now().pad.view(kit.page).left()
+        };
+        let was = left(&mut d);
+        let mark = {
+            let p = d.n.fit(&d.kit());
+            d.n.marks(&p, &d.kit()).1
+        };
+        for x in [mark.x + 2.0, mark.right() - 2.0] {
+            d.n.press(&Act::Across, (x, mark.y + 5.0), false, &d.kit());
+            assert!((left(&mut d) - was).abs() <= 2.0, "{} y era {was}", left(&mut d));
+            d.n.release(false, &d.kit());
+        }
     }
 
     #[test]
@@ -1564,11 +1880,26 @@ pub(crate) mod tests {
         }
         assert_eq!(d.names(), ["b", "c", "a"]);
         assert_eq!(d.n.docs.at(), 2);
+        // El ratón avisa muchas veces entre un cuadro y otro.
+        for _ in 0..4 {
+            d.n.moved(at, &d.kit());
+        }
+        assert_eq!(d.names(), ["a", "b", "c"]);
+        for _ in 0..4 {
+            d.n.moved((at.0 + 250.0, at.1), &d.kit());
+        }
+        assert_eq!(d.names(), ["b", "c", "a"]);
+        d.step();
         d.n.release(false, &d.kit());
         // La del medio del ratón y la «x».
-        d.n.middle(&Act::Tab(ids[1]), &d.kit());
+        d.open("d", "d");
+        let last = d.n.docs.now().id;
+        for (on, left) in [(Act::Tab(ids[1]), 3), (Act::Close(Some(last)), 2), (Act::New, 2), (Act::Sheet, 2)] {
+            d.n.middle(&on, &d.kit());
+            d.step();
+            assert_eq!(d.names().len(), left, "{on:?}");
+        }
         assert_eq!(d.names(), ["c", "a"]);
-        d.step();
         d.click(Act::Close(Some(ids[2])));
         assert_eq!(d.names(), ["a"]);
         // Dos clics en el hueco, una nueva.
@@ -1617,13 +1948,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn la_rueda_avanza_segun_lo_que_se_ve() {
+        let mut d = Desk::new();
+        d.open("a.txt", &"línea\r\n".repeat(1000));
+        let seen = |d: &mut Desk| {
+            let kit = d.kit();
+            d.n.docs.now().pad.view(kit.page).seen().iter().map(|s| (s.piece.at.start / 8, s.y)).collect::<Vec<_>>()
+        };
+        // Lo mismo a doble tamaño, donde caben la mitad.
+        for scale in [1.0, 2.0] {
+            d.scale = scale;
+            let at = d.at(1.0, 1.0);
+            d.n.wheel(-1.0, 4.0, false, false, at, &d.kit());
+            d.step();
+            let (rows, high) = (seen(&mut d), d.n.fit(&d.kit()).sheet.h * scale);
+            assert_eq!(rows[0], (4, 0), "a {scale}");
+            let end = rows[rows.len() - 1].1 as f32;
+            assert!(end < high && end + 20.0 >= high, "{end} de {high}");
+            // Nunca más de lo que se ve, por muchos renglones que avance en este equipo.
+            d.n.wheel(-1.0, 1000.0, false, false, at, &d.kit());
+            d.step();
+            let (line, y) = seen(&mut d)[0];
+            assert_eq!(line as i32 * 20 - y, 80 + high as i32);
+            d.key("ctrl+home");
+        }
+        // Los empujones pequeños de un panel táctil no dan tiempo a moverse despacio.
+        (d.scale, d.moves) = (1.0, true);
+        let at = d.at(1.0, 1.0);
+        for (turns, goes_on) in [(-0.3, false), (-1.0, true)] {
+            d.wait(1.0);
+            d.n.wheel(turns, 3.0, false, false, at, &d.kit());
+            d.now += 0.07;
+            assert_eq!(d.step(), goes_on, "{turns}");
+        }
+    }
+
+    #[test]
+    fn la_rueda_en_la_tira() {
+        let mut d = Desk::new();
+        (0..14).for_each(|i| d.open(&format!("{i}"), ""));
+        d.key("ctrl+1");
+        let p = d.n.fit(&d.kit());
+        let at = (p.strip.x + 20.0, p.strip.y + 5.0);
+        let mut roll = |turns: f32| {
+            d.n.wheel(turns, 3.0, false, false, at, &d.kit());
+            d.step();
+            d.n.strip.places(d.now)[0].1
+        };
+        assert_eq!([0.0, -1.0, 0.5, 9.0].map(&mut roll), [0.0, -80.0, -40.0, 0.0]);
+    }
+
+    #[test]
+    fn elegir_en_un_campo_corre_con_el_raton() {
+        let mut d = Desk::new();
+        d.keys("ctrl+f");
+        d.write(&"largo".repeat(12));
+        d.key("home");
+        let r = d.n.fit(&d.kit()).fields[WHAT];
+        d.n.press(&Act::Field(WHAT), (r.x + 1.0, r.y + 1.0), false, &d.kit());
+        d.n.moved((r.right() + 50.0, r.y), &d.kit());
+        let left = |d: &mut Desk| {
+            let kit = d.kit();
+            d.n.seek.fields[WHAT].view(kit.field).left()
+        };
+        d.wait(9.0);
+        assert!(left(&mut d) + r.w >= 60.0 * 8.0, "{} de {}", left(&mut d), r.w);
+        d.n.release(false, &d.kit());
+        assert_eq!(d.n.seek.fields[WHAT].writer.picked(), 0..60);
+    }
+
+    #[test]
     fn el_cursor_parpadea_un_rato() {
         let mut d = Desk::new();
         d.now = 100.0;
         d.write("a");
-        let since = d.now;
         let lit = |d: &mut Desk| d.n.is_lit(d.now);
         assert!(lit(&mut d));
+        // Al soltar el ratón vuelve a empezar.
+        d.press(0.0, 0.0, false);
+        d.now += 0.7;
+        assert!(!lit(&mut d));
+        d.n.release(false, &d.kit());
+        assert!(lit(&mut d));
+        let since = d.now;
         let mut changes = vec![];
         while let Some(next) = d.n.due(d.now).filter(|_| changes.len() < 50) {
             assert!(next > d.now);
@@ -1636,7 +2043,20 @@ pub(crate) mod tests {
             d.keep();
         }
         assert_eq!(changes, [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0]);
-        assert!(lit(&mut d), "se queda encendido");
+        for _ in 0..20 {
+            assert!(lit(&mut d), "se queda encendido");
+            d.now += 0.25;
+        }
+        // El botón derecho también lo enciende. Y lo último que se espera es que acabe, sea cuando sea.
+        d.key("home");
+        d.n.here.blink = Some(0.53);
+        d.now += 0.6;
+        assert!(!lit(&mut d));
+        let at = d.at(0.0, 0.0);
+        d.n.aim(&Act::Sheet, at, &d.kit());
+        assert!(lit(&mut d));
+        d.now += 4.9;
+        assert_eq!(d.n.due(d.now).map(|t| (t - d.now) as f32), Some(0.1));
         // Con otra ventana delante no hay cursor, ni nada que esperar.
         d.write("b");
         d.act(Act::Keep);
@@ -1698,6 +2118,56 @@ pub(crate) mod tests {
         d.serve();
         assert!(!d.n.is_slow(d.now));
         assert_eq!(d.text(), "uno");
+    }
+
+    #[test]
+    fn los_ajustes_de_otra_ventana_valen_aqui() {
+        let mut d = Desk::new();
+        d.write("a");
+        d.n.adjust(Prefs { keep: false, size: -3.0, ..Prefs::default() });
+        assert!(!d.n.docs.keeps && d.n.prefs.size > 0.0);
+        d.n.docs.quit();
+        d.serve();
+        assert_eq!(d.answers(), [Answer::Save, Answer::Discard, Answer::Cancel]);
+    }
+
+    #[test]
+    fn abrir_uno_es_para_escribir_en_el() {
+        let mut d = Desk::new();
+        d.open("a.txt", "1");
+        d.key("ctrl+f");
+        // Aunque ya esté abierto, y sea el que se ve.
+        d.open("a.txt", "1");
+        d.write("2");
+        assert_eq!((d.names().len(), d.text().as_str()), (1, "21"));
+    }
+
+    #[test]
+    fn cada_letra_tiene_su_numero() {
+        let f = Font::new("Consolas", 14.0, 400);
+        let all = [
+            f.clone(),
+            Font { family: "Arial".into(), ..f.clone() },
+            Font { size: 14.5, ..f.clone() },
+            Font { weight: 700, ..f.clone() },
+            Font { italic: true, ..f.clone() },
+        ];
+        let stamps: std::collections::BTreeSet<u64> = all.iter().map(stamp).collect();
+        assert_eq!((stamps.len(), stamp(&f) == stamp(&f.clone())), (all.len(), true));
+    }
+
+    #[test]
+    fn el_nombre_y_la_carpeta_de_un_archivo() {
+        for path in ["C:\\uno\\dos\\a.txt", "C:/uno/dos/a.txt", "\\\\equipo\\dos\\a.txt"] {
+            assert_eq!((name_of(path), folder_of(path)), ("a.txt", "dos"));
+        }
+        assert_eq!((name_of("C:\\a.txt"), folder_of("C:\\a.txt")), ("a.txt", "C:"));
+        assert_eq!((name_of("a.txt"), folder_of("a.txt")), ("a.txt", ""));
+    }
+
+    #[test]
+    fn lo_copiado_lleva_los_saltos_de_windows() {
+        assert_eq!(crlf("a\r\nb\nc\rd\n\ne\r\r\n"), "a\r\nb\r\nc\r\nd\r\n\r\ne\r\n\r\n");
     }
 
     #[test]
@@ -1888,10 +2358,14 @@ pub(crate) mod tests {
         d.act(Act::ZoomTo(495));
         d.keys("ctrl+plus ctrl+plus");
         assert_eq!(d.n.prefs.zoom, 500);
-        d.act(Act::ZoomTo(15));
         // A la decena que toque.
-        d.key("ctrl+minus");
-        assert_eq!(d.n.prefs.zoom, 10);
+        for (from, key, to) in
+            [(25, "ctrl+minus", 20), (25, "ctrl+plus", 30), (30, "ctrl+minus", 20), (15, "ctrl+minus", 10)]
+        {
+            d.act(Act::ZoomTo(from));
+            d.key(key);
+            assert_eq!(d.n.prefs.zoom, to, "{from}, {key}");
+        }
         d.key("ctrl+minus");
         assert_eq!(d.n.prefs.zoom, 10);
         d.key("ctrl+0");

@@ -722,16 +722,23 @@ pub(crate) mod tests {
     /// no lo hay, donde haga falta.
     pub struct Tens;
 
+    /// Lo mismo, con letras de ocho y renglones de dieciséis.
+    pub struct Eights;
+
     fn lay(text: &str, wide: Option<f32>) -> Paragraph {
+        lay_with(10.0, text, wide)
+    }
+
+    fn lay_with(letter: f32, text: &str, wide: Option<f32>) -> Paragraph {
         let (mut letters, mut rows, mut x, mut word) = (vec![], vec![0u32], 0.0, 0);
         for (at, c) in text.char_indices() {
             if c == '\u{301}' && !letters.is_empty() {
                 continue;
             }
             let w = match c {
-                '\t' => 80.0 - x % 80.0,
-                '中' => 20.0,
-                _ => 10.0,
+                '\t' => 8.0 * letter - x % (8.0 * letter),
+                '中' => 2.0 * letter,
+                _ => letter,
             };
             let first = *rows.last().unwrap() as usize;
             if wide.is_some_and(|wide| x + w > wide) && !c.is_whitespace() && letters.len() > first {
@@ -757,6 +764,15 @@ pub(crate) mod tests {
         }
         fn size(&self) -> (i32, f32) {
             (20, 10.0)
+        }
+    }
+
+    impl Typist for Eights {
+        fn lay(&self, text: &str, wide: Option<f32>) -> Rc<Paragraph> {
+            Rc::new(lay_with(8.0, text, wide))
+        }
+        fn size(&self) -> (i32, f32) {
+            (16, 8.0)
         }
     }
 

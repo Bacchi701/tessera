@@ -1115,6 +1115,8 @@ pub(crate) mod tests {
         let mut d = Desk::new();
         d.look(|k| k.text = Color { r: 9, g: 9, b: 9, a: 255 });
         d.write("ab");
+        d.key("enter");
+        d.write("ab");
         let carets = |d: &mut Desk| {
             let is =
                 |o: &&Op| matches!(o, Op::Rect { rect, color, .. } if rect.w == 1.0 && color.r == 9 && color.a == 255);
@@ -1122,12 +1124,12 @@ pub(crate) mod tests {
             d.draw().0.ops.iter().filter(is).map(rect).collect::<Vec<_>>()
         };
         let sheet = d.n.fit(&d.kit()).sheet;
-        assert_eq!(carets(&mut d), [RectF::new(sheet.x + 20.0, sheet.y, 1.0, 20.0)]);
+        assert_eq!(carets(&mut d), [RectF::new(sheet.x + 20.0, sheet.y + 20.0, 1.0, 20.0)]);
         assert_eq!(d.n.caret(&d.kit()), Some(carets(&mut d)[0]));
         d.key("ctrl+f");
         d.write("abc");
         let field = d.n.fit(&d.kit()).fields[WHAT];
-        assert_eq!(carets(&mut d), [RectF::new(field.x + 30.0, field.y, 1.0, 20.0)]);
+        assert_eq!(carets(&mut d), [RectF::new(field.x + 24.0, field.y, 1.0, 16.0)]);
         assert_eq!(d.n.caret(&d.kit()), Some(carets(&mut d)[0]));
         d.n.front = false;
         assert!(carets(&mut d).is_empty());
