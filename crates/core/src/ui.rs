@@ -25,11 +25,24 @@ impl Color {
     pub fn faded(self, by: f32) -> Color {
         Color { a: (self.a as f32 * by.clamp(0.0, 1.0)) as u8, ..self }
     }
+    /// Este color con cuatro opacidades, para el canto del vidrio.
+    pub fn shades(self, by: [f32; 4]) -> [Color; 4] {
+        by.map(|b| self.faded(b))
+    }
+    /// Más cerca del blanco que del negro.
+    pub fn is_light(self) -> bool {
+        0.3 * self.r as f32 + 0.59 * self.g as f32 + 0.11 * self.b as f32 > 127.5
+    }
     /// De este color a otro, con `t` de 0 a 1.
     pub fn mix(self, to: Color, t: f32) -> Color {
         let t = t.clamp(0.0, 1.0);
         let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
         Color { r: f(self.r, to.r), g: f(self.g, to.g), b: f(self.b, to.b), a: f(self.a, to.a) }
+    }
+    /// Para escribir con él sobre vidrio, donde lo de detrás puede ser cualquier cosa: a medio
+    /// camino del color del texto, que es el que más resalta.
+    pub fn on_glass(self, text: Color) -> Color {
+        Color { a: self.a, ..self.mix(text, 0.5) }
     }
 }
 
@@ -176,13 +189,13 @@ pub enum Op {
         fraction: f32,
         color: Color,
     },
-    /// Borde que recibe la luz desde arriba. La línea va por dentro de `rect`.
+    /// Borde que va cambiando de color de la esquina de arriba a la izquierda a la de abajo a la
+    /// derecha. La línea va por dentro de `rect`.
     Edge {
         rect: RectF,
         radius: f32,
         line: f32,
-        top: Color,
-        bottom: Color,
+        light: [Color; 4],
     },
     /// Imagen guardada por quien dibuja; si no la tiene, no pinta nada.
     Image {
@@ -325,6 +338,8 @@ pub struct Scene {
     pub hits: Vec<Hit>,
     /// Fondos translúcidos y su radio: detrás de ellos va el vidrio.
     pub glass: Vec<(RectF, f32)>,
+    /// El color del texto, si se escribe sobre vidrio.
+    light: Option<Color>,
     /// La lista que se está escribiendo.
     within: Option<Scroll>,
     /// Cuál de las operaciones es la marca de por dónde va la lista.
@@ -400,16 +415,31 @@ impl Scene {
         self.rect(rect, 0.0, Color { a: 1, ..Color::default() });
     }
 
-    /// Un borde de `line` de grueso que pasa de un color a otro de arriba abajo.
-    pub fn edge(&mut self, rect: RectF, radius: f32, line: f32, (top, bottom): (Color, Color)) {
-        self.ops.push(Op::Edge { rect, radius, line, top, bottom });
+    /// Un borde de `line` de grueso.
+    pub fn edge(&mut self, rect: RectF, radius: f32, line: f32, light: [Color; 4]) {
+        self.ops.push(Op::Edge { rect, radius, line, light });
     }
 
-    /// Un fondo de vidrio: el tinte y el borde en el que da la luz.
-    pub fn glass(&mut self, rect: RectF, radius: f32, tint: Color, light: Color) {
+    /// Un fondo de vidrio: el tinte y el canto. La luz entra por una esquina y asoma otra vez por
+    /// donde sale, y por dentro deja un brillo en el grueso del vidrio.
+    pub fn glass(&mut self, rect: RectF, radius: f32, tint: Color, text: Color) {
         self.glass.push((rect, radius));
+        self.light = Some(text);
         self.rect(rect, radius, tint);
-        self.edge(rect, radius, 1.0, (light.faded(0.26), light.faded(0.08)));
+        let (line, shine) = if tint.is_light() {
+            // Un brillo blanco no se separa de un fondo claro: el contorno es una línea oscura.
+            let white = Color { r: 255, g: 255, b: 255, a: 255 };
+            (text.shades([0.16; 4]), white.shades([0.9, 0.4, 0.35, 0.8]))
+        } else {
+            (text.shades([0.75, 0.32, 0.28, 0.62]), text.shades([0.2, 0.08, 0.06, 0.16]))
+        };
+        self.edge(rect, radius, 1.0, line);
+        self.edge(rect.inset(1.0), (radius - 1.0).max(0.0), 1.5, shine);
+    }
+
+    /// Con qué escribir lo que lleva ese color en la configuración, para que se lea.
+    fn ink(&self, color: Color) -> Color {
+        self.light.map_or(color, |text| color.on_glass(text))
     }
 
     pub fn text(&mut self, rect: RectF, text: impl Into<String>, font: &Font, color: Color, align: Align) {
@@ -585,7 +615,7 @@ impl Node {
             Kind::Text { text, font, align } => {
                 let text = text.render(&d.snap);
                 if !text.is_empty() {
-                    out.ops.push(Op::Text { rect: inner, text, font: font.clone(), color: self.color, align: *align });
+                    out.text(inner, text, font, out.ink(self.color), *align);
                 }
             }
             Kind::Gauge { value, max, track } => {
@@ -653,7 +683,7 @@ impl Node {
                         let apart = (m.x + m.w / 2.0 - cell.x - cell.w / 2.0).abs();
                         1.0 - (apart / cell.w.max(1.0)).min(1.0)
                     });
-                    let color = self.color.mix(*accent, near).faded(ws.shown);
+                    let color = out.ink(self.color.mix(*accent, near)).faded(ws.shown);
                     out.text(cell, text, font, color, Align::Center);
                 }
             }
@@ -678,7 +708,7 @@ impl Node {
                     let w = (5.0 + 9.0 * app.active.max(app.call)) * app.open;
                     if w > 0.5 {
                         let mark = RectF::new(cell.x + (side - w) / 2.0, cell.y + side - 4.5, w, 3.0);
-                        let color = self.color.mix(*accent, app.active).mix(CALL, app.call);
+                        let color = out.ink(self.color).mix(*accent, app.active).mix(CALL, app.call);
                         out.rect(mark, 1.5, color.faded(app.shown * app.open));
                     }
                 }
@@ -916,9 +946,13 @@ mod tests {
         let islands = s.ops.iter().filter(|o| matches!(o, Op::Rect { radius: 12.0, .. })).count();
         assert_eq!(islands, 2, "una zona vacía no deja un hueco pintado");
         assert!(s.glass.is_empty());
-        island.glass = Some(Color::default());
+        let color =
+            |s: &Scene| s.ops.iter().find_map(|o| if let Op::Text { color, .. } = o { Some(*color) } else { None });
+        assert_eq!(color(&s), Some(Color::default()));
+        island.glass = Color::parse("#E0E0E0");
         let s = look(island);
         assert_eq!(s.glass.len(), 2, "cada isla con su vidrio");
+        assert_eq!(color(&s), Some(Color { a: 0, ..Color::parse("#707070").unwrap() }), "más cerca del texto");
     }
 
     #[test]

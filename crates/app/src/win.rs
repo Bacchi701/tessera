@@ -1,5 +1,6 @@
 //! Envoltorios pequeños sobre Win32 y clasificación de ventanas.
 
+use std::ffi::c_void;
 use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -9,7 +10,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, HRESULT, PCSTR, PCWSTR, PWSTR, w};
 
 pub fn hwnd(id: isize) -> HWND {
     HWND(id as *mut _)
@@ -65,6 +66,30 @@ pub unsafe fn optional<T: Copy>(module: PCWSTR, name: PCSTR) -> Option<T> {
     .ok()?;
     let f = unsafe { GetProcAddress(module, name) }?;
     Some(unsafe { std::mem::transmute_copy(&f) })
+}
+
+/// Una función de `dwmapi.dll` que solo tiene número: las usa Windows para su propio Alt+Tab
+/// y no está documentada, así que puede faltar.
+///
+/// # Safety
+/// `T` debe ser un puntero a función con la firma exacta de la que lleva ese número.
+pub unsafe fn dwm_numbered<T: Copy>(number: u16) -> Option<T> {
+    unsafe { optional(w!("dwmapi.dll"), PCSTR(number as usize as _)) }
+}
+
+pub type SharedThumbnail = unsafe extern "system" fn(
+    HWND,
+    HWND,
+    u32,
+    *const DWM_THUMBNAIL_PROPERTIES,
+    *mut c_void,
+    *mut *mut c_void,
+    *mut isize,
+) -> HRESULT;
+
+/// `DwmpCreateSharedThumbnailVisual`: la imagen viva de una ventana, para DirectComposition.
+pub fn shared_thumbnail() -> Option<SharedThumbnail> {
+    unsafe { dwm_numbered(147) }
 }
 
 /// Identificador del usuario en Windows.
@@ -426,6 +451,14 @@ fn screen(m: HMONITOR) -> Option<Screen> {
         primary: mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
         scale: dx as f32 / 96.0,
     })
+}
+
+/// La pantalla en la que cae un sitio, entera.
+pub fn screen_at(r: Rect) -> Option<Rect> {
+    let r = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let known = unsafe { GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut mi) };
+    known.as_bool().then(|| from_rect(mi.rcMonitor))
 }
 
 pub fn monitor_of(h: HWND) -> isize {

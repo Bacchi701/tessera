@@ -156,7 +156,7 @@ pub fn draw<A>(items: &[Item<A>], selected: Option<usize>, k: &Look, m: &dyn Mea
             );
         };
         match &i.does {
-            Does::Switch(true, _) => mark(&mut s, "check", k.accent),
+            Does::Switch(true, _) => mark(&mut s, "check", k.ink()),
             Does::More(_) => mark(&mut s, "forward", k.dim),
             _ if !i.keys.is_empty() => {
                 s.text(line(left, RIGHT), i.keys.clone(), &small, k.dim, Align::Right);

@@ -31,6 +31,10 @@ pub const CLASS: PCWSTR = w!("TesseraSurface");
 /// carga el catálogo de Windows, que ocupa medio mega.
 const FONTS: &[&str] = &["SegUIVar.ttf", "SegoeIcons.ttf"];
 
+/// Por dónde caen los cuatro colores de un borde, y hacia dónde van: más hacia abajo que de lado.
+const STOPS: [f32; 4] = [0.0, 0.35, 0.65, 1.0];
+const SLANT: (f32, f32) = (0.42, 0.9);
+
 /// Medidas de texto que se recuerdan antes de empezar de nuevo.
 const SIZES: usize = 512;
 
@@ -273,15 +277,18 @@ impl Renderer {
                     t.FillRectangle(&r, &brush(color)?);
                 }
             }
-            Op::Edge { rect, radius, line, top, bottom } => {
-                let stop = |position, c: &Color| D2D1_GRADIENT_STOP { position, color: color(*c) };
-                let stops = [stop(0.0, top), stop(1.0, bottom)];
+            Op::Edge { rect, radius, line, light } => {
+                let stop = |i: usize| D2D1_GRADIENT_STOP { position: STOPS[i], color: color(light[i]) };
+                let stops: [_; 4] = std::array::from_fn(stop);
                 let stops = t.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-                let down = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                // Empieza justo en una esquina y acaba en la otra, venga la caja como venga.
+                let (dx, dy) = SLANT;
+                let far = (rect.w * dx + rect.h * dy) / (dx * dx + dy * dy);
+                let across = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                     startPoint: Vector2 { x: rect.x, y: rect.y },
-                    endPoint: Vector2 { x: rect.x, y: rect.bottom() },
+                    endPoint: Vector2 { x: rect.x + dx * far, y: rect.y + dy * far },
                 };
-                let light = t.CreateLinearGradientBrush(&down, None, &stops)?;
+                let light = t.CreateLinearGradientBrush(&across, None, &stops)?;
                 // Se traza por el centro de la línea, que va entera por dentro.
                 let r = rect.inset(line / 2.0);
                 let radius = (radius - line / 2.0).clamp(0.0, r.w.min(r.h) / 2.0);
@@ -579,19 +586,19 @@ impl Surface {
             self.aim(now);
         }
         self.stale |= resized;
-        self.glaze();
+        let fresh = self.glaze();
         let drawn = self.draw(r, now)?;
-        if moved && !drawn {
+        if (moved || fresh) && !drawn {
             self.place()?;
         }
         Ok(drawn)
     }
 
-    /// Pone vidrio donde lo pide el dibujo.
-    fn glaze(&mut self) {
+    /// Pone vidrio donde lo pide el dibujo. Devuelve si es otro y aún no está en su sitio.
+    fn glaze(&mut self) -> bool {
         let Some(glass) = self.glass.as_ref().filter(|_| !self.scene.glass.is_empty()) else {
             self.pane = None;
-            return;
+            return false;
         };
         let (scale, front) = (self.scale, self.hwnd);
         let piece = |(r, radius): &(RectF, f32)| Piece {
@@ -599,14 +606,17 @@ impl Surface {
             radius: radius * scale,
         };
         let pieces: Vec<Piece> = self.scene.glass.iter().map(piece).collect();
-        let shaped = match self.pane.take().filter(|p| p.is_from(glass)) {
+        let old = self.pane.take().filter(|p| p.is_from(glass));
+        let fresh = old.is_none();
+        let shaped = match old {
             Some(p) => Ok(p),
-            None => Pane::new(glass, front, self.floats.then_some(scale)).inspect(|p| p.show(self.visible)),
+            None => Pane::new(glass, front, scale, self.floats).inspect(|p| p.show(self.visible)),
         };
         match shaped.and_then(|mut p| p.shape(&pieces).map(|_| p)) {
             Ok(p) => self.pane = Some(p),
             Err(e) => log::line(&format!("vidrio: {}", e.message())),
         }
+        fresh
     }
 
     /// Orden de un elemento y cuál es entre los que la comparten.

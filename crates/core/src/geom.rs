@@ -27,12 +27,22 @@ impl Rect {
     pub fn covers(&self, o: &Rect) -> bool {
         self.x <= o.x && self.y <= o.y && self.right() >= o.right() && self.bottom() >= o.bottom()
     }
+    /// La parte que comparten, si la hay.
+    pub fn overlap(&self, o: &Rect) -> Option<Rect> {
+        let (x, y) = (self.x.max(o.x), self.y.max(o.y));
+        let (w, h) = (self.right().min(o.right()) - x, self.bottom().min(o.bottom()) - y);
+        (w > 0 && h > 0).then_some(Rect::new(x, y, w, h))
+    }
     /// Si alguna esquina sigue donde estaba. Al tirar de un borde de una ventana siempre queda
     /// una; al moverla entera, ninguna.
     pub fn keeps_corner(&self, now: &Rect) -> bool {
         let same = |a: i32, b: i32| (a - b).abs() <= 4;
         (same(self.x, now.x) || same(self.right(), now.right()))
             && (same(self.y, now.y) || same(self.bottom(), now.bottom()))
+    }
+    /// Amplía el rectángulo por cada lado.
+    pub fn grow(&self, by: i32) -> Rect {
+        Rect::new(self.x - by, self.y - by, self.w + 2 * by, self.h + 2 * by)
     }
     /// Reduce el rectángulo por cada lado sin llegar nunca a tamaño nulo.
     pub fn inset(&self, by: i32) -> Rect {
@@ -122,6 +132,17 @@ mod tests {
         }
         // Al pasar a otro monitor cambia también de tamaño.
         assert!(!r.keeps_corner(&Rect::new(1930, 60, 750, 450)));
+    }
+
+    #[test]
+    fn lo_que_comparten() {
+        let r = Rect::new(-10, 0, 100, 50);
+        assert_eq!(r.overlap(&Rect::new(40, 20, 100, 100)), Some(Rect::new(40, 20, 50, 30)));
+        assert_eq!(r.overlap(&Rect::new(0, 10, 5, 5)), Some(Rect::new(0, 10, 5, 5)));
+        // Tocarse por un borde no es compartir nada.
+        assert_eq!(r.overlap(&Rect::new(90, 0, 10, 10)), None);
+        assert_eq!(r.overlap(&Rect::new(0, 50, 10, 10)), None);
+        assert_eq!(r.grow(5), Rect::new(-15, -5, 110, 60));
     }
 
     #[test]

@@ -90,7 +90,7 @@ impl App {
             _ => {
                 let Ok(mut surface) = Surface::panel(monitor, scale, false) else { return };
                 surface.hover = self.look.hover();
-                surface.glass = self.glass.clone();
+                surface.glass = self.glazier.glass.clone();
                 surface.animated = self.pace() > 0.0;
                 surface.alpha = 0;
                 let mut seen = Track::new(0.0);

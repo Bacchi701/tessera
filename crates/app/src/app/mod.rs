@@ -10,7 +10,8 @@ mod start;
 mod transitions;
 
 use crate::animator::{self, Batch, Msg, STATS};
-use crate::glass::{self, Glass, Style};
+use crate::glass::Style;
+use crate::glazier::{Glazier, NoGlass};
 use crate::index::Index;
 use crate::input::{self, Keys, Shortcut, TILED};
 use crate::recovery::{self, Mark};
@@ -25,7 +26,6 @@ use menu::{About, At};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::rc::Rc;
 use std::sync::Weak;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -94,6 +94,8 @@ const T_FOLLOW: usize = 14;
 const T_MENU: usize = 15;
 const T_TUCK: usize = 16;
 const T_PREVIEW: usize = 17;
+const T_GLASS: usize = 18;
+const T_FRONT: usize = 19;
 
 /// Lo que se da a un programa ocupado para enseñar u ocultar su ventana.
 const TURN: Duration = Duration::from_secs(5);
@@ -234,27 +236,6 @@ fn fatal(text: &str) {
     unsafe { MessageBoxW(None, PCWSTR(wide(text).as_ptr()), w!("Tessera"), MB_ICONERROR | MB_OK) };
 }
 
-/// Por qué no hay vidrio aunque esté pedido.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum NoGlass {
-    /// Ahorro de energía.
-    Saver,
-    /// Windows tiene apagados los «Efectos de transparencia».
-    Opaque,
-    /// Windows dice que en este equipo los pagaría el procesador.
-    Slow,
-}
-
-impl NoGlass {
-    fn reason(self) -> &'static str {
-        match self {
-            NoGlass::Saver => "lo apaga el ahorro de energía",
-            NoGlass::Opaque => "Windows tiene apagada la transparencia",
-            NoGlass::Slow => "la tarjeta gráfica no puede ahora",
-        }
-    }
-}
-
 struct App {
     main: HWND,
     settings: Settings,
@@ -266,12 +247,12 @@ struct App {
     data: Data,
     sampler: Sampler,
     renderer: Renderer,
-    /// Lo que hace el vidrio, si está puesto, y el aspecto de los paneles que le toca.
-    glass: Option<Rc<Glass>>,
-    /// Cuándo dejó de poder ponerse.
-    glass_lost: Option<Instant>,
+    glazier: Glazier,
+    /// Ya está previsto mirar qué tiene detrás el vidrio.
+    glass_due: bool,
     /// Lo que impedía el vidrio la última vez que se miró.
     no_glass: Option<NoGlass>,
+    /// El aspecto de los paneles, que cambia si van sobre vidrio.
     look: Look,
     placed: Vec<Placed>,
     tray: Tray,
@@ -287,6 +268,8 @@ struct App {
     /// Dónde estaba al dejar de escuchar si se mueve.
     seen_at: Option<Rect>,
     foreground: isize,
+    /// Si hay que volver a mirar cuál está delante aún otra vez.
+    look_twice: bool,
     hotkeys: Vec<Command>,
     /// Los que atiende el gancho del teclado, porque Windows no deja registrarlos.
     hooked: Vec<(Chord, Command)>,
@@ -427,8 +410,8 @@ impl App {
                 data: Data::default(),
                 sampler,
                 renderer,
-                glass: None,
-                glass_lost: None,
+                glazier: Glazier::new("vidrio.json"),
+                glass_due: false,
                 no_glass: None,
                 look: settings.look.clone(),
                 placed: vec![],
@@ -442,6 +425,7 @@ impl App {
                 moves_hook: None,
                 seen_at: None,
                 foreground: 0,
+                look_twice: false,
                 hotkeys: vec![],
                 hooked: vec![],
                 hidden: HashSet::new(),
@@ -546,7 +530,7 @@ impl App {
         for h in win::top_level().into_iter().rev() {
             self.try_add(id(h));
         }
-        self.on_foreground();
+        self.on_foreground(unsafe { GetForegroundWindow() });
         self.arrange(false);
         self.load_index();
         self.update_index();
@@ -842,6 +826,10 @@ impl App {
                 self.open_menu(About::Tessera, At::Point(p.x, p.y));
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => self.timer(T_SCREENS, 200),
+            WM_DWMCOMPOSITIONCHANGED => {
+                self.glazier.fell();
+                self.timer(T_SCREENS, 200);
+            }
             WM_WTSSESSION_CHANGE => {
                 match wp as u32 {
                     WTS_SESSION_LOCK => self.activity.locked = true,
@@ -880,10 +868,13 @@ impl App {
                 self.data.snap.time = sample::now();
                 self.schedule_clock();
                 self.paint();
+                self.follow_glass();
             }
             T_SAMPLE => {
                 self.sample();
                 self.paint();
+                // Ya que está despierto: solo avisa de cómo se mueve la ventana activa.
+                self.follow_glass();
             }
             T_CHECK => {
                 self.stop_timer(T_CHECK);
@@ -931,10 +922,21 @@ impl App {
             T_MENU => self.menu_waited(),
             T_TUCK => self.tuck_bars(),
             T_PREVIEW => self.preview_due(),
+            T_GLASS => self.follow_glass(),
             T_STAGE => self.end_transition(),
             T_VERIFY => {
                 self.stop_timer(T_VERIFY);
                 self.verify();
+                self.recheck_foreground();
+                self.follow_glass();
+            }
+            T_FRONT => {
+                self.stop_timer(T_FRONT);
+                self.recheck_foreground();
+                // Si su programa está ocupado, tarda más.
+                if std::mem::take(&mut self.look_twice) {
+                    self.timer(T_FRONT, 500);
+                }
             }
             T_SCREENS => {
                 self.stop_timer(T_SCREENS);
@@ -959,6 +961,13 @@ impl App {
             | EVENT_OBJECT_UNCLOAKED => self.app_window_changed(h),
             _ => {}
         }
+        match (event, &self.glazier.glass) {
+            (EVENT_OBJECT_NAMECHANGE, _) | (_, None) => {}
+            // Lo que pasa dentro de una ventana no cambia cuáles hay.
+            _ if win::style(win::hwnd(h)).0.contains(WS_CHILD) => {}
+            (EVENT_OBJECT_LOCATIONCHANGE, Some(g)) if g.moved(win::hwnd(h)).is_ok() => {}
+            _ => self.glance_soon(),
+        }
         // Ya ha hecho lo que se le mandó.
         if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE)
             && self.hidden.contains(&h) == (event == EVENT_OBJECT_HIDE)
@@ -966,7 +975,15 @@ impl App {
             self.turning.remove(&h);
         }
         match event {
-            EVENT_SYSTEM_FOREGROUND => self.on_foreground(),
+            EVENT_SYSTEM_FOREGROUND => {
+                let now = unsafe { GetForegroundWindow() };
+                self.on_foreground(now);
+                // A veces avisa antes de que la ventana esté delante, y no lo repite.
+                if id(now) != h {
+                    self.look_twice = true;
+                    self.timer(T_FRONT, 60);
+                }
+            }
             EVENT_OBJECT_DESTROY => {
                 if self.forget(h) || self.overview_shows(h) {
                     self.arrange(true);
@@ -978,7 +995,7 @@ impl App {
             EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZEEND => {
                 if !self.wm.is_managed(h) && self.try_add(h) {
                     if id(unsafe { GetForegroundWindow() }) == h {
-                        self.on_foreground();
+                        self.on_foreground(win::hwnd(h));
                     }
                     self.arrange(true);
                 } else if self.hidden.contains(&h) {
@@ -1119,7 +1136,7 @@ impl App {
         if let Some(o) = v.opacity {
             self.opacity.insert(h, o);
         }
-        self.style(h, false);
+        self.style(h, h == self.foreground);
         if !float && self.settings.tuning.tiling && unsafe { IsZoomed(w) }.as_bool() {
             unsafe {
                 let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -1239,13 +1256,30 @@ impl App {
         }
     }
 
-    fn on_foreground(&mut self) {
+    /// Mira cuál es la ventana activa, por si su aviso aún no ha llegado o llegó antes de tiempo.
+    /// Hace falta antes de actuar sobre ella y antes de anotar a cuál devolver el teclado.
+    pub(super) fn recheck_foreground(&mut self) {
         let w = unsafe { GetForegroundWindow() };
-        // Sin primer plano (transición) o una ventana propia: nada que cambiar.
-        if w.is_invalid() || win::pid(w) == std::process::id() || win::class(w) == programs::OWNER {
+        // Una que se acaba de ocultar puede seguir siendo la activa un momento. Atenderla ahora
+        // desharía el cambio de escritorio que la ocultó.
+        if id(w) != self.foreground && !self.hidden.contains(&id(w)) {
+            self.on_foreground(w);
+        }
+    }
+
+    /// `w` es la ventana activa.
+    fn on_foreground(&mut self, w: HWND) {
+        let pid = win::pid(w);
+        // Ninguna o una propia: nada que cambiar.
+        if pid == 0 || pid == std::process::id() || win::class(w) == programs::OWNER {
             return;
         }
         let h = id(w);
+        // Al ocultar la activa, Windows elige otra, que puede ser la siguiente por ocultar. No
+        // la ha pedido nadie, y volver a su escritorio desharía el cambio.
+        if self.hidden.contains(&h) && self.is_turning(h) {
+            return;
+        }
         self.leave_panel();
         self.leave_overview(Some(h));
         if let Some(i) = &self.icons {
@@ -1603,50 +1637,62 @@ impl App {
         });
     }
 
-    /// Pone o quita el vidrio, según lo que se pida y lo que Windows permita ahora.
     /// Lo que impide ahora mismo que haya vidrio, aunque esté pedido.
     fn no_glass(&self) -> Option<NoGlass> {
-        if self.activity.battery_saver {
-            Some(NoGlass::Saver)
-        } else if !tweaks::is_transparent() {
-            Some(NoGlass::Opaque)
-        } else if !glass::is_fast() {
-            Some(NoGlass::Slow)
-        } else {
-            None
+        NoGlass::now(self.activity.battery_saver)
+    }
+
+    /// Ha cambiado qué ventanas hay. Suelen venir varios avisos seguidos: se mira una vez.
+    fn glance_soon(&mut self) {
+        if !std::mem::replace(&mut self.glass_due, true) {
+            self.timer(T_GLASS, 30);
         }
     }
 
+    /// Mira qué ventanas hay detrás del vidrio.
+    fn follow_glass(&mut self) {
+        self.stop_timer(T_GLASS);
+        self.glass_due = false;
+        match self.glazier.look() {
+            Ok(false) => {}
+            Ok(true) => self.timer(T_GLASS, 1000),
+            Err(e) => {
+                log::line(&format!("vidrio: {e}"));
+                self.refresh_glass();
+            }
+        }
+    }
+
+    /// Pone o quita el vidrio, según lo que se pida y lo que Windows permita ahora.
     fn refresh_glass(&mut self) {
         let g = self.settings.glass;
-        let style = Style { tone: self.settings.look.background, saturation: g.saturation };
         let why = self.no_glass().filter(|_| g.enabled);
         let changed = why != self.no_glass;
         if changed {
             self.no_glass = why;
             log::line(&format!("vidrio: {}", why.map_or("nada lo impide", NoGlass::reason)));
         }
-        let wanted = g.enabled && why.is_none();
-        let had = self.glass.is_some();
-        if !wanted {
-            self.glass = None;
-        } else if self.glass.as_ref().is_none_or(|g| g.style != style) {
-            self.glass = Glass::new(style).map(Rc::new).inspect_err(|e| log::line(&format!("sin vidrio: {e}"))).ok();
+        let style = Style { kind: g.style, tone: self.settings.look.background, saturation: g.saturation };
+        self.glazier.set((g.enabled && why.is_none()).then_some(style));
+        if self.overview.is_some() {
+            self.show_through();
         }
-        if had && self.glass.is_none() {
-            self.glass_lost = Some(Instant::now());
-        }
-        // Mientras el compositor se reinicia dice que no puede: se le pregunta un rato más.
-        let recent = self.glass_lost.is_some_and(|t| t.elapsed() < Duration::from_secs(20));
-        if g.enabled && self.glass.is_none() && recent {
-            self.timer(T_SCREENS, 5000);
+        if self.glazier.glass.is_some() {
+            // Para comprobar que se ha puesto bien; lo de detrás ya lo ha mirado.
+            self.glass_due = false;
+            self.timer(T_GLASS, 1000);
+        } else if g.enabled && self.glazier.is_waiting() {
+            self.timer(T_SCREENS, 2000);
         }
         let solid = &self.settings.look;
-        let look = if self.glass.is_some() { solid.over_glass(g.panels) } else { solid.clone() };
+        let look = match &self.glazier.glass {
+            Some(made) => solid.over_glass(made.style.kind.tint(g.panels)),
+            None => solid.clone(),
+        };
         let old = std::mem::replace(&mut self.look, look);
         self.dress();
         for s in self.panel.iter_mut().map(|p| &mut p.surface).chain(self.overview.iter_mut().map(|o| &mut o.surface)) {
-            (s.glass, s.hover) = (self.glass.clone(), self.look.hover());
+            (s.glass, s.hover) = (self.glazier.glass.clone(), self.look.hover());
         }
         if old != self.look {
             self.paint();
@@ -1686,6 +1732,7 @@ impl App {
     }
 
     fn run_command(&mut self, cmd: &Command) {
+        self.recheck_foreground();
         // Con la vista general abierta, lo que no sea cosa del sonido sale antes de ella.
         let stays = matches!(cmd, Command::Overview | Command::Volume(_) | Command::Mute | Command::Media(_));
         if !stays {
@@ -2099,7 +2146,8 @@ impl App {
             "frames": STATS.frames.load(Relaxed),
             "last_frame_us": STATS.last_interval_us.load(Relaxed),
             "activity": self.activity,
-            "glass": self.glass.is_some(),
+            "glass": self.glazier.glass.is_some(),
+            "glass_style": self.glazier.glass.as_ref().map(|g| format!("{:?}", g.style.kind).to_lowercase()),
             "no_glass": self.no_glass.map(NoGlass::reason),
         })
     }
@@ -2113,6 +2161,10 @@ fn listen(hook: &mut Option<HWINEVENTHOOK>, event: u32, w: HWND) {
         }
         let mut pid = 0;
         let thread = GetWindowThreadProcessId(w, Some(&mut pid));
+        if thread == 0 {
+            // Ya no existe. Sin decir de quién, avisarían todas.
+            return;
+        }
         let new = SetWinEventHook(event, event, None, Some(on_win_event), pid, thread, WINEVENT_OUTOFCONTEXT);
         *hook = (!new.is_invalid()).then_some(new);
     }

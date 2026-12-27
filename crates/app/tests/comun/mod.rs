@@ -23,14 +23,18 @@ pub struct Tessera {
 
 impl Tessera {
     pub fn start(config: &str) -> Self {
-        Self::launch(config, false)
+        Self::launch(config, false, None)
+    }
+    /// Como si una vez anterior hubiera dejado un archivo en su carpeta.
+    pub fn start_after(config: &str, name: &str, text: &str) -> Self {
+        Self::launch(config, false, Some((name, text)))
     }
     /// Con los permisos de un programa corriente, aunque la prueba sea de
     /// administrador: así Windows le impide tocar las ventanas de la prueba.
     pub fn start_limited(config: &str) -> Self {
-        Self::launch(config, true)
+        Self::launch(config, true, None)
     }
-    fn launch(config: &str, limited: bool) -> Self {
+    fn launch(config: &str, limited: bool, left: Option<(&str, &str)>) -> Self {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
@@ -38,6 +42,9 @@ impl Tessera {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("tessera.toml"), config).unwrap();
+        if let Some((name, text)) = left {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
         // El cliente del canal y el programa comparten estas carpetas.
         unsafe {
             std::env::set_var("TESSERA_CONFIG_DIR", &dir);
@@ -362,6 +369,27 @@ pub fn contrast(r: Rect) -> u32 {
         (low, high) = (low.min(now), high.max(now));
     }
     high - low
+}
+
+/// El proceso que compone la pantalla. Lo que le cuesta un vidrio no sale en el gasto de
+/// Tessera; sin tarjeta gráfica, lo paga entero el procesador.
+pub fn compositor() -> u32 {
+    let script = "Get-Process dwm | ? SessionId -eq (Get-Process -Id $PID).SessionId | % Id";
+    let out = Command::new("powershell").args(["-NoProfile", "-Command", script]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+}
+
+/// Lo que ha trabajado un proceso, en milisegundos de procesador.
+pub fn cpu_ms(pid: u32) -> f64 {
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap();
+        let (mut a, mut b, mut kernel, mut user) = Default::default();
+        GetProcessTimes(h, &mut a, &mut b, &mut kernel, &mut user).unwrap();
+        let _ = CloseHandle(h);
+        let ms = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 / 10_000.0;
+        ms(kernel) + ms(user)
+    }
 }
 
 fn screen_bmp() -> Vec<u8> {

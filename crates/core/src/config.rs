@@ -94,20 +94,38 @@ impl Default for Animations {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GlassStyle {
+    /// Claro, con los bordes que doblan lo de detrás como una lente.
+    #[default]
+    Liquid,
+    /// Esmerilado, muy desenfocado.
+    Frosted,
+}
+
 /// Fondos que dejan ver, desenfocado, lo que hay detrás.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Glass {
     pub enabled: bool,
+    pub style: GlassStyle,
     /// Cuánto lo tapa el color del tema en la barra y en los paneles, de 0 a 1.
     pub bar: f32,
     pub panels: f32,
     /// Viveza de los colores de detrás.
     pub saturation: f32,
 }
+impl GlassStyle {
+    /// Lo que de verdad se pone de color sobre el vidrio. El líquido ya recoge la luz por su
+    /// cuenta: con la mitad se lee igual y se ve más lo de detrás.
+    pub fn tint(self, cover: f32) -> f32 {
+        if self == GlassStyle::Liquid { cover / 2.0 } else { cover }
+    }
+}
 impl Default for Glass {
     fn default() -> Self {
-        Self { enabled: true, bar: 0.3, panels: 0.4, saturation: 1.6 }
+        Self { enabled: true, style: GlassStyle::Liquid, bar: 0.3, panels: 0.4, saturation: 1.6 }
     }
 }
 
@@ -854,6 +872,7 @@ mod tests {
     #[test]
     fn lo_nuevo_viene_encendido_en_una_configuracion_anterior() {
         let s = Settings::parse("").unwrap();
+        assert_eq!((s.glass.style, s.glass.style.tint(0.3)), (GlassStyle::Liquid, 0.15));
         assert!(s.glass.enabled && s.keyboard.win_shortcuts && s.keyboard.hold_for_help);
         assert_eq!(s.win_keys.len(), WIN_KEYS.len() + 18);
         assert_eq!(s.shortcut(&Command::App(2)), "Win+3");

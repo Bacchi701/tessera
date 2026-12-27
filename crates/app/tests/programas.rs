@@ -7,6 +7,7 @@ mod comun;
 use comun::*;
 use std::process::Command;
 use std::time::Duration;
+use tessera_app::programs;
 use tessera_app::win::{self, hwnd, id};
 use tessera_core::config::DEFAULT;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -101,6 +102,11 @@ fn programas_reales() {
         let start = std::time::Instant::now();
         while listed().contains(&h) && start.elapsed() < Duration::from_secs(4) {
             std::thread::sleep(Duration::from_millis(100));
+        }
+        // La pregunta de dxdiag no se deja cerrar, y se quedaría delante en las demás pruebas.
+        if listed().contains(&h) && win::exe_path(w).to_lowercase().ends_with(&format!(r"\{exe}")) {
+            println!("{exe}: no se cierra, se termina");
+            programs::kill(win::pid(w)).unwrap();
         }
     }
     for h in listed().into_iter().filter(|h| !before.contains(h)) {
