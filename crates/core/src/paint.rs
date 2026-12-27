@@ -77,12 +77,38 @@ pub struct Paper<'a> {
     pub area: Rect,
 }
 
+impl Paper<'_> {
+    fn row(&mut self, y: i32, from: i32, to: i32) -> &mut [Dot] {
+        let a = &self.area;
+        let start = (y - a.y) as usize * a.w as usize;
+        &mut self.dots[start + (from - a.x) as usize..start + (to - a.x) as usize]
+    }
+
+    /// Pone una mancha con su origen en `at`, sin salirse de `clip`, que está dentro del papel.
+    pub fn stain(&mut self, s: &Stain, at: (i32, i32), inks: &Inks, clip: Rect) {
+        let long = match &s.ink {
+            Ink::Cover(v) => v.len(),
+            Ink::Dots(v) => v.len(),
+        };
+        let all = Rect::new(at.0 + s.x, at.1 + s.y, s.w as i32, (long / s.w.max(1)) as i32);
+        let Some(r) = all.overlap(&clip) else { return };
+        for y in r.y..r.bottom() {
+            let start = (y - all.y) as usize * s.w + (r.x - all.x) as usize;
+            let row = self.row(y, r.x, r.right());
+            match &s.ink {
+                Ink::Cover(v) => row.iter_mut().zip(&v[start..]).for_each(|(to, c)| over(to, inks[*c as usize])),
+                Ink::Dots(v) => row.iter_mut().zip(&v[start..]).for_each(|(to, dot)| over(to, *dot)),
+            }
+        }
+    }
+}
+
 /// Vuelve a pintar una zona, en píxeles de la ventana.
 pub fn paint(on: &mut Paper, ops: &[Op], scale: f32, zone: Rect, from: &dyn Source) {
     let Some(zone) = zone.overlap(&on.area) else { return };
     let mut b = Brush { on, clip: zone, scale, by: 0.0, ramp: None };
     for y in zone.y..zone.bottom() {
-        b.row(y, zone.x, zone.right()).fill([0; 4]);
+        b.on.row(y, zone.x, zone.right()).fill([0; 4]);
     }
     for op in ops {
         if let Op::Scroll(list) = op {
@@ -107,12 +133,6 @@ struct Brush<'a, 'b> {
 }
 
 impl Brush<'_, '_> {
-    fn row(&mut self, y: i32, from: i32, to: i32) -> &mut [Dot] {
-        let a = &self.on.area;
-        let start = (y - a.y) as usize * a.w as usize;
-        &mut self.on.dots[start + (from - a.x) as usize..start + (to - a.x) as usize]
-    }
-
     /// De la ventana a los píxeles.
     fn at(&self, (x, y): (f32, f32)) -> (f32, f32) {
         (x * self.scale, y * self.scale - self.by)
@@ -157,7 +177,7 @@ impl Brush<'_, '_> {
                 let inks = from.inks(*color);
                 let (scale, by) = (self.scale, self.by);
                 let text = Written { rect: *rect, text, font, color: *color, align: *align, scale, by };
-                from.letters(&text, &mut |stain, x, y| self.stain(stain, x + stain.x, y + stain.y, &inks, clip));
+                from.letters(&text, &mut |s, x, y| self.on.stain(s, (x, y), &inks, clip));
             }
             Op::Scroll(_) => {}
         }
@@ -174,7 +194,7 @@ impl Brush<'_, '_> {
             let same = inked(a);
             let end = s.alike(y).min(all.bottom());
             for y in y..end {
-                let (left, rest) = self.row(y, all.x, all.right()).split_at_mut((a - all.x) as usize);
+                let (left, rest) = self.on.row(y, all.x, all.right()).split_at_mut((a - all.x) as usize);
                 let (middle, right) = rest.split_at_mut((b - a) as usize);
                 left.iter_mut().chain(right).zip(&sides).for_each(|(to, ink)| over(to, *ink));
                 spread(middle, same);
@@ -212,7 +232,7 @@ impl Brush<'_, '_> {
             let same = if a < b { cover(a) } else { 0 };
             let end = out.alike(y).min(within.alike(y)).min(all.bottom());
             for y in y..end {
-                let row = self.row(y, all.x, all.right());
+                let row = self.on.row(y, all.x, all.right());
                 let mut dot = |x: i32, cover: u8| put(&mut row[(x - all.x) as usize], ink(x, y), cover);
                 sides.iter().for_each(|(x, cover)| dot(*x, *cover));
                 if same > 0 {
@@ -255,7 +275,7 @@ impl Brush<'_, '_> {
         for y in all.y..all.bottom() {
             let py = y as f32 + 0.5 - cy;
             let hole = within.calm(py.abs());
-            let row = self.row(y, all.x, all.right());
+            let row = self.on.row(y, all.x, all.right());
             for (x, dot) in (all.x..).zip(row) {
                 let px = x as f32 + 0.5 - cx;
                 if px.abs() >= hole {
@@ -277,7 +297,7 @@ impl Brush<'_, '_> {
         if exact && s.x1 - s.x0 == side as f32 && s.y1 - s.y0 == side as f32 {
             for y in all.y..all.bottom() {
                 let start = (y - s.y0 as i32) as usize * side + (all.x - s.x0 as i32) as usize;
-                for (to, dot) in self.row(y, all.x, all.right()).iter_mut().zip(&dots[start..]) {
+                for (to, dot) in self.on.row(y, all.x, all.right()).iter_mut().zip(&dots[start..]) {
                     put(to, *dot, alpha);
                 }
             }
@@ -291,7 +311,7 @@ impl Brush<'_, '_> {
         };
         for y in all.y..all.bottom() {
             let (up, down, v) = between(y, s.y0, s.y1);
-            let row = self.row(y, all.x, all.right());
+            let row = self.on.row(y, all.x, all.right());
             for (x, to) in (all.x..).zip(row) {
                 let (left, right, u) = between(x, s.x0, s.x1);
                 let mix = |a: Dot, b: Dot, t: f32| -> [f32; 4] {
@@ -329,7 +349,7 @@ impl Brush<'_, '_> {
             let highest = tops.iter().fold(base, |a, b| a.min(*b));
             for y in floor(highest).max(all.y)..all.bottom() {
                 let cover = part(tops.iter().map(|t| lap(y, *t, base)).sum::<f32>() * wide);
-                put(&mut self.row(y, x, x + 1)[0], faint, cover);
+                put(&mut self.on.row(y, x, x + 1)[0], faint, cover);
             }
         }
         self.line(&[points.to_vec()], 1.5, ink(color), all);
@@ -384,23 +404,6 @@ impl Brush<'_, '_> {
                     }
                     at += area.w as usize;
                 }
-            }
-        }
-    }
-
-    fn stain(&mut self, s: &Stain, x: i32, y: i32, inks: &Inks, clip: Rect) {
-        let long = match &s.ink {
-            Ink::Cover(v) => v.len(),
-            Ink::Dots(v) => v.len(),
-        };
-        let all = Rect::new(x, y, s.w as i32, (long / s.w.max(1)) as i32);
-        let Some(r) = all.overlap(&clip) else { return };
-        for py in r.y..r.bottom() {
-            let start = (py - y) as usize * s.w + (r.x - x) as usize;
-            let row = self.row(py, r.x, r.right());
-            match &s.ink {
-                Ink::Cover(v) => row.iter_mut().zip(&v[start..]).for_each(|(to, c)| over(to, inks[*c as usize])),
-                Ink::Dots(v) => row.iter_mut().zip(&v[start..]).for_each(|(to, dot)| over(to, *dot)),
             }
         }
     }

@@ -268,7 +268,7 @@ impl Home {
                 self.pictures = index.pictures();
             }
             if let Some(p) = self.pictures.as_mut().and_then(|p| p.get(*i)) {
-                r.add_image(image, &p);
+                r.add_image(image, p);
             }
         }
     }

@@ -697,7 +697,7 @@ impl Window {
             self.watch_behind();
             if !seen {
                 self.close_menu();
-                self.surface.sleep(&self.renderer);
+                self.surface.sleep();
                 surface::give_back();
             }
             p.on(Input::Seen(seen), self);
