@@ -49,6 +49,30 @@ pub struct State {
 }
 
 impl State {
+    fn new(root: &[u8], toward: Vec<Box<[u8]>>) -> State {
+        State {
+            tree: Tree::new(root),
+            largest: Largest::new(LARGEST),
+            denied: 0,
+            done: false,
+            missing: false,
+            here: ROOT,
+            toward: toward.into(),
+            todo: vec![ROOT],
+            last: vec![],
+            seen: HashMap::new(),
+            busy: 0,
+            stop: false,
+        }
+    }
+
+    /// Lo que falte por leer de esa carpeta es lo siguiente.
+    pub fn hurry(&mut self, id: Id) {
+        let tree = &self.tree;
+        // Se empieza por el final.
+        self.todo.sort_by_cached_key(|t| tree.is_in(*t, id));
+    }
+
     /// Ya se sabe cuál es la que se quiere ver, o que no está.
     pub fn is_settled(&self) -> bool {
         self.toward.is_empty()
@@ -91,20 +115,7 @@ impl Walk {
     }
 
     fn from(root: &Path, windows: PathBuf, toward: Vec<Box<[u8]>>, ready: impl Fn() + Send + Sync + 'static) -> Walk {
-        let state = State {
-            tree: Tree::new(root.as_os_str().as_encoded_bytes()),
-            largest: Largest::new(LARGEST),
-            denied: 0,
-            done: false,
-            missing: false,
-            here: ROOT,
-            toward: toward.into(),
-            todo: vec![ROOT],
-            last: vec![],
-            seen: HashMap::new(),
-            busy: 0,
-            stop: false,
-        };
+        let state = State::new(root.as_os_str().as_encoded_bytes(), toward);
         let (state, more) = (Mutex::new(state), Condvar::new());
         let shared = Arc::new(Shared { state, more, windows, ready: Box::new(ready) });
         // Casi todo el tiempo es esperar al disco, y los que no tienen aguja atienden a muchos a la vez.
@@ -669,6 +680,19 @@ pub mod tests {
             assert!(s.is_settled());
             assert_eq!(&s.path(s.here), found);
         }
+    }
+
+    #[test]
+    fn la_que_se_mira_se_lee_antes() {
+        let mut s = State::new(b"C:\\", vec![]);
+        let top: Vec<Id> = s.tree.read(ROOT, &["a", "b", "c"].map(|n| n.as_bytes()), 0, 0).collect();
+        let deep: Vec<Id> = s.tree.read(top[0], &["x", "y"].map(|n| n.as_bytes()), 0, 0).collect();
+        // La última es la primera que se lee.
+        s.todo = vec![top[1], deep[0], top[2], deep[1]];
+        s.hurry(top[0]);
+        assert_eq!(s.todo, [top[1], top[2], deep[0], deep[1]]);
+        s.hurry(top[1]);
+        assert_eq!(s.todo, [top[2], deep[0], deep[1], top[1]]);
     }
 
     #[test]

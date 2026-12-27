@@ -129,9 +129,18 @@ impl Tree {
 
     /// De la raíz a ella, las dos incluidas.
     pub fn chain(&self, id: Id) -> Vec<Id> {
-        let mut all: Vec<Id> = std::iter::successors(Some(id), |i| (*i != ROOT).then(|| self.at(*i).parent)).collect();
+        let mut all: Vec<Id> = self.up(id).collect();
         all.reverse();
         all
+    }
+
+    /// Es esa carpeta, o está dentro de ella.
+    pub fn is_in(&self, id: Id, folder: Id) -> bool {
+        self.up(id).any(|i| i == folder)
+    }
+
+    fn up(&self, id: Id) -> impl Iterator<Item = Id> {
+        std::iter::successors(Some(id), |i| (*i != ROOT).then(|| self.at(*i).parent))
     }
 
     pub fn path(&self, id: Id) -> Vec<u8> {
@@ -312,6 +321,8 @@ mod tests {
         assert_eq!(t.children(ana).count(), 0);
         assert_eq!((t.path(ana), t.path(ROOT)), (br"C:\Users\Ana".to_vec(), br"C:\".to_vec()));
         assert_eq!(names(&t, t.chain(ana).into_iter()), [r"C:\", "Users", "Ana"]);
+        assert_eq!([ROOT, users, ana, windows].map(|i| t.is_in(ana, i)), [true, true, true, false]);
+        assert!(!t.is_in(users, ana));
         assert_eq!(t.folders(), 4);
     }
 

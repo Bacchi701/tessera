@@ -22,8 +22,10 @@ const LIST: usize = 1000;
 const REST: Duration = Duration::from_secs(10);
 
 /// Lo que se pide dibujar.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Ask {
+    /// De qué recorrido es la carpeta: sus números no valen en otro.
+    pub turn: u32,
     pub id: Id,
     /// El hueco, en puntos, y los píxeles que tiene cada uno.
     pub room: (f32, f32),
@@ -211,7 +213,7 @@ mod tests {
     }
 
     fn ask(id: Id) -> Ask {
-        Ask { id, room: ROOM, scale: 1.5, look: look(), spanish: true, hidden: 0 }
+        Ask { turn: 1, id, room: ROOM, scale: 1.5, look: look(), spanish: true, hidden: 0 }
     }
 
     fn painter() -> (Painter, Arc<Mutex<u32>>) {

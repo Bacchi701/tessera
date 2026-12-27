@@ -6,10 +6,12 @@ use std::path::PathBuf;
 use tessera_app::programs::{self, How};
 use tessera_app::trash::{Doomed, End, No};
 use tessera_app::{frame, log, replace};
+use tessera_core::disk::Guard;
 use tessera_core::disk_view::{question, refusal};
 use windows::Win32::System::Com::*;
+use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, Result};
+use windows::core::{GUID, HSTRING, Result};
 
 const ORDER: &str = "--papelera";
 /// Con este código termina el proceso si se ha borrado para siempre: Windows lo ofrece cuando ve que
@@ -85,9 +87,70 @@ fn ask(t: &Target) -> Result<End> {
     Ok(End::Kept)
 }
 
+/// Lo que no se ofrece borrar en este equipo.
+pub fn guard() -> Guard {
+    let place = |id: &GUID| unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None).ok()?;
+        let path = p.to_string().ok();
+        CoTaskMemFree(Some(p.0.cast()));
+        path
+    };
+    let all = |ids: &[GUID]| ids.iter().filter_map(place).collect::<Vec<_>>();
+    // De los datos de los programas, los de Windows y los de las aplicaciones de la Tienda.
+    let own = [
+        (FOLDERID_LocalAppData, "Microsoft"),
+        (FOLDERID_LocalAppData, "Packages"),
+        (FOLDERID_RoamingAppData, "Microsoft"),
+        (FOLDERID_LocalAppDataLow, "Microsoft"),
+    ];
+    let own = own.iter().filter_map(|(id, name)| place(id).map(|p| format!(r"{p}\{name}")));
+    let closed = [FOLDERID_Windows, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_ProgramData];
+    let kept = [
+        FOLDERID_UserProfiles,
+        FOLDERID_Profile,
+        FOLDERID_Public,
+        FOLDERID_Desktop,
+        FOLDERID_Documents,
+        FOLDERID_Downloads,
+        FOLDERID_Pictures,
+        FOLDERID_Music,
+        FOLDERID_Videos,
+        FOLDERID_OneDrive,
+        FOLDERID_LocalAppData,
+        FOLDERID_LocalAppDataLow,
+        FOLDERID_RoamingAppData,
+    ];
+    Guard::new(all(&closed).into_iter().chain(own), all(&kept))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ni_lo_de_windows_ni_las_carpetas_de_cada_uno_se_ofrecen_borrar() {
+        let g = guard();
+        let at = |name: &str, rest: &str| format!("{}{rest}", std::env::var(name).unwrap());
+        for no in [
+            at("SystemRoot", ""),
+            at("SystemRoot", r"\System32\drivers"),
+            at("ProgramFiles", r"\Algo"),
+            at("ProgramData", r"\Algo"),
+            at("USERPROFILE", ""),
+            at("USERPROFILE", r"\Desktop"),
+            at("APPDATA", ""),
+            at("APPDATA", r"\Microsoft\Windows"),
+            at("LOCALAPPDATA", ""),
+            at("LOCALAPPDATA", r"\Packages\Algo"),
+        ] {
+            assert!(!g.allows(&no), "{no}");
+        }
+        for yes in
+            [at("USERPROFILE", r"\Desktop\viejo.zip"), at("LOCALAPPDATA", r"\Temp\algo"), r"D:\Juegos\uno".into()]
+        {
+            assert!(g.allows(&yes), "{yes}");
+        }
+    }
 
     #[test]
     fn lo_que_se_manda_borrar_va_y_vuelve() {
