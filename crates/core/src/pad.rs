@@ -72,6 +72,8 @@ pub struct Pad {
     done: i32,
     /// Se está pasando de página: al acabar tiene que verse el cursor.
     turning: bool,
+    /// El cursor se ha puesto sin saber si se veía.
+    is_lost: bool,
     /// La hora del último cuadro, si sigue moviéndose.
     since: Option<f64>,
     /// Lo que ha subido la lista en la que se pinta, en píxeles: así cada renglón sigue en su sitio de
@@ -92,9 +94,30 @@ impl Pad {
             glide: Track::new(0.0),
             done: 0,
             turning: false,
+            is_lost: false,
             since: None,
             by: 0,
         }
+    }
+
+    /// Pone otro texto en lugar del que había.
+    pub fn load(&mut self, text: Text) {
+        *self = Self { shape: self.shape, ..Self::new(text, Eol::Crlf) };
+    }
+
+    /// Lo que dice ahora su archivo, que lo ha cambiado otro. El cursor y lo que se ve siguen donde estaban.
+    pub fn renew(&mut self, text: Text) {
+        self.stop();
+        self.writer.renew(text);
+        (self.late, self.goal, self.hand) = (false, None, Hand::Idle);
+    }
+
+    /// Vuelve a elegir desde un sitio hasta otro, que es donde queda el cursor. Se verá en cuanto se
+    /// pinte.
+    pub fn recall(&mut self, from: usize, head: usize) {
+        self.place(from.into(), false);
+        self.place(head.into(), true);
+        self.is_lost = true;
     }
 
     pub fn fit(&mut self, shape: Shape) {
@@ -102,7 +125,12 @@ impl Pad {
     }
 
     pub fn view<'a>(&'a mut self, t: &'a dyn Typist) -> View<'a> {
-        self.page.on(self.writer.text(), t, self.shape)
+        let s = self.spot();
+        let mut v = self.page.on(self.writer.text(), t, self.shape);
+        if std::mem::take(&mut self.is_lost) {
+            v.reveal(s);
+        }
+        v
     }
 
     /// Dónde está el cursor.
@@ -788,6 +816,35 @@ mod tests {
         assert_eq!(p.writer.text().lines(), 201);
         assert_eq!(p.caret(T).unwrap().y, at.y);
         assert_eq!(p.writer.text().line_at(p.spot().at), 101);
+    }
+
+    #[test]
+    fn otro_texto_en_el_mismo_hueco() {
+        let lines = "línea\r\n".repeat(100);
+        let mut p = pad("algo");
+        p.write("x", T);
+        p.load(Text::new(lines.clone()));
+        assert_eq!((p.spot(), p.writer.can_undo(), p.writer.is_saved()), (0.into(), false, true));
+        // Se vuelve a donde se estaba la otra vez, y se ve.
+        p.recall(400, 416);
+        assert_eq!(p.writer.picked(), 400..416);
+        assert!(p.caret(T).is_some());
+        p.recall(416, 400);
+        assert_eq!((p.writer.picked(), p.writer.head()), (400..416, 400));
+        // Lo que ya no exista se queda lo más cerca posible.
+        p.recall(5000, 9000);
+        assert_eq!(p.writer.picked(), 800..800);
+        // Al cambiar el archivo no se mueve lo que se ve, aunque el cursor no esté ahí.
+        p.recall(400, 400);
+        p.caret(T);
+        p.wheel(-400.0, 0.0, 0.0);
+        p.step(0.0, T);
+        let top = |p: &mut Pad| p.view(T).seen()[0].piece.at.start;
+        let was = top(&mut p);
+        assert!(was > 0 && p.caret(T).is_none());
+        p.renew(Text::new(lines + "una más"));
+        assert_eq!((top(&mut p), p.spot()), (was, 400.into()));
+        assert!(p.caret(T).is_none() && p.writer.is_saved());
     }
 
     #[test]

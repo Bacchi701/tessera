@@ -20,6 +20,7 @@ pub mod cpu;
 pub mod dates;
 pub mod disk;
 pub mod disk_view;
+pub mod docs;
 pub mod edit;
 pub mod files;
 pub mod find;

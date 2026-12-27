@@ -4,13 +4,14 @@
 //! única excepción son los UTF-16 estropeados, y de esos se avisa.
 
 use crate::text::Text;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
 /// La página de códigos del español, el inglés y casi toda Europa occidental.
 pub const WESTERN: u16 = 1252;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     Utf8,
@@ -21,7 +22,7 @@ pub enum Kind {
 }
 
 /// Cómo está escrito un archivo.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Code {
     pub kind: Kind,
     /// Si empieza por la marca que dice cuál es, la «BOM».
@@ -95,46 +96,62 @@ fn unmarked(b: &[u8]) -> Option<(String, Kind)> {
     (!is_damaged && !text.contains(is_odd)).then_some((text, kind))
 }
 
+/// La marca que dice que un archivo está escrito así.
+fn mark(kind: Kind) -> &'static [u8] {
+    match kind {
+        Kind::Utf8 => &[0xEF, 0xBB, 0xBF],
+        Kind::Utf16Le => &[0xFF, 0xFE],
+        Kind::Utf16Be => &[0xFE, 0xFF],
+        Kind::Ansi(_) => &[],
+    }
+}
+
+fn utf8(mut text: String, is_damaged: bool) -> Contents {
+    let mark = text.starts_with('\u{FEFF}');
+    text.drain(..if mark { 3 } else { 0 });
+    Contents { text, code: Code { kind: Kind::Utf8, mark }, is_damaged }
+}
+
 /// Lo que no sea texto se lee igual: se nota en que lleva algún cero.
 pub fn read(from: Vec<u8>, pages: &dyn Pages) -> Contents {
-    let found = |text, kind, mark| Contents { text, code: Code { kind, mark }, is_damaged: false };
-    let kind = match from[..] {
-        [0xFF, 0xFE, ..] => Some(Kind::Utf16Le),
-        [0xFE, 0xFF, ..] => Some(Kind::Utf16Be),
-        _ => None,
-    };
-    if let Some(kind) = kind {
-        let (text, is_damaged) = utf16(&from[2..], kind);
-        return Contents { is_damaged, ..found(text, kind, true) };
+    match from[..] {
+        [0xFF, 0xFE, ..] => return read_as(from, Kind::Utf16Le, pages),
+        [0xFE, 0xFF, ..] => return read_as(from, Kind::Utf16Be, pages),
+        _ => {}
     }
     if let Some((text, kind)) = unmarked(&from) {
-        return found(text, kind, false);
+        return Contents { text, code: Code { kind, mark: false }, is_damaged: false };
     }
     match String::from_utf8(from) {
-        Ok(mut text) => {
-            let mark = text.starts_with('\u{FEFF}');
-            text.drain(..if mark { 3 } else { 0 });
-            found(text, Kind::Utf8, mark)
+        Ok(text) => utf8(text, false),
+        Err(e) => read_as(e.into_bytes(), Kind::Ansi(pages.own()), pages),
+    }
+}
+
+/// Lo mismo, diciendo cómo está escrito.
+pub fn read_as(from: Vec<u8>, kind: Kind, pages: &dyn Pages) -> Contents {
+    match kind {
+        Kind::Utf8 => match String::from_utf8(from) {
+            Ok(text) => utf8(text, false),
+            Err(e) => utf8(String::from_utf8_lossy(e.as_bytes()).into_owned(), true),
+        },
+        Kind::Utf16Le | Kind::Utf16Be => {
+            let mark = from.starts_with(mark(kind));
+            let (text, is_damaged) = utf16(&from[if mark { 2 } else { 0 }..], kind);
+            Contents { text, code: Code { kind, mark }, is_damaged }
         }
-        Err(e) => {
-            let (b, own) = (e.as_bytes(), pages.own());
-            match (own != WESTERN).then(|| pages.read(own, b)).flatten() {
-                Some(text) => found(text, Kind::Ansi(own), false),
-                None => found(b.iter().map(from_western).collect(), Kind::Ansi(WESTERN), false),
-            }
+        Kind::Ansi(page) => {
+            let own = (page != WESTERN).then(|| pages.read(page, &from)).flatten();
+            let page = if own.is_some() { page } else { WESTERN };
+            let text = own.unwrap_or_else(|| from.iter().map(from_western).collect());
+            Contents { text, code: Code { kind: Kind::Ansi(page), mark: false }, is_damaged: false }
         }
     }
 }
 
 /// Lo que hay que escribir, a trozos. Uno es nada si tiene letras que no existen en esa codificación.
 pub fn write<'a>(t: &'a Text, code: Code, pages: &'a dyn Pages) -> impl Iterator<Item = Option<Cow<'a, [u8]>>> {
-    let mark: &[u8] = match code.kind {
-        _ if !code.mark => &[],
-        Kind::Utf8 => &[0xEF, 0xBB, 0xBF],
-        Kind::Utf16Le => &[0xFF, 0xFE],
-        Kind::Utf16Be => &[0xFE, 0xFF],
-        Kind::Ansi(_) => &[],
-    };
+    let mark = if code.mark { mark(code.kind) } else { &[] };
     let part = move |t: &'a str| -> Option<Cow<'a, [u8]>> {
         Some(match code.kind {
             Kind::Utf8 => t.as_bytes().into(),
@@ -278,6 +295,28 @@ mod tests {
         assert_eq!(written("año 😀", ansi(WESTERN), &Here), None);
         assert_eq!(written("a\u{80}", ansi(WESTERN), &Here), None);
         assert_eq!(written("año", ansi(1251), &Russian), None);
+    }
+
+    #[test]
+    fn se_puede_leer_de_otra_manera() {
+        let read = |b: &[u8], kind, pages| {
+            let c = read_as(b.to_vec(), kind, pages);
+            (c.text, c.code.kind, c.code.mark, c.is_damaged)
+        };
+        let is = |t: &str, kind, mark, is_damaged| (t.to_string(), kind, mark, is_damaged);
+        let ansi = Kind::Ansi(WESTERN);
+        assert_eq!(read("ñ".as_bytes(), ansi, &Here), is("Ã±", ansi, false, false));
+        assert_eq!(read(b"\xEF\xBB\xBFa", ansi, &Here), is("ï»¿a", ansi, false, false));
+        assert_eq!(read(b"\xCF\xF0", Kind::Ansi(1251), &Russian), is("Пр", Kind::Ansi(1251), false, false));
+        assert_eq!(read(b"\xCF\xA0", Kind::Ansi(1251), &Russian), is("Ï\u{a0}", ansi, false, false));
+        // La marca se quita solo si es la suya.
+        assert_eq!(read(b"\xEF\xBB\xBFa", Kind::Utf8, &Here), is("a", Kind::Utf8, true, false));
+        assert_eq!(read(b"\xFF\xFEa\0", Kind::Utf16Le, &Here), is("a", Kind::Utf16Le, true, false));
+        assert_eq!(read(b"\0a", Kind::Utf16Be, &Here), is("a", Kind::Utf16Be, false, false));
+        assert_eq!(read(b"\xFF\xFE\0a", Kind::Utf16Be, &Here), is("\u{FFFE}a", Kind::Utf16Be, false, false));
+        // Y se avisa de lo que no se puede leer así.
+        assert_eq!(read(b"a\xF1o", Kind::Utf8, &Here), is("a\u{fffd}o", Kind::Utf8, false, true));
+        assert_eq!(read(b"abc", Kind::Utf16Le, &Here), is("\u{6261}", Kind::Utf16Le, false, true));
     }
 
     #[test]

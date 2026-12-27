@@ -263,6 +263,16 @@ impl Writer {
         self.now < self.steps.len()
     }
 
+    /// El archivo ha cambiado, y ahora dice esto. Se puede deshacer, salvo que ocupe demasiado.
+    pub fn renew(&mut self, new: Text) {
+        self.eol = new.eol().unwrap_or(self.eol);
+        self.swap(new, self.pick);
+        if self.size > LIMIT {
+            (self.steps, self.now, self.size) = (vec![], 0, 0);
+        }
+        self.saved = Some(self.now);
+    }
+
     /// Se manda guardar tal como está. Mientras tanto se puede seguir escribiendo.
     pub fn send(&mut self) {
         (self.going, self.open) = (Some(self.now), false);
@@ -451,6 +461,31 @@ mod tests {
         assert!(!w.is_saved());
         w.send();
         w.sent(true);
+        assert!(w.is_saved());
+    }
+
+    #[test]
+    fn el_archivo_dice_otra_cosa() {
+        let mut w = writer("uno\ndos");
+        w.go(5, false);
+        w.write("X");
+        w.renew(Text::new("uno\r\ndos y tres".into()));
+        assert_eq!((all(&w).as_str(), w.head(), w.eol()), ("uno\r\ndos y tres", 6, Eol::Crlf));
+        assert!(w.is_saved());
+        // Se puede volver a lo que se había escrito, y ya no es lo que hay en el archivo.
+        w.undo();
+        assert_eq!((all(&w).as_str(), w.eol(), w.is_saved()), ("uno\ndXos", Eol::Lf, false));
+        w.redo();
+        assert_eq!((all(&w).as_str(), w.is_saved()), ("uno\r\ndos y tres", true));
+        // Lo que se teclee después es otro paso.
+        w.write("!");
+        w.undo();
+        assert!(w.is_saved());
+        // Con uno muy grande no se guardan los dos.
+        w.renew(Text::new("a".repeat(LIMIT)));
+        assert!(w.is_saved() && !w.can_undo() && !w.can_redo());
+        w.write("!");
+        w.undo();
         assert!(w.is_saved());
     }
 
