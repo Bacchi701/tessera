@@ -279,6 +279,27 @@ fn level(raw: (i32, i32), v: &View) -> (i32, i32) {
     (long(raw.0), long(raw.1))
 }
 
+/// Lo que mide la foto guardada, encogida para que se vea entera en `room`.
+pub fn base(raw: (i32, i32), pose: Pose, room: (i32, i32)) -> (i32, i32) {
+    let photo = pose.size((raw.0 as f32, raw.1 as f32));
+    level(raw, &View::fitted(photo, (room.0 as f32, room.1 as f32)))
+}
+
+/// El perfil de color de un archivo es el corriente, y no hay nada que convertir. Lo dice su
+/// nombre, que va en la etiqueta `desc`.
+pub fn is_srgb(profile: &[u8]) -> bool {
+    let number = |at: usize| Some(u32::from_be_bytes(profile.get(at..at + 4)?.try_into().ok()?) as usize);
+    let name = || {
+        // Los de verdad llevan una docena de etiquetas.
+        let tag =
+            (0..number(128)?.min(100)).map(|i| 132 + 12 * i).find(|t| profile.get(*t..*t + 4) == Some(b"desc"))?;
+        let from = number(tag + 4)?;
+        profile.get(from..from + number(tag + 8)?)
+    };
+    let has = |what: &[u8]| name().is_some_and(|n| n.windows(what.len()).any(|w| w == what));
+    has(b"sRGB") || has(b"\0s\0R\0G\0B")
+}
+
 /// Lo que se ve de la foto, tal como está guardada, con `margin` ventanas de más por cada lado.
 fn stored_view(raw: (i32, i32), pose: Pose, v: &View, room: Size, margin: f32) -> Option<RectF> {
     let raw = (raw.0 as f32, raw.1 as f32);
@@ -898,5 +919,51 @@ mod tests {
         assert_eq!((a.current(), a.place()), (Some("a"), Some((2, 3))), "llegan otras y sigue en la misma");
         a.renew(vec![]);
         assert_eq!((a.current(), a.place()), (None, None));
+    }
+
+    #[test]
+    fn el_tamano_al_que_se_lee() {
+        // Entra a lo ancho; de pie, a lo alto.
+        assert_eq!(base((4000, 3000), Pose::default(), (1000, 900)), (1000, 750));
+        assert_eq!(base((4000, 3000), Pose::from_exif(6), (1000, 900)), (900, 675));
+        // Una pequeña no se agranda.
+        assert_eq!(base((40, 30), Pose::default(), (1000, 900)), (40, 30));
+        // Ni una muy alargada desaparece.
+        assert_eq!(base((100_000, 10), Pose::default(), (1000, 900)), (1000, 1));
+        assert_eq!(base((4000, 3000), Pose::default(), (0, 0)), (1, 1));
+    }
+
+    #[test]
+    fn que_perfil_es_el_corriente() {
+        let profile = |tags: &[(&[u8; 4], Vec<u8>)]| {
+            let mut p = vec![0; 128];
+            p.extend((tags.len() as u32).to_be_bytes());
+            let mut at = 132 + 12 * tags.len();
+            for (name, data) in tags {
+                p.extend(*name);
+                p.extend((at as u32).to_be_bytes());
+                p.extend((data.len() as u32).to_be_bytes());
+                at += data.len();
+            }
+            tags.iter().for_each(|(_, data)| p.extend(data));
+            p
+        };
+        let wide = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+        let old = |s: &str| [b"desc\0\0\0\0\0\0\0\x12", s.as_bytes()].concat();
+        assert!(is_srgb(&profile(&[(b"cprt", vec![0; 9]), (b"desc", old("sRGB IEC61966-2.1"))])));
+        assert!(is_srgb(&profile(&[(b"desc", [b"mluc".to_vec(), wide("sRGB")].concat())])));
+        let phone = [b"mluc".to_vec(), wide("Display P3")].concat();
+        assert!(!is_srgb(&profile(&[(b"desc", phone), (b"cprt", old("mejor que sRGB"))])));
+        assert!(!is_srgb(&profile(&[(b"desc", old("Adobe RGB (1998)"))])));
+        // Cortados o inventados.
+        let whole = profile(&[(b"desc", old("sRGB IEC61966-2.1"))]);
+        (0..whole.len()).for_each(|n| assert!(!is_srgb(&whole[..n]), "{n}"));
+        let mut lies = whole.clone();
+        lies[128..132].fill(0xFF);
+        lies[136..144].fill(0xFF);
+        assert!(!is_srgb(&lies));
+        let mut lies = profile(&[(b"cprt", vec![0; 9])]);
+        lies[128..132].fill(0xFF);
+        assert!(!is_srgb(&lies), "dice tener más etiquetas de las que caben");
     }
 }

@@ -150,6 +150,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-fotos"
+version = "0.7.0"
+dependencies = [
+ "serde_json",
+ "tessera",
+ "tessera-core",
+ "windows",
+ "winresource",
+]
+
+[[package]]
 name = "tessera-tareas"
 version = "0.7.0"
 dependencies = [
