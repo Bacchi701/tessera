@@ -268,6 +268,8 @@ struct App {
     /// Dónde estaba al dejar de escuchar si se mueve.
     seen_at: Option<Rect>,
     foreground: isize,
+    /// Si hay que volver a mirar cuál está delante aún otra vez.
+    look_twice: bool,
     hotkeys: Vec<Command>,
     /// Los que atiende el gancho del teclado, porque Windows no deja registrarlos.
     hooked: Vec<(Chord, Command)>,
@@ -423,6 +425,7 @@ impl App {
                 moves_hook: None,
                 seen_at: None,
                 foreground: 0,
+                look_twice: false,
                 hotkeys: vec![],
                 hooked: vec![],
                 hidden: HashSet::new(),
@@ -930,6 +933,10 @@ impl App {
             T_FRONT => {
                 self.stop_timer(T_FRONT);
                 self.recheck_foreground();
+                // Si su programa está ocupado, tarda más.
+                if std::mem::take(&mut self.look_twice) {
+                    self.timer(T_FRONT, 500);
+                }
             }
             T_SCREENS => {
                 self.stop_timer(T_SCREENS);
@@ -970,11 +977,12 @@ impl App {
         match event {
             EVENT_SYSTEM_FOREGROUND => {
                 let now = unsafe { GetForegroundWindow() };
+                self.on_foreground(now);
                 // A veces avisa antes de que la ventana esté delante, y no lo repite.
                 if id(now) != h {
+                    self.look_twice = true;
                     self.timer(T_FRONT, 60);
                 }
-                self.on_foreground(if now.is_invalid() { win::hwnd(h) } else { now });
             }
             EVENT_OBJECT_DESTROY => {
                 if self.forget(h) || self.overview_shows(h) {
