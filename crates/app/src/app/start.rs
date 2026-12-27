@@ -11,7 +11,7 @@ use crate::programs::How;
 use crate::surface::{Renderer, Surface};
 use crate::usage::Usage;
 use crate::win::{hwnd, id, wheel_lines};
-use crate::{clipboard, paths, programs};
+use crate::{clipboard, paths, programs, region};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -527,7 +527,7 @@ impl App {
             }
         }
         ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
-        let sum = search::calculate(&h.query);
+        let sum = search::calculate(&h.query, region::marks(), es);
         let clear = sum.is_some() || ranked.first().is_some_and(|r| r.0 >= CLEAR);
 
         let mut found: Vec<(Act, Item)> = vec![];
@@ -551,9 +551,9 @@ impl App {
             found.push((Act::Services, item(text.into(), tr("Abrir Servicios", "Open Services"), "settings")));
         }
         let mut out: Vec<(Act, Item)> = vec![];
-        if let Some(r) = sum {
+        if let Some((shown, copied)) = sum {
             let how = tr("Intro para copiar", "Enter to copy");
-            out.push((Act::Copy(r.clone()), item(format!("= {r}"), how, "calculator")));
+            out.push((Act::Copy(copied), item(format!("= {shown}"), how, "calculator")));
         }
         out.extend(ranked.into_iter().take(most).map(|r| (r.1, r.2)));
         let address = search::address(&self.settings.launcher.web, h.query.trim());

@@ -1,11 +1,10 @@
 //! La ventana de la calculadora: le pasa a [`Calculator`] lo que se pulsa y lo que se escribe, y le pide
 //! a Windows lo que haga falta.
 
-use crate::region;
 use serde_json::{Value, json};
-use tessera_app::clipboard;
 use tessera_app::frame::{Input, Program, Window};
 use tessera_app::surface::Renderer;
+use tessera_app::{clipboard, region};
 use tessera_core::almanac::Dates;
 use tessera_core::calc_view;
 use tessera_core::calculator::{Act, Ask, Calculator, Kept, Menu, Page, Tab};

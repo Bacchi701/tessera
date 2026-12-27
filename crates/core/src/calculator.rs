@@ -167,7 +167,7 @@ pub struct Calculator {
 }
 
 /// Las cifras de Estándar y las de Científica, como en la de Windows.
-const SHORT: usize = 16;
+pub(crate) const SHORT: usize = 16;
 const LONG: usize = 32;
 
 impl Act {

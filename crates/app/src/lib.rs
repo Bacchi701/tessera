@@ -33,6 +33,7 @@ pub mod paths;
 pub mod photos;
 pub mod programs;
 pub mod recovery;
+pub mod region;
 pub mod replace;
 pub mod sample;
 pub mod stage;
