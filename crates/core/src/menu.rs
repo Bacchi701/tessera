@@ -235,7 +235,7 @@ fn plain(c: char) -> char {
 mod tests {
     use super::*;
     use crate::panels::tests::{Mono, inside, look};
-    use crate::ui::Op;
+    use crate::ui::{Flow, Op};
 
     fn sample() -> Vec<Item<u8>> {
         vec![
@@ -269,9 +269,9 @@ mod tests {
         let ((w, _), s) = draw(&sample(), None, &look(), &Mono);
         let place = |t: &str| {
             s.ops.iter().find_map(|o| match o {
-                Op::Text { rect, text, align, font, .. } if text.starts_with(t) => {
+                Op::Text { rect, text, flow, font, .. } if text.starts_with(t) => {
                     let wide = Mono.text(text, font).0.min(rect.w);
-                    Some(if *align == Align::Right {
+                    Some(if *flow == Flow::Line(Align::Right) {
                         (rect.right() - wide, rect.right())
                     } else {
                         (rect.x, rect.x + wide)

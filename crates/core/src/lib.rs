@@ -35,6 +35,7 @@ pub mod menu;
 pub mod notify;
 pub mod number;
 pub mod overview;
+pub mod pad;
 pub mod page;
 pub mod paint;
 pub mod panels;

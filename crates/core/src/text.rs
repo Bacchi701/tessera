@@ -33,11 +33,15 @@ impl Eol {
     }
 }
 
-/// Si es parte de una palabra. Los signos que se pintan sobre la letra de antes van con ella.
+/// Si se pinta sobre la letra de antes, como un acento suelto.
+pub fn is_over(c: char) -> bool {
+    matches!(c as u32,
+        0x300..=0x36F | 0x591..=0x5C7 | 0x610..=0x61A | 0x64B..=0x65F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+}
+
+/// Si es parte de una palabra.
 pub fn is_word(c: char) -> bool {
-    let is_over = matches!(c as u32,
-        0x300..=0x36F | 0x591..=0x5C7 | 0x610..=0x61A | 0x64B..=0x65F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F);
-    c.is_alphanumeric() || c == '_' || is_over
+    c.is_alphanumeric() || c == '_' || is_over(c)
 }
 
 /// Lo que mide un trozo, en bytes. Al escribir en él puede llegar al doble; entonces se parte.

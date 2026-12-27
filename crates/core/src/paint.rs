@@ -5,7 +5,7 @@
 //! tapa de un punto depende solo de los dos, así que da igual pintarla entera que a trozos.
 
 use crate::geom::Rect;
-use crate::ui::{Align, Color, Font, Op, RectF};
+use crate::ui::{Color, Flow, Font, Op, RectF};
 use std::rc::Rc;
 
 pub type Dot = [u8; 4];
@@ -45,10 +45,12 @@ pub struct Written<'a> {
     pub text: &'a str,
     pub font: &'a Font,
     pub color: Color,
-    pub align: Align,
+    pub flow: Flow,
     pub scale: f32,
     /// Lo que ha subido la lista en la que está, en píxeles.
     pub by: f32,
+    /// Lo que se va a ver, en píxeles de la ventana. Las manchas que caen fuera se pueden callar.
+    pub clip: Rect,
 }
 
 /// Los puntos que deja una letra de un color, según lo que tape de cada uno.
@@ -169,14 +171,14 @@ impl Brush<'_, '_> {
                 let clip = self.cut(clip, self.clip);
                 self.line(runs, *width, ink(*color), clip);
             }
-            Op::Text { rect, text, font, color, align } => {
+            Op::Text { rect, text, font, color, flow } => {
                 let clip = self.cut(&op.bounds(), self.clip);
                 if clip.w == 0 || text.is_empty() || color.a == 0 {
                     return;
                 }
                 let inks = from.inks(*color);
                 let (scale, by) = (self.scale, self.by);
-                let text = Written { rect: *rect, text, font, color: *color, align: *align, scale, by };
+                let text = Written { rect: *rect, text, font, color: *color, flow: *flow, scale, by, clip };
                 from.letters(&text, &mut |s, x, y| self.on.stain(s, (x, y), &inks, clip));
             }
             Op::Scroll(_) => {}
@@ -675,7 +677,7 @@ fn spread(row: &mut [Dot], ink: Dot) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::Scroll;
+    use crate::ui::{Align, Scroll};
 
     const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 };
     const HALF: Color = Color { r: 200, g: 100, b: 50, a: 128 };
@@ -978,7 +980,7 @@ mod tests {
             text: text.into(),
             font: Font { family: String::new(), size: 13.0, weight: 400 },
             color,
-            align: Align::Left,
+            flow: Flow::Line(Align::Left),
         };
         let got = one(text("ab", WHITE), (30, 16));
         let at = |x: usize, y: usize| got[y * 30 + x];

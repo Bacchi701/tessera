@@ -79,19 +79,28 @@ impl Paragraph {
         (row, if i < own.end { self.letters[i].x } else { end() })
     }
 
+    /// La letra de un renglón más cercana a esa distancia y lo que se aparta de ella.
+    fn nearest(&self, row: usize, x: f32) -> Option<(usize, f32)> {
+        let apart = |i: usize| {
+            let (a, b) = self.letters[i].sides();
+            (i, (a - x).max(x - b).max(0.0))
+        };
+        self.own(row).map(apart).min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
     /// El sitio de un renglón más cercano a esa distancia, y si está al final de uno que sigue abajo.
     pub fn hit(&self, row: usize, x: f32) -> (usize, bool) {
         let own = self.own(row);
-        let apart = |i: &usize| {
-            let (a, b) = self.letters[*i].sides();
-            (a - x).max(x - b).max(0.0)
-        };
-        let Some(i) = own.clone().min_by(|a, b| apart(a).total_cmp(&apart(b))) else {
-            return (self.start(own.start), false);
-        };
+        let Some((i, _)) = self.nearest(row, x) else { return (self.start(own.start), false) };
         let l = self.letters[i];
         let i = i + ((x - l.x).abs() >= (x - l.x - l.w).abs()) as usize;
         (self.start(i), i == own.end && row + 1 < self.rows())
+    }
+
+    /// Dónde empieza la letra de un renglón más cercana a esa distancia, y si la distancia cae en ella.
+    pub fn touch(&self, row: usize, x: f32) -> (usize, bool) {
+        let nearest = self.nearest(row, x);
+        nearest.map_or((self.start(self.own(row).start), false), |(i, apart)| (self.start(i), apart == 0.0))
     }
 
     /// Lo que ocupa una parte: en qué renglón, desde dónde y cuánto.
@@ -507,39 +516,57 @@ impl View<'_> {
         Some((self.x(s) - self.page.left, y))
     }
 
+    /// El renglón más cercano a una altura, y si la altura cae en él.
+    fn at(&self, y: i32) -> (Seen, usize, bool) {
+        let near = y.min(self.page.shape.high - 1).max(0);
+        let mut seen = self.seen();
+        let i = seen.iter().rposition(|s| s.y <= near).unwrap_or(0);
+        let s = seen.swap_remove(i);
+        let (n, last) = (((near - s.y) / self.row()) as usize, s.laid.rows() - 1);
+        (s, n.min(last), n <= last && near == y)
+    }
+
     /// El sitio más cercano a un punto.
     pub fn hit(&self, x: f32, y: i32) -> Spot {
-        let y = y.min(self.page.shape.high - 1).max(0);
-        let mut seen = self.seen();
-        let i = seen.iter().rposition(|s| s.y <= y).unwrap_or(0);
-        let Seen { piece, laid, y: from } = seen.swap_remove(i);
-        self.near(&piece, &laid, ((y - from) / self.row()) as usize, x + self.page.left)
+        let (s, row, _) = self.at(y);
+        self.near(&s.piece, &s.laid, row, x + self.page.left)
+    }
+
+    /// Dónde empieza la letra más cercana a un punto, y si el punto está en ella.
+    pub fn touch(&self, x: f32, y: i32) -> (usize, bool) {
+        let (s, row, is_there) = self.at(y);
+        let (at, is_on) = s.laid.touch(row, x + self.page.left);
+        (s.piece.at.start + at, is_on && is_there)
     }
 
     /// El sitio de un renglón más cercano a una distancia.
     fn near(&self, p: &Piece, laid: &Paragraph, row: usize, x: f32) -> Spot {
-        let (at, late) = laid.hit(row.min(laid.rows() - 1), x);
+        let (at, late) = laid.hit(row, x);
         Spot { at: p.at.start + at, late: late || at == p.at.len() && !p.is_last() }
     }
 
-    /// Se desplaza lo justo para que se vea el cursor. Si está lejos, lo deja hacia el centro; y a los
-    /// lados deja siempre sitio para seguir escribiendo.
-    pub fn reveal(&mut self, s: Spot) {
+    /// Se desplaza lo justo para que se vea el cursor, y devuelve cuánto, en píxeles. Si está lejos, lo
+    /// deja hacia el centro y devuelve cero; y a los lados deja siempre sitio para seguir escribiendo.
+    pub fn reveal(&mut self, s: Spot) -> i32 {
         let (high, row) = (self.page.shape.high.max(self.row()), self.row());
-        match self.height(s, high) {
-            Some(y) => drop(self.roll(if y < 0 { y } else { (y + row - high).max(0) })),
-            None => self.show(s, (high / 3).min(high - row)),
-        }
+        let done = match self.height(s, high) {
+            Some(y) => self.roll(if y < 0 { y } else { (y + row - high).max(0) }),
+            None => {
+                self.show(s, (high / 3).min(high - row));
+                0
+            }
+        };
         let Shape { wide, letter, wrap, .. } = self.page.shape;
         let (x, left, room) = (self.x(s), self.page.left, wide - letter.min(wide / 2.0));
         if !wrap && !(left..=left + room).contains(&x) {
             self.widen(x);
             self.slide(x - left - room * if x < left { 0.25 } else { 0.75 });
         }
+        done
     }
 
     /// Se desplaza hasta que ese renglón quede a esa altura.
-    fn show(&mut self, s: Spot, y: i32) {
+    pub fn show(&mut self, s: Spot, y: i32) {
         let p = self.under(s);
         let n = self.lay(&p).place(s.at - p.at.start, s.late).0 as i32;
         self.page.top = Top { at: p.at.start, up: 0 };
@@ -641,7 +668,7 @@ impl View<'_> {
                     n -= laid.rows() as i32;
                     (laid, p) = (self.lay(&q), q);
                 }
-                self.near(&p, &laid, n.max(0) as usize, x)
+                self.near(&p, &laid, n.clamp(0, laid.rows() as i32 - 1) as usize, x)
             }
             Move::Above => {
                 let start = t.start(at);
@@ -677,14 +704,14 @@ fn kind(c: char) -> u8 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::text::tests::Dice;
 
     /// Todas las letras miden diez, salvo «中», que mide veinte, y el tabulador, que llega al siguiente
     /// múltiplo de ochenta. Un acento suelto va con su letra. Un renglón se corta tras un espacio y, si
     /// no lo hay, donde haga falta.
-    struct Tens;
+    pub struct Tens;
 
     fn lay(text: &str, wide: Option<f32>) -> Paragraph {
         let (mut letters, mut rows, mut x, mut word) = (vec![], vec![0u32], 0.0, 0);
@@ -854,7 +881,7 @@ mod tests {
         }
     }
 
-    fn some_text(d: &mut Dice, most: usize) -> String {
+    pub fn some_text(d: &mut Dice, most: usize) -> String {
         const PARTS: &[&str] =
             &["a", "ñe", "n\u{301}", "中文", " ", "\t", "\r\n", "\n", "\r\n\r\n", "una frase corta "];
         let mut t: String = (0..d.below(most + 1)).map(|_| PARTS[d.below(PARTS.len())]).collect();
@@ -866,7 +893,7 @@ mod tests {
         t
     }
 
-    fn some_shape(d: &mut Dice) -> Shape {
+    pub fn some_shape(d: &mut Dice) -> Shape {
         let (wide, high) = ((10 + d.below(300)) as f32, d.below(260) as i32);
         Shape { wide, high, row: 15 + d.below(10) as i32, letter: 10.0, scale: 1.0, wrap: d.below(3) > 0 }
     }
@@ -898,9 +925,13 @@ mod tests {
                     }
                     3 => {
                         let s = some_spot(&mut d, &k);
-                        k.view().reveal(s);
+                        let done = k.view().reveal(s);
                         let (row, high) = (k.shape.row, k.shape.high.max(k.shape.row));
                         let (now, y) = (k.down(), k.row(s) as i32 * row);
+                        assert!(
+                            done == now - was || done == 0 && (now - was).abs() > high / 2,
+                            "{done}: de {was} a {now}"
+                        );
                         assert!(y >= now && y + row <= now + high, "se ve: {y} desde {now}, y caben {high}");
                         let nearest = was.clamp(y + row - high, y);
                         assert!(
@@ -1008,6 +1039,11 @@ mod tests {
                 let i = (y.clamp(0, (high - 1).max(0)) + down) / row;
                 let wanted = k.near((i as usize).min(k.rows.len() - 1), x + left);
                 assert_eq!(k.view().hit(x, y), wanted, "en ({x}, {y}) de {:?}", k.plain);
+                let r = &k.rows[(i as usize).min(k.rows.len() - 1)];
+                let (at, is_on) = k.laid(i.min(k.rows.len() as i32 - 1) as usize).touch(r.n, x + left);
+                let is_on = is_on && (0..high).contains(&y) && i < k.rows.len() as i32;
+                let at = r.piece.start + at;
+                assert_eq!(k.view().touch(x, y), (at, is_on), "en ({x}, {y}) de {:?}", k.plain);
             }
         }
     }
@@ -1163,6 +1199,10 @@ mod tests {
         assert_eq!([p.hit(1, 0.0), p.hit(1, 99.0)], [(4, false), (8, false)]);
         assert_eq!(lay("a中", None).hit(0, 19.0), (1, false));
         assert_eq!(lay("a中", None).hit(0, 21.0), (4, false));
+        // La letra que se toca es la de encima, y no la que sigue; pasado el final, la última.
+        let touched = [-9.0, 4.0, 6.0, 39.0, 41.0].map(|x| p.touch(0, x));
+        assert_eq!(touched, [(0, false), (0, true), (0, true), (3, true), (3, false)]);
+        assert_eq!((p.touch(1, 1.0), lay("", None).touch(0, 5.0)), ((4, true), (0, false)));
     }
 
     #[test]
