@@ -6,11 +6,13 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tessera_app::trash::{Doomed, End};
-use tessera_app::{frame, log, programs, replace};
+use tessera_app::{frame, log, programs, replace, win};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -18,6 +20,8 @@ use windows::core::{HSTRING, IUnknown, PCWSTR, Result, w};
 
 /// Con este código termina el proceso si lo ha borrado para siempre.
 const GONE: i32 = 2;
+/// Lo que puede pasar entre una ventana del asistente de imprimir y la siguiente.
+const CLOSED: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Job {
@@ -160,6 +164,8 @@ fn print(owner: HWND, file: &HSTRING) -> Result<()> {
         drop(alive);
         done?;
         let held = &raw const held;
+        // Cuándo tenía abierto algo que atender, la última vez.
+        let mut last = None;
         while held.read_volatile() > 0 {
             MsgWaitForMultipleObjectsEx(None, 200, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             let mut m = MSG::default();
@@ -167,9 +173,24 @@ fn print(owner: HWND, file: &HSTRING) -> Result<()> {
                 let _ = TranslateMessage(&m);
                 DispatchMessageW(&m);
             }
+            if is_open() {
+                last = Some(Instant::now());
+            } else if last.is_some_and(|t| t.elapsed() > CLOSED) {
+                // Mientras imprime enseña su ventana. Sin ella solo espera a una impresora que no
+                // contesta, y al salir como siempre también podrían esperarla las bibliotecas de
+                // su fabricante.
+                let _ = TerminateProcess(GetCurrentProcess(), 0);
+            }
         }
         Ok(())
     }
+}
+
+/// Este proceso enseña una ventana con su barra de título: el asistente, o algo que pregunta.
+fn is_open() -> bool {
+    let me = std::process::id();
+    let shown = |h| unsafe { IsWindowVisible(h) }.as_bool() && win::style(h).0.contains(WS_CAPTION);
+    win::top_level().into_iter().any(|h| win::pid(h) == me && shown(h))
 }
 
 fn wallpaper(file: &HSTRING) -> Result<()> {

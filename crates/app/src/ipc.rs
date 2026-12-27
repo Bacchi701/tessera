@@ -48,15 +48,20 @@ pub fn serve(notify: isize) -> Result<(), String> {
                 std::thread::sleep(Duration::from_secs(1));
                 continue;
             };
-            let ok = match unsafe { ConnectNamedPipe(pipe, None) } {
-                Ok(()) => true,
-                Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
-            };
-            if !ok {
-                let _ = unsafe { CloseHandle(pipe) };
-                std::thread::sleep(Duration::from_millis(100));
+            if let Err(e) = unsafe { ConnectNamedPipe(pipe, None) }
+                && e.code() != ERROR_PIPE_CONNECTED.to_hresult()
+            {
+                // Casi siempre es que quien llamaba ya se ha ido: el mismo sirve para el siguiente.
+                if e.code() != ERROR_NO_DATA.to_hresult() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let _ = unsafe { DisconnectNamedPipe(pipe) };
+                next = Some(pipe);
                 continue;
             }
+            // Antes de atender a este ya espera otro. Si se cerrara el único que hay, el canal no
+            // existiría por un momento y a otros les parecería que Tessera no está abierta.
+            next = create(&name, &sid, false).ok();
             // Un cliente que se quede callado no debe bloquear a los demás.
             let raw = pipe.0 as isize;
             let spawned = std::thread::Builder::new()
@@ -172,4 +177,30 @@ pub fn request(line: &str) -> Result<Value, String> {
     // fin de archivo; lo recibido hasta entonces es la respuesta completa.
     let _ = (&mut pipe).take(MAX_REPLY).read_to_end(&mut buf);
     serde_json::from_slice(&buf).map_err(|_| "respuesta incompleta de Tessera".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn siempre_hay_alguien_al_otro_lado() {
+        serve(0).unwrap();
+        std::thread::spawn(|| {
+            loop {
+                for r in drain() {
+                    let _ = r.reply.send(json!({ "data": r.line }));
+                }
+                std::thread::yield_now();
+            }
+        });
+        for n in 0..300 {
+            // Quien se conecta y se va sin decir nada tampoco deja a los demás sin nadie.
+            if n % 2 == 0 {
+                assert!(available(), "a la {n}");
+            }
+            let line = format!("orden {n}");
+            assert_eq!(request(&line), Ok(json!({ "data": line })), "a la {n}");
+        }
+    }
 }
