@@ -3,6 +3,8 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod map;
+#[cfg(windows)]
 mod walk;
 
 #[cfg(windows)]

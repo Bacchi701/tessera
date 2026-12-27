@@ -306,6 +306,13 @@ impl Found {
     }
 }
 
+/// Los archivos de una carpeta y lo que ocupa cada uno. Nada si no se deja leer.
+pub fn files(path: &Path) -> Vec<(OsString, u64)> {
+    let mut found = Found::default();
+    let _ = found.read(path, true, &mut vec![0; BLOCK]);
+    found.large.into_iter().map(|f| (f.name, f.size)).collect()
+}
+
 /// Lo que ocupa de verdad un archivo. No lo abre para leerlo.
 fn packed(path: &Path) -> u64 {
     let (name, mut high) = (long(path), 0);
@@ -387,7 +394,7 @@ fn open(path: &Path, root: bool) -> Result<Handle, WIN32_ERROR> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::os::windows::ffi::OsStringExt;
     use std::path::{Path, PathBuf};
@@ -396,20 +403,20 @@ mod tests {
     use tessera_core::disk::{ROOT, Tree};
 
     /// Una carpeta que se borra al terminar.
-    struct Place(PathBuf);
+    pub struct Place(pub PathBuf);
 
     impl Place {
-        fn new(name: &str) -> Place {
+        pub fn new(name: &str) -> Place {
             let dir = std::env::temp_dir().join(format!("tessera-disco-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Place(dir)
         }
-        fn dir(&self, name: &str) -> PathBuf {
+        pub fn dir(&self, name: &str) -> PathBuf {
             std::fs::create_dir_all(self.0.join(name)).unwrap();
             self.0.join(name)
         }
-        fn put(&self, name: &str, long: usize) -> PathBuf {
+        pub fn put(&self, name: &str, long: usize) -> PathBuf {
             std::fs::write(self.0.join(name), vec![7; long]).unwrap();
             self.0.join(name)
         }
@@ -577,6 +584,22 @@ mod tests {
         std::fs::OpenOptions::new().append(true).open(one).unwrap().write_all(&[7; 800_000]).unwrap();
         let (_, system, _, store, _) = measure();
         assert!(about(system + store, 1_200_000), "{system} {store}");
+    }
+
+    #[test]
+    fn da_los_archivos_de_una_carpeta() {
+        let p = Place::new("archivos");
+        p.dir("otra");
+        p.put(r"otra\no.bin", 5000);
+        p.put("a.mp4", 300_000);
+        p.put("vacío", 0);
+        let mut all = files(&p.0);
+        all.sort();
+        let names: Vec<_> =
+            all.iter().map(|(n, _)| String::from_utf8_lossy(n.as_encoded_bytes()).into_owned()).collect();
+        assert_eq!(names, ["a.mp4", "vacío"]);
+        assert!(about(all[0].1, 300_000) && all[1].1 == 0, "{all:?}");
+        assert!(files(&p.0.join("no está")).is_empty());
     }
 
     #[test]
