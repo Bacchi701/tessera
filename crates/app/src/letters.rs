@@ -88,6 +88,9 @@ impl Typist for Setter<'_> {
     fn lay(&self, text: &str, wide: Option<f32>) -> Rc<Paragraph> {
         self.letters.block(text, self.font, wide, self.scale).laid
     }
+    fn size(&self) -> (i32, f32) {
+        (self.row, self.letter)
+    }
 }
 
 /// Una letra ya sacada: de qué tipo, a qué tamaño, cuál y en qué parte del píxel. Las de color

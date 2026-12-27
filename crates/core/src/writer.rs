@@ -40,6 +40,8 @@ pub struct Writer {
     now: usize,
     /// Cuántos lo estaban al guardar, si aún se puede volver allí.
     saved: Option<usize>,
+    /// Lo mismo de lo que se está guardando.
+    going: Option<usize>,
     /// Si lo que se teclee o se borre puede ir con el último paso.
     open: bool,
     /// Lo que ocupan todos.
@@ -51,7 +53,7 @@ impl Writer {
     pub fn new(text: Text, eol: Eol) -> Self {
         let eol = text.eol().unwrap_or(eol);
         let pick = Pick::default();
-        Self { text, pick, eol, steps: vec![], now: 0, saved: Some(0), open: false, size: 0 }
+        Self { text, pick, eol, steps: vec![], now: 0, saved: Some(0), going: None, open: false, size: 0 }
     }
 
     pub fn text(&self) -> &Text {
@@ -151,7 +153,10 @@ impl Writer {
         let size = size + 64;
         self.size += size;
         self.size -= self.steps.drain(self.now..).map(|s| s.size).sum::<usize>();
-        self.saved.take_if(|n| *n > self.now);
+        let now = self.now;
+        for n in [&mut self.saved, &mut self.going] {
+            n.take_if(|n| *n > now);
+        }
         self.steps.push(Step { change, before, after: self.pick, size });
         let gone = self.steps[..self.now].iter().take_while(|s| {
             let is_over = self.size > LIMIT;
@@ -161,7 +166,9 @@ impl Writer {
         let gone = gone.count();
         self.steps.drain(..gone);
         self.now = self.steps.len();
-        self.saved = self.saved.and_then(|n| n.checked_sub(gone));
+        for n in [&mut self.saved, &mut self.going] {
+            *n = n.and_then(|n| n.checked_sub(gone));
+        }
         self.open = true;
     }
 
@@ -256,9 +263,20 @@ impl Writer {
         self.now < self.steps.len()
     }
 
-    /// Se acaba de guardar tal como está.
-    pub fn saved(&mut self) {
-        (self.saved, self.open) = (Some(self.now), false);
+    /// Se manda guardar tal como está. Mientras tanto se puede seguir escribiendo.
+    pub fn send(&mut self) {
+        (self.going, self.open) = (Some(self.now), false);
+    }
+
+    /// Ya está guardado, o no se ha podido.
+    pub fn sent(&mut self, ok: bool) {
+        let going = self.going.take();
+        self.saved = if ok { going } else { self.saved };
+    }
+
+    /// Lo que hay no está en ningún archivo.
+    pub fn stray(&mut self) {
+        self.saved = None;
     }
 
     pub fn is_saved(&self) -> bool {
@@ -379,7 +397,8 @@ mod tests {
         w.go(3, false);
         typed(&mut w, " do");
         assert!(!w.is_saved());
-        w.saved();
+        w.send();
+        w.sent(true);
         // Lo que sigue es otro paso, aunque sea la misma palabra: así se puede volver a lo guardado.
         typed(&mut w, "s");
         assert!(!w.is_saved());
@@ -391,6 +410,48 @@ mod tests {
         w.undo();
         w.redo();
         assert!(!w.is_saved(), "lo guardado ya no se puede recuperar");
+    }
+
+    #[test]
+    fn mientras_se_guarda_se_sigue_escribiendo() {
+        let mut w = writer("");
+        typed(&mut w, "uno");
+        w.send();
+        assert!(!w.is_saved(), "aún no está guardado");
+        typed(&mut w, "s");
+        w.sent(true);
+        assert!(!w.is_saved());
+        w.undo();
+        assert_eq!((all(&w).as_str(), w.is_saved()), ("uno", true));
+        // Si no se pudo, sigue guardado lo de antes.
+        typed(&mut w, "!");
+        w.send();
+        w.sent(false);
+        assert!(!w.is_saved());
+        w.undo();
+        assert!(w.is_saved());
+        // Se deshizo lo que se estaba guardando y se escribió otra cosa: a aquello ya no se vuelve.
+        typed(&mut w, "?");
+        w.send();
+        w.undo();
+        typed(&mut w, "x");
+        w.sent(true);
+        assert!(!w.is_saved());
+        w.undo();
+        assert!(!w.is_saved());
+    }
+
+    #[test]
+    fn lo_que_no_esta_en_ningun_archivo() {
+        let mut w = writer("recuperado");
+        w.stray();
+        assert!(!w.is_saved());
+        w.write("x");
+        w.undo();
+        assert!(!w.is_saved());
+        w.send();
+        w.sent(true);
+        assert!(w.is_saved());
     }
 
     #[test]
@@ -476,7 +537,8 @@ mod tests {
                     3 => w.bring(at, d.below(2) == 0),
                     4 => w.set_eol([Eol::Crlf, Eol::Lf, Eol::Cr][d.below(3)]),
                     5 => {
-                        w.saved();
+                        w.send();
+                        w.sent(true);
                         kept = all(&w);
                     }
                     6 => _ = w.undo(),

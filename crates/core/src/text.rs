@@ -216,6 +216,29 @@ impl Text {
         self.signs
     }
 
+    /// Lo mismo en una parte.
+    pub fn signs_in(&self, r: Range<usize>) -> usize {
+        self.pieces(r).map(|t| count(t).1).sum()
+    }
+
+    /// Si dice lo mismo que otro.
+    pub fn is_same(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        let [mut mine, mut own] = [self, other].map(|t| t.pieces(0..t.len).map(str::as_bytes));
+        let (mut a, mut b): (&[u8], &[u8]) = (&[], &[]);
+        loop {
+            a = if a.is_empty() { mine.next().unwrap_or_default() } else { a };
+            b = if b.is_empty() { own.next().unwrap_or_default() } else { b };
+            let n = a.len().min(b.len());
+            if n == 0 || a[..n] != b[..n] {
+                return a.is_empty() && b.is_empty();
+            }
+            (a, b) = (&a[n..], &b[n..]);
+        }
+    }
+
     /// El primer trozo que llega hasta donde se busca: lo dice `reach`, con lo que hay antes y después
     /// de cada uno. Si no llega ninguno, el último.
     fn seek(&self, reach: impl Fn(usize, usize) -> bool) -> Mark {
@@ -550,7 +573,9 @@ pub(crate) mod tests {
                     at[1] = t.near(at[1].min(at[0] + d.below(6))).max(at[0]);
                 }
                 let new = if d.below(9) == 0 { d.text(200) } else { d.text(3) };
-                assert_eq!(t.read(at[0]..at[1]), model[at[0]..at[1]]);
+                let part = &model[at[0]..at[1]];
+                assert_eq!(t.read(at[0]..at[1]), part);
+                assert_eq!(t.signs_in(at[0]..at[1]), part.chars().count() - part.matches("\r\n").count());
                 t.replace(at[0]..at[1], &new);
                 model.replace_range(at[0]..at[1], &new);
                 check(&t, &model);
@@ -590,6 +615,25 @@ pub(crate) mod tests {
         assert_ne!(t.stamp(), copy.stamp());
         assert_ne!(copy.with(std::iter::once(0..1), "U").stamp(), copy.stamp());
         assert_ne!(Text::default().stamp(), Text::default().stamp());
+    }
+
+    #[test]
+    fn dos_textos_iguales_partidos_de_otra_manera() {
+        for seed in 1..=100 {
+            let mut d = Dice::new(seed);
+            let model = d.text(120);
+            let whole = Text::new(model.clone());
+            let mut t = Text::default();
+            while t.len() < model.len() {
+                let from = t.len();
+                t.replace(from..from, &model[from..whole.near(from + 1 + d.below(9)).max(whole.near(from + 4))]);
+            }
+            assert!(t.is_same(&whole) && whole.is_same(&t), "{model:?}");
+            if let Some((at, c)) = model.char_indices().nth(d.below(40)) {
+                t.replace(at..at + c.len_utf8(), if c == 'z' { "y" } else { "z" });
+                assert!(!t.is_same(&whole) && !whole.is_same(&t), "{model:?}");
+            }
+        }
     }
 
     #[test]

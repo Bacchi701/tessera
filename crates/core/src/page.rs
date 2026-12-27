@@ -144,6 +144,8 @@ impl Paragraph {
 pub trait Typist {
     /// Coloca un trozo de línea, en renglones que quepan en `wide` puntos si se le da.
     fn lay(&self, text: &str, wide: Option<f32>) -> Rc<Paragraph>;
+    /// Lo que mide un renglón a lo alto, en píxeles, y una letra a lo ancho, en puntos.
+    fn size(&self) -> (i32, f32);
 }
 
 /// Lo más que se coloca de una vez, en bytes. Una línea más larga va a trozos, y cada uno empieza
@@ -596,6 +598,11 @@ impl View<'_> {
         self.page.left = ((self.page.left + by).clamp(0.0, most) * scale).round() / scale;
     }
 
+    /// Lleva la barra de los lados a un sitio, de 0 a 1.
+    pub fn slide_to(&mut self, to: f32) {
+        self.slide(to.clamp(0.0, 1.0) * (self.long() - self.page.shape.wide).max(0.0) - self.page.left);
+    }
+
     /// Lo mismo que [`View::bar`], a los lados.
     pub fn across(&self) -> Option<(f32, f32)> {
         let Shape { wide, wrap, .. } = self.page.shape;
@@ -745,6 +752,9 @@ pub(crate) mod tests {
         fn lay(&self, text: &str, wide: Option<f32>) -> Rc<Paragraph> {
             assert!(text.len() <= LONG + LOOK && !text.contains(['\r', '\n']), "{text:?}");
             Rc::new(lay(text, wide))
+        }
+        fn size(&self) -> (i32, f32) {
+            (20, 10.0)
         }
     }
 
@@ -1088,6 +1098,10 @@ pub(crate) mod tests {
                         let hidden = long - shape.wide;
                         assert!((at * hidden - left).abs() <= 1.0 && at <= 1.0, "{at} y {left} de {hidden}");
                         assert!((size - shape.wide / long).abs() < 0.001);
+                        let to = d.below(140) as f32 / 100.0 - 0.2;
+                        k.view().slide_to(to);
+                        let there = k.view().left();
+                        assert!((there - to.clamp(0.0, 1.0) * hidden).abs() <= 1.0, "a {to} de {hidden}: {there}");
                     }
                 }
             }
