@@ -147,7 +147,9 @@ pub fn gone(class: &str) {
         until("cerrado", || find(class).is_none());
         if let Ok(p) = process {
             let start = Instant::now();
-            let end = unsafe { WaitForSingleObject(p, 3000) };
+            // Los de Windows se toman su tiempo.
+            let most = if class.starts_with("Tessera") { 3000 } else { 15000 };
+            let end = unsafe { WaitForSingleObject(p, most) };
             println!("{class}: proceso fuera en {:?}", start.elapsed());
             assert_eq!(end, WAIT_OBJECT_0, "{class}: sigue el proceso");
             let _ = unsafe { CloseHandle(p) };

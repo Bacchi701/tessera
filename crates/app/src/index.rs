@@ -107,16 +107,17 @@ impl Index {
 
     /// El programa al que pertenece una ventana, por cómo se identifica y por su ejecutable.
     pub fn owner(&self, id: &str, path: &str) -> Option<usize> {
-        // Uno de Tessera cuenta como el de Windows al que reemplaza: mismo nombre y botón.
-        if let Some(i) = Own::of(path).and_then(|o| self.original(o)) {
-            return Some(i);
+        let extra = || self.by_id(Extra::of(path)?.id);
+        // Uno de Tessera cuenta como el de Windows al que reemplaza: mismo nombre y botón. Si no está,
+        // no se busca más: los de Tessera están todos en la misma carpeta.
+        if let Some(own) = Own::of(path) {
+            return self.original(own).or_else(extra);
         }
         // El Explorador es el único que no dice quién es.
         let shell = win::windows_dir().join("explorer.exe");
         if id.is_empty() && path.eq_ignore_ascii_case(&shell.display().to_string()) {
             return self.by_id("Microsoft.Windows.Explorer");
         }
-        let extra = || self.by_id(Extra::of(path)?.id);
         let near = || housed(path, self.apps.iter().map(|a| a.target.as_str()));
         self.by_id(id).or_else(extra).or_else(|| self.by_target(path)).or_else(near)
     }
