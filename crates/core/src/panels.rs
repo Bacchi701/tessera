@@ -71,6 +71,7 @@ pub fn symbol(name: &str) -> Option<char> {
         "minus" => '\u{E738}',
         "more" => '\u{E712}',
         "turn" => '\u{E7AD}',
+        "swap" => '\u{E8CB}',
         "full" => '\u{E740}',
         "restore" => '\u{E73F}',
         "print" => '\u{E749}',

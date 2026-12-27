@@ -77,6 +77,8 @@ pub enum What {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
     Key(Key),
+    /// La pantalla, donde no hay nada que pulsar: solo tiene menú.
+    Screen,
     /// Lleva el cursor a ese sitio de la operación.
     Caret(usize),
     Page(Page),
@@ -167,6 +169,18 @@ pub struct Calculator {
 /// Las cifras de Estándar y las de Científica, como en la de Windows.
 const SHORT: usize = 16;
 const LONG: usize = 32;
+
+impl Act {
+    /// El menú que sale al pulsarlo con el botón derecho.
+    pub fn menu(self) -> Option<Menu> {
+        match self {
+            Act::Screen | Act::Caret(_) => Some(Menu::Line),
+            Act::Recall(n) => Some(Menu::Entry(n)),
+            Act::Stored(Stored::Recall, n) => Some(Menu::Stored(n)),
+            _ => None,
+        }
+    }
+}
 
 impl Page {
     /// En el orden de la de Windows.
@@ -362,6 +376,7 @@ impl Calculator {
                 _ => {}
             },
             Act::Key(k) => self.calc_mut().press(k),
+            Act::Screen => {}
             Act::Caret(at) => self.calc_mut().put_caret(at),
             Act::Page(p) => self.go(p),
             Act::Menu(m) => return Some(Ask::Menu(m)),
@@ -984,6 +999,25 @@ mod tests {
             assert!(before != (c.shift, c.calc().line().0.to_vec()) || text == "Aritmético", "{text}");
         }
         assert_ne!(shift(&c), ["<<", ">>"]);
+    }
+
+    #[test]
+    fn el_clic_derecho_abre_el_menu_de_lo_que_hay_debajo() {
+        for (act, menu) in [
+            (Act::Screen, Some(Menu::Line)),
+            (Act::Caret(3), Some(Menu::Line)),
+            (Act::Recall(2), Some(Menu::Entry(2))),
+            (Act::Stored(Stored::Recall, 1), Some(Menu::Stored(1))),
+            (Act::Stored(Stored::Add, 1), None),
+            (Act::Key(Key::Equals), None),
+        ] {
+            assert_eq!(act.menu(), menu, "{act:?}");
+        }
+        // Pulsar en la pantalla, sin más, no toca nada.
+        let mut c = new();
+        typed(&mut c, "1+1");
+        assert_eq!(c.act(Act::Screen), None);
+        assert_eq!(shown(&c).0, "1 + 1");
     }
 
     #[test]

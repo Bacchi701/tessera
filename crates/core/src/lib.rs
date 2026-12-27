@@ -10,6 +10,7 @@ pub mod anim;
 pub mod bits;
 pub mod bridge;
 pub mod calc;
+pub mod calc_view;
 pub mod calculator;
 pub mod catalog;
 pub mod command;

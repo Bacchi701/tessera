@@ -23,6 +23,17 @@ pub enum Fault {
     Huge,
 }
 
+impl Fault {
+    pub fn text(self, spanish: bool) -> &'static str {
+        let (es, en) = match self {
+            Fault::ByZero => ("No se puede dividir entre cero", "Can't divide by zero"),
+            Fault::Undefined => ("No tiene resultado", "No result"),
+            Fault::Huge => ("Demasiado grande", "Too big"),
+        };
+        if spanish { es } else { en }
+    }
+}
+
 pub type Out = Result<Num, Fault>;
 
 /// ±mant × 10^exp, sin ceros al final de `mant`. El cero es siempre el mismo.

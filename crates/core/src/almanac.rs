@@ -26,9 +26,12 @@ pub enum Order {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
-    /// Sumar o restar, en vez de lo que hay entre dos fechas.
-    Adding(bool),
-    Minus(bool),
+    /// Lo que hay entre dos fechas.
+    Between,
+    /// Sumarle algo a una, o restárselo.
+    Adding {
+        minus: bool,
+    },
     Field(Field),
     Next(bool),
     Day(Date),
@@ -173,11 +176,15 @@ impl Dates {
     pub fn act(&mut self, act: Act) {
         self.settle();
         match act {
-            Act::Adding(on) => {
-                self.adding = on;
-                self.focus(Field::From);
+            Act::Between | Act::Adding { .. } => {
+                let adding = act != Act::Between;
+                if let Act::Adding { minus } = act {
+                    self.minus = minus;
+                }
+                if std::mem::replace(&mut self.adding, adding) != adding {
+                    self.focus(Field::From);
+                }
             }
-            Act::Minus(on) => self.minus = on,
             Act::Field(f) => self.focus(f),
             Act::Next(back) => {
                 let all = self.fields();
@@ -234,7 +241,7 @@ impl Dates {
     /// Borra lo último que se ha escrito, o lo último de lo que hay.
     pub fn back(&mut self) {
         if self.typing.is_empty() {
-            self.typing = self.counted().map_or_else(|| self.written(), |i| self.count[i].to_string());
+            self.typing = self.counted().map_or_else(|| self.short(self.date()), |i| self.count[i].to_string());
         }
         self.typing.pop();
         match self.counted() {
@@ -252,9 +259,9 @@ impl Dates {
         }
     }
 
-    /// La fecha, como se escribe aquí con números.
-    fn written(&self) -> String {
-        let Date { year, month, day } = self.date();
+    /// Una fecha con números, como se escribe aquí.
+    pub fn short(&self, date: Date) -> String {
+        let Date { year, month, day } = date;
         match self.order {
             Order::DayMonthYear => format!("{day}/{month}/{year:04}"),
             Order::MonthDayYear => format!("{month}/{day}/{year:04}"),
@@ -262,14 +269,17 @@ impl Dates {
         }
     }
 
+    /// La fecha que da sumar o restar lo que se ha puesto.
+    pub fn sum(&self) -> Option<Date> {
+        let [years, months, days] = self.count.map(i64::from);
+        if self.minus { self.from.before(years, months, days) } else { self.from.after(years, months, days) }
+    }
+
     /// Lo que sale, y si hace falta, lo mismo en días.
     pub fn answer(&self, marks: Marks, spanish: bool) -> (String, String) {
         if self.adding {
-            let [years, months, days] = self.count.map(i64::from);
-            let date =
-                if self.minus { self.from.before(years, months, days) } else { self.from.after(years, months, days) };
             let none = if spanish { "Se sale del calendario" } else { "Out of the calendar" };
-            return (date.map_or(none.into(), |d| d.text(spanish)), String::new());
+            return (self.sum().map_or(none.into(), |d| d.text(spanish)), String::new());
         }
         let span = self.from.span(self.to);
         let days = || format!("{} {}", marks.dress(&span.total.to_string()), if spanish { "días" } else { "days" });
@@ -392,7 +402,7 @@ mod tests {
         }
         // De un campo a otro, dando la vuelta, y solo por los que se ven.
         let mut round = |adding: bool, back: bool| {
-            p.act(Act::Adding(adding));
+            p.act(if adding { Act::Adding { minus: false } } else { Act::Between });
             let first = p.field;
             let mut all = vec![];
             while all.last() != Some(&first) {
@@ -420,14 +430,15 @@ mod tests {
         p.act(Act::Day(d("2026-12-13")));
         assert_eq!(p.answer(ES, true), ("2 semanas".into(), "14 días".into()));
 
-        p.act(Act::Adding(true));
+        p.act(Act::Adding { minus: false });
         assert_eq!(p.field, Field::From);
         p.act(Act::Day(d("2026-12-27")));
         p.act(Act::Field(Field::Days));
         typed(&mut p, "100");
         assert_eq!(p.answer(ES, true), ("martes, 6 de abril de 2027".into(), String::new()));
-        p.act(Act::Minus(true));
-        assert_eq!(p.answer(ES, true).0, "viernes, 18 de septiembre de 2026");
+        // De sumar a restar se sigue donde se estaba.
+        p.act(Act::Adding { minus: true });
+        assert_eq!((p.answer(ES, true).0.as_str(), p.field), ("viernes, 18 de septiembre de 2026", Field::Days));
         p.act(Act::Field(Field::Years));
         typed(&mut p, "999");
         p.act(Act::Field(Field::From));
@@ -438,7 +449,7 @@ mod tests {
     #[test]
     fn los_anos_meses_y_dias_se_escriben_o_se_suben() {
         let mut p = page();
-        p.act(Act::Adding(true));
+        p.act(Act::Adding { minus: false });
         p.act(Act::Field(Field::Months));
         typed(&mut p, "12");
         assert_eq!(p.count, [0, 12, 0]);

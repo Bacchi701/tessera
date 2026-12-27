@@ -101,10 +101,19 @@ impl Date {
         Span { years: all / 12, months: all % 12, weeks: rest / 7, days: rest % 7, total: b.number() - a.number() }
     }
 
-    pub fn text(self, spanish: bool) -> String {
+    fn format(self, how: &str, spanish: bool) -> String {
         let (year, month, day) = (self.year as u16, self.month as u16, self.day as u16);
         let time = Time { year, month, day, weekday: self.weekday() as u16, ..Default::default() };
-        strftime(if spanish { "%A, %e de %B de %Y" } else { "%A, %B %e, %Y" }, &time, spanish)
+        strftime(how, &time, spanish)
+    }
+
+    pub fn text(self, spanish: bool) -> String {
+        self.format(if spanish { "%A, %e de %B de %Y" } else { "%A, %B %e, %Y" }, spanish)
+    }
+
+    /// «diciembre de 2026».
+    pub fn month_text(self, spanish: bool) -> String {
+        self.format(if spanish { "%B de %Y" } else { "%B %Y" }, spanish)
     }
 }
 
