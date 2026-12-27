@@ -75,6 +75,18 @@ fn se_usa_con_el_raton_y_con_el_teclado() {
         wait(20);
     }
     shows(&c, "55", "55");
+    // También si está ocupada y le llega junto todo menos soltar la segunda.
+    tap(VK_ESCAPE);
+    c.when("nada escrito", |v| v["line"] == "");
+    thread_of(hwnd(c.hwnd), true);
+    for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_LEFTDOWN] {
+        press(flags);
+        wait(20);
+    }
+    thread_of(hwnd(c.hwnd), false);
+    wait(200);
+    press(MOUSEEVENTF_LEFTUP);
+    shows(&c, "55", "55");
     tap(VK_BACK);
     shows(&c, "5", "5");
 

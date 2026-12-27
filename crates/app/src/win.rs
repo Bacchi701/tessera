@@ -11,6 +11,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HRESULT, PCSTR, PCWSTR, PWSTR, w};
 
@@ -445,6 +446,13 @@ pub fn to_front(h: HWND) {
 pub fn presses(msg: u32) -> bool {
     let down = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
     down || matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP)
+}
+
+/// Si una ventana tiene cogido el ratón. Windows avisa con `WM_CAPTURECHANGED` de que ya no lo tiene
+/// también cuando es ella quien lo suelta. Los avisos se atienden después, y para entonces puede
+/// haberlo cogido otra vez con la pulsación siguiente, que no hay que dar por acabada.
+pub fn has_mouse(h: HWND) -> bool {
+    unsafe { GetCapture() == h }
 }
 
 /// Enseña u oculta una ventana propia sin cambiar cuál tapa a cuál. `ShowWindow`, además de

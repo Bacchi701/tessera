@@ -161,10 +161,13 @@ pub fn gone(class: &str) {
 
 /// El hilo de la ventana de Tessera, parado o en marcha.
 pub fn main_thread(stop: bool) {
+    thread_of(unsafe { FindWindowW(w!("TesseraMain"), None) }.unwrap(), stop);
+}
+
+/// El hilo de una ventana, parado o en marcha.
+pub fn thread_of(h: HWND, stop: bool) {
     unsafe {
-        let main = FindWindowW(w!("TesseraMain"), None).unwrap();
-        let id = GetWindowThreadProcessId(main, None);
-        let t = OpenThread(THREAD_SUSPEND_RESUME, false, id).unwrap();
+        let t = OpenThread(THREAD_SUSPEND_RESUME, false, GetWindowThreadProcessId(h, None)).unwrap();
         if stop {
             SuspendThread(t)
         } else {

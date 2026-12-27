@@ -719,6 +719,7 @@ impl App {
                 self.activity_changed();
             }
             Event::Message(h, msg, wp, lp) if h == self.main => self.on_main(msg, wp, lp),
+            Event::Message(h, WM_CAPTURECHANGED, ..) if win::has_mouse(h) => {}
             Event::Message(h, WM_MOUSEMOVE | WM_LBUTTONDOWN, ..) if self.touch_edge(h) => {}
             Event::Message(h, msg @ (WM_MOUSEMOVE | WM_MOUSELEAVE), wp, lp) => {
                 let at = (msg == WM_MOUSEMOVE).then_some((lp as i16 as i32, (lp >> 16) as i16 as i32));
