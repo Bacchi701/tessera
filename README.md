@@ -10,7 +10,7 @@ lo demás, en un archivo de texto que se aplica al guardar.
 | GlazeWM, komorebi | Mosaico automático, nueve escritorios, reglas, atajos y animaciones |
 | Rainmeter | Barra y widgets declarativos con datos del sistema o de tus programas |
 | Windhawk | Vidrio, bordes, esquinas, barra de tareas propia y ajustes de Windows |
-| Administrador de tareas | El suyo: procesos, rendimiento y programas de inicio. Si quieres, ocupa el lugar del de Windows, que sigue ahí y sale con Ctrl+Alt+Supr |
+| Administrador de tareas | El suyo, con las siete páginas del de Windows. Si quieres, ocupa su lugar; el de Windows sigue ahí y sale con Ctrl+Alt+Supr |
 
 ## Qué no hace
 
@@ -60,6 +60,12 @@ barra o lo llevas a otro grupo.
 También basta con escribir: encuentra programas, páginas de Configuración y tus archivos por
 su nombre, hace cuentas y, si no hay nada, busca en la web. Con el botón derecho sobre un
 archivo abres su carpeta o copias su ruta.
+
+El **Administrador de tareas** tiene procesos, rendimiento, historial de aplicaciones,
+programas de inicio, usuarios, detalles y servicios. Un clic en una columna ordena por ella,
+escribir filtra y el botón derecho da lo que se puede hacer con cada fila: finalizar,
+prioridad, procesadores, arrancar o parar un servicio, cerrar una sesión… `Ctrl` + `1`…`7` y
+`Ctrl` + `Tab` cambian de página, `Supr` finaliza lo elegido y `F12` abre el de Windows.
 
 1. Descarga el zip de [Releases](https://github.com/Bacchi701/tessera/releases), extráelo
    en una carpeta fija y abre `tessera.exe`. Aparece un icono junto al reloj. Los tres

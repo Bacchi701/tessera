@@ -249,7 +249,8 @@ fn apartados() {
     let v = p.0.view();
     println!("{} · {} filas", v["note"], v["rows"].as_array().unwrap().len());
     assert!(v["note"].as_str().unwrap().starts_with("Desde el "), "{}", v["note"]);
-    assert!(p.find(|r| r["name"] == "System").is_some());
+    let shell = |r: &Value| r["path"].as_str().unwrap().eq_ignore_ascii_case(r"C:\Windows\explorer.exe");
+    assert!(p.find(shell).is_some());
     let read = v["count"].as_u64().unwrap();
     p.button("Actualizar");
     until_ms(60_000, "actualizado", || p.0.view()["count"].as_u64().unwrap() > read);

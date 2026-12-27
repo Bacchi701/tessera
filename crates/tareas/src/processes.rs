@@ -366,10 +366,10 @@ fn parse(buf: &[u64], len: usize) -> Vec<Process> {
 
 /// Windows ha parado todos sus hilos, como hace con las aplicaciones de la Tienda que no se ven.
 fn is_asleep(buf: &[u64], from: usize, len: usize, threads: usize) -> bool {
-    /// Esperan, y lo que esperan es que alguien los reanude.
-    const STOPPED: u64 = 5 << 32 | 5;
-    let of = |i: usize| buf.get((from + i * THREAD + 68) / 8..(from + i * THREAD) / 8 + 10);
-    let stopped = |i: usize| of(i).is_some_and(|v| v[0] >> 32 | v[1] << 32 == STOPPED);
+    /// Espera, y lo que espera es que alguien lo reanude.
+    const STOPPED: [Option<u32>; 2] = [Some(5); 2];
+    let number = |at: usize| buf.get(at / 8).map(|v| (v >> (8 * (at % 8))) as u32);
+    let stopped = |i: usize| [68, 72].map(|n| number(from + i * THREAD + n)) == STOPPED;
     threads > 0 && from + threads * THREAD <= len && (0..threads).all(stopped)
 }
 

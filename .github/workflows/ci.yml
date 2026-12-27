@@ -43,7 +43,7 @@ jobs:
           if [ "$BORRADOR" = true ] && cambios=$(git diff --name-only "$ANTES" "$AHORA"); then
             codigo=$(grep -vE '^(docs/|README\.md$|LICENCIAS\.txt$)' <<< "$cambios" || true)
             [ -n "$codigo" ] || tareas=no
-            grep -qvE '^(crates/tareas/|crates/core/src/(tasks|tasks_view|startup)\.rs$|$)' <<< "$codigo" || tessera=no
+            grep -qvE '^(crates/tareas/|crates/core/src/(tasks|tasks_view|table|services|usage|startup)\.rs$|$)' <<< "$codigo" || tessera=no
           fi
           printf 'tessera=%s\ntareas=%s\n' $tessera $tareas | tee -a "$GITHUB_OUTPUT"
 

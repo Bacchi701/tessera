@@ -12,10 +12,18 @@ use windows::core::{Owned, PCWSTR, PWSTR};
 /// Lo que se le espera a un servicio.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+/// Lo que no cambia de un servicio.
+#[derive(Default)]
+struct Config {
+    group: String,
+    /// Los de cada usuario corren con la cuenta de quien entró, que Windows no dice aquí.
+    account: Option<Account>,
+}
+
 /// La lista de Windows. Lo que no cambia de cada servicio se pregunta una vez.
 pub struct Manager {
     list: Owned<SC_HANDLE>,
-    known: HashMap<String, (String, Account)>,
+    known: HashMap<String, Config>,
     room: Vec<u64>,
 }
 
@@ -86,34 +94,37 @@ impl Manager {
             }
         }
         for s in &mut out {
-            s.group = self.config(&s.id).0.clone();
+            s.group = self.config(&s.id).group.clone();
         }
         Ok(out)
     }
 
     /// Con qué cuenta corre el servicio de cada proceso.
     pub fn accounts(&mut self) -> Result<HashMap<u32, Account>, String> {
-        let all = self.all()?;
-        Ok(all.into_iter().filter(|s| s.pid != 0).map(|s| (s.pid, self.config(&s.id).1.clone())).collect())
+        let all = self.all()?.into_iter().filter(|s| s.pid != 0);
+        Ok(all.filter_map(|s| Some((s.pid, self.config(&s.id).account.clone()?))).collect())
     }
 
-    /// Su grupo y su cuenta.
-    fn config(&mut self, id: &str) -> &(String, Account) {
+    fn config(&mut self, id: &str) -> &Config {
         let list = &self.list;
-        self.known
-            .entry(id.into())
-            .or_insert_with(|| read_config(list, id).unwrap_or_else(|| (String::new(), Account::Other(String::new()))))
+        self.known.entry(id.into()).or_insert_with(|| read_config(list, id).unwrap_or_default())
     }
 }
 
-fn read_config(list: &Owned<SC_HANDLE>, id: &str) -> Option<(String, Account)> {
+fn read_config(list: &Owned<SC_HANDLE>, id: &str) -> Option<Config> {
+    /// `SERVICE_USERSERVICE_INSTANCE`: el de uno de los usuarios que han entrado.
+    const OF_USER: ENUM_SERVICE_TYPE = ENUM_SERVICE_TYPE(0x80);
     let s = service(list, id, SERVICE_QUERY_CONFIG).ok()?;
     // 8 KB es lo más que ocupa.
     let (mut data, mut need) = (vec![0u64; 1024], 0u32);
     let to = data.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
     unsafe {
         QueryServiceConfigW(*s, Some(to), 8192, &mut need).ok()?;
-        Some((group_of(&text((*to).lpBinaryPathName)), account(&text((*to).lpServiceStartName))))
+        let of_user = (*to).dwServiceType.contains(OF_USER);
+        Some(Config {
+            group: group_of(&text((*to).lpBinaryPathName)),
+            account: (!of_user).then(|| account(&text((*to).lpServiceStartName))),
+        })
     }
 }
 

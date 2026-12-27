@@ -280,9 +280,10 @@ mod tests {
         for p in &h.programs {
             println!("  {} | {} | {} ms, {} de red, {} de avisos", p.name, p.path, p.cpu_ms, p.net, p.notices);
         }
-        assert!(h.programs.len() > 3 && h.since.is_some());
-        // El sistema está siempre, y ningún programa sale dos veces.
-        assert!(h.programs.iter().any(|p| p.name == "System" && p.cpu_ms > 0));
+        assert!(h.since.is_some());
+        // Los que siguen en el equipo están donde se dice, y ninguno sale dos veces.
+        let there = |p: &&Program| p.cpu_ms > 0 && std::path::Path::new(&p.path).is_file();
+        assert!(h.programs.iter().filter(there).count() > 3);
         let mut ids: Vec<&str> = h.programs.iter().map(|p| p.id.as_str()).collect();
         ids.sort();
         ids.dedup();

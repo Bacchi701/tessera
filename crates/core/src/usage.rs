@@ -145,12 +145,16 @@ pub fn clock(ms: u64) -> String {
     format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-pub fn list(all: &[Program], v: &View) -> List {
+pub fn list(h: &History, v: &View) -> List {
+    let all = &h.programs;
     let filter = fold(v.filter.trim());
     // Cada cifra se mide con la mayor de su columna.
     let most = |of: fn(&Program) -> u64| all.iter().map(of).max().unwrap_or_default();
     let (cpu, net, notices) = (most(|p| p.cpu_ms), most(|p| p.net), most(|p| p.notices));
     let hot = |cell: Cell, v: u64, most: u64| Cell { heat: heat(v as f32, 1.0, most as f32), ..cell };
+    // Lo que Windows no ha dado no es un cero.
+    let of_net = |n: u64| if h.without_net { "–".into() } else { bytes(n, v.spanish) };
+    let net_cell = |n: u64| if h.without_net { Cell::text(of_net(n)) } else { hot(Cell::figure(of_net(n), n), n, net) };
     let mut rows = Vec::new();
     for p in all {
         let gone = p.name.is_empty();
@@ -163,7 +167,7 @@ pub fn list(all: &[Program], v: &View) -> List {
             faint: gone,
             cells: vec![
                 hot(Cell::figure(clock(p.cpu_ms), p.cpu_ms), p.cpu_ms, cpu),
-                hot(Cell::figure(bytes(p.net, v.spanish), p.net), p.net, net),
+                net_cell(p.net),
                 hot(Cell::figure(bytes(p.notices, v.spanish), p.notices), p.notices, notices),
             ],
             ..Row::new(Key::Used(p.id.clone()), name)
@@ -171,7 +175,7 @@ pub fn list(all: &[Program], v: &View) -> List {
         rows.push((row, vec![]));
     }
     let sum = |of: fn(&Program) -> u64| all.iter().map(of).sum::<u64>();
-    let totals = vec![clock(sum(|p| p.cpu_ms)), bytes(sum(|p| p.net), v.spanish), bytes(sum(|p| p.notices), v.spanish)];
+    let totals = vec![clock(sum(|p| p.cpu_ms)), of_net(sum(|p| p.net)), bytes(sum(|p| p.notices), v.spanish)];
     List { rows: ordered(rows, &SHEET, v), totals, ..List::default() }
 }
 
@@ -267,8 +271,9 @@ mod tests {
 
     #[test]
     fn cada_programa_con_lo_que_ha_gastado() {
-        let all = [program("Uno", 5_000, 3 << 20), program("Dós", 65_000, 0), program("", 1_000, 0)];
-        let see = |filter: &str| list(&all, &View { filter: filter.into(), spanish: true, ..View::default() });
+        let programs = vec![program("Uno", 5_000, 3 << 20), program("Dós", 65_000, 0), program("", 1_000, 0)];
+        let mut h = History { programs, ..History::default() };
+        let see = |filter: &str| list(&h, &View { filter: filter.into(), spanish: true, ..View::default() });
         let l = see("");
         let names: Vec<_> = l.rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["Dós", "Uno", "Programas que ya no están"]);
@@ -279,6 +284,11 @@ mod tests {
         assert_eq!((see("dos").rows.len(), see("ya no").rows.len(), see("nada").rows.len()), (1, 1, 0));
         // Lo que más ha gastado es lo que más se ve.
         assert!(l.rows[0].cells[0].heat > l.rows[1].cells[0].heat && l.rows[1].cells[2].heat == 0.0);
+        // Lo que Windows no ha dado no es un cero.
+        h.without_net = true;
+        let l = list(&h, &View { spanish: true, ..View::default() });
+        assert!(l.rows.iter().all(|r| r.cells[1] == Cell::text("–")), "{:?}", l.rows[1].cells);
+        assert_eq!(l.totals, ["0:01:11", "–", "0 MB"]);
     }
 
     #[test]

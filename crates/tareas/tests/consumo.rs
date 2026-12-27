@@ -31,7 +31,7 @@ impl std::fmt::Display for Cost {
 fn cumple_las_metas() {
     force_effects();
     // Uno que gasta procesador, para que la lista cambie de orden.
-    let script = "$t=Get-Date; while(((Get-Date)-$t).TotalSeconds -lt 240){ 1..20000 | % {$_*2} | Out-Null; Start-Sleep -m 300 }";
+    let script = "$t=Get-Date; while(((Get-Date)-$t).TotalSeconds -lt 420){ 1..20000 | % {$_*2} | Out-Null; Start-Sleep -m 300 }";
     let mut noise = Command::new("powershell").args(["-NoProfile", "-Command", script]).spawn().unwrap();
     let mut best = u128::MAX;
     for _ in 0..5 {
@@ -71,6 +71,14 @@ fn cumple_las_metas() {
     until("rendimiento", || t.view()["page"] == "performance");
     let meters = over(30.0);
     println!("rendimiento: {meters}");
+    // Las demás listas, que se rehacen mientras se miran.
+    let pages = [(VK_5, "users"), (VK_6, "details"), (VK_7, "services")].map(|(key, name)| {
+        chord(&[VK_CONTROL, key]);
+        until(name, || t.view()["page"] == name && !t.rows().is_empty());
+        let cost = over(20.0);
+        println!("{name}, {} filas: {cost}", t.rows().len());
+        (name, cost)
+    });
     chord(&[VK_CONTROL, VK_1]);
     let count = || t.view()["count"].as_u64().unwrap();
     let _ = unsafe { ShowWindow(hwnd(t.hwnd), SW_MINIMIZE) };
@@ -90,5 +98,9 @@ fn cumple_las_metas() {
     assert!(all(&list) < all(&theirs) && list.ram < theirs.ram, "{list:?} frente a {theirs:?}");
     assert!(list.ram < 20.0 && meters.ram < 25.0, "{list:?} {meters:?}");
     assert!(list.own < 3.0 && meters.own < 5.0 && away.own < 0.1, "{list:?} {meters:?} {away:?}");
+    // Ninguna gasta más que la lista de siempre del de Windows.
+    for (name, c) in &pages {
+        assert!(all(c) < all(&theirs) && c.own < 3.0 && c.ram < 20.0, "{name}: {c:?} frente a {theirs:?}");
+    }
     assert!(best < 1000, "{best} ms");
 }

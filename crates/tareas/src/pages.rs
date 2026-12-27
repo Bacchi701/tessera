@@ -218,7 +218,7 @@ impl Tasks {
         let v = &self.view;
         self.list = match (self.tab, &self.now, &self.used) {
             (Tab::Services, ..) => services::list(&self.services, v),
-            (Tab::History, _, Some((h, _))) => usage::list(&h.programs, v),
+            (Tab::History, _, Some((h, _))) => usage::list(h, v),
             (tab @ (Tab::Processes | Tab::Users | Tab::Details), Some(s), _) => {
                 let named = |p: &Process| s.names.get(&p.id).cloned().unwrap_or_default();
                 match tab {
