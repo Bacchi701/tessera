@@ -863,10 +863,18 @@ impl Graph {
         true
     }
 
-    /// Los puntos notables de la que se está escribiendo.
+    /// De cuál se enseñan los puntos notables: de la que se está escribiendo o, si ahí no hay nada que
+    /// dibujar, de la última de antes.
+    pub fn chosen(&self) -> Option<usize> {
+        let all: Vec<usize> = self.drawn().into_iter().map(|(n, _)| n).collect();
+        all.iter().rfind(|n| **n <= self.at).or(all.first()).copied()
+    }
+
+    /// Los puntos notables de la elegida.
     pub fn spots(&self) -> Vec<Spot> {
         let mut others = self.drawn();
-        let Some(this) = others.iter().position(|(n, _)| *n == self.at) else { return vec![] };
+        let chosen = self.chosen();
+        let Some(this) = others.iter().position(|(n, _)| Some(*n) == chosen) else { return vec![] };
         let (_, f) = others.remove(this);
         self.map().spots(&f, &others)
     }
@@ -1412,6 +1420,30 @@ mod tests {
     }
 
     /// Si la ventana encoge, la que se escribe sigue a la vista; si crece, no queda hueco debajo.
+    #[test]
+    fn los_puntos_son_de_la_que_se_escribe_o_de_la_ultima() {
+        let mut g = Graph::new();
+        g.place(PLANE, 3);
+        assert_eq!((g.chosen(), g.spots().len()), (None, 0));
+        for text in ["x-1", "x^2-4", "x-3"] {
+            g.calc_mut().paste(text, Marks { point: ',', group: None });
+            g.tidy();
+            g.act(Act::Next);
+        }
+        let zeros = |g: &Graph| g.spots().iter().filter(|s| s.kind == Kind::Zero).count();
+        // En la vacía, de la que acaba de escribirse.
+        assert_eq!((g.at, g.chosen(), zeros(&g)), (3, Some(2), 1));
+        g.act(Act::Edit(1));
+        assert_eq!((g.chosen(), zeros(&g)), (Some(1), 2));
+        // Si no se dibuja, de la de antes; y si no hay ninguna antes, de la que haya.
+        g.act(Act::Show(1));
+        assert_eq!((g.chosen(), zeros(&g)), (Some(0), 1));
+        g.act(Act::Show(0));
+        assert_eq!(g.chosen(), Some(2));
+        g.act(Act::Show(2));
+        assert_eq!(g.chosen(), None);
+    }
+
     #[test]
     fn la_lista_cambia_de_tamano() {
         let mut g = graph();

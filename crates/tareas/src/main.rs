@@ -51,6 +51,7 @@ fn main() {
         memory: "tareas.json",
         ask: if args.iter().any(|a| a == "--inicio") { pages::STARTUP } else { 0 },
         board: false,
+        live: false,
         many: false,
     };
     let code = frame::run(options, |waker, kept| Box::new(pages::Tasks::new(waker, kept)));

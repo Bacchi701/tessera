@@ -89,6 +89,9 @@ pub struct Options {
     /// Lo suyo son imágenes que mueve el compositor, en [`Window::board`], y el dibujo va encima
     /// ocupando solo su trozo.
     pub board: bool,
+    /// Sigue el puntero y tiene algo que se mueve por su cuenta: le llegan [`Input::Pointer`],
+    /// [`Input::Release`] y [`Input::Wheel`], y se llama a [`Program::step`].
+    pub live: bool,
     /// Puede haber varias abiertas.
     pub many: bool,
 }
@@ -135,12 +138,12 @@ pub enum Input {
     Woken,
     /// Se abrió, o se volvió a abrir, para algo concreto: [`Options::ask`].
     Asked(usize),
-    /// Con tablero, por dónde va el puntero, en píxeles de la ventana. Llega también antes de
-    /// cada [`Input::Press`].
+    /// Con [`Options::live`], por dónde va el puntero, en píxeles de la ventana. Llega también antes
+    /// de cada [`Input::Press`].
     Pointer(Option<(i32, i32)>),
-    /// Con tablero, se suelta el botón, o Windows le da el ratón a otra ventana.
+    /// Con [`Options::live`], se suelta el botón, o Windows le da el ratón a otra ventana.
     Release,
-    /// Con tablero, la rueda: hacia delante, positivo.
+    /// Con [`Options::live`], la rueda: hacia delante, positivo.
     Wheel {
         turns: f32,
         at: (i32, i32),
@@ -154,7 +157,7 @@ pub trait Program {
     /// Qué se ve en un hueco de `room` puntos con la lista subida `by`.
     fn draw(&mut self, room: (f32, f32), by: f32, look: &Look, r: &Renderer) -> Scene;
     fn on(&mut self, e: Input, w: &mut Window);
-    /// Con tablero, coloca lo suyo como va en este instante. Se llama antes de enseñar la
+    /// Con [`Options::live`], coloca lo suyo como va en este instante. Se llama antes de enseñar la
     /// ventana, después de atender lo que pase y en cada cuadro mientras algo se mueva; si pide
     /// otro dibujo, sale con ese mismo cuadro. Devuelve si lo suyo sigue moviéndose.
     fn step(&mut self, _w: &mut Window, _now: f64) -> bool {
@@ -239,6 +242,8 @@ pub struct Window {
     /// un clic no pueda acabar en otra cosa.
     held: Option<Option<Command>>,
     dragging: bool,
+    /// Lo pulsado lo arrastra el programa: se sigue dibujando, y al soltarlo no es un clic.
+    grabbed: bool,
     /// Media letra de las que Windows manda en dos partes.
     half: Option<u16>,
     moved_at: Option<Instant>,
@@ -274,7 +279,8 @@ impl Window {
         self.scroll = Track::new(by);
     }
 
-    /// Mueve la lista lo que la rueda. Con tablero la rueda es del programa, y la usa si quiere.
+    /// Mueve la lista lo que la rueda. Con [`Options::live`] la rueda es del programa, y la usa si
+    /// quiere.
     pub fn roll(&mut self, turns: f32) {
         let page = self.list().map_or(0.0, |s| s.clip.h);
         let by = -turns * (wheel_lines() * LINE).min(page);
@@ -371,6 +377,16 @@ impl Window {
 
     pub fn close(&mut self) {
         self.quit = true;
+    }
+
+    /// Al atender [`Input::Press`]: lo que se ha pulsado se arrastra hasta que se suelte.
+    pub fn grab(&mut self) {
+        self.grabbed = self.held.is_some();
+    }
+
+    /// Lo que hay en un sitio de la ventana, en píxeles.
+    pub fn at(&self, (x, y): (i32, i32)) -> Option<&Command> {
+        self.surface.hit(x, y).map(|h| &h.command)
     }
 
     /// Donde pone sus imágenes un programa que pidió [`Options::board`].
@@ -538,15 +554,15 @@ impl Window {
                 || self.menu.iter().any(|l| l.surface.busy()))
     }
 
-    /// Lo que cambia en un cuadro. Con tablero, el programa coloca lo suyo, y eso y el dibujo salen
-    /// a la vez.
+    /// Lo que cambia en un cuadro. El programa coloca lo suyo, y con tablero eso y el dibujo salen a la
+    /// vez.
     fn show(&mut self, p: &mut dyn Program) {
-        let board = self.desk.is_some() && self.seen;
-        if board {
+        if self.options.live && self.seen {
             let now = self.now();
             self.lively = p.step(self, now);
         }
         self.draw(p);
+        let board = self.desk.is_some() && self.seen;
         if board {
             self.lay_back();
         }
@@ -595,7 +611,7 @@ impl Window {
         }
         // Lo dibujado solo llega un poco más allá de lo que se veía. Si va a hacerse otro
         // enseguida, este enseñaría un hueco.
-        if !self.stale || self.held.is_some() {
+        if !self.stale || (self.held.is_some() && !self.grabbed) {
             let drawn = self.surface.draw(&self.renderer, now);
             self.count(drawn);
         }
@@ -613,7 +629,8 @@ impl Window {
 
     fn draw(&mut self, p: &mut dyn Program) {
         // Lo que se arrastra en un tablero no es del dibujo.
-        let waits = self.held.as_ref().is_some_and(|on| on.is_some() || self.desk.is_none()) && !self.dragging;
+        let waits = self.held.as_ref().is_some_and(|on| on.is_some() || self.desk.is_none());
+        let waits = waits && !self.dragging && !self.grabbed;
         if !self.stale || !self.seen || waits || self.surface.rect.w <= 0 || self.surface.rect.h <= 0 {
             return;
         }
@@ -864,14 +881,14 @@ impl Window {
                     ..Default::default()
                 };
                 let _ = unsafe { TrackMouseEvent(&mut t) };
-                if self.desk.is_some() {
+                if self.options.live {
                     p.on(Input::Pointer(Some((x, y))), self);
                 }
             }
             WM_MOUSELEAVE => {
                 self.moved_at = None;
                 self.surface.point(None, now);
-                if self.desk.is_some() {
+                if self.options.live {
                     p.on(Input::Pointer(None), self);
                 }
             }
@@ -896,7 +913,7 @@ impl Window {
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
                 let Some(on) = self.held.clone() else { return };
-                let dragged = self.dragging;
+                let dragged = self.dragging || self.grabbed;
                 self.release(p);
                 if dragged {
                     return;
@@ -911,7 +928,7 @@ impl Window {
                     _ => {}
                 }
             }
-            WM_MOUSEWHEEL if self.desk.is_some() => {
+            WM_MOUSEWHEEL if self.options.live => {
                 self.close_menu();
                 let (turns, at) = ((wp >> 16) as i16 as f32 / WHEEL_DELTA as f32, self.surface.rect);
                 let mods = Mods { ctrl: wp & 0x8 != 0, shift: wp & 0x4 != 0, alt: false };
@@ -1005,11 +1022,11 @@ impl Window {
         }
     }
 
-    /// Se suelta el botón, y el programa se entera si lo suyo es el tablero.
+    /// Se suelta el botón, y el programa se entera si sigue el puntero.
     fn release(&mut self, p: &mut dyn Program) {
         let held = self.held.is_some();
         self.let_go();
-        if held && self.desk.is_some() {
+        if held && self.options.live {
             p.on(Input::Release, self);
         }
     }
@@ -1017,7 +1034,7 @@ impl Window {
     /// Se suelta el botón, o Windows le da el ratón a otra ventana.
     fn let_go(&mut self) {
         self.held = None;
-        self.dragging = false;
+        (self.dragging, self.grabbed) = (false, false);
         let now = self.now();
         self.surface.press(false, now);
         let _ = unsafe { ReleaseCapture() };
@@ -1433,6 +1450,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             chosen: vec![],
             held: None,
             dragging: false,
+            grabbed: false,
             half: None,
             moved_at: None,
             // Se dibuja antes de enseñarla: así no aparece vacía.

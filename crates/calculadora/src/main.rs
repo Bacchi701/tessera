@@ -3,7 +3,6 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
-#[cfg(windows)]
 mod window;
 
 #[cfg(windows)]
@@ -22,6 +21,7 @@ fn main() {
         memory: "calculadora.json",
         ask: 0,
         board: false,
+        live: true,
         many: true,
     };
     std::process::exit(frame::run(options, |_, kept| Box::new(window::Desk::new(kept))));

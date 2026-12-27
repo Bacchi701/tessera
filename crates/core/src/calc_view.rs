@@ -7,6 +7,7 @@ use crate::calc::{Format, Func, Key, Op, Piece, Post, Trig};
 use crate::calculator::{Act, Calculator, Menu, Page, Stored, Tab};
 use crate::command::Command;
 use crate::dates::{Date, days_in};
+use crate::graph::{self, Kind, Map, Mark, Spot};
 use crate::math::Angle;
 use crate::number::{Num, Style};
 use crate::panels::{Look, glyph};
@@ -32,6 +33,18 @@ const TABS: f32 = 40.0;
 const ENTRY: f32 = 58.0;
 const STORED: f32 = 68.0;
 const UNIT: f32 = 48.0;
+const POINT: f32 = 40.0;
+/// En la página de gráficas, lo que ocupa cada función y lo más que miden las teclas.
+const CURVE: f32 = 34.0;
+const KEYS: f32 = 6.0 * 56.0;
+/// Los botones de encima de la gráfica, y a qué distancia van de su borde.
+const TOOL: f32 = 28.0;
+const EDGE: f32 = 4.0;
+
+/// Los colores de las curvas, en el orden en que se dan, sobre fondo oscuro y sobre fondo claro. Los que
+/// van seguidos se distinguen también con daltonismo, y además cada curva lleva su número.
+const ON_DARK: [u32; graph::MOST] = [0x338ced, 0xe76624, 0x00a888, 0xd28e05, 0xe24d8b, 0x0aac23, 0x9887ef, 0xeb6263];
+const ON_LIGHT: [u32; graph::MOST] = [0x257de0, 0xf47230, 0x00b894, 0xf2a600, 0xee7fac, 0x008a17, 0x6a4ce2, 0xec4647];
 
 /// La letra de la operación y del resultado: la primera con la que caben.
 const LETTERS: [f32; 8] = [44.0, 36.0, 30.0, 25.0, 21.0, 18.0, 15.5, SMALLEST];
@@ -63,6 +76,9 @@ enum Tone {
     Bare,
     /// El texto es el nombre de un símbolo.
     Symbol,
+    /// Un símbolo pequeño, y el de pasar a lo siguiente.
+    Small,
+    Enter,
 }
 
 impl Cap {
@@ -118,8 +134,60 @@ fn part(r: RectF, n: usize, i: usize) -> RectF {
     RectF::new(at(i), r.y, at(i + 1) - SLIT - at(i), r.h)
 }
 
-pub fn draw(c: &Calculator, room: (f32, f32), by: f32, k: &Look, m: &dyn Measure) -> (Scene, Vec<Act>) {
+/// Dónde va cada cosa en la página de gráficas. No depende de lo que haya escrito: así nada salta.
+struct Parts {
+    head: RectF,
+    plane: RectF,
+    /// Las funciones, y cuántas caben.
+    curves: RectF,
+    rows: usize,
+    keys: RectF,
+}
+
+/// Lo que mide la columna de la derecha, si hay sitio para ella.
+fn side(w: f32) -> Option<f32> {
+    (w >= WIDE).then(|| (w * 0.38).clamp(250.0, 400.0).round())
+}
+
+fn parts(room: (f32, f32)) -> Parts {
+    let mut plane = RectF::new(GAP, 0.0, room.0 - 2.0 * GAP, room.1 - GAP);
+    let Some(w) = side(room.0) else {
+        let head = cut(&mut plane, HEAD);
+        let keys = (plane.h * 0.45).min(KEYS).round();
+        let rows = if room.1 < 600.0 { 2 } else { 3 };
+        let high = plane.h - keys - CURVE * rows as f32 - 2.0 * GAP;
+        let mut keys = plane;
+        let plane = cut(&mut keys, high);
+        cut(&mut keys, GAP);
+        let curves = cut(&mut keys, CURVE * rows as f32);
+        cut(&mut keys, GAP);
+        return Parts { head, plane, curves, rows, keys };
+    };
+    let mut keys = RectF::new(plane.right() - w, GAP, w, plane.h - GAP);
+    plane.w = keys.x - GAP - plane.x;
+    let head = cut(&mut plane, HEAD);
+    let high = keys.h - (keys.h * 0.6).min(KEYS).round();
+    let curves = cut(&mut keys, high);
+    let rows = (((curves.h - GAP) / CURVE) as usize).min(graph::MOST);
+    Parts { head, plane, curves, rows, keys }
+}
+
+/// Si en ese sitio de la ventana, en la página de gráficas, está la lista de funciones.
+pub fn is_list(room: (f32, f32), at: (f32, f32)) -> bool {
+    parts(room).curves.contains(at.0, at.1)
+}
+
+pub fn draw(c: &mut Calculator, room: (f32, f32), by: f32, k: &Look, m: &dyn Measure) -> (Scene, Vec<Act>) {
+    let parts = (c.page == Page::Graph).then(|| parts(room));
+    if let Some(p) = &parts {
+        c.graph.place(p.plane, p.rows);
+    }
     let mut v = View { c, k, m, s: Scene::default(), acts: vec![], ems: BTreeMap::new() };
+    if let Some(p) = parts {
+        v.graph(&p, by);
+        return (v.s, v.acts);
+    }
+    let c = v.c;
     let mut main = RectF::new(GAP, 0.0, room.0 - 2.0 * GAP, room.1 - GAP);
     if c.page == Page::Dates {
         let w = main.w.min(DATES);
@@ -128,10 +196,7 @@ pub fn draw(c: &Calculator, room: (f32, f32), by: f32, k: &Look, m: &dyn Measure
         v.dates(main);
         return (v.s, v.acts);
     }
-    let side = (room.0 >= WIDE).then(|| {
-        let w = (room.0 * 0.38).clamp(250.0, 400.0).round();
-        RectF::new(main.right() - w, GAP, w, main.h - GAP)
-    });
+    let side = side(room.0).map(|w| RectF::new(main.right() - w, GAP, w, main.h - GAP));
     if let Some(side) = side {
         main.w = side.x - GAP - main.x;
     }
@@ -185,9 +250,9 @@ impl View<'_> {
         let k = self.k;
         let back = match cap.tone {
             _ if cap.on => k.accent.faded(0.28),
-            Tone::Equals => Color { a: 255, ..k.accent },
+            Tone::Equals | Tone::Enter => Color { a: 255, ..k.accent },
             Tone::Figure => k.text.faded(0.12),
-            Tone::Bare | Tone::Symbol => Color::default(),
+            Tone::Bare | Tone::Symbol | Tone::Small => Color::default(),
             _ => k.text.faded(0.055),
         };
         if back.a > 0 {
@@ -199,11 +264,18 @@ impl View<'_> {
         let color = match cap.tone {
             _ if cap.off => k.dim.faded(0.45),
             _ if cap.on => k.ink(),
-            Tone::Equals => Color { a: 255, ..k.background },
+            Tone::Equals | Tone::Enter => Color { a: 255, ..k.background },
+            Tone::Small => k.dim,
             _ => k.text,
         };
-        if cap.tone == Tone::Symbol {
-            return self.s.text(r, glyph(&cap.text), &k.symbols(14.0), color, Align::Center);
+        let symbol = match cap.tone {
+            Tone::Symbol => Some(14.0),
+            Tone::Small => Some(10.0),
+            Tone::Enter => Some((r.h * 0.4).clamp(14.0, 20.0)),
+            _ => None,
+        };
+        if let Some(size) = symbol {
+            return self.s.text(r, glyph(&cap.text), &k.symbols(size), color, Align::Center);
         }
         let (size, weight) = match cap.tone {
             Tone::Figure => ((r.h * 0.4).clamp(15.0, 26.0), 500),
@@ -252,15 +324,20 @@ impl View<'_> {
             let act = if on { Act::Open(false) } else { Act::Tab(Tab::History) };
             put(self, 36.0, Cap::new("history", act).tone(Tone::Symbol).on(on));
         }
+        if c.page == Page::Graph {
+            put(self, 36.0, Cap::new("list", Act::Open(!c.open)).tone(Tone::Symbol).on(c.open));
+        }
         let pin = Cap::new(if c.top { "unpin" } else { "pin" }, Act::Top(!c.top));
         put(self, 36.0, pin.tone(Tone::Symbol).on(c.top));
         match c.page {
             Page::Dates => {
                 put(self, 48.0, Cap::new(self.say("Hoy", "Today"), Act::Dates(almanac::Act::Today)).tone(Tone::Bare))
             }
-            Page::Scientific => {
+            Page::Scientific | Page::Graph => {
                 let calc = c.calc();
-                put(self, 40.0, Cap::new("F-E", Act::Style).tone(Tone::Bare).on(calc.style == Style::Always));
+                if c.page == Page::Scientific {
+                    put(self, 40.0, Cap::new("F-E", Act::Style).tone(Tone::Bare).on(calc.style == Style::Always));
+                }
                 let (name, next) = match calc.angle {
                     Angle::Degrees => ("DEG", Angle::Radians),
                     Angle::Radians => ("RAD", Angle::Gradians),
@@ -468,7 +545,7 @@ impl View<'_> {
         match (over, c.page) {
             (Some(by), _) => self.list(r, by, true),
             (_, Page::Standard) => self.grid(r, self.standard()),
-            (_, Page::Scientific | Page::Graph) => self.grid(r, self.scientific()),
+            (_, Page::Scientific) => self.grid(r, self.scientific()),
             _ => self.grid(r, self.programmer()),
         }
     }
@@ -618,6 +695,398 @@ impl View<'_> {
             self.three(Some(self.figure(14)), 1, Op::Add),
             vec![self.figure(15), self.turn(), self.figure(0), self.point(), self.equals()],
         ]
+    }
+
+    /// Las teclas de la página de gráficas.
+    fn letters(&self) -> Vec<Vec<Cap>> {
+        let second = self.c.second;
+        let either = |a: (&str, Key), b: (&str, Key)| if second { Cap::key(b.0, b.1) } else { Cap::key(a.0, a.1) };
+        let (post, func, op) = (Key::Post, Key::Func, Key::Op);
+        let trig = |of| self.named(Piece::Func(Func::Trig { of, inverse: second, hyperbolic: false }));
+        let three = |left: [Cap; 2], first, right| {
+            let [a, b] = left;
+            [a].into_iter().chain(self.three(Some(b), first, right)).collect()
+        };
+        vec![
+            vec![
+                Cap::new(self.say("2ª", "2nd"), Act::Second).on(second),
+                trig(Trig::Sin),
+                trig(Trig::Cos),
+                trig(Trig::Tan),
+                Cap::new("Trig", Act::Menu(Menu::Trig)).more(),
+                Cap::new("ƒ", Act::Menu(Menu::More)).more(),
+            ],
+            vec![
+                Cap::key("x", Key::X).tone(Tone::Figure),
+                either(("xʸ", op(Op::Pow)), ("ʸ√x", op(Op::Root))),
+                Cap::key("(", Key::Open),
+                Cap::key(")", Key::Close),
+                Cap::key("C", Key::Clear),
+                self.back(),
+            ],
+            three(
+                [
+                    either(("x²", post(Post::Square)), ("x³", post(Post::Cube))),
+                    either(("√x", func(Func::Sqrt)), ("∛x", func(Func::Cbrt))),
+                ],
+                7,
+                Op::Div,
+            ),
+            three([Cap::key("1/x", post(Post::Inverse)), Cap::key("|x|", func(Func::Abs))], 4, Op::Mul),
+            three(
+                [
+                    either(("ln", func(Func::Ln)), ("eˣ", func(Func::Exp))),
+                    either(("log", func(Func::Log)), ("10ˣ", func(Func::Ten))),
+                ],
+                1,
+                Op::Sub,
+            ),
+            vec![
+                Cap::key("π", Key::Pi),
+                Cap::key("e", Key::E),
+                self.figure(0),
+                self.point(),
+                Cap::key("enter", Key::Equals).tone(Tone::Enter),
+                Self::sign(Op::Add),
+            ],
+        ]
+    }
+
+    /// La página de gráficas entera.
+    fn graph(&mut self, p: &Parts, by: f32) {
+        // Lo primero, para que lo demás quede encima.
+        self.area(p.plane, Act::Graph(graph::Act::Plane));
+        self.head(p.head, false);
+        self.plane(p.plane);
+        self.curves(p.curves);
+        if self.c.open {
+            return self.points(p.keys, by);
+        }
+        self.grid(p.keys, self.letters());
+    }
+
+    /// La gráfica: la cuadrícula, las curvas y lo que se señala.
+    fn plane(&mut self, r: RectF) {
+        const ACTS: [(&str, graph::Act); 4] = [
+            ("zoomout", graph::Act::Farther),
+            ("zoomin", graph::Act::Nearer),
+            ("fit", graph::Act::Fit),
+            ("home", graph::Act::Home),
+        ];
+        let (c, k) = (self.c, self.k);
+        let map = c.graph.map();
+        self.s.rect(r, 0.0, k.text.faded(0.035));
+        let w = (TOOL + 2.0) * ACTS.len() as f32 - 2.0;
+        let tools = RectF::new(r.right() - EDGE - w, r.y + EDGE, w, TOOL);
+        self.ruler(&map, tools);
+
+        let traced = c.graph.traced();
+        // La que se escribe, encima de las demás.
+        let (last, rest): (Vec<_>, Vec<_>) = traced.iter().partition(|t| t.curve == c.graph.at);
+        for t in rest.into_iter().chain(last) {
+            let width = if t.curve == c.graph.at { 2.75 } else { 2.0 };
+            let color = self.color(t.curve);
+            self.s.ops.push(crate::ui::Op::Line { runs: t.runs.clone(), width, color, clip: r });
+        }
+
+        let shown = c.graph.shown.zip(c.graph.chosen());
+        let shown = shown.map(|(s, curve)| (Mark { curve, kind: Some(s.kind), x: s.x, y: s.y }, 1000.0));
+        let under = c.graph.under(&traced).map(|m| (m, if m.kind.is_some() { 1000.0 } else { 10.0 }));
+        if let Some((mark, finer)) = under.or(shown) {
+            self.mark(&map, tools, mark, finer, traced.len() > 1);
+        }
+        if let Some(note) = c.note {
+            let size = self.shrunk(note, 12.5, 400, r.w - 4.0 * EDGE - 16.0);
+            let w = self.m.text(note, &k.font(size, 400)).0 + 16.0;
+            let at = RectF::new(r.x + 2.0 * EDGE, r.bottom() - 24.0 - 2.0 * EDGE, w, 24.0);
+            self.tag(at, note, size, k.danger);
+        }
+        for (i, (name, act)) in ACTS.into_iter().enumerate() {
+            let at = RectF::new(tools.x + (TOOL + 2.0) * i as f32, tools.y, TOOL, TOOL);
+            self.s.rect(at, ROUND, Color { a: 215, ..k.background });
+            self.cap(at, Cap::new(name, Act::Graph(act)).tone(Tone::Symbol));
+        }
+    }
+
+    /// El color de una curva.
+    fn color(&self, curve: usize) -> Color {
+        let all = if self.k.background.is_light() { ON_LIGHT } else { ON_DARK };
+        let v = all[self.c.graph.curves[curve].color % all.len()];
+        Color { r: (v >> 16) as u8, g: (v >> 8) as u8, b: v as u8, a: 255 }
+    }
+
+    /// La cuadrícula, los ejes y lo que vale cada línea. Ningún número pisa a otro ni cae en `tools`.
+    fn ruler(&mut self, map: &Map, tools: RectF) {
+        /// Lo que hay como poco entre una línea y la siguiente.
+        const APART: f32 = 30.0;
+        const SIZE: f32 = 10.5;
+        const HIGH: f32 = 14.0;
+        const OFF: f32 = 3.0;
+        let (k, r) = (self.k, map.r);
+        let (across, up) = map.grid((APART, APART));
+        let zero = map.place((0.0, 0.0));
+        let (axis, faint) = (k.text.faded(0.35), k.text.faded(0.07));
+        for l in &across {
+            let x = l.at.round().clamp(r.x, r.right() - 1.0);
+            self.s.rect(RectF::new(x, r.y, 1.0, r.h), 0.0, if l.n == 0 { axis } else { faint });
+        }
+        for l in &up {
+            let y = l.at.round().clamp(r.y, r.bottom() - 1.0);
+            self.s.rect(RectF::new(r.x, y, r.w, 1.0), 0.0, if l.n == 0 { axis } else { faint });
+        }
+
+        let font = k.font(SIZE, 400);
+        let marks = self.c.marks();
+        let name = |l: &graph::Line| {
+            // Las que hacen falta para que dos líneas seguidas no digan lo mismo.
+            let figures = l.n.unsigned_abs().checked_ilog10().map_or(1, |d| d as usize + 1).max(6);
+            let value = Num::parse(&format!("{}e{}", l.n, l.e)).unwrap_or(Num::ZERO);
+            marks.dress(&value.text(figures, Style::Auto))
+        };
+        let within = |v: f64, from: f32, to: f32| (v as f32).clamp(from, to.max(from));
+        // Los de abajo van bajo el eje, o en el borde si el eje no se ve; los de los lados, igual.
+        let below = within(zero.1 + f64::from(OFF), r.y + OFF, r.bottom() - HIGH - OFF);
+        let origin = across.iter().any(|l| l.n == 0);
+        let mut taken = vec![tools];
+        let mut put = |v: &mut Self, at: RectF, text: String| {
+            let free = r.contains(at.x - 1.0, at.y) && r.contains(at.right() + 1.0, at.bottom());
+            if free && !taken.iter().any(|t| t.meets(&at)) {
+                taken.push(at.inset(-OFF));
+                v.s.text(at, text, &font, k.dim, Align::Center);
+            }
+        };
+        let names: Vec<(String, f32)> = across
+            .iter()
+            .map(name)
+            .map(|t| {
+                let w = self.m.text(&t, &font).0;
+                (t, w)
+            })
+            .collect();
+        // Si no caben todos, uno de cada dos, de cada cinco...
+        let widest = names.iter().map(|n| n.1).fold(0.0, f32::max) + 2.0 * OFF;
+        let (gap, one) = match across[..] {
+            [a, b, ..] => (b.at - a.at, b.n - a.n),
+            _ => (f32::MAX, 1),
+        };
+        let each = [1, 2, 5, 10, 20, 50].into_iter().find(|n| gap * *n as f32 >= widest).unwrap_or(100);
+        for (l, (text, w)) in across.iter().zip(names) {
+            if l.n % (one * each) == 0 {
+                let x = if l.n == 0 { l.at - w - OFF } else { l.at - w / 2.0 };
+                put(self, RectF::new(x, below, w, HIGH), text);
+            }
+        }
+        for l in up.iter().filter(|l| l.n != 0 || !origin) {
+            let text = name(l);
+            let w = self.m.text(&text, &font).0;
+            let x = within(zero.0 - f64::from(w + OFF + 2.0), r.x + EDGE, r.right() - EDGE - w);
+            let y = if l.n == 0 { below } else { l.at - HIGH / 2.0 };
+            put(self, RectF::new(x, y, w, HIGH), text);
+        }
+    }
+
+    /// Un letrero encima de la gráfica.
+    fn tag(&mut self, r: RectF, text: impl Into<String>, size: f32, color: Color) {
+        let k = self.k;
+        self.s.rect(r, ROUND, Color { a: 255, ..k.background });
+        self.s.edge(r, ROUND, 1.0, k.text.shades([0.18; 4]));
+        self.text(r, text, size, 600, color, Align::Center);
+    }
+
+    /// Un punto de una curva y lo que vale, con el detalle de esas partes de un punto de la ventana.
+    fn mark(&mut self, map: &Map, tools: RectF, m: Mark, finer: f64, many: bool) {
+        const HIGH: f32 = 24.0;
+        let (k, r) = (self.k, map.r);
+        let at = map.place((m.x, m.y));
+        let at = (at.0 as f32, at.1 as f32);
+        if !r.contains(at.0, at.1) {
+            return;
+        }
+        for (round, color) in [(6.5, Color { a: 255, ..k.background }), (4.5, self.color(m.curve))] {
+            self.s.rect(RectF::new(at.0 - round, at.1 - round, 2.0 * round, 2.0 * round), round, color);
+        }
+        let mut text = self.point_at(map, m.x, m.y, finer);
+        if let Some(kind) = m.kind {
+            text = format!("{} {text}", self.kind(kind));
+        }
+        if many {
+            text = format!("{} · {text}", m.curve + 1);
+        }
+        let size = self.shrunk(&text, 12.5, 600, r.w - 4.0 * EDGE - 16.0);
+        let w = self.m.text(&text, &k.font(size, 600)).0 + 16.0;
+        let x = (at.0 - w / 2.0).clamp(r.x + EDGE, r.right() - EDGE - w);
+        // Encima, donde no lo tapa el puntero, si no se sale ni cae en los botones.
+        let up = RectF::new(x, at.1 - 12.0 - HIGH, w, HIGH);
+        let mut below = RectF { y: at.1 + 18.0, ..up };
+        if below.meets(&tools) {
+            below.y = tools.bottom() + EDGE;
+        }
+        let fits = up.y >= r.y + EDGE && !up.meets(&tools);
+        self.tag(if fits { up } else { below }, text, size, k.text);
+    }
+
+    /// Un punto como se escribe: (1,25; 3,5).
+    fn point_at(&self, map: &Map, x: f64, y: f64, finer: f64) -> String {
+        let (per, f) = (map.per(), self.c.format());
+        let apart = if f.marks.point == ',' { ';' } else { ',' };
+        let (x, y) = (graph::rounded(x, per.0 / finer), graph::rounded(y, per.1 / finer));
+        format!("({}{apart} {})", f.number(x), f.number(y))
+    }
+
+    fn kind(&self, kind: Kind) -> String {
+        match kind {
+            Kind::Zero => self.say("Corte con x", "x-intercept").into(),
+            Kind::Start => self.say("Corte con y", "y-intercept").into(),
+            Kind::Top => self.say("Máximo", "Maximum").into(),
+            Kind::Bottom => self.say("Mínimo", "Minimum").into(),
+            Kind::Cross(n) => format!("{} {}", self.say("Cruce con", "Meets"), n + 1),
+        }
+    }
+
+    /// Las funciones que hay escritas, y la siguiente.
+    fn curves(&mut self, r: RectF) {
+        const BAR: f32 = 3.0;
+        let g = &self.c.graph;
+        for (i, n) in (g.first..g.curves.len()).take(g.rows).enumerate() {
+            self.curve(RectF::new(r.x, r.y + CURVE * i as f32, r.w - 2.0 * BAR, CURVE - 2.0), n);
+        }
+        if g.curves.len() > g.rows {
+            let one = (CURVE * g.rows as f32 - 2.0) / g.curves.len() as f32;
+            let bar = RectF::new(r.right() - BAR, r.y + one * g.first as f32, BAR, one * g.rows as f32);
+            self.s.rect(bar, BAR / 2.0, self.k.text.faded(0.3));
+        }
+    }
+
+    /// Una función: su color y su número, lo escrito y lo que la quita.
+    fn curve(&mut self, r: RectF, n: usize) {
+        const SIZE: f32 = 16.0;
+        const SIDE: f32 = 10.0;
+        let (c, k) = (self.c, self.k);
+        let curve = &c.graph.curves[n];
+        let (here, color) = (n == c.graph.at, self.color(n));
+        let (pieces, at) = curve.calc.line();
+        let empty = pieces.is_empty();
+        let middle = |x: f32, w: f32, h: f32| RectF::new(x, r.y + (r.h - h) / 2.0, w, h);
+        if here {
+            self.s.rect(r, ROUND, k.text.faded(0.08));
+        }
+
+        let button = middle(r.x + 2.0, TOOL, TOOL);
+        let round = button.inset(4.5);
+        let ink = match (empty, curve.on) {
+            (true, _) => k.dim.faded(0.6),
+            (_, true) => Color { a: 255, ..k.background },
+            _ => k.dim,
+        };
+        if !empty {
+            self.s.click(button, TOOL / 2.0, Command::Pick(self.acts.len()));
+            self.acts.push(Act::Graph(graph::Act::Show(n)));
+        }
+        if !empty && curve.on {
+            self.s.rect(round, round.w / 2.0, color);
+        } else {
+            self.s.edge(round, round.w / 2.0, 1.5, if empty { k.dim.faded(0.4) } else { color }.shades([1.0; 4]));
+        }
+        self.text(round, (n + 1).to_string(), 11.0, 600, ink, Align::Center);
+
+        let name = RectF::new(button.right() + 4.0, r.y, 28.0, r.h);
+        self.text(name, "y =", 14.0, 400, k.dim, Align::Left);
+        let close = middle(r.right() - TOOL - 2.0, TOOL, TOOL);
+        let line = RectF::new(name.right(), r.y, close.x - name.right(), r.h);
+        if here {
+            self.area(line, Act::Screen);
+        } else {
+            self.click(line, Act::Graph(graph::Act::Edit(n)));
+        }
+        let inner = RectF::new(line.x + SIDE, line.y, line.w - 2.0 * SIDE, line.h);
+        if empty {
+            let text = match n {
+                0 => self.say("Por ejemplo, x² − 1", "For example, x² − 1"),
+                _ => self.say("Otra función", "Another function"),
+            };
+            let size = self.shrunk(text, 14.0, 400, inner.w);
+            self.text(inner, text, size, 400, k.dim.faded(0.75), Align::Left);
+            if here {
+                self.s.rect(middle(inner.x - 3.0, 2.0, SIZE * 1.2), 1.0, k.accent);
+            }
+            return;
+        }
+        self.cap(close, Cap::new("close", Act::Graph(graph::Act::Remove(n))).tone(Tone::Small));
+
+        let (text, places) = curve.calc.format(c.marks(), c.spanish).line(pieces);
+        let seen = self.around(&text, SIZE, inner.w, if here { places[at] } else { 0 });
+        let ink = match curve.calc.formula() {
+            None if !here => k.danger,
+            _ if curve.on => k.text,
+            _ => k.dim,
+        };
+        let font = k.font(SIZE, 400);
+        let w = self.m.text(&text[seen.clone()], &font).0;
+        let row = middle(inner.x, w, SIZE * LINE);
+        self.s.text(row, &text[seen.clone()], &font, ink, Align::Left);
+        for (x, there) in [(line.x, seen.start > 0), (inner.right(), seen.end < text.len())] {
+            if there {
+                self.text(RectF::new(x, r.y, SIDE, r.h), "…", 11.0, 400, k.dim, Align::Center);
+            }
+        }
+        if here {
+            self.carets(inner, &text, &places, at, &[(seen, row)], SIZE);
+        }
+    }
+
+    /// El trozo de un texto que cabe en ese ancho, con `keep` más o menos en medio.
+    fn around(&mut self, text: &str, size: f32, w: f32, keep: usize) -> Range<usize> {
+        let ems = self.ems(text);
+        let most = w * 0.97 / size;
+        let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+        let at = ends.partition_point(|i| *i < keep).min(ems.len());
+        let (mut from, mut to, mut wide) = (at, at, 0.0);
+        // Primero hacia atrás, hasta la mitad; luego hacia delante, y lo que sobre, otra vez hacia atrás.
+        for (back, most) in [(true, most / 2.0), (false, most), (true, most)] {
+            loop {
+                let next = if back { from.checked_sub(1) } else { Some(to).filter(|i| *i < ems.len()) };
+                let Some(i) = next.filter(|i| wide + ems[*i] <= most) else { break };
+                wide += ems[i];
+                if back { from = i } else { to = i + 1 }
+            }
+        }
+        ends[from]..ends[to]
+    }
+
+    /// Lo que tiene de particular la función elegida, en lo que se ve de ella.
+    fn points(&mut self, r: RectF, by: f32) {
+        let (c, k) = (self.c, self.k);
+        let map = c.graph.map();
+        let close = RectF::new(r.right() - 36.0, r.y + 2.0, 34.0, 32.0);
+        self.cap(close, Cap::new("close", Act::Open(false)).tone(Tone::Symbol));
+        let mut title = self.say("Puntos notables", "Key points").to_string();
+        if let Some(n) = c.graph.chosen().filter(|_| c.graph.drawn().len() > 1) {
+            title = format!("{title} {} {}", self.say("de", "of"), n + 1);
+        }
+        let at = RectF::new(r.x + 8.0, r.y + 2.0, close.x - r.x - 8.0, 32.0);
+        self.text(at, title, 13.0, 600, k.text, Align::Left);
+
+        let clip = RectF::new(r.x, r.y + TABS, r.w - 10.0, r.h - TABS);
+        let spots = c.graph.spots();
+        if spots.is_empty() {
+            let text = self.say("No hay nada que señalar en lo que se ve", "There's nothing to point out in this view");
+            let at = RectF { h: clip.h.min(60.0), ..clip };
+            let size = self.shrunk(text, 13.0, 400, at.w);
+            return self.text(at, text, size, 400, k.dim, Align::Center);
+        }
+        self.s.list(Scroll { clip, by, long: POINT * spots.len() as f32 });
+        for (n, Spot { kind, x, y }) in spots.into_iter().enumerate() {
+            let at = RectF::new(clip.x, clip.y + POINT * n as f32, clip.w, POINT - SLIT);
+            self.click(at, Act::Graph(graph::Act::Point(n)));
+            let (name, value) = (self.kind(kind), self.point_at(&map, x, y, 1000.0));
+            let mut line = RectF::new(at.x + 8.0, at.y, at.w - 16.0, at.h);
+            let w = self.m.text(&name, &k.font(13.0, 400)).0;
+            self.text(RectF { w, ..line }, name, 13.0, 400, k.dim, Align::Left);
+            line = RectF::new(line.x + w + 8.0, line.y, line.w - w - 8.0, line.h);
+            let size = self.shrunk(&value, 14.0, 600, line.w).max(10.0);
+            self.text(line, value, size, 600, k.text, Align::Right);
+        }
+        self.s.end_list(k.text.faded(0.3));
     }
 
     /// Los botones de la memoria.
@@ -1061,6 +1530,7 @@ mod tests {
     use crate::almanac::{Dates, Order};
     use crate::calc::{Marks, Op as Sign};
     use crate::calculator::{Shift, What};
+    use crate::graph;
     use crate::panels::tests::{Mono, inside, look};
     use crate::ui::{Hit, Op};
     use crate::units::FAMILIES;
@@ -1088,16 +1558,18 @@ mod tests {
     }
 
     fn drawn(c: &Calculator, room: (f32, f32)) -> (Scene, Vec<Act>) {
-        draw(c, room, 0.0, &look(), &Mono)
+        draw(&mut c.clone(), room, 0.0, &look(), &Mono)
     }
 
-    /// Todos los textos y dónde cae su tinta, sin contar los de la lista.
+    /// Todos los textos y dónde cae su tinta, sin contar los de la lista ni los que quedan tapados.
     fn inks(s: &Scene) -> Vec<(String, RectF)> {
-        let mut out = vec![];
+        let mut out: Vec<(String, RectF)> = vec![];
         let mut listed = false;
         for o in &s.ops {
             match o {
                 Op::Scroll(l) => listed = l.is_some(),
+                // Un rectángulo opaco, si no es el cursor.
+                Op::Rect { rect, color, .. } if color.a == 255 && rect.w > 2.0 => out.retain(|(_, r)| !r.meets(rect)),
                 Op::Text { rect, text, font, align, .. } if !listed => {
                     let w = Mono.text(text, font).0;
                     let x = match align {
@@ -1141,8 +1613,78 @@ mod tests {
         }
     }
 
+    /// El puntero de [`graphs`] está en partes de la gráfica: lo pone en su sitio.
+    fn point(c: &mut Calculator, room: (f32, f32)) {
+        if let Some((x, y)) = c.graph.pointer {
+            draw(c, room, 0.0, &look(), &Mono);
+            let r = c.graph.plane;
+            c.graph.pointer = Some((r.x + r.w * x, r.y + r.h * y));
+        }
+    }
+
+    /// Los textos que se ven.
+    fn shown(c: &Calculator, room: (f32, f32)) -> Vec<String> {
+        inks(&drawn(c, room).0).into_iter().map(|(t, _)| t).collect()
+    }
+
     fn value(c: &Calculator) -> String {
         c.calc().value().map(|v| c.format().number(v)).unwrap_or_default()
+    }
+
+    /// La página de gráficas con estas funciones, y escribiendo en la siguiente.
+    fn graphing(texts: &[&str]) -> Calculator {
+        let mut c = new(Page::Graph);
+        for text in texts {
+            typed(&mut c, text);
+            typed(&mut c, "=");
+        }
+        c
+    }
+
+    /// La página de gráficas como puede estar.
+    fn graphs() -> Vec<(&'static str, Calculator)> {
+        let mut out = vec![("una", graphing(&["x^2-1"]))];
+        let mut all = graphing(&["x^2", "sen(x)*10", "x", "-x/2", "1/x", "sqrt(x)", "e^x", "tan(x)"]);
+        assert_eq!(all.graph.curves.len(), graph::MOST);
+        out.push(("todas", all.clone()));
+        all.act(Act::Open(true));
+        out.push(("todas, con los puntos", all.clone()));
+        for n in [0, 3, 7] {
+            all.act(Act::Graph(graph::Act::Edit(n)));
+            all.act(Act::Graph(graph::Act::Show(n)));
+            out.push(("todas, y alguna sin dibujar", all.clone()));
+        }
+        // El puntero por toda la gráfica, también en los bordes y debajo de los botones.
+        for (x, y) in [(0.5, 0.5), (0.02, 0.98), (0.98, 0.02), (0.9, 0.12), (0.6, 0.2), (0.99, 0.99), (0.01, 0.01)] {
+            let mut c = graphing(&["x^2-1", "sen(x)*10", "x/123456"]);
+            c.graph.pointer = Some((x, y));
+            out.push(("el puntero", c));
+        }
+        // Muy cerca y muy lejos, y lejos del centro.
+        for (x, y, wide, tall) in [
+            (0.0, 0.0, 1e-8, 1.0),
+            (0.0, 0.0, 1e11, 1.0),
+            (123456.789, -98765.4321, 1e-3, 1.0),
+            (-7654321.0, 7654321.0, 50.0, 1.0),
+            (3.0, 1e6, 10.0, 1e5),
+            (12.0, 0.0, 10.0, 1.0),
+            (0.0, -30.0, 10.0, 3.0),
+        ] {
+            let mut c = graphing(&["x^2-1", "x"]);
+            c.graph.view = graph::View { x, y, wide, tall };
+            out.push(("otro sitio", c));
+        }
+        let mut c = graphing(&["sen(x)"]);
+        c.act(Act::Angle(Angle::Degrees));
+        c.graph.view = graph::View { x: 0.0, y: 0.0, wide: 400.0, tall: 0.01 };
+        c.act(Act::Open(true));
+        out.push(("en grados, con los puntos", c));
+        let mut c = graphing(&["x", "cos"]);
+        out.push(("una que no se entiende", c.clone()));
+        c.act(Act::Open(true));
+        c.act(Act::Second);
+        out.push(("con lo de la tecla 2ª", c));
+        out
     }
 
     /// La calculadora como puede estar en cada página.
@@ -1210,6 +1752,9 @@ mod tests {
                 }
                 out.push(("eligiendo la medida", c));
             }
+            if page == Page::Graph {
+                out.extend(graphs());
+            }
             if page == Page::Scientific {
                 let mut c = c.clone();
                 typed(&mut c, "-1/3=");
@@ -1244,6 +1789,7 @@ mod tests {
                     let mut c = c.clone();
                     c.spanish = spanish;
                     let at = format!("{name}, {:?}, {room:?}, {spanish}", c.page);
+                    point(&mut c, room);
                     let (s, acts) = drawn(&c, room);
                     inside(room, &s);
                     let all = inks(&s);
@@ -1534,6 +2080,311 @@ mod tests {
         assert!(shown(&c).iter().any(|t| t == "3/4"));
     }
 
+    #[test]
+    fn la_grafica_tiene_su_sitio_y_no_se_mueve() {
+        for room in ROOMS {
+            let mut place = None;
+            for (name, mut c) in states().into_iter().filter(|(_, c)| c.page == Page::Graph) {
+                let at = format!("{name}, {room:?}");
+                let (s, acts) = draw(&mut c, room, 0.0, &look(), &Mono);
+                // Lo primero es la gráfica, y lo demás va encima.
+                assert_eq!(acts[0], Act::Graph(graph::Act::Plane), "{at}");
+                assert_eq!(s.hits[0].rect, c.graph.plane, "{at}");
+                let now = (c.graph.plane, c.graph.rows);
+                assert_eq!(*place.get_or_insert(now), now, "{at}");
+                assert!(now.0.w >= 240.0 && now.0.h >= 150.0, "{at}: {now:?}");
+                assert!((2..=graph::MOST).contains(&now.1), "{at}: {now:?}");
+            }
+        }
+    }
+
+    /// Lo que vale un número tal y como se escribe aquí.
+    fn read(text: &str) -> Option<f64> {
+        text.replace('.', "").replace(',', ".").replace('−', "-").parse().ok()
+    }
+
+    #[test]
+    fn la_cuadricula_y_lo_que_vale_cada_linea() {
+        for (name, c) in graphs() {
+            for room in ROOMS {
+                let mut c = c.clone();
+                c.graph.pointer = None;
+                let (s, _) = draw(&mut c, room, 0.0, &look(), &Mono);
+                let (r, map, at) = (c.graph.plane, c.graph.map(), format!("{name}, {room:?}"));
+                let lines = |up: bool| -> Vec<RectF> {
+                    let thin = |o: &Op| match o {
+                        Op::Rect { rect, .. } if up && rect.w == 1.0 && rect.h == r.h => Some(*rect),
+                        Op::Rect { rect, .. } if !up && rect.h == 1.0 && rect.w == r.w => Some(*rect),
+                        _ => None,
+                    };
+                    s.ops.iter().filter_map(thin).collect()
+                };
+                for (up, line) in [true, false].into_iter().flat_map(|up| lines(up).into_iter().map(move |l| (up, l))) {
+                    let on = if up { line.x } else { line.y };
+                    assert_eq!(on.fract(), 0.0, "una línea borrosa: {at}");
+                    let seen =
+                        line.x >= r.x && line.right() <= r.right() && line.y >= r.y && line.bottom() <= r.bottom();
+                    assert!(seen, "{line:?} se sale de {r:?}: {at}");
+                }
+                assert!((2..=60).contains(&lines(true).len()) && (2..=60).contains(&lines(false).len()), "{at}");
+
+                // Cada número está en su línea: debajo del eje o a su izquierda.
+                let (mut under, mut beside) = (vec![], vec![]);
+                for (text, ink) in inks(&s).into_iter().filter(|(_, i)| i.x >= r.x && i.right() <= r.right()) {
+                    if ink.y < r.y || ink.bottom() > r.bottom() {
+                        continue;
+                    }
+                    let Some(v) = read(&text) else { continue };
+                    let x = map.place((v, 0.0)).0 as f32 - (ink.x + ink.w / 2.0);
+                    let y = map.place((0.0, v)).1 as f32 - (ink.y + ink.h / 2.0);
+                    if v == 0.0 {
+                        continue;
+                    }
+                    assert!(x.abs() < 1.5 || y.abs() < 1.5, "«{text}» no está en su sitio: {at}");
+                    if x.abs() < 1.5 { under.push(text) } else { beside.push(text) }
+                }
+                assert!(under.len() + beside.len() >= 2, "faltan números: {at}");
+                for mut all in [under, beside] {
+                    let n = all.len();
+                    all.sort();
+                    all.dedup();
+                    assert_eq!(all.len(), n, "dos líneas con el mismo número: {at}");
+                }
+            }
+        }
+        // Al principio, diez a cada lado, con un solo cero y lo mismo a lo alto que a lo ancho.
+        let mut c = graphing(&[]);
+        let (s, _) = draw(&mut c, (900.0, 640.0), 0.0, &look(), &Mono);
+        let r = c.graph.plane;
+        let texts: Vec<String> = inks(&s).into_iter().filter(|(_, i)| r.contains(i.x, i.y)).map(|(t, _)| t).collect();
+        let count = |t: &str| texts.iter().filter(|o| *o == t).count();
+        assert_eq!([count("−4"), count("4"), count("0"), count("3")], [2, 2, 1, 0], "{texts:?}");
+    }
+
+    /// Las curvas dibujadas: su color, su grueso y su hueco.
+    fn curves(s: &Scene) -> Vec<(Color, f32, RectF, usize)> {
+        let line = |o: &Op| match o {
+            Op::Line { runs, width, color, clip } => Some((*color, *width, *clip, runs.iter().map(Vec::len).sum())),
+            _ => None,
+        };
+        s.ops.iter().filter_map(line).collect()
+    }
+
+    #[test]
+    fn cada_curva_con_su_color() {
+        let mut c = graphing(&["x^2-1", "sen(x)", "x/2"]);
+        for light in [false, true] {
+            let k = Look { background: Color { r: 250, g: 250, b: 250, a: 255 }, ..look() };
+            let k = if light { k } else { look() };
+            let (s, _) = draw(&mut c, SIZE, 0.0, &k, &Mono);
+            let all = curves(&s);
+            assert_eq!(all.len(), 3);
+            for (i, (color, _, clip, points)) in all.iter().enumerate() {
+                assert!(*clip == c.graph.plane && *points > 1 && color.a == 255);
+                assert!(all[..i].iter().all(|o| o.0 != *color));
+                // Se distingue del fondo.
+                let far = |a: u8, b: u8| i32::from(a).abs_diff(i32::from(b));
+                let b = k.background;
+                assert!(far(color.r, b.r) + far(color.g, b.g) + far(color.b, b.b) > 150, "{color:?}");
+            }
+        }
+        let colors = |c: &Calculator| curves(&drawn(c, SIZE).0).iter().map(|c| c.0).collect::<Vec<_>>();
+        let before = colors(&c);
+        // La que se escribe va encima y es más gruesa. Quitar otra no le cambia el color a ninguna.
+        c.act(Act::Graph(graph::Act::Edit(1)));
+        let all = curves(&drawn(&c, SIZE).0);
+        assert_eq!(all[2].0, before[1]);
+        assert!(all[2].1 > all[0].1 && all[0].1 == all[1].1);
+        c.act(Act::Graph(graph::Act::Remove(0)));
+        assert_eq!(colors(&c), [before[2], before[1]]);
+        c.act(Act::Graph(graph::Act::Show(0)));
+        assert_eq!(colors(&c), [before[2]]);
+    }
+
+    #[test]
+    fn bajo_el_puntero_se_lee_lo_que_vale() {
+        let mut c = graphing(&["x^2-4"]);
+        draw(&mut c, SIZE, 0.0, &look(), &Mono);
+        let plane = c.graph.plane;
+        let over = |c: &mut Calculator, x: f64, y: f64, spanish: bool| {
+            let at = c.graph.map().place((x, y));
+            c.graph.pointer = Some((at.0 as f32, at.1 as f32));
+            c.spanish = spanish;
+            let (s, _) = drawn(c, SIZE);
+            let found = inks(&s).into_iter().filter(|(t, r)| t.contains('(') && plane.contains(r.x, r.y));
+            let found: Vec<_> = found.collect();
+            assert!(found.len() < 2, "{found:?}");
+            let (text, ink) = found.into_iter().next()?;
+            let fixed = plane.contains(ink.x, ink.y) && plane.contains(ink.right(), ink.bottom());
+            assert!(fixed && !ink.inset(-4.0).contains(at.0 as f32, at.1 as f32), "{text} tapa el punto");
+            // El punto se ve, sobre la curva.
+            let dot = |o: &Op| {
+                matches!(o, Op::Rect { rect, radius, .. } if *radius >= 4.0 && *radius == rect.w / 2.0
+                && (rect.x + rect.w / 2.0 - at.0 as f32).abs() < 3.0 && (rect.y + rect.h / 2.0 - at.1 as f32).abs() < 3.0)
+            };
+            assert_eq!(s.ops.iter().filter(|o| dot(o)).count(), 2, "{text}");
+            Some(text)
+        };
+        assert_eq!(over(&mut c, 0.0, -4.0, true).as_deref(), Some("Mínimo (0; −4)"));
+        assert_eq!(over(&mut c, 0.0, -4.0, false).as_deref(), Some("Minimum (0; −4)"));
+        assert_eq!(over(&mut c, -2.0, 0.0, true).as_deref(), Some("Corte con x (−2; 0)"));
+        let text = over(&mut c, 3.0, 5.0, true).unwrap();
+        let (x, y) =
+            text.trim_matches(['(', ')']).split_once("; ").map(|(x, y)| (read(x).unwrap(), read(y).unwrap())).unwrap();
+        assert!((x - 3.0).abs() < 0.06 && (y - (x * x - 4.0)).abs() < 0.06, "{text}");
+        // Lejos de la curva no se dice nada.
+        assert_eq!(over(&mut c, -9.0, -5.0, true), None);
+        // Con dos, de cuál es.
+        typed(&mut c, "x-2=");
+        let both = ["1 · Cruce con 2 (2; 0)", "2 · Cruce con 1 (2; 0)"];
+        assert!(both.contains(&over(&mut c, 2.0, 0.0, true).unwrap().as_str()));
+        assert_eq!(over(&mut c, -9.0, -5.0, true), None);
+        // Donde los decimales van con punto, las dos cifras se separan con una coma.
+        let mut c = Calculator::new(
+            false,
+            Marks { point: '.', group: Some(',') },
+            Dates::new(day(2026, 12, 27), Order::DayMonthYear),
+        );
+        c.act(Act::Page(Page::Graph));
+        typed(&mut c, "x^2-2.25=");
+        c.act(Act::Graph(graph::Act::Previous));
+        c.act(Act::Open(true));
+        draw(&mut c, SIZE, 0.0, &look(), &Mono);
+        c.act(Act::Graph(graph::Act::Point(0)));
+        assert!(shown(&c, SIZE).contains(&"x-intercept (−1.5, 0)".to_string()), "{:?}", shown(&c, SIZE));
+    }
+
+    #[test]
+    fn los_puntos_notables_se_ven_en_una_lista() {
+        let mut c = graphing(&["x^2-1", "x-1"]);
+        c.act(Act::Graph(graph::Act::Edit(0)));
+        for room in ROOMS {
+            let mut c = c.clone();
+            let plain = drawn(&c, room);
+            assert!(!plain.1.iter().any(|a| matches!(a, Act::Graph(graph::Act::Point(_)))));
+            c.act(Act::Open(true));
+            // Van en el sitio de las teclas.
+            let (s, acts) = draw(&mut c, room, 0.0, &look(), &Mono);
+            assert!(!acts.contains(&Act::Key(Key::X)) && acts.contains(&Act::Open(false)), "{room:?}");
+            let rows = buttons(&s, &acts).filter(|(_, a)| matches!(a, Act::Graph(graph::Act::Point(_)))).count();
+            let list = s.ops.iter().find_map(|o| if let Op::Scroll(l) = o { *l } else { None }).unwrap();
+            assert_eq!((rows, list.long), (6, 6.0 * POINT), "{room:?}");
+            let mut listed = false;
+            let texts: Vec<&str> = s
+                .ops
+                .iter()
+                .filter_map(|o| match o {
+                    Op::Scroll(l) => {
+                        listed = l.is_some();
+                        None
+                    }
+                    Op::Text { text, .. } if listed => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for (kind, at) in [
+                ("Corte con x", "(−1; 0)"),
+                ("Corte con x", "(1; 0)"),
+                ("Corte con y", "(0; −1)"),
+                ("Mínimo", "(0; −1)"),
+                ("Cruce con 2", "(0; −1)"),
+                ("Cruce con 2", "(1; 0)"),
+            ] {
+                assert!(texts.windows(2).any(|t| t == [kind, at]), "falta {kind} {at}: {texts:?}");
+            }
+            // Al elegir uno, se señala.
+            c.act(Act::Graph(graph::Act::Point(1)));
+            assert!(shown(&c, room).contains(&"1 · Corte con x (1; 0)".to_string()), "{room:?}: {:?}", shown(&c, room));
+        }
+        // Si no hay ninguno, se dice.
+        let mut c = graphing(&["e^x+1"]);
+        c.graph.view.x = 30.0;
+        c.act(Act::Open(true));
+        assert!(shown(&c, SIZE).contains(&"No hay nada que señalar en lo que se ve".to_string()));
+    }
+
+    #[test]
+    fn la_lista_de_funciones() {
+        let mut c = graphing(&["x^2", "cos", "sen(x)"]);
+        let find = |c: &mut Calculator, act: graph::Act| {
+            let (s, acts) = draw(c, SIZE, 0.0, &look(), &Mono);
+            let all: Vec<RectF> =
+                buttons(&s, &acts).filter(|(_, a)| *a == Act::Graph(act)).map(|(h, _)| h.rect).collect();
+            all
+        };
+        use graph::Act::{Edit, Remove, Show};
+        // Caben tres, y se está en la cuarta, que está vacía: ni se quita ni se deja de dibujar.
+        assert_eq!((c.graph.curves.len(), c.graph.rows, c.graph.first), (4, 1, 3));
+        assert!(find(&mut c, Show(0)).is_empty());
+        assert_eq!((c.graph.rows, c.graph.first), (3, 1));
+        for n in [1, 2] {
+            for act in [Show(n), Remove(n), Edit(n)] {
+                assert_eq!(find(&mut c, act).len(), 1, "{act:?}");
+            }
+        }
+        for act in [Show(3), Remove(3), Edit(3), Edit(0)] {
+            assert!(find(&mut c, act).is_empty(), "{act:?}");
+        }
+        assert!(shown(&c, SIZE).contains(&"Otra función".to_string()));
+        assert!(shown(&graphing(&[]), SIZE).contains(&"Por ejemplo, x² − 1".to_string()));
+        // Una debajo de otra, con su número.
+        let (a, b) = (find(&mut c, Show(1))[0], find(&mut c, Show(2))[0]);
+        assert!(a.x == b.x && a.bottom() <= b.y);
+        // La que no se entiende se señala cuando se deja de escribir en ella.
+        let red = Color { r: 200, g: 0, b: 0, a: 255 };
+        let k = Look { danger: red, ..look() };
+        let marked = |c: &mut Calculator| {
+            let (s, _) = draw(c, SIZE, 0.0, &k, &Mono);
+            let red = |o: &Op| {
+                if let Op::Text { text, color, .. } = o { (*color == red).then(|| text.clone()) } else { None }
+            };
+            s.ops.iter().filter_map(red).collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&mut c).len(), 1);
+        c.act(Act::Graph(Edit(1)));
+        assert!(marked(&mut c).is_empty());
+        // La marca de que hay más de las que se ven.
+        let bar = |c: &mut Calculator| {
+            let (s, _) = draw(c, SIZE, 0.0, &look(), &Mono);
+            let bar = |o: &Op| if let Op::Rect { rect, .. } = o { (rect.w == 3.0).then_some(*rect) } else { None };
+            s.ops.iter().find_map(bar)
+        };
+        let low = bar(&mut c).unwrap();
+        c.graph.roll(-9);
+        let high = bar(&mut c).unwrap();
+        assert!(high.y < low.y && high.h == low.h);
+        assert!(bar(&mut graphing(&["x"])).is_none());
+    }
+
+    #[test]
+    fn una_funcion_larga_se_ve_por_donde_se_escribe() {
+        let caret = |s: &Scene| {
+            let thin = |o: &Op| if let Op::Rect { rect, .. } = o { (rect.w == 2.0).then_some(*rect) } else { None };
+            s.ops.iter().filter_map(thin).collect::<Vec<_>>()
+        };
+        for room in [MIN, SIZE, (900.0, 640.0)] {
+            let mut c = graphing(&[]);
+            assert_eq!(caret(&drawn(&c, room).0).len(), 1, "se ve dónde se escribe aunque no haya nada");
+            while c.calc().line().0.len() < 200 {
+                typed(&mut c, "123,5*x^2-(x+1)+");
+            }
+            let n = c.calc().line().0.len();
+            for at in (0..=n).step_by(7).chain([n]) {
+                c.act(Act::Caret(at));
+                let (s, acts) = drawn(&c, room);
+                let all = caret(&s);
+                assert_eq!(all.len(), 1, "{at}: {room:?}");
+                let hit = s.at(all[0].x + 1.0, all[0].y + all[0].h / 2.0).map(|i| s.hits[i].command.clone());
+                let Some(Command::Pick(n)) = hit else { panic!("{at}: {room:?}: {hit:?}") };
+                assert_eq!(acts[n], Act::Caret(at), "{room:?}");
+            }
+            // Al dejarla, se ve por el principio.
+            c.act(Act::Graph(graph::Act::Next));
+            let texts = shown(&c, room);
+            assert!(texts.iter().any(|t| t.starts_with("123,5·x^2") && t.len() < 60), "{texts:?}");
+        }
+    }
+
     /// La operación, y en qué renglones ha quedado.
     fn rows(c: &Calculator, room: (f32, f32)) -> Vec<(String, f32, RectF)> {
         let whole = c.format().line(c.calc().line().0).0;
@@ -1693,7 +2544,7 @@ mod tests {
         // Las últimas se ven al bajar la lista, y no antes.
         c.act(Act::Tab(Tab::History));
         let last = |by| {
-            let (s, acts) = draw(&c, SIZE, by, &look(), &Mono);
+            let (s, acts) = draw(&mut c.clone(), SIZE, by, &look(), &Mono);
             let list = s.ops.iter().find_map(|o| if let Op::Scroll(l) = o { *l } else { None }).unwrap();
             let there = buttons(&s, &acts).any(|(h, a)| a == Act::Recall(49) && h.seen().is_some());
             (there, list.long - list.clip.h)
@@ -1713,9 +2564,9 @@ mod tests {
                     let mut c = new(Page::Units(n));
                     c.units[n] = (usize::from(unit == 0), unit);
                     c.act(Act::Choose(false));
-                    let first = draw(&c, room, 0.0, &look(), &Mono).0;
+                    let first = drawn(&c, room).0;
                     let by = start(&c, &first);
-                    let (s, acts) = draw(&c, room, by, &look(), &Mono);
+                    let (s, acts) = draw(&mut c, room, by, &look(), &Mono);
                     let list = s.ops.iter().find_map(|o| if let Op::Scroll(Some(l)) = o { Some(*l) } else { None });
                     let list = list.unwrap();
                     assert!((0.0..=(list.long - list.clip.h).max(0.0)).contains(&by), "{by} de {list:?}");
@@ -1749,8 +2600,12 @@ mod tests {
             for d in 0..10 {
                 has(&c, Act::Key(Key::Digit(d)));
             }
-            for key in [Key::Clear, Key::Back, Key::Sign] {
+            for key in [Key::Clear, Key::Back] {
                 has(&c, Act::Key(key));
+            }
+            // El menos de delante de una función es el de restar.
+            if page != Page::Graph {
+                has(&c, Act::Key(Key::Sign));
             }
             if page != Page::Standard {
                 has(&c, Act::Key(Key::Open));
@@ -1766,6 +2621,17 @@ mod tests {
                 continue;
             }
             has(&c, Act::Key(Key::Equals));
+            if page == Page::Graph {
+                has(&c, Act::Key(Key::X));
+                has(&c, Act::Angle(Angle::Gradians));
+                has(&c, Act::Open(true));
+                has(&c, Act::Menu(Menu::Trig));
+                has(&c, Act::Menu(Menu::More));
+                for act in [graph::Act::Nearer, graph::Act::Farther, graph::Act::Fit, graph::Act::Home] {
+                    has(&c, Act::Graph(act));
+                }
+                continue;
+            }
             has(&c, Act::Store);
             has(&c, Act::Tab(Tab::History));
             let mut c = c;

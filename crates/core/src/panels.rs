@@ -114,6 +114,11 @@ pub fn symbol(name: &str) -> Option<char> {
         "chip" => '\u{E950}',
         "speed" => '\u{EC4A}',
         "tree" => '\u{F003}',
+        "zoomin" => '\u{E8A3}',
+        "zoomout" => '\u{E71F}',
+        "fit" => '\u{E9A6}',
+        "home" => '\u{E80F}',
+        "enter" => '\u{E751}',
         _ => return None,
     })
 }

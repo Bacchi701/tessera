@@ -47,6 +47,7 @@ fn main() {
         memory: "disco.json",
         ask: 0,
         board: true,
+        live: true,
         many,
     };
     std::process::exit(frame::run(options, |waker, own| Box::new(window::Browser::new(root, &own, waker))));
