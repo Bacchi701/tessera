@@ -1,20 +1,16 @@
 //! Lo que el visor le pide a Windows: borrar, imprimir, poner de fondo, abrir con otro programa y
-//! elegir una foto. Cada cosa la hace otro proceso que termina con ella, porque Windows carga para
-//! eso decenas de bibliotecas: aquí se quedarían en la memoria y pararían la ventana.
+//! elegir una foto. Cada cosa la hace otro proceso que termina con ella.
 
 use crate::decode::Codecs;
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use tessera_app::trash::{Doomed, End};
 use tessera_app::{frame, log, programs, replace};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -66,23 +62,9 @@ impl Job {
 /// Lo manda hacer y avisa cuando termina.
 pub fn start(job: Job, target: PathBuf, done: impl FnOnce(Done) + Send + 'static) {
     let body = move || {
-        let run = || {
-            let mut c = Command::new(std::env::current_exe()?);
-            c.arg(job.order()).arg(&target).creation_flags(CREATE_NO_WINDOW.0);
-            let child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-            // Quien recibió el clic es el visor, y así lo que salga puede ponerse delante.
-            let _ = unsafe { AllowSetForegroundWindow(child.id()) };
-            child.wait_with_output()
-        };
-        let (code, chosen) = match run() {
-            Ok(o) => (o.status.code(), unpack(&o.stdout)),
-            Err(e) => {
-                log::line(&format!("{job:?}: {e}"));
-                (None, None)
-            }
-        };
+        let (code, out) = programs::errand(&[job.order().as_ref(), target.as_os_str()]);
         let gone = code == Some(GONE);
-        done(Done { job, target, ok: gone || code == Some(0), gone, chosen });
+        done(Done { job, target, ok: gone || code == Some(0), gone, chosen: unpack(&out) });
     };
     let _ = std::thread::Builder::new().name("encargo".into()).spawn(body);
 }

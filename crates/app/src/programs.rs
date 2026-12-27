@@ -1,6 +1,7 @@
 //! Programas externos: comandos de atajos y datos definidos en `[[source]]`.
 //! Siempre se lanzan directamente, sin `cmd` ni PowerShell de por medio.
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -109,6 +110,27 @@ pub fn open_as(how: How, target: &str) -> Result<(), String> {
     // Quien recibió el clic es Tessera, y así lo que se abra puede ponerse delante.
     let _ = unsafe { AllowSetForegroundWindow(child.id()) };
     Ok(())
+}
+
+/// Se llama a sí mismo para algo que Windows hace cargando decenas de bibliotecas: así se van con ese
+/// proceso, y lo que enseñe no para la ventana. Espera a que termine: con qué código, y lo que ha
+/// escrito.
+pub fn errand(args: &[&OsStr]) -> (Option<i32>, Vec<u8>) {
+    let run = || {
+        let mut c = Command::new(std::env::current_exe()?);
+        c.args(args).creation_flags(CREATE_NO_WINDOW);
+        let child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        // Quien recibió el clic es este, y así lo que salga puede ponerse delante.
+        let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+        child.wait_with_output()
+    };
+    match run() {
+        Ok(o) => (o.status.code(), o.stdout),
+        Err(e) => {
+            log::line(&format!("encargo: {e}"));
+            (None, vec![])
+        }
+    }
 }
 
 /// Un programa de Tessera que ocupa el lugar de uno de Windows.

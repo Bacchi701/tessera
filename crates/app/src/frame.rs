@@ -269,6 +269,14 @@ impl Window {
         self.scroll = Track::new(0.0);
     }
 
+    /// Mueve la lista lo que la rueda. Con tablero la rueda es del programa, y la usa si quiere.
+    pub fn roll(&mut self, turns: f32) {
+        let page = self.list().map_or(0.0, |s| s.clip.h);
+        let by = -turns * (wheel_lines() * LINE).min(page);
+        let seconds = if turns.abs() < 1.0 { GLIDE / 4.0 } else { GLIDE };
+        self.slide(self.scroll.goal() + by, seconds);
+    }
+
     /// Abre un menú. Lo elegido llega como [`Input::Chosen`].
     pub fn menu(&mut self, items: Vec<Item<usize>>, at: (i32, i32)) {
         self.close_menu();
@@ -455,6 +463,11 @@ impl Window {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// El aspecto con el que se dibuja ahora.
+    pub fn look(&self) -> &Look {
+        &self.look
     }
 
     pub fn renderer(&self) -> &Renderer {
@@ -912,11 +925,7 @@ impl Window {
             WM_MOUSEWHEEL => {
                 self.close_menu();
                 self.moved_at = Some(Instant::now());
-                let turns = -((wp >> 16) as i16 as f32) / WHEEL_DELTA as f32;
-                let page = self.list().map_or(0.0, |s| s.clip.h);
-                let by = turns * (wheel_lines() * LINE).min(page);
-                let seconds = if turns.abs() < 1.0 { GLIDE / 4.0 } else { GLIDE };
-                self.slide(self.scroll.goal() + by, seconds);
+                self.roll((wp >> 16) as i16 as f32 / WHEEL_DELTA as f32);
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let mods = Mods::unpack(lp);
