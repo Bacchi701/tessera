@@ -43,6 +43,7 @@ pub mod pad;
 pub mod page;
 pub mod paint;
 pub mod panels;
+pub mod paper;
 pub mod photo;
 pub mod photo_view;
 pub mod policy;

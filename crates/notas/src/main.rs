@@ -3,7 +3,11 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod clerk;
+#[cfg(windows)]
 mod files;
+#[cfg(windows)]
+mod nest;
 #[cfg(windows)]
 mod pages;
 

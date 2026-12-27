@@ -16,12 +16,15 @@ pub enum Act {
     Window,
     Open,
     Recent(String),
-    /// Vaciar la lista de los que se han abierto.
+    /// Vaciar la lista de los que se han abierto, y recordarlos o no.
     Forget,
+    Recents,
     Save(Option<u64>),
     SaveAs,
     SaveAll,
     Print,
+    /// Cómo sale en papel.
+    Setup,
     /// Enseñar el archivo en su carpeta, o copiar su ruta.
     Folder(Option<u64>),
     Path(Option<u64>),
@@ -216,6 +219,7 @@ impl Notes {
                 self.item("", self.say("Guardar todo", "Save all"), Act::SaveAll),
                 line(),
                 self.item("print", self.say("Imprimir…", "Print…"), Act::Print),
+                self.item("", self.say("Configurar página…", "Page setup…"), Act::Setup),
                 self.folder(None),
                 line(),
                 self.reopen(),
@@ -339,8 +343,11 @@ impl Notes {
     fn recent(&self) -> Item<Act> {
         let item = |path: &String| Item::new("", name_of(path), Act::Recent(path.clone())).keys(folder_of(path));
         let mut all: Vec<_> = self.prefs.recent.iter().map(item).collect();
-        all.extend([Item::line(), Item::new("", self.say("Vaciar la lista", "Clear the list"), Act::Forget)]);
-        Item::more("history", self.say("Abiertos hace poco", "Recent"), all).only_if(!self.prefs.recent.is_empty())
+        let clear = Item::new("", self.say("Vaciar la lista", "Clear the list"), Act::Forget);
+        let text = self.say("Recordar los que se abren", "Remember opened files");
+        let keep = Item::switch("", text, self.prefs.recents, Act::Recents);
+        all.extend([Item::line(), clear.only_if(!self.prefs.recent.is_empty()), keep]);
+        Item::more("history", self.say("Abiertos hace poco", "Recent"), all)
     }
 
     /// Con qué se guarda y, si no hay cambios que perder, como qué se vuelve a leer.
@@ -428,8 +435,8 @@ mod tests {
         let known = keys();
         #[rustfmt::skip]
         let wanted = [
-            Act::New, Act::Window, Act::Open, Act::Save(None), Act::SaveAs, Act::SaveAll, Act::Print,
-            Act::Folder(None), Act::Reopen, Act::Close(None), Act::Quit, Act::Forget,
+            Act::New, Act::Window, Act::Open, Act::Save(None), Act::SaveAs, Act::SaveAll, Act::Print, Act::Setup,
+            Act::Recents, Act::Folder(None), Act::Reopen, Act::Close(None), Act::Quit, Act::Forget,
             Act::Undo, Act::Redo, Act::Cut, Act::Copy, Act::Paste, Act::Erase, Act::All, Act::Date,
             Act::Tool(Tool::Find), Act::Tool(Tool::Replace), Act::Tool(Tool::Line), Act::Seek(true), Act::Seek(false),
             Act::Zoom(1), Act::Zoom(-1), Act::Zoom(0), Act::Wrap, Act::Status, Act::Font, Act::Keep,
@@ -457,6 +464,7 @@ mod tests {
         assert!(has(&d, Menu::Edit, Act::Paste) && has(&d, Menu::Text, Act::Paste));
         assert!(!has(&d, Menu::File, Act::Folder(None)) && !has(&d, Menu::File, Act::Reopen));
         assert!(!has(&d, Menu::File, Act::Forget), "aún no se ha abierto ninguno");
+        assert!(has(&d, Menu::File, Act::Recents));
         assert!(!has(&d, Menu::View, Act::Zoom(0)), "ya está así");
         // En un campo, los suyos.
         let mut d = Desk::new();
@@ -488,7 +496,9 @@ mod tests {
             panic!("{menu:?}")
         };
         let lines: Vec<_> = all.iter().map(|i| (i.text.as_str(), i.keys.as_str())).collect();
-        assert_eq!(lines, [("b.txt", "notas"), ("a.txt", "uno"), ("", ""), ("Vaciar la lista", "")]);
+        let last = [("", ""), ("Vaciar la lista", ""), ("Recordar los que se abren", "")];
+        assert_eq!(lines, [&[("b.txt", "notas"), ("a.txt", "uno")][..], &last].concat());
+        assert!(matches!(all[4].does, Does::Switch(true, Act::Recents)));
         assert_eq!(all[1].does, Does::Act(Act::Recent("C:\\notas\\uno\\a.txt".into())));
     }
 

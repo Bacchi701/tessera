@@ -8,6 +8,7 @@ use crate::notes_view::{self, Parts};
 use crate::pad::Pad;
 use crate::page::{Move, Shape, Typist};
 use crate::panels::Look;
+use crate::paper::Paper;
 use crate::seek::{LINE, Seek, Tool, WITH, only};
 use crate::strip::Strip;
 use crate::ui::{Font, Measure, RectF};
@@ -30,6 +31,8 @@ const RUSH: f64 = 0.5;
 /// escribe entero cada vez.
 const PAUSE: f64 = 2.0;
 const PER_SECOND: f64 = 1e6;
+/// Si no se ha podido, no se vuelve a intentar hasta que pasa este tiempo.
+const AGAIN: f64 = 30.0;
 /// Lo que puede haberse movido el ratón entre dos clics seguidos, en puntos.
 const NEAR: f32 = 4.0;
 /// Lo que tarda algo en llegar a su sitio, en segundos: una página o una pestaña, y lo que mueve la rueda.
@@ -95,8 +98,10 @@ pub struct Prefs {
     pub italic: bool,
     /// Lo que no se guarda sigue ahí la próxima vez.
     pub keep: bool,
-    /// Los archivos que se han abierto o guardado, el último primero.
+    /// Se recuerdan los archivos que se abren, y cuáles han sido, el último primero.
+    pub recents: bool,
     pub recent: Vec<String>,
+    pub paper: Paper,
 }
 
 impl Default for Prefs {
@@ -110,7 +115,9 @@ impl Default for Prefs {
             weight: 400,
             italic: false,
             keep: true,
+            recents: true,
             recent: vec![],
+            paper: Paper::default(),
         }
     }
 }
@@ -131,9 +138,11 @@ impl Prefs {
         if self.family.trim().is_empty() {
             self.family = usual.family;
         }
-        for path in std::mem::take(&mut self.recent).into_iter().rev().filter(|p| !p.is_empty()) {
-            self.used(path);
+        let recent = std::mem::take(&mut self.recent);
+        if self.recents {
+            recent.into_iter().rev().filter(|p| !p.is_empty()).for_each(|p| self.used(p));
         }
+        self.paper = self.paper.tidy();
         self
     }
 
@@ -165,6 +174,8 @@ pub enum Ask {
     /// Preguntar con qué letra se escribe, para [`Notes::adjust`].
     Font,
     Print,
+    /// Preguntar cómo sale en papel, para [`Notes::adjust`].
+    Setup,
     /// Abrir otra ventana.
     Window,
     /// Enseñar un archivo en su carpeta.
@@ -342,6 +353,12 @@ impl Notes {
         self.docs.keeps = self.prefs.keep;
     }
 
+    /// Lo que se pidió con [`Ask::Keep`] no se ha podido escribir. `gone` es lo que sigue sobrando.
+    pub fn not_kept(&mut self, gone: Vec<String>, now: f64) {
+        self.docs.not_kept(gone);
+        self.unkept = Some((now + AGAIN - PAUSE, now + AGAIN));
+    }
+
     pub fn open(&mut self, paths: Vec<String>) {
         self.docs.open(paths);
         self.seek.focus = None;
@@ -380,7 +397,7 @@ impl Notes {
     fn look_again(&mut self, kit: &Kit) {
         let now = kit.now;
         let used = std::mem::take(&mut self.docs.used);
-        if !used.is_empty() {
+        if self.prefs.recents && !used.is_empty() {
             used.into_iter().for_each(|path| self.prefs.used(path));
             self.asks.push(Ask::Prefs);
         }
@@ -456,6 +473,10 @@ impl Notes {
             Act::Open => self.asks.push(Ask::Open),
             Act::Recent(path) => self.open(vec![path]),
             Act::Forget => self.set(|p| p.recent.clear()),
+            Act::Recents => self.set(|p| {
+                p.recents ^= true;
+                p.recent.clear();
+            }),
             Act::Save(id) => {
                 if let Some(i) = self.place(id) {
                     self.docs.save(i);
@@ -464,6 +485,7 @@ impl Notes {
             Act::SaveAs => self.docs.save_as(at),
             Act::SaveAll => self.docs.save_all(),
             Act::Print => self.asks.push(Ask::Print),
+            Act::Setup => self.asks.push(Ask::Setup),
             Act::Folder(id) => self.asks.extend(self.path(id).map(Ask::Folder)),
             Act::Path(id) => self.asks.extend(self.path(id).map(Ask::Copy)),
             Act::Close(id) => {
@@ -474,7 +496,7 @@ impl Notes {
             Act::CloseOthers(id) => self.docs.close(0..len, self.docs.place(id)),
             Act::CloseAfter(id) => self.docs.close(self.docs.place(id).map_or(len, |i| i + 1)..len, None),
             Act::Reopen => self.docs.reopen(),
-            Act::Quit => self.docs.quit(),
+            Act::Quit => self.docs.quit(self.docs.keeps),
             Act::Tab(id) => {
                 if let Some(i) = self.docs.place(id) {
                     self.docs.show(i);
@@ -2104,6 +2126,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn lo_que_no_se_pudo_apuntar_se_intenta_mas_tarde() {
+        let mut d = Desk::new();
+        d.n.here.blink = None;
+        d.write("a");
+        d.wait(2.0);
+        assert_eq!(d.asks(), [Ask::Keep]);
+        let k = d.n.docs.keep();
+        d.n.not_kept(k.gone, d.now);
+        // Seguir escribiendo no lo adelanta.
+        let since = d.now;
+        d.wait(20.0);
+        d.write("b");
+        assert_eq!((d.asks(), d.n.due(d.now).map(|t| (t - since) as f32)), (vec![], Some(30.0)));
+        d.now = since + 30.0;
+        d.step();
+        assert_eq!(d.asks(), [Ask::Keep]);
+        let k = d.n.docs.keep();
+        assert_eq!((k.texts.len(), k.session.tabs.len()), (1, 1));
+        d.step();
+        assert_eq!((d.asks(), d.n.due(d.now)), (vec![], None));
+    }
+
+    #[test]
+    fn se_puede_no_recordar_lo_que_se_abre() {
+        let mut d = Desk::new();
+        d.open("a.txt", "1");
+        d.asks();
+        d.act(Act::Recents);
+        assert!(d.n.prefs.recent.is_empty() && !d.n.prefs.recents && d.asks() == [Ask::Prefs]);
+        d.open("b.txt", "2");
+        assert_eq!((d.n.prefs.recent.len(), d.asks()), (0, vec![]));
+        // Los ajustes de otra ventana que aún no lo sabía.
+        d.n.adjust(Prefs { recents: false, recent: vec!["C:\\c.txt".into()], ..Prefs::default() });
+        assert!(d.n.prefs.recent.is_empty());
+        d.act(Act::Recents);
+        d.open("c.txt", "3");
+        assert_eq!(d.n.prefs.recent, ["C:\\notas\\c.txt"]);
+    }
+
+    #[test]
     fn se_dice_que_se_esta_abriendo_si_tarda() {
         let mut d = Desk::new();
         d.n.here.blink = None;
@@ -2126,7 +2188,7 @@ pub(crate) mod tests {
         d.write("a");
         d.n.adjust(Prefs { keep: false, size: -3.0, ..Prefs::default() });
         assert!(!d.n.docs.keeps && d.n.prefs.size > 0.0);
-        d.n.docs.quit();
+        d.act(Act::Quit);
         d.serve();
         assert_eq!(d.answers(), [Answer::Save, Answer::Discard, Answer::Cancel]);
     }
@@ -2183,6 +2245,9 @@ pub(crate) mod tests {
         assert_eq!((p.size, p.recent.len()), (11.0, RECENT));
         let p = Prefs { size: 12.0, zoom: 150, italic: true, weight: 700, ..Prefs::default() };
         assert_eq!(p.font(), Font { italic: true, ..Font::new("Consolas", 24.0, 700) });
+        let p = read("[paper]\nkind = -4\nmargins = [-1.0, nan, 5000.0, 12.5]\nheader = '&f'");
+        assert_eq!((p.paper.kind, p.paper.margins), (0, [0.0, 25.0, 200.0, 12.5]));
+        assert_eq!((p.paper.header.as_str(), p.paper.footer.as_str()), ("&f", "&p"));
     }
 
     /// Lo que hay debajo del ratón.
@@ -2301,7 +2366,7 @@ pub(crate) mod tests {
                 Ask::Keep => drop(d.n.docs.keep()),
                 Ask::Open => d.n.open(vec![some_path(dice), some_path(dice)]),
                 Ask::Font => d.n.adjust(Prefs { size: 20.0, ..d.n.prefs.clone() }),
-                Ask::Print | Ask::Window | Ask::Folder(_) | Ask::Prefs => {}
+                Ask::Print | Ask::Setup | Ask::Window | Ask::Folder(_) | Ask::Prefs => {}
             }
         }
         true

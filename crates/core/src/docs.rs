@@ -707,9 +707,8 @@ impl Docs {
         self.go_on();
     }
 
-    /// Cierra la ventana. Si no se va a recordar lo que hay, pregunta antes.
-    pub fn quit(&mut self) {
-        let keeps = self.keeps;
+    /// Cierra la ventana. Si no se va a recordar lo que hay, o no se puede, pregunta antes.
+    pub fn quit(&mut self, keeps: bool) {
         let stays = |d: &&Doc| self.is_busy(d) || !keeps && !d.is_clean();
         self.leaving = self.all.iter().filter(stays).map(|d| d.id).collect();
         self.quits = Some(keeps);
@@ -1197,7 +1196,7 @@ mod tests {
 
         fn quit(&mut self, keeps: bool) {
             self.d.keeps = keeps;
-            self.d.quit();
+            self.d.quit(keeps);
         }
 
         /// Se cierra de golpe y se vuelve a abrir.
@@ -1577,6 +1576,18 @@ mod tests {
         w.names = vec![("C:\\nota.txt", UTF8)];
         w.answer(Answer::Save);
         assert_eq!((w.file(UNO), w.file("C:\\nota.txt"), w.closed), ("uno\r\nuno", "nota", true));
+
+        // Se quería recordar y no se ha podido escribir: también se pregunta.
+        let mut w = World::new(FILES);
+        w.write_in("nota");
+        w.d.quit(false);
+        w.serve();
+        assert_eq!(w.doubt(), Some(Doubt::Unsaved));
+        w.answer(Answer::Cancel);
+        assert!(!w.closed && w.d.keeps && w.d.unkept().is_some());
+        w.d.quit(true);
+        w.serve();
+        assert!(w.closed);
     }
 
     #[test]
@@ -2201,7 +2212,7 @@ mod tests {
             }
             18 => w.broken = [None, Some(Trouble::Other("No".into()))][d.below(2)].clone(),
             19 => w.again(),
-            20 => w.d.quit(),
+            20 => w.d.quit(w.d.keeps),
             21 => w.d.keeps = d.below(3) > 0,
             22 => w.d.read_as([Kind::Utf8, Kind::Ansi(WESTERN)][d.below(2)]),
             _ if w.d.now().is_ready() => w.write_in(&format!("<{n}>")),

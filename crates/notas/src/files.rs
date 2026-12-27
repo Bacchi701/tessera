@@ -123,6 +123,14 @@ fn create<'a>(to: &Path, parts: impl Iterator<Item = Part<'a>>) -> io::Result<()
     done
 }
 
+/// Un archivo que solo usa este programa: al cambiarlo por otro no se pierde nada más.
+pub fn swap<'a>(to: &Path, parts: impl Iterator<Item = Part<'a>>) -> io::Result<()> {
+    let aside = to.with_extension("tmp");
+    let _ = fs::remove_file(&aside);
+    create(&aside, parts)?;
+    fs::rename(&aside, to)
+}
+
 /// Lo nuevo se escribe entero al lado y se cambia de una vez por lo de antes, del que quedan los
 /// permisos y lo demás. Si no puede ser así, en el mismo archivo.
 fn replace<'a, P: Iterator<Item = Part<'a>>>(to: &Path, parts: &impl Fn() -> P, size: u64) -> io::Result<()> {
@@ -426,9 +434,11 @@ pub mod tests {
     fn si_no_cabe_se_queda_lo_de_antes() {
         let d = Dir::new("lleno");
         let (disk, room) = (d.path("disco.vhd"), Path::new(r"Q:\"));
-        if is_wine() || room.exists() || !tessera_app::win::elevated() {
+        // Hay que ser administrador y hacer un disco nuevo: solo en la máquina de pruebas.
+        if std::env::var_os("GITHUB_ACTIONS").is_none() {
             return println!("sin disco de prueba");
         }
+        assert!(!room.exists());
         let run = |orders: &str| {
             let script = d.put("ordenes.txt", orders.as_bytes());
             let done = Command::new("diskpart").args(["/s", &script]).creation_flags(0x0800_0000).output().unwrap();
