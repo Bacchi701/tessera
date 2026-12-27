@@ -5,10 +5,12 @@
 //! solo traduce estas decisiones a llamadas de Win32.
 #![forbid(unsafe_code)]
 
+pub mod almanac;
 pub mod anim;
 pub mod bits;
 pub mod bridge;
 pub mod calc;
+pub mod calculator;
 pub mod catalog;
 pub mod command;
 pub mod config;

@@ -3,7 +3,8 @@
 use crate::number::{Fault, MOST, NOISE, Num, Out};
 
 /// En qué se miden los ángulos.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Angle {
     #[default]
     Degrees,
