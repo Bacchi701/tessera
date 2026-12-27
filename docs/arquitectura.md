@@ -63,9 +63,10 @@ uno dormido, de menos de 1 MB.
     apaga hacia el canto para que se vea cómo dobla, y una curva que baja lo muy claro para
     que se lea. Las letras de color tenue se aclaran a medias por lo mismo. Las imágenes
     siguen solas a lo que pinta cada programa; dónde está cada ventana se lo dice Tessera
-    cuando Windows avisa de un cambio, y con la que se arrastra, en cada cuadro. Sin ningún
-    vidrio a la vista, como en un juego, se sueltan. No se captura la pantalla: los puntos no
-    llegan a este programa.
+    cuando Windows avisa de un cambio, y con la que se arrastra, en cada cuadro. En la vista
+    general, donde las de verdad quedan tapadas, cuenta lo que se ve en ella (`Scene`). Sin
+    ningún vidrio a la vista, como en un juego, se sueltan. No se captura la pantalla: los
+    puntos no llegan a este programa.
   - Lo que cuesta no se ve en Tessera sino en `dwm.exe`. Por eso las imágenes van sueltas y no
     en la única que Windows ofrece de toda la pantalla, que obliga a rehacer el vidrio con
     cualquier aviso, y por eso todo se junta antes de desenfocar: una imagen usada a varios
