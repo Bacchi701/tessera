@@ -239,10 +239,12 @@ impl Default for Keyboard {
 pub struct Tools {
     /// El Administrador de tareas, también con Ctrl+Mayús+Esc.
     pub task_manager: bool,
+    /// El visor de fotos está en la lista de Windows de los que las abren. Cuál las abre se elige allí.
+    pub photos: bool,
 }
 impl Default for Tools {
     fn default() -> Self {
-        Self { task_manager: true }
+        Self { task_manager: true, photos: true }
     }
 }
 
@@ -903,8 +905,10 @@ mod tests {
         assert_eq!(s.shortcut(&Command::Close), "Win+A");
         assert_eq!(s.shortcut(&Command::Panel(crate::command::Panel::Controls)), "");
         assert!(Settings::parse("[keyboard]\nwin_shortcuts = false").unwrap().win_keys.is_empty());
-        assert!(s.tools.task_manager);
-        assert!(!Settings::parse("[tools]\ntask_manager = false").unwrap().tools.task_manager);
+        assert_eq!(s.tools, Tools { task_manager: true, photos: true });
+        let no = |tool: &str| Settings::parse(&format!("[tools]\n{tool} = false")).unwrap().tools;
+        assert_eq!(no("task_manager"), Tools { task_manager: false, photos: true });
+        assert_eq!(no("photos"), Tools { task_manager: true, photos: false });
     }
 
     #[test]

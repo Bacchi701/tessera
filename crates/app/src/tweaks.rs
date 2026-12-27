@@ -2,7 +2,7 @@
 //! puede escribir en claves arbitrarias del registro.
 
 use crate::win::wide;
-use crate::{autostart, guard, log, recovery};
+use crate::{autostart, guard, log, photos, recovery};
 use tessera_core::config::{System, TaskbarAlign};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
@@ -145,10 +145,10 @@ pub fn apply(s: &System) -> Result<(), String> {
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
-/// Quita todo lo que Tessera dejó en Windows: sus ajustes, el inicio con la sesión y la
-/// tarea programada.
+/// Quita todo lo que Tessera dejó en Windows: sus ajustes, el inicio con la sesión, su sitio
+/// entre los programas de fotos y la tarea programada.
 pub fn revert_all() -> Result<(), String> {
-    let all = [apply(&System::default()), autostart::set(false), guard::remove_task()];
+    let all = [apply(&System::default()), autostart::set(false), photos::apply(false), guard::remove_task()];
     let errors: Vec<String> = all.into_iter().filter_map(Result::err).collect();
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }

@@ -203,7 +203,7 @@ pub fn back() -> Result<()> {
         let r = unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key, VALUE) };
         if r != ERROR_SUCCESS {
             done = Err(failed(r));
-        } else if empty(key) {
+        } else if win::is_hollow(HKEY_LOCAL_MACHINE, key) {
             let _ = unsafe { RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key, KEY_WOW64_64KEY.0, None) };
         }
     }
@@ -213,19 +213,6 @@ pub fn back() -> Result<()> {
         let _ = std::fs::remove_dir(dir);
     }
     done
-}
-
-fn empty(key: PCWSTR) -> bool {
-    unsafe {
-        let (mut k, mut keys, mut values) = (HKEY::default(), 1u32, 1u32);
-        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, None, KEY_READ, &mut k) != ERROR_SUCCESS {
-            return false;
-        }
-        let (a, b) = (Some(&raw mut keys), Some(&raw mut values));
-        let r = RegQueryInfoKeyW(k, None, None, None, a, None, None, b, None, None, None, None);
-        let _ = RegCloseKey(k);
-        r == ERROR_SUCCESS && keys == 0 && values == 0
-    }
 }
 
 /// Borra los puentes, menos `keep`.
@@ -317,7 +304,7 @@ pub fn change(on: bool, owner: HWND) -> Outcome {
     }
 }
 
-fn say(text: &str, how: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+pub fn say(text: &str, how: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let text = wide(text);
     // Encima de todo: Tessera está colocando ventanas y alguna la taparía.
     let how = how | MB_SETFOREGROUND | MB_TOPMOST;
@@ -326,8 +313,8 @@ fn say(text: &str, how: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
 
 /// Lo ofrece una vez al abrir la versión que lo trae; después queda en el menú de Tessera.
 /// Si se quedó a medias, ofrece quitarlo, no repararlo: si el archivo lo borró un antivirus,
-/// volver a ponerlo sería insistir.
-pub fn offer() {
+/// volver a ponerlo sería insistir. Dice si preguntó algo.
+pub fn offer() -> bool {
     const ASKED: &str = "sustituir.json";
     let state = state();
     if state == State::Broken {
@@ -335,22 +322,23 @@ pub fn offer() {
         if say(text, MB_YESNO | MB_ICONWARNING) == IDYES {
             say(&change(false, HWND::default()).text(), MB_OK | MB_ICONINFORMATION);
         }
-        return;
+        return true;
     }
     let tools = frame::settings().tools;
     let ready = |o: &&Own| bridge::enabled(o, &tools) && programs::stand_in(&o.original()).is_some() && free(o);
     let mut asked: Vec<String> = paths::load(ASKED).unwrap_or_default();
     let new: Vec<String> = OWN.iter().filter(ready).map(|o| o.key.to_string()).filter(|k| !asked.contains(k)).collect();
     if state != State::Off || new.is_empty() {
-        return;
+        return false;
     }
     asked.extend(new);
     // Si no se puede apuntar, tampoco se pregunta: se repetiría cada vez.
     if paths::save(ASKED, &asked).is_err() {
-        return;
+        return false;
     }
     let text = "¿Quieres que el Administrador de tareas de Tessera ocupe el lugar del de Windows?\n\nSaldrá lo abras desde donde lo abras: el menú Inicio de Windows, un juego u otro programa. El de Windows sigue en tu equipo. Sale con Ctrl+Alt+Supr, con F12 y siempre que Tessera esté cerrada o falle.\n\nWindows te pedirá confirmación una vez. Puedes cambiarlo cuando quieras en el menú de Tessera.";
     if say(text, MB_YESNO | MB_ICONQUESTION) == IDYES {
         say(&change(true, HWND::default()).text(), MB_OK | MB_ICONINFORMATION);
     }
+    true
 }

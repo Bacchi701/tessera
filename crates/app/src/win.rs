@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Security::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -38,6 +39,20 @@ pub fn windows_dir() -> std::path::PathBuf {
     let mut buf = [0u16; 260];
     let n = unsafe { windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
     String::from_utf16_lossy(&buf[..n.min(buf.len())]).into()
+}
+
+/// La clave existe y no tiene nada dentro.
+pub fn is_hollow(root: HKEY, key: PCWSTR) -> bool {
+    unsafe {
+        let (mut k, mut keys, mut values) = (HKEY::default(), 1u32, 1u32);
+        if RegOpenKeyExW(root, key, None, KEY_READ, &mut k) != ERROR_SUCCESS {
+            return false;
+        }
+        let (a, b) = (Some(&raw mut keys), Some(&raw mut values));
+        let r = RegQueryInfoKeyW(k, None, None, None, a, None, None, b, None, None, None, None);
+        let _ = RegCloseKey(k);
+        r == ERROR_SUCCESS && keys == 0 && values == 0
+    }
 }
 
 pub fn instance() -> HINSTANCE {
@@ -411,6 +426,14 @@ pub fn to_front(h: HWND) {
             let _ = SetForegroundWindow(h);
         }
     }
+}
+
+/// Un aviso de pulsar o de soltar. Lleva dicho dónde, y Windows lo da a menudo antes que el del
+/// movimiento que llevó hasta allí: quien solo siguiera los movimientos soltaría lo que arrastra en el
+/// sitio anterior. Por eso cada ventana se da, delante de estos, el del movimiento que falta.
+pub fn presses(msg: u32) -> bool {
+    let down = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
+    down || matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP)
 }
 
 /// Enseña u oculta una ventana propia sin cambiar cuál tapa a cuál. `ShowWindow`, además de

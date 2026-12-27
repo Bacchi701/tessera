@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "tessera"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -143,15 +143,27 @@ dependencies = [
 
 [[package]]
 name = "tessera-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "serde",
  "toml",
 ]
 
 [[package]]
+name = "tessera-fotos"
+version = "0.9.0"
+dependencies = [
+ "serde_json",
+ "tessera",
+ "tessera-core",
+ "windows",
+ "windows-core",
+ "winresource",
+]
+
+[[package]]
 name = "tessera-tareas"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "serde_json",
  "tessera",

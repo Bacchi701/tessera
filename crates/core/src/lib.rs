@@ -22,6 +22,8 @@ pub mod menu;
 pub mod notify;
 pub mod overview;
 pub mod panels;
+pub mod photo;
+pub mod photo_view;
 pub mod policy;
 pub mod rules;
 pub mod search;

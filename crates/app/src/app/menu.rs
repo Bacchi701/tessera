@@ -8,7 +8,7 @@ use super::{App, NoGlass, T_MENU};
 use crate::programs::How;
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, Screen, id};
-use crate::{autostart, clipboard, helper, input, paths, programs, replace, tweaks};
+use crate::{autostart, clipboard, helper, input, paths, photos, programs, replace, tweaks};
 use tessera_core::bridge::State;
 use tessera_core::catalog::Group;
 use tessera_core::command::{Command, Panel, Power, WORKSPACES};
@@ -416,8 +416,16 @@ impl App {
             let text = tr("Administrador de tareas de Tessera", "Tessera's Task Manager");
             v.push(flag("", text, s.tools.task_manager, one("tools", "task_manager")));
         }
+        let viewer = photos::viewer().is_some();
+        if viewer {
+            let text = tr("Visor de fotos de Tessera", "Tessera's photo viewer");
+            v.push(flag("", text, s.tools.photos, one("tools", "photos")));
+        }
+        v.push(Item::line());
+        if viewer && s.tools.photos {
+            v.push(open("", tr("Con qué se abren las fotos", "What opens your photos"), photos::CHOOSE));
+        }
         v.extend([
-            Item::line(),
             open("", tr("Fondo de pantalla", "Wallpaper"), "ms-settings:personalization-background"),
             open("", tr("Editar la configuración", "Edit the configuration"), paths::config().display().to_string()),
         ]);

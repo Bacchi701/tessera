@@ -20,7 +20,7 @@ use crate::stage::Stage;
 use crate::surface::{self, Renderer, Surface};
 use crate::tray::Tray;
 use crate::win::{self, Kind, Screen, id, wide};
-use crate::{autostart, bridge, guard, helper, ipc, log, notify, paths, programs, replace, tweaks};
+use crate::{autostart, bridge, guard, helper, ipc, log, notify, paths, photos, programs, replace, tweaks};
 use bars::{PATIENCE, Placed, What};
 use menu::{About, At};
 use serde_json::json;
@@ -148,6 +148,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             push(Event::Message(h, msg, 0, 0));
             return LRESULT(0);
         }
+        _ if win::presses(msg) => push(Event::Message(h, WM_MOUSEMOVE, wp.0, lp.0)),
         _ => {}
     }
     push(Event::Message(h, msg, wp.0, lp.0));
@@ -1642,13 +1643,14 @@ impl App {
     fn apply_system(&self) {
         let system = self.settings.system.clone();
         let nothing = system == Default::default() && recovery::get(|s| s.tweaks.is_empty());
-        if nothing {
-            return;
-        }
+        let viewer = self.settings.tools.photos;
         // Avisar a las demás ventanas puede tardar; no debe frenar la interfaz.
         std::thread::spawn(move || {
-            if let Err(e) = tweaks::apply(&system) {
+            if !nothing && let Err(e) = tweaks::apply(&system) {
                 log::line(&format!("ajustes de Windows: {e}"));
+            }
+            if let Err(e) = photos::apply(viewer) {
+                log::line(&format!("visor de fotos: {e}"));
             }
         });
     }

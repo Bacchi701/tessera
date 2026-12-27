@@ -135,6 +135,16 @@ impl Track {
         self.motion.moves() && now - self.began < self.motion.seconds as f64
     }
 
+    /// Dónde se para algo que va a esa velocidad y frena solo durante `seconds`.
+    pub fn rest(from: f32, speed: f32, seconds: f32) -> f32 {
+        from + speed * seconds / SPRING
+    }
+
+    /// Sale de `from` a esa velocidad, por segundo, y acaba en `to`.
+    pub fn tossed(from: f32, speed: f32, to: f32, now: f64, seconds: f32) -> Self {
+        Self { motion: Motion { from, to, speed, seconds, easing: Easing::Spring }, began: now }
+    }
+
     /// Cambia el destino. Con cero segundos llega de golpe.
     pub fn go(&mut self, to: f32, now: f64, seconds: f32) {
         if seconds <= 0.0 {
@@ -230,6 +240,18 @@ mod tests {
         assert_eq!(t.at(10.3), 0.0);
         t.go(1.0, 10.4, 0.0);
         assert!(t.at(10.4) == 1.0 && !t.moves(10.4));
+    }
+
+    #[test]
+    fn soltado_en_marcha_frena_solo() {
+        let rest = Track::rest(100.0, 2000.0, 1.0);
+        assert!(rest > 200.0 && rest < 400.0, "{rest}");
+        let t = Track::tossed(100.0, 2000.0, rest, 5.0, 1.0);
+        assert_eq!((t.at(5.0), t.goal()), (100.0, rest));
+        assert!((t.at(5.001) - 102.0).abs() < 0.05, "empieza a la velocidad que llevaba");
+        let path: Vec<f32> = (0..=100).map(|i| t.at(5.0 + i as f64 / 100.0)).collect();
+        assert!(path.windows(2).all(|w| w[1] >= w[0] && w[1] <= rest), "ni vuelve atrás ni se pasa");
+        assert!(t.moves(5.9) && !t.moves(6.0) && t.at(6.0) == rest);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::LazyLock;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 use tessera_app::win::{self, hwnd, id};
@@ -170,28 +171,34 @@ pub fn main_thread(stop: bool) {
     }
 }
 
+/// La carpeta que usa un programa aparte: la de la Tessera que haya en marcha o, si no hay, una
+/// propia. Devuelve si es propia.
+fn place(config: &str) -> (PathBuf, bool) {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let shared = std::env::var_os("TESSERA_STATE_DIR").map(PathBuf::from);
+    if let Some(dir) = shared.filter(|d| d.join("tessera.toml").is_file()) {
+        return (dir, false);
+    }
+    let dir = std::env::temp_dir().join(format!("aparte-prueba-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tessera.toml"), config).unwrap();
+    unsafe {
+        std::env::set_var("TESSERA_CONFIG_DIR", &dir);
+        std::env::set_var("TESSERA_STATE_DIR", &dir);
+    }
+    (dir, true)
+}
+
 impl Tareas {
     pub fn start(config: &str) -> Self {
         Self::start_after(config, "")
     }
     /// `kept` es lo que recuerda de la última vez.
     pub fn start_after(config: &str, kept: &str) -> Self {
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        }
-        let shared =
-            std::env::var_os("TESSERA_STATE_DIR").map(PathBuf::from).filter(|d| d.join("tessera.toml").is_file());
-        let own = shared.is_none();
-        let dir = shared.unwrap_or_else(|| std::env::temp_dir().join(format!("tareas-prueba-{}", std::process::id())));
-        if own {
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("tessera.toml"), config).unwrap();
-            unsafe {
-                std::env::set_var("TESSERA_CONFIG_DIR", &dir);
-                std::env::set_var("TESSERA_STATE_DIR", &dir);
-            }
-        }
+        let (dir, own) = place(config);
         if !kept.is_empty() {
             std::fs::write(dir.join("tareas.json"), kept).unwrap();
         }
@@ -211,26 +218,79 @@ impl Tareas {
     }
     /// Lo que enseña ahora mismo.
     pub fn view(&self) -> Value {
-        view_of(self.hwnd, &self.dir)
+        view_of(self.hwnd, &self.dir, "tareas")
     }
     pub fn rows(&self) -> Vec<Value> {
         self.view()["rows"].as_array().cloned().unwrap_or_default()
     }
     /// Pulsa un elemento de su menú.
     pub fn choose(&self, text: &str) {
-        let find = || {
-            let v = self.view();
-            v["menu"].as_array()?.iter().find(|i| i["text"].as_str().is_some_and(|t| t.starts_with(text))).cloned()
-        };
-        until(text, || find().is_some_and(|i| i["active"] == true));
-        let (x, y) = rect(&find().unwrap()["rect"]).center();
-        click(x, y);
+        choose_in(|| self.view(), text);
     }
 }
 
-/// Lo que enseña el Administrador de tareas que usa esa carpeta.
-pub fn view_of(h: isize, dir: &Path) -> Value {
-    let file = dir.join("tareas-vista.json");
+fn choose_in(view: impl Fn() -> Value, text: &str) {
+    let find = || {
+        let v = view();
+        v["menu"].as_array()?.iter().find(|i| i["text"].as_str().is_some_and(|t| t.starts_with(text))).cloned()
+    };
+    until(text, || find().is_some_and(|i| i["active"] == true));
+    let (x, y) = rect(&find().unwrap()["rect"]).center();
+    click(x, y);
+}
+
+/// El visor de fotos de Tessera. Si hay una Tessera en marcha, usa su carpeta.
+pub struct Fotos {
+    pub child: Child,
+    pub hwnd: isize,
+    dir: PathBuf,
+    own: bool,
+}
+
+pub const FOTOS: &str = "TesseraFotos";
+
+impl Fotos {
+    /// Sin ninguna, se abre vacío.
+    pub fn start(config: &str, photo: Option<&Path>) -> Self {
+        let (dir, own) = place(config);
+        let mut child = Command::new(exe("tessera-fotos.exe")).args(photo).spawn().unwrap();
+        let ours = |pid: u32| win::top_level().into_iter().find(|h| win::class(*h) == FOTOS && win::pid(*h) == pid);
+        until("la ventana", || {
+            assert!(child.try_wait().unwrap().is_none(), "se cerró solo");
+            ours(child.id()).is_some_and(|h| visible(id(h)))
+        });
+        let hwnd = ours(child.id()).map(id).unwrap();
+        Self { child, hwnd, dir, own }
+    }
+    /// Lo que enseña ahora mismo.
+    pub fn view(&self) -> Value {
+        view_of(self.hwnd, &self.dir, "fotos")
+    }
+    /// Pulsa un elemento de su menú.
+    pub fn choose(&self, text: &str) {
+        choose_in(|| self.view(), text);
+    }
+}
+
+impl Drop for Fotos {
+    fn drop(&mut self) {
+        if std::thread::panicking() && self.child.try_wait().is_ok_and(|s| s.is_none()) {
+            eprintln!("--- fotos\n{:#}", self.view());
+        }
+        close(self.hwnd);
+        wait(500);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if self.own {
+            eprintln!("--- registro\n{}", std::fs::read_to_string(self.dir.join("tessera.log")).unwrap_or_default());
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// Lo que enseña uno de los programas que van aparte, con esa carpeta.
+pub fn view_of(h: isize, dir: &Path, name: &str) -> Value {
+    let file = dir.join(format!("{name}-vista.json"));
     let _ = std::fs::remove_file(&file);
     let _ = unsafe { PostMessageW(Some(hwnd(h)), tessera_app::frame::WM_DESCRIBE, WPARAM(0), LPARAM(0)) };
     let start = Instant::now();
@@ -241,7 +301,7 @@ pub fn view_of(h: isize, dir: &Path) -> Value {
         wait(5);
     }
     capture("fallo");
-    panic!("el Administrador de tareas no contesta");
+    panic!("{name} no contesta");
 }
 
 impl Drop for Tareas {
@@ -441,6 +501,14 @@ pub fn press(flags: MOUSE_EVENT_FLAGS) {
     unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
 }
 
+/// Le da a una ventana un aviso del ratón tal cual, sin mover el puntero. El sitio, en la pantalla.
+pub fn tell(h: isize, msg: u32, at: (i32, i32)) {
+    let mut p = POINT { x: at.0, y: at.1 };
+    let _ = unsafe { ScreenToClient(hwnd(h), &mut p) };
+    let at = LPARAM((p.y << 16 | p.x & 0xFFFF) as isize);
+    let _ = unsafe { PostMessageW(Some(hwnd(h)), msg, WPARAM(0), at) };
+}
+
 /// Lleva el puntero a un sitio poco a poco, como una mano.
 pub fn glide(to: (i32, i32)) {
     let mut p = POINT::default();
@@ -453,6 +521,15 @@ pub fn glide(to: (i32, i32)) {
 
 pub fn right_click(x: i32, y: i32) {
     click_with([MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP], x, y);
+}
+
+/// La rueda, hacia abajo. Con un respiro después, como la de verdad: si llegan varias muescas en el
+/// mismo instante Windows las junta en un aviso, y a veces se le pierde una.
+pub fn wheel(turns: f32) {
+    let mi = MOUSEINPUT { dwFlags: MOUSEEVENTF_WHEEL, mouseData: (turns * -120.0) as i32 as u32, ..Default::default() };
+    let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
+    unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+    wait(15);
 }
 
 /// Un atajo: mantiene las primeras y pulsa la última.
@@ -556,16 +633,33 @@ pub fn compositor() -> u32 {
     String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
 }
 
-/// Lo que ha trabajado un proceso, en milisegundos de procesador.
+/// Lo que ha trabajado un proceso, en milisegundos de procesador. Sale de sus ciclos: el tiempo que
+/// da `GetProcessTimes` va de 15,6 en 15,6 ms, y a quien solo despierta un instante le puede tocar
+/// uno entero.
 pub fn cpu_ms(pid: u32) -> f64 {
     use windows::Win32::System::Threading::*;
+    use windows::Win32::System::WindowsProgramming::*;
+    /// Los que caben en un milisegundo.
+    static RATE: LazyLock<f64> = LazyLock::new(|| {
+        let own = || {
+            let mut n = 0;
+            unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut n) }.unwrap();
+            n
+        };
+        let one = |_| {
+            let (start, from) = (Instant::now(), own());
+            while start.elapsed() < Duration::from_millis(10) {}
+            (own() - from) as f64 / start.elapsed().as_secs_f64() / 1000.0
+        };
+        // La mayor: si a mitad le quitan el procesador, sale de menos.
+        (0..10).map(one).fold(0.0, f64::max)
+    });
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap();
-        let (mut a, mut b, mut kernel, mut user) = Default::default();
-        GetProcessTimes(h, &mut a, &mut b, &mut kernel, &mut user).unwrap();
+        let mut n = 0;
+        QueryProcessCycleTime(h, &mut n).unwrap();
         let _ = CloseHandle(h);
-        let ms = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 / 10_000.0;
-        ms(kernel) + ms(user)
+        n as f64 / *RATE
     }
 }
 

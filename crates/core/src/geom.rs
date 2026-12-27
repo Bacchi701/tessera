@@ -33,12 +33,31 @@ impl Rect {
         let (w, h) = (self.right().min(o.right()) - x, self.bottom().min(o.bottom()) - y);
         (w > 0 && h > 0).then_some(Rect::new(x, y, w, h))
     }
+    /// El rectángulo más pequeño que contiene a los dos.
+    pub fn join(&self, o: &Rect) -> Rect {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        Rect::new(x, y, self.right().max(o.right()) - x, self.bottom().max(o.bottom()) - y)
+    }
     /// Si alguna esquina sigue donde estaba. Al tirar de un borde de una ventana siempre queda
     /// una; al moverla entera, ninguna.
     pub fn keeps_corner(&self, now: &Rect) -> bool {
         let same = |a: i32, b: i32| (a - b).abs() <= 4;
         (same(self.x, now.x) || same(self.right(), now.right()))
             && (same(self.y, now.y) || same(self.bottom(), now.bottom()))
+    }
+    /// Se aparta en escalera de otros que ya estén en su sitio, sin salirse de `area`.
+    pub fn apart(&self, others: &[Rect], by: i32, area: Rect) -> Rect {
+        let taken = |r: &Rect| others.iter().any(|o| (o.x - r.x).abs() < by / 2 && (o.y - r.y).abs() < by / 2);
+        let mut at = *self;
+        // Más vueltas que ventanas no hacen falta: en alguna ya hay sitio.
+        for _ in others {
+            if !taken(&at) {
+                break;
+            }
+            let next = Rect { x: at.x + by, y: at.y + by, ..at };
+            at = if area.covers(&next) { next } else { Rect { x: area.x, y: area.y, ..at } };
+        }
+        at
     }
     /// Amplía el rectángulo por cada lado.
     pub fn grow(&self, by: i32) -> Rect {
@@ -114,6 +133,34 @@ mod tests {
         let diagonal = Rect::new(110, 200, 100, 100);
         assert_eq!(neighbor(from, Dir::Right, &[diagonal, recta]), Some(1));
         assert_eq!(neighbor(from, Dir::Left, &[diagonal, recta]), None);
+    }
+
+    #[test]
+    fn juntar_dos_zonas_las_tapa_a_las_dos() {
+        let (a, b) = (Rect::new(10, 20, 30, 40), Rect::new(-5, 50, 20, 30));
+        assert_eq!(a.join(&b), Rect::new(-5, 20, 45, 60));
+        assert_eq!(b.join(&a), a.join(&b));
+        assert_eq!(a.join(&Rect::new(12, 22, 3, 3)), a);
+    }
+
+    #[test]
+    fn una_ventana_igual_que_otra_sale_a_un_lado() {
+        let area = Rect::new(0, 0, 1000, 700);
+        let at = Rect::new(100, 80, 600, 400);
+        assert_eq!(at.apart(&[], 32, area), at);
+        assert_eq!(at.apart(&[Rect::new(300, 80, 600, 400)], 32, area), at, "la otra está en otro sitio");
+        let second = at.apart(&[at], 32, area);
+        assert_eq!(second, Rect::new(132, 112, 600, 400));
+        assert_eq!(at.apart(&[second, at], 32, area), Rect::new(164, 144, 600, 400));
+        // Al llegar al borde vuelve a empezar arriba a la izquierda, y acaba siempre.
+        let mut all = vec![at];
+        for _ in 0..40 {
+            let next = at.apart(&all, 32, area);
+            assert!(area.covers(&next), "{next:?}");
+            all.push(next);
+        }
+        // Tan grande como la pantalla no tiene a dónde apartarse.
+        assert_eq!(area.apart(&[area], 32, area), area);
     }
 
     #[test]

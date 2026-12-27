@@ -4,7 +4,8 @@
 crates/core   Lógica pura: disposición, escritorios, configuración, widgets.
               Sin Windows y sin código unsafe. Se prueba en cualquier sistema.
 crates/app    Capa de Windows. Produce tessera.exe y tesserac.exe.
-crates/tareas El Administrador de tareas. Produce tessera-tareas.exe con las dos anteriores.
+crates/tareas El Administrador de tareas. Produce tessera-tareas.exe con las dos primeras.
+crates/fotos  El visor de fotos. Produce tessera-fotos.exe, también con ellas.
 ```
 
 `core` decide y `app` ejecuta. Los eventos de Windows solo se encolan; el hilo
@@ -31,6 +32,8 @@ termina:
 | Repaso | Un instante después de que Tessera termine, para devolver lo que hubiera quedado a medias |
 | Administrador de tareas | Mientras su ventana esté abierta. Es otro ejecutable, `tessera-tareas.exe` |
 | Historial de aplicaciones | Un instante, al abrir esa página del Administrador de tareas |
+| Visor de fotos | Mientras su ventana esté abierta, uno por ventana. Es otro ejecutable, `tessera-fotos.exe` |
+| Encargos del visor | Lo que dure borrar, imprimir, poner de fondo, elegir otra foto o abrirla con otro programa |
 | Puente a las herramientas de Windows | Opcional. Un instante, al abrir una |
 | Ayudante de administrador | Opcional. Lo que tarda en colocar una ventana de administrador, o mientras tenga alguna oculta |
 
@@ -166,6 +169,31 @@ de Tessera solo con el reemplazo puesto.
 - **Límites comprobados** (`crates/tareas/tests/consumo.rs`): 20 MB y 3 % de un núcleo con
   cualquiera de las listas a la vista, 25 MB y 5 % con las gráficas, y 0,1 % sin verse.
 
+## Visor de fotos
+
+Es un programa aparte, con la misma ventana (`frame.rs`) que el Administrador de tareas.
+
+- **La foto la mueve Windows** (`board.rs`). Se entrega una vez a su compositor, encogida al tamaño
+  al que se ve. Ampliar, girar, arrastrar y pasar a otra es decirle dónde ponerla en cada cuadro;
+  nadie la vuelve a pintar. No hace falta un dispositivo de GPU ni guardarla aquí, y quieta no
+  trabaja nadie. Al parar, un punto de la imagen es un punto de la pantalla.
+- **Lectura** (`reader.rs`, `decode.rs`). La hacen los códecs de Windows en hilos aparte, y empieza
+  antes de que haya ventana. Una foto grande no se lee entera si el códec sabe darla ya encogida. Al
+  ampliar se lee solo el trozo que se ve, con su detalle, y la siguiente en el sentido en el que vas
+  ya está leída. Si pasas muchas deprisa solo cuenta la última. A los diez segundos sin tocar nada
+  se suelta lo que se guardaba para ir más rápido.
+- **El archivo no se toca.** Se abre dejando que otros lo borren, lo muevan o lo cambien, y se
+  cierra en cuanto se ha leído. Girar solo cambia lo que ves. Borrar es mandar a la Papelera, y si
+  no puede ir se pregunta siempre antes: si no cabe, Windows; si ese disco no tiene o está
+  apagada, el visor, porque con ella apagada Windows la borraría sin decir nada.
+- **Lo que hace Windows** (`act.rs`), como imprimir o mandar a la Papelera, carga decenas de
+  bibliotecas. Lo pide el mismo ejecutable con otra orden, que termina con ello.
+- **Con cuál se abren tus fotos** (`photos.rs`) lo eliges tú en la Configuración de Windows, que no
+  deja que un programa lo cambie. Tessera solo se apunta en esa lista, en tu cuenta y sin permisos
+  de administrador, y se borra de ella con `photos = false` o al dejar Windows como estaba.
+- **Límites comprobados** (`crates/fotos/tests/consumo.rs`): 16 MB y 0,1 % de un núcleo con una foto
+  de 24 megapíxeles a la vista, y lo mismo minimizado.
+
 ## En el lugar de las herramientas de Windows
 
 Con «Ocupar el lugar de las herramientas de Windows» en el menú de Tessera, su Administrador
@@ -228,8 +256,12 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
 - **Archivos de otros.** De Steam solo se leen los suyos, con un tamaño máximo y solo en
   discos del equipo; de las direcciones que haya en el menú Inicio solo se admiten las de
   sus juegos.
+- **Las fotos.** Una foto puede venir de cualquiera. Las leen los códecs de Windows, que se
+  actualizan con él, con un tamaño máximo, y en el programa que las lee no entran bibliotecas de
+  otros ni las que no estén en el equipo. En el registro no quedan sus nombres ni sus carpetas.
 - **Registro de Windows.** Solo escribe en una lista cerrada de valores del usuario
-  actual y guarda antes el original. La excepción es el reemplazo de las herramientas de
+  actual y guarda antes el original. El visor se apunta aparte, en valores que son solo suyos
+  (`photos.rs`). La excepción es el reemplazo de las herramientas de
   Windows, que es del equipo entero: un solo valor por herramienta, y solo si no había otro.
 - **Programas externos.** Solo se lanzan los de tu configuración, sin intérprete de
   comandos. Cualquiera que pueda editar ese archivo puede hacer que Tessera abra

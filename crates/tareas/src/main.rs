@@ -50,6 +50,8 @@ fn main() {
         min: (360.0, 280.0),
         memory: "tareas.json",
         ask: if args.iter().any(|a| a == "--inicio") { pages::STARTUP } else { 0 },
+        board: false,
+        many: false,
     };
     let code = frame::run(options, |waker, kept| Box::new(pages::Tasks::new(waker, kept)));
     if code == frame::STUCK {

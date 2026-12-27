@@ -88,7 +88,7 @@ fn everything(open: &dyn Fn(&str)) {
         until("delante", || find(TAREAS).is_some_and(|h| h == front()));
         println!("«{args}»: delante en {:?}", start.elapsed());
         // Siempre la misma ventana.
-        until(page, || view_of(find(TAREAS).unwrap(), &t.dir)["page"] == page);
+        until(page, || view_of(find(TAREAS).unwrap(), &t.dir, "tareas")["page"] == page);
         assert!(find(WINDOWS).is_none());
     }
     tap(VK_F12);
@@ -98,7 +98,7 @@ fn everything(open: &dyn Fn(&str)) {
     // Y si no estaba abierta, también va directa a esa página.
     open("/0 /startup");
     until("inicio", || find(TAREAS).is_some());
-    until("en inicio", || view_of(find(TAREAS).unwrap(), &t.dir)["page"] == "startup");
+    until("en inicio", || view_of(find(TAREAS).unwrap(), &t.dir, "tareas")["page"] == "startup");
     gone(TAREAS);
 
     open("/3");

@@ -270,6 +270,11 @@ fn places(ops: &[Op]) -> Vec<Option<RectF>> {
     ops.iter().map(place).collect()
 }
 
+/// El menor rectángulo en el que cabe todo lo que se ve. Ninguno si no se dibuja nada.
+pub fn extent(ops: &[Op]) -> Option<RectF> {
+    places(ops).into_iter().flatten().filter(|r| r.area() > 0.0).reduce(|a, b| a.union(&b))
+}
+
 /// Zonas que hay que volver a pintar para pasar de una lista de dibujo a otra.
 pub fn changed(old: &[Op], new: &[Op]) -> Vec<RectF> {
     let same = |(a, b): &(&Op, &Op)| a == b;
@@ -1013,6 +1018,22 @@ mod tests {
         let many: Vec<Op> = (0..40).map(|i| r(i as f32 * 100.0, 1)).collect();
         assert!(changed(&many, &[]).len() <= 8);
         assert!(changed(&many, &[]).iter().any(|z| z.meets(&grown(3900.0))));
+    }
+
+    #[test]
+    fn lo_que_ocupa_un_dibujo() {
+        let mut s = Scene::default();
+        assert_eq!(extent(&s.ops), None);
+        s.rect(RectF::new(100.0, 40.0, 50.0, 20.0), 4.0, Color::default());
+        s.rect(RectF::new(300.0, 10.0, 10.0, 10.0), 0.0, Color::default());
+        assert_eq!(extent(&s.ops), Some(RectF::new(99.0, 9.0, 212.0, 52.0)), "con el suavizado");
+        // De una lista cuenta lo que se ve, no lo que mide.
+        let clip = RectF::new(0.0, 100.0, 80.0, 50.0);
+        let mut s = Scene::default();
+        s.list(Scroll { clip, by: 0.0, long: 9000.0 });
+        s.rect(RectF::new(10.0, 8000.0, 50.0, 20.0), 0.0, Color::default());
+        s.ops.push(Op::Scroll(None));
+        assert_eq!(extent(&s.ops), Some(clip));
     }
 
     #[test]

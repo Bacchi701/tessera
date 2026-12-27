@@ -90,12 +90,6 @@ impl Drop for Steam {
     }
 }
 
-fn wheel(turns: f32) {
-    let mi = MOUSEINPUT { dwFlags: MOUSEEVENTF_WHEEL, mouseData: (turns * -120.0) as i32 as u32, ..Default::default() };
-    let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
-    unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
-}
-
 struct Section {
     title: String,
     items: Vec<String>,

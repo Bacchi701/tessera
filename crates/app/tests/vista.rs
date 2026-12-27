@@ -158,8 +158,28 @@ fn todas_las_ventanas_a_la_vista() {
     press(MOUSEEVENTF_LEFTUP);
     until("suelta", || view()["held"].is_null());
     wait(500);
+    assert!(t.tile(a) == Some(rc) && looks(place(a).unwrap().center(), BLUE));
+    // Windows puede avisar de que se suelta sin haber avisado del último movimiento: vale dónde se
+    // suelta, y no por dónde se iba.
+    let window = view()["window"].as_i64().unwrap() as isize;
+    let (from, to) = (place(a).unwrap().center(), place(c).unwrap().center());
+    glide(to);
+    wait(100);
+    tell(window, WM_LBUTTONDOWN, from);
+    tell(window, WM_MOUSEMOVE, to);
+    tell(window, WM_LBUTTONUP, empty);
+    wait(700);
+    assert!(!shut() && t.tile(a) == Some(rc) && t.tile(c) == Some(ra), "ha caído en el sitio anterior");
+    // Y si no ha avisado de ninguno, es llevarla y no un clic.
+    for (ta, tc) in [(ra, rc), (rc, ra)] {
+        let (from, to) = (place(a).unwrap().center(), place(c).unwrap().center());
+        tell(window, WM_LBUTTONDOWN, from);
+        tell(window, WM_LBUTTONUP, to);
+        until("cambiadas de una vez", || t.tile(a) == Some(ta) && t.tile(c) == Some(tc));
+        wait(500);
+    }
     let at = place(a).unwrap().center();
-    assert!(t.tile(a) == Some(rc) && looks(at, BLUE));
+    assert!(!shut() && looks(at, BLUE));
 
     // Clic derecho: su menú, que se cierra sin llevarse la vista.
     right_click(at.0, at.1);
