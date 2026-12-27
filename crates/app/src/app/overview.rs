@@ -5,6 +5,7 @@
 use super::App;
 use super::menu::{About, At};
 use super::transitions::{is_here, shift};
+use crate::behind::Scene;
 use crate::stage::{Actor, Stage};
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, id};
@@ -56,7 +57,7 @@ pub(super) struct Overview {
     sent: Option<(isize, Rect)>,
     /// Lo que se ha girado la rueda sin llegar a un paso.
     wheel: i32,
-    /// El clic solo sirvió para cerrar un menú.
+    /// El clic solo sirvió para cerrar un menú, o para arrastrar algo que ya no se lleva.
     swallow: bool,
     seen: Track,
     settled: bool,
@@ -250,7 +251,23 @@ impl App {
             s.clear();
         }
         drop(o);
+        self.show_through();
         surface::give_back();
+    }
+
+    /// Lo que se ve a través de la tira y de los menús es la vista: las ventanas de verdad
+    /// siguen debajo, en su sitio.
+    pub(super) fn show_through(&self) {
+        let scene = self.overview.as_ref().and_then(|o| {
+            let (stage, area) = self.stages.get(&o.surface.monitor).filter(|s| s.playing())?.place();
+            let held = o.held_at().zip(o.hold.as_ref().map(|h| h.window));
+            let at = |&(h, r): &(isize, Rect)| (h, held.filter(|(_, w)| *w == h).map_or(r, |(at, _)| at));
+            Some(Scene { stage, area, windows: o.windows.iter().rev().map(at).collect() })
+        });
+        // Si falla es que el compositor se ha reiniciado, y de eso ya avisa Windows.
+        if let Some(g) = &self.glazier.glass {
+            let _ = g.stage(scene);
+        }
     }
 
     /// Dónde va cada ventana de la pantalla en la que está la vista, de atrás adelante.
@@ -415,10 +432,13 @@ impl App {
         let at = o.held_at();
         if let Some(h) = o.hold.as_mut().filter(|h| h.stale) {
             h.stale = false;
-            if let (Some(at), Some(s)) = (at, self.stages.get_mut(&o.surface.monitor))
-                && let Err(e) = s.hold(h.window, at)
-            {
-                log::line(&format!("arrastrar: {}", e.message()));
+            if let (Some(at), Some(s)) = (at, self.stages.get_mut(&o.surface.monitor)) {
+                if let Err(e) = s.hold(h.window, at) {
+                    log::line(&format!("arrastrar: {}", e.message()));
+                }
+                if let Some(g) = &self.glazier.glass {
+                    let _ = g.carry(h.window, at);
+                }
             }
         }
         if o.surface.busy() {
@@ -432,6 +452,7 @@ impl App {
         o.settled = !o.seen.moves(now);
         if o.settled && o.closing() {
             self.overview = None;
+            self.show_through();
             surface::give_back();
         }
     }
@@ -568,6 +589,8 @@ impl App {
         o.onto = None;
         if let Some(h) = o.hold.take() {
             o.over = Some(h.window);
+            // Cuando por fin se suelte el botón, no será un clic.
+            o.swallow = true;
             let _ = unsafe { ReleaseCapture() };
             self.arrange(true);
         }

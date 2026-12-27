@@ -165,6 +165,11 @@ impl Stage {
         self.on
     }
 
+    /// Su ventana y la parte de la pantalla que tapa.
+    pub fn place(&self) -> (isize, Rect) {
+        (win::id(self.hwnd), self.area)
+    }
+
     /// Enseña justo esas ventanas, y van o están ya en su sitio.
     pub fn leads_to(&self, actors: &[Actor]) -> bool {
         let there = |a: &Actor| {

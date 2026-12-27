@@ -12,7 +12,7 @@
 //! (github.com/fursonek/smooth, MIT o Apache-2.0). Que esas funciones existen y qué se les
 //! pasa lo contó ADeltaX en un gist público; aquí no hay código suyo.
 
-use crate::behind::View;
+use crate::behind::{Scene, View};
 use crate::{log, win};
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
@@ -252,6 +252,22 @@ impl Glass {
     pub fn moved(&self, h: HWND) -> Result<()> {
         match &self.maker {
             Maker::Liquid(view) => view.moved(h),
+            Maker::Frosted { .. } => Ok(()),
+        }
+    }
+
+    /// Se abre o cambia la vista general, o se cierra.
+    pub fn stage(&self, scene: Option<Scene>) -> Result<()> {
+        match &self.maker {
+            Maker::Liquid(view) => view.stage(scene),
+            Maker::Frosted { .. } => Ok(()),
+        }
+    }
+
+    /// La vista general lleva una ventana agarrada con el ratón.
+    pub fn carry(&self, window: isize, at: Rect) -> Result<()> {
+        match &self.maker {
+            Maker::Liquid(view) => view.carry(window, at),
             Maker::Frosted { .. } => Ok(()),
         }
     }
