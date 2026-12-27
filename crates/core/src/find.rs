@@ -93,6 +93,19 @@ impl Finder {
         })
     }
 
+    /// Lo que empieza en una parte, y por dónde seguir para no dejarse nada ni verlo dos veces.
+    pub fn part(&self, t: &Text, r: Range<usize>) -> (Vec<Range<usize>>, usize) {
+        let end = t.near((r.end + self.most).min(t.len()));
+        let some: Vec<_> = self.all(t, r.start..end).take_while(|m| m.start < r.end).collect();
+        let next = some.last().map_or(r.end, |m| m.end.max(r.end));
+        (some, next)
+    }
+
+    /// Si esa parte es justo lo que se busca.
+    pub fn is(&self, t: &Text, r: Range<usize>) -> bool {
+        r.len() <= self.most && self.first(t, r.clone()) == Some(r)
+    }
+
     pub fn first(&self, t: &Text, r: Range<usize>) -> Option<Range<usize>> {
         self.all(t, r).next()
     }
@@ -161,6 +174,25 @@ mod tests {
             (fits && !(f.whole && (glued(at) || glued(end)))).then_some(at..end)
         };
         t.char_indices().filter_map(find).collect()
+    }
+
+    #[test]
+    fn por_partes_sale_lo_mismo() {
+        for seed in 1..=300 {
+            let mut d = Dice::new(seed);
+            let t: String = (0..40).map(|_| ["a", "A", "ñ", " ", "\r\n", "aa"][d.below(6)]).collect();
+            let f = find(["a", "aa", "aña", "ñ", "a a"][d.below(5)], d.below(2) == 0, d.below(3) == 0);
+            let (text, finder) = (Text::new(t.clone()), Finder::new(&f).unwrap());
+            let (mut from, mut got) = (0, vec![]);
+            while from < t.len() {
+                let to = text.near((from + 4 + d.below(9)).min(t.len()));
+                let (some, next) = finder.part(&text, from..to);
+                assert!(next >= to && some.iter().all(|m| m.start >= from && m.start < to));
+                got.extend(some);
+                from = next;
+            }
+            assert_eq!(got, all(&t, &f), "{f:?} en {t:?}");
+        }
     }
 
     #[test]

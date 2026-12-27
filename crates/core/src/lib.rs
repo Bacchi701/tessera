@@ -45,6 +45,7 @@ pub mod photo_view;
 pub mod policy;
 pub mod rules;
 pub mod search;
+pub mod seek;
 pub mod services;
 pub mod sheet;
 pub mod shelf;
