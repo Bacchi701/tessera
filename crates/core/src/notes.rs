@@ -1104,7 +1104,7 @@ pub(crate) mod tests {
                     self.n.docs.named(id, Some((format!("C:\\notas\\{name}.txt"), Code::default())))
                 }
                 docs::Ask::Recover { turn, .. } => self.n.docs.recovered(turn, None),
-                docs::Ask::Close => self.is_closed = true,
+                docs::Ask::Close { .. } => self.is_closed = true,
             }
         }
 
@@ -1509,7 +1509,7 @@ pub(crate) mod tests {
         // Con las flechas y con Intro.
         d.keys("ctrl+w right enter");
         assert_eq!((d.answers(), d.text()), (vec![], String::new()));
-        assert!(d.n.docs.asks.iter().any(|a| matches!(a, docs::Ask::Close)), "era la última");
+        assert!(d.n.docs.asks.iter().any(|a| matches!(a, docs::Ask::Close { .. })), "era la última");
         // Con la inicial, que no se escribe en la que queda.
         let mut d = Desk::new();
         d.write("uno");
@@ -2433,7 +2433,7 @@ pub(crate) mod tests {
                         .clone()
                 };
                 match d.n.docs.asks.remove(0) {
-                    docs::Ask::Close => return false,
+                    docs::Ask::Close { .. } => return false,
                     docs::Ask::Read { turn, .. } if is(dice, 4) => d.n.docs.read(turn, Err(bad(dice))),
                     docs::Ask::Write { turn, .. } if is(dice, 4) => d.n.docs.written(turn, Err(bad(dice))),
                     docs::Ask::Name { id, .. } if is(dice, 2) => d.n.docs.named(id, None),

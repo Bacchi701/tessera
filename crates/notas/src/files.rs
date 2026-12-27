@@ -8,7 +8,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tessera_core::codec::{self, Code, Contents, Kind};
 use tessera_core::docs::{Mark, Trouble, Was};
 use tessera_core::text::Text;
@@ -18,6 +18,14 @@ use windows::core::HSTRING;
 
 /// Lo más que puede medir un archivo para abrirlo.
 const MOST: u64 = 1 << 30;
+/// Lo que se espera cada vez a que otro programa suelte un archivo, en milisegundos. Un antivirus, o
+/// quien los copia a otra parte, los coge un momento en cuanto se escriben.
+const WAITS: [u64; 5] = [10, 20, 40, 80, 150];
+/// Lo que dice Windows cuando lo tiene otro.
+const HELD: &[WIN32_ERROR] =
+    &[ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_USER_MAPPED_FILE, ERROR_UNABLE_TO_REMOVE_REPLACED];
+/// Y cuando lo que se intenta es poner uno encima. También lo dice si no hay permiso.
+const HELD_OR_DENIED: &[WIN32_ERROR] = &[ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_ACCESS_DENIED];
 
 fn say(e: WIN32_ERROR) -> Trouble {
     Trouble::Other(e.to_hresult().message())
@@ -35,12 +43,23 @@ fn trouble(e: io::Error) -> Trouble {
     }
 }
 
+/// Lo vuelve a intentar un rato si falla por algo de eso.
+fn patient<T>(codes: &[WIN32_ERROR], mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for wait in WAITS {
+        match f() {
+            Err(e) if codes.contains(&code_of(&e)) => std::thread::sleep(Duration::from_millis(wait)),
+            done => return done,
+        }
+    }
+    f()
+}
+
 fn mark(m: &Metadata) -> Mark {
     Mark { time: m.last_write_time(), size: m.file_size() }
 }
 
 pub fn read(path: &str, kind: Option<Kind>) -> Result<(Contents, Mark), Trouble> {
-    let file = OpenOptions::new().read(true).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN.0).open(path);
+    let file = patient(HELD, || OpenOptions::new().read(true).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN.0).open(path));
     let is_folder = || fs::metadata(path).is_ok_and(|m| m.is_dir());
     let file = file.map_err(|e| if is_folder() { Trouble::Folder } else { trouble(e) })?;
     // «CON» o una tubería se abren como si lo fueran, y leer de ahí no acabaría nunca.
@@ -128,7 +147,7 @@ pub fn swap<'a>(to: &Path, parts: impl Iterator<Item = Part<'a>>) -> io::Result<
     let aside = to.with_extension("tmp");
     let _ = fs::remove_file(&aside);
     create(&aside, parts)?;
-    fs::rename(&aside, to)
+    patient(HELD_OR_DENIED, || fs::rename(&aside, to))
 }
 
 /// Lo nuevo se escribe entero al lado y se cambia de una vez por lo de antes, del que quedan los
@@ -140,10 +159,10 @@ fn replace<'a, P: Iterator<Item = Part<'a>>>(to: &Path, parts: &impl Fn() -> P, 
     }
     // Si no se dice dónde dejar mientras el de antes, Windows le pone un nombre y a veces lo olvida ahí.
     let old = aside.with_extension("old");
-    let done = unsafe {
-        let [to, aside, old] = [to, &aside, &old].map(HSTRING::from);
-        ReplaceFileW(&to, &aside, &old, REPLACE_FILE_FLAGS(0), None, None)
-    };
+    let [now, new, was] = [to, &aside, &old].map(HSTRING::from);
+    let done = patient(HELD, || unsafe {
+        ReplaceFileW(&now, &new, &was, REPLACE_FILE_FLAGS(0), None, None).map_err(|_| io::Error::last_os_error())
+    });
     // Se puede quedar a medias: el de antes ya no está, y el nuevo aún no se llama como él.
     if done.is_ok() || !to.exists() && fs::rename(&aside, to).is_ok() {
         let _ = fs::remove_file(old);
@@ -175,7 +194,7 @@ fn links(to: &Path) -> u32 {
 
 /// Encima de lo que había, después de asegurarse de que cabe.
 fn in_place<'a>(to: &Path, parts: impl Iterator<Item = Part<'a>>, size: u64) -> io::Result<()> {
-    let file = OpenOptions::new().write(true).create(true).truncate(false).open(to)?;
+    let file = patient(HELD, || OpenOptions::new().write(true).create(true).truncate(false).open(to))?;
     let was = file.metadata()?.len();
     if size > was
         && let Err(e) = file.set_len(size)
@@ -353,6 +372,35 @@ pub mod tests {
         is_other(put(&path, "x", Was::Any));
         drop(only);
         assert_eq!((fs::read(&path).unwrap(), d.names()), (b"antes".to_vec(), vec!["a.txt".to_string()]));
+    }
+
+    /// Un antivirus, o quien copia los archivos a otra parte: lo cogen un momento, y justo después de
+    /// que se escriba.
+    #[test]
+    fn se_espera_a_quien_lo_tiene_un_momento() {
+        let d = Dir::new("momento");
+        let path = d.put("a.txt", b"antes");
+        // Sin compartirlo con nadie, y dejando solo que se lea y se escriba.
+        for share in [0, 3] {
+            let hold = || {
+                let held = fs::OpenOptions::new().read(true).share_mode(share).open(&path).unwrap();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(120));
+                    drop(held);
+                })
+            };
+            let held = hold();
+            assert_eq!(read(&path, None).unwrap().0.text, "antes");
+            held.join().unwrap();
+            let held = hold();
+            put(&path, "ahora", Was::Any).unwrap();
+            held.join().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"ahora");
+            let held = hold();
+            swap(Path::new(&path), [Some(b"antes"[..].into())].into_iter()).unwrap();
+            held.join().unwrap();
+            assert_eq!((fs::read(&path).unwrap(), d.names()), (b"antes".to_vec(), vec!["a.txt".to_string()]));
+        }
     }
 
     /// Lo tiene abierto otro que deja escribir, pero no que se cambie por uno nuevo.

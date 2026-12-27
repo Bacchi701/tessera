@@ -5,6 +5,8 @@
 #[cfg(windows)]
 mod clerk;
 #[cfg(windows)]
+mod disk;
+#[cfg(windows)]
 mod files;
 #[cfg(windows)]
 mod nest;

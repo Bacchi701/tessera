@@ -31,7 +31,7 @@ fn shared(dir: &Path, name: &str) -> HSTRING {
     format!(r"Local\Tessera.notas.{mark:x}.{name}").into()
 }
 
-/// La puerta: quien la tiene decide a solas qué ventana recoge qué.
+/// La puerta: quien la tiene decide a solas qué ventana se abre y qué recoge de las que ya no están.
 pub struct Door(Owned<HANDLE>);
 
 impl Door {
@@ -83,7 +83,7 @@ fn remove(path: &Path) -> io::Result<()> {
 }
 
 pub struct Nest {
-    dir: PathBuf,
+    pub dir: PathBuf,
     /// El suyo, hasta que se va.
     seat: Option<Seat>,
     /// Lo que hubiera en la suya ya se ha recogido.
@@ -96,9 +96,10 @@ pub struct Nest {
 
 impl Nest {
     /// Con `fresh`, uno sin nada que recordar.
-    pub fn new(dir: PathBuf, fresh: bool, _: &Door) -> Self {
-        let is_empty = |n: &u32| !fresh || !dir.join(list_of(*n)).exists();
-        let seat = (0..MOST).filter(is_empty).find_map(|n| Seat::take(&dir, n));
+    pub fn new(dir: PathBuf, fresh: bool) -> Self {
+        let is_free = |n: &u32| !fresh || !dir.join(list_of(*n)).exists();
+        // Otra ha podido apuntar lo suyo e irse entre que se mira y se coge: se mira otra vez.
+        let seat = (0..MOST).filter(is_free).find_map(|n| Seat::take(&dir, n).filter(|s| is_free(&s.0)));
         Self { dir, seat, is_known: fresh, found: vec![], late: BTreeSet::new() }
     }
 
@@ -220,7 +221,7 @@ mod tests {
     }
 
     fn open(d: &Dir) -> Nest {
-        Nest::new(d.0.clone(), false, &Door::take(&d.0).unwrap())
+        Nest::new(d.0.clone(), false)
     }
 
     fn adopt(n: &mut Nest, d: &Dir) -> Vec<Session> {
@@ -317,7 +318,7 @@ mod tests {
         let mut a = open(&d);
         a.keep(keep(&[], &[(r"C:\a.txt", "")], &[])).unwrap();
         drop(a);
-        let mut b = Nest::new(d.0.clone(), true, &Door::take(&d.0).unwrap());
+        let mut b = Nest::new(d.0.clone(), true);
         b.keep(keep(&[], &[(r"C:\b.txt", "")], &[])).unwrap();
         assert_eq!(d.names(), ["ventana-0.json", "ventana-1.json"]);
         // Si luego se le pide, sí.
@@ -336,7 +337,7 @@ mod tests {
         d.put("nada que ver.txt", b"N");
         d.put("ventana-7.json", b"{\"tabs\": [{\"aside\": \"b.t");
         // Con otra abierta puede que lo esté apuntando ahora mismo.
-        let mut other = Nest::new(d.0.clone(), true, &Door::take(&d.0).unwrap());
+        let mut other = Nest::new(d.0.clone(), true);
         assert_eq!(adopt(&mut open(&d), &d), [list(&[("", "a.txt")])]);
         other.leave();
         let mut n = open(&d);
@@ -349,7 +350,7 @@ mod tests {
     #[test]
     fn si_no_se_puede_escribir_no_se_borra_nada() {
         let d = Dir::new("sin-sitio");
-        let mut n = Nest::new(d.0.join("dentro"), false, &Door::take(&d.0).unwrap());
+        let mut n = Nest::new(d.0.join("dentro"), false);
         d.put("dentro", b"no es una carpeta");
         let gone = n.keep(keep(&[("a.txt", "A")], &[("", "a.txt")], &["b.txt"]));
         assert_eq!(gone, Err(vec!["b.txt".into()]));

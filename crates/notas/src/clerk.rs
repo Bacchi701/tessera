@@ -5,7 +5,7 @@ use std::path::{Component, Path};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 use tessera_core::codec::{Code, Contents, Kind};
-use tessera_core::docs::{Keep, Mark, Trouble, Was};
+use tessera_core::docs::{Keep, Mark, Session, Trouble, Was};
 use tessera_core::text::Text;
 
 pub enum Task {
@@ -32,6 +32,8 @@ pub enum Task {
         aside: String,
     },
     Keep(Keep),
+    /// Recoger lo que dejaron las ventanas que ya no están.
+    Adopt,
 }
 
 /// Lo que ha salido de cada uno.
@@ -42,6 +44,7 @@ pub enum Done {
     Recovered(u64, Option<String>),
     /// Si no se pudo, lo que sigue sobrando.
     Kept(Result<(), Vec<String>>),
+    Adopted(Vec<Session>),
 }
 
 struct Desk {
@@ -195,8 +198,9 @@ mod tests {
         assert!((0..all.len()).all(|i| !all[..i].contains(&all[i])), "{all:?}");
         assert_eq!(read(r"\\CASA\fotos\b"), read(r"\\casa\Fotos\a"));
         // Lo que se recuerda va por su lado, esté donde esté la carpeta.
-        let own = [Task::Recover { turn: 1, aside: "a".into() }, Task::Keep(Keep::default())].map(|t| lane(&t));
-        assert!(own[0] == own[1] && !all.contains(&own[0]));
+        let own = [Task::Recover { turn: 1, aside: "a".into() }, Task::Keep(Keep::default()), Task::Adopt];
+        let own = own.map(|t| lane(&t));
+        assert!(own[1..].iter().all(|l| *l == own[0]) && !all.contains(&own[0]));
     }
 
     #[test]

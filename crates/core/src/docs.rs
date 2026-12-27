@@ -57,8 +57,8 @@ pub enum Ask {
     Write { turn: u64, path: String, code: Code, text: Text, was: Was },
     /// Preguntar dónde se guarda, con un nombre de partida, para [`Docs::named`].
     Name { id: u64, name: String },
-    /// Cerrar la ventana.
-    Close,
+    /// Cerrar la ventana. Si no se ha preguntado por lo que falta por guardar, antes hay que apuntarlo.
+    Close { asked: bool },
 }
 
 /// Algo que hay que decir de un documento sin parar a quien escribe.
@@ -458,6 +458,7 @@ impl Docs {
 
     /// Enseña una sin usar, y si no la hay, la añade.
     pub fn blank(&mut self) {
+        self.go_back();
         match self.all.iter().position(Doc::is_blank) {
             Some(i) => self.show(i),
             None => self.add(),
@@ -466,6 +467,7 @@ impl Docs {
 
     /// Abre esos archivos. Los que ya lo están, se enseñan.
     pub fn open(&mut self, paths: Vec<String>) {
+        self.go_back();
         for path in paths {
             if let Some(i) = self.find(&path) {
                 self.at = i;
@@ -733,6 +735,15 @@ impl Docs {
         (self.leaving, self.quits) = (vec![], None);
     }
 
+    /// Lo que se quiere ver ahora es de después de cerrar la ventana: ya no se cierra, ni hace falta que
+    /// nadie conteste qué se guarda.
+    fn go_back(&mut self) {
+        if self.quits.is_some() {
+            self.stay();
+            self.doubts.retain(|q| q.doubt != Doubt::Unsaved);
+        }
+    }
+
     /// Sigue cerrando lo que faltaba, si no hay nada por contestar.
     fn go_on(&mut self) {
         for id in self.leaving.clone() {
@@ -757,8 +768,11 @@ impl Docs {
                 self.remove(i);
             }
         }
-        if self.leaving.is_empty() && self.doubts.is_empty() && self.quits.take().is_some() {
-            self.asks.push(Ask::Close);
+        if self.leaving.is_empty()
+            && self.doubts.is_empty()
+            && let Some(keeps) = self.quits.take()
+        {
+            self.asks.push(Ask::Close { asked: !keeps });
         }
     }
 
@@ -779,7 +793,7 @@ impl Docs {
             }
         }
         if is_last {
-            self.asks.push(Ask::Close);
+            self.asks.push(Ask::Close { asked: true });
         }
     }
 
@@ -948,6 +962,7 @@ impl Docs {
     /// Añade lo que había en otra ventana, o la vez anterior. Si aquí no había nada, se ve la que se veía
     /// allí.
     pub fn adopt(&mut self, s: Session) {
+        self.go_back();
         let was = if self.all.len() == 1 && self.all[0].is_blank() { 0 } else { self.all.len() };
         self.all.truncate(was);
         for (i, t) in s.tabs.into_iter().enumerate() {
@@ -1017,7 +1032,7 @@ mod tests {
         Recovered(u64, Option<String>),
         Written(u64, Result<Mark, Trouble>),
         Named(u64, Option<(String, Code)>),
-        Closed,
+        Closed(bool),
     }
 
     /// Un Windows de mentira, con sus archivos.
@@ -1034,6 +1049,8 @@ mod tests {
         broken: Option<Trouble>,
         reads: usize,
         closed: bool,
+        /// Al cerrarla, si se había preguntado por lo que faltaba por guardar.
+        asked: bool,
         /// Lo que decían los archivos sobre los que se ha escrito a propósito.
         over: String,
     }
@@ -1053,6 +1070,7 @@ mod tests {
                 broken: None,
                 reads: 0,
                 closed: false,
+                asked: false,
                 over: String::new(),
             }
         }
@@ -1079,7 +1097,7 @@ mod tests {
                     let to = (!self.names.is_empty()).then(|| self.names.remove(0));
                     Reply::Named(id, to.map(|(p, c)| (p.to_string(), c)))
                 }
-                Ask::Close => Reply::Closed,
+                Ask::Close { asked } => Reply::Closed(asked),
             };
             self.late.push(reply);
         }
@@ -1091,7 +1109,7 @@ mod tests {
                 Reply::Recovered(turn, text) => self.d.recovered(turn, text),
                 Reply::Written(turn, done) => self.d.written(turn, done),
                 Reply::Named(id, to) => self.d.named(id, to),
-                Reply::Closed => self.closed = true,
+                Reply::Closed(asked) => (self.closed, self.asked) = (true, asked),
             }
         }
 
@@ -1582,6 +1600,7 @@ mod tests {
         w.quit(true);
         w.serve();
         assert!(w.closed && w.doubt().is_none(), "se recuerda: no hace falta preguntar");
+        assert!(!w.asked, "y hay que recordarlo");
         w.closed = false;
         w.d.add();
         w.write_in("nota");
@@ -1600,6 +1619,7 @@ mod tests {
         w.names = vec![("C:\\nota.txt", UTF8)];
         w.answer(Answer::Save);
         assert_eq!((w.file(UNO), w.file("C:\\nota.txt"), w.closed), ("uno\r\nuno", "nota", true));
+        assert!(w.asked);
 
         // Se quería recordar y no se ha podido escribir: también se pregunta.
         let mut w = World::new(FILES);
@@ -1611,7 +1631,46 @@ mod tests {
         assert!(!w.closed && w.d.keeps && w.d.unkept().is_some());
         w.d.quit(true);
         w.serve();
-        assert!(w.closed);
+        assert!(w.closed && !w.asked);
+    }
+
+    #[test]
+    fn abrir_algo_es_no_querer_cerrar() {
+        let open = |d: &mut Docs| d.open(vec![DOS.into()]);
+        let adopt =
+            |d: &mut Docs| d.adopt(Session { at: 0, tabs: vec![Tab { path: Some(DOS.into()), ..Tab::default() }] });
+        for (then, tabs) in [
+            (&open as &dyn Fn(&mut Docs), ["*uno.txt", "dos.txt"]),
+            (&adopt, ["*uno.txt", "dos.txt"]),
+            (&Docs::blank, ["*uno.txt", ""]),
+        ] {
+            // Con la pregunta delante.
+            let mut w = World::new(FILES);
+            w.open(&[UNO]);
+            w.write_in("!");
+            w.quit(false);
+            assert_eq!(w.doubt(), Some(Doubt::Unsaved));
+            then(&mut w.d);
+            assert_eq!(w.doubt(), None);
+            w.serve();
+            w.d.save(0);
+            // Y mientras se guarda algo.
+            w.quit(true);
+            then(&mut w.d);
+            w.serve();
+            assert_eq!((w.closed, w.file(UNO)), (false, "uno\r\nuno!"));
+            assert_eq!(w.tabs().len(), 2);
+            assert_eq!(w.tabs()[1], tabs[1]);
+            // Las preguntas de otra cosa siguen ahí.
+            w.broken = Some(Trouble::Locked);
+            w.d.show(0);
+            w.write_in("!");
+            w.d.save(0);
+            w.quit(true);
+            w.serve();
+            then(&mut w.d);
+            assert!(matches!(w.doubt(), Some(Doubt::NoWrite(..))));
+        }
     }
 
     #[test]
@@ -2198,7 +2257,7 @@ mod tests {
         let (i, path) = (d.below(w.d.all().len()), PATHS[d.below(PATHS.len())]);
         let codes = [UTF8, ANSI, UTF16];
         w.names = vec![(PATHS[d.below(PATHS.len())], codes[d.below(3)]); d.below(3)];
-        let what = d.below(25);
+        let what = d.below(26);
         match what {
             0 | 1 => w.d.open(vec![path.into()]),
             2 => w.d.add(),
@@ -2239,6 +2298,7 @@ mod tests {
             20 => w.d.quit(w.d.keeps),
             21 => w.d.keeps = d.below(3) > 0,
             22 => w.d.read_as([Kind::Utf8, Kind::Ansi(WESTERN)][d.below(2)]),
+            23 => w.d.blank(),
             _ if w.d.now().is_ready() => w.write_in(&format!("<{n}>")),
             _ => {}
         }
