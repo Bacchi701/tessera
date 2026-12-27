@@ -1,5 +1,6 @@
-//! Los archivos del inicio: el proceso que pregunta al índice de Windows, y cómo entran en la
-//! lista mientras se escribe, se elige o se hace clic.
+//! Los archivos del inicio: el proceso que los busca y cómo entran en la lista mientras se
+//! escribe, se elige o se hace clic. Con respuestas preparadas; el índice de Windows, en
+//! `indice.rs`.
 #![cfg(windows)]
 
 mod comun;
@@ -7,51 +8,16 @@ mod comun;
 use comun::*;
 use serde_json::json;
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Instant, UNIX_EPOCH};
 use tessera_app::clipboard;
 use tessera_app::files::{ORDER, Search};
 use tessera_app::win::{self, hwnd, id};
 use tessera_core::config::DEFAULT;
-use tessera_core::files::{Answer, Question};
+use tessera_core::files::Question;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
-
-fn powershell(script: &str) -> i32 {
-    let status = Command::new("powershell").args(["-NoProfile", "-Command", script]).status();
-    status.ok().and_then(|s| s.code()).unwrap_or(-1)
-}
-
-/// La búsqueda de Windows, que en la integración continua viene apagada, y unos archivos en
-/// Documentos. Al acabar queda todo como estaba.
-struct Index {
-    woken: bool,
-    files: Vec<PathBuf>,
-}
-
-impl Index {
-    fn on(names: &[&str]) -> Self {
-        let wake = "if ((Get-Service wsearch).StartType -eq 'Disabled') { \
-            Set-Service wsearch -StartupType Manual; Start-Service wsearch; exit 3 }";
-        let woken = powershell(wake) == 3;
-        let docs = PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join("Documents");
-        std::fs::create_dir_all(&docs).unwrap();
-        let files: Vec<PathBuf> = names.iter().map(|n| docs.join(n)).collect();
-        files.iter().for_each(|f| std::fs::write(f, "hola").unwrap());
-        Self { woken, files }
-    }
-}
-
-impl Drop for Index {
-    fn drop(&mut self) {
-        self.files.iter().for_each(|f| drop(std::fs::remove_file(f)));
-        if self.woken {
-            powershell("Stop-Service wsearch -Force; Set-Service wsearch -StartupType Disabled");
-        }
-    }
-}
 
 #[test]
 fn archivos() {
@@ -59,60 +25,13 @@ fn archivos() {
     let state = || t.ask("query state");
     until("lista de programas", || state()["installed"].as_u64().unwrap() > 5);
 
-    // ------------------------------------------------- el proceso, con el índice de verdad
-    let start = Instant::now();
-    let s = Search::open(exe("tessera.exe"), || {});
-    let mut n = 0;
-    let mut ask = |text: &str| -> Answer {
-        n += 1;
-        s.ask(Question { n, text: text.into() }).unwrap();
-        let mut got = None;
-        until("contesta", || {
-            got = s.answer().filter(|a| a.n == n);
-            got.is_some()
-        });
-        got.unwrap()
-    };
-    let off = ask("prueba").off;
-    println!("primera respuesta a los {} ms, con la búsqueda apagada: {off}", start.elapsed().as_millis());
-    {
-        let name = "tessera_prueba #1 100%25 l'été ñandú.txt";
-        let index = Index::on(&[name, "tessera-guion.txt"]);
-        assert_eq!(off, index.woken, "sabe si está apagada");
-        let mut has = |text: &str, name: &str| {
-            let a = ask(text);
-            assert!(!a.off);
-            a.found.iter().any(|f| f.path.ends_with(name))
-        };
-        let start = Instant::now();
-        until_ms(90_000, "indexado", || has("prueba", name) && has("guion", "tessera-guion.txt"));
-        println!("en el índice a los {} ms", start.elapsed().as_millis());
-        for text in ["tessera_prueba", "TESSERA prueba", "l'été", "l'ete", "nandu", "100%", "#1 ñandú", "tessera txt"]
-        {
-            let start = Instant::now();
-            assert!(has(text, name), "{text}");
-            println!("«{text}» en {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
-        }
-        for text in ["tessera-guion", "tessera-g", "tessera-guion.txt", "-guion"] {
-            println!("«{text}»: {}", has(text, "tessera-guion.txt"));
-        }
-        // Lo que guardan los programas y el menú Inicio también está en el índice.
-        for text in ["txt", "lnk", "settings", "microsoft"] {
-            let all = ask(text).found;
-            let bad = all.iter().find(|f| f.path.contains(r"\AppData\") || f.path.contains(r"\ProgramData\"));
-            println!("«{text}»: {}", all.len());
-            assert!(bad.is_none(), "{bad:?}");
-        }
-        std::fs::remove_file(&index.files[0]).unwrap();
-        assert!(!ask("prueba").found.iter().any(|f| f.path.ends_with(name)), "lo borrado no sale");
-        println!("quien busca ocupa {:.1} MB", memory(s.pid().unwrap()));
-    }
-
     // ------------------------------------------------- el proceso, con respuestas preparadas
+    let s = Search::open(exe("tessera.exe"), || {});
     let dir = t.dir.join("archivos");
     std::fs::create_dir_all(&dir).unwrap();
     let ran = dir.join("ejecutado.txt");
-    let fake = |ms: u64, off: bool, names: &[&str]| {
+    // Lo que contesta al momento y lo que contesta después de mirar todos los nombres.
+    let fake_both = |off: bool, first: (u64, &[&str]), rest: (u64, &[&str])| {
         let now = UNIX_EPOCH.elapsed().unwrap().as_secs();
         let one = |name: &&str| {
             let path = dir.join(name);
@@ -120,15 +39,17 @@ fn archivos() {
             std::fs::write(&path, text).unwrap();
             json!({"path": path, "changed": now})
         };
-        let mut found: Vec<_> = names.iter().map(one).collect();
+        let mut found: Vec<_> = first.1.iter().map(one).collect();
         found.push(json!({"path": dir.join("informe borrado.txt"), "changed": now}));
-        std::fs::write(t.dir.join("archivos.json"), json!({"wait_ms": ms, "off": off, "found": found}).to_string())
-            .unwrap();
+        let late: Vec<_> = rest.1.iter().map(one).collect();
+        let all = json!({"off": off, "wait_ms": first.0, "found": found, "rest_ms": rest.0, "rest": late});
+        std::fs::write(t.dir.join("archivos.json"), all.to_string()).unwrap();
     };
+    let fake = |ms: u64, off: bool, names: &[&str]| fake_both(off, (ms, names), (0, &[]));
     // Las letras seguidas se juntan, y lo borrado no sale.
     fake(300, false, &["informe.txt", "informe viejo.txt"]);
     for (n, text) in [(101, "in"), (102, "inf"), (103, "info")] {
-        s.ask(Question { n, text: text.into() }).unwrap();
+        s.ask(Question { n, text: text.into(), now: false }).unwrap();
     }
     let mut seen = vec![];
     until("la última", || {
@@ -137,6 +58,17 @@ fn archivos() {
     });
     assert!(seen.iter().all(|a| a.n != 102), "{:?}", seen.iter().map(|a| a.n).collect::<Vec<_>>());
     assert_eq!(seen.last().unwrap().found.len(), 2);
+    // Los que salen al mirar todos los nombres, detrás y sin repetir.
+    fake_both(false, (0, &["informe.txt"]), (0, &["el informe.txt", "informe.txt"]));
+    s.ask(Question { n: 104, text: "informe".into(), now: false }).unwrap();
+    let mut all = None;
+    until("todos", || {
+        all = s.answer().filter(|a| a.n == 104 && !a.more);
+        all.is_some()
+    });
+    let all: Vec<_> = all.unwrap().found.into_iter().map(|f| (f.path, f.loose)).collect();
+    let path = |name: &str| dir.join(name).display().to_string();
+    assert_eq!(all, [(path("informe.txt"), false), (path("el informe.txt"), true)]);
     let pid = s.pid().unwrap();
     drop(s);
     until_ms(1000, "se va con quien pregunta", || !alive(pid));
@@ -145,7 +77,7 @@ fn archivos() {
     let mut c = Command::new(exe("tessera.exe"));
     let mut lost = c.arg(ORDER).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
     let mut input = lost.stdin.take().unwrap();
-    writeln!(input, r#"{{"n": 1, "text": "informe"}}"#).unwrap();
+    writeln!(input, r#"{{"n": 1, "text": "informe", "now": false}}"#).unwrap();
     wait(500);
     assert!(lost.try_wait().unwrap().is_none());
     drop(input);
@@ -170,15 +102,24 @@ fn archivos() {
         let all = s["sections"].as_array()?.iter().flat_map(|s| s["items"].as_array().cloned().unwrap_or_default());
         all.map(|n| n.as_str().unwrap().to_string()).nth(s["selected"].as_u64()? as usize)
     };
+    let listed = || -> Vec<String> {
+        let s = shows();
+        let files = s["sections"].as_array().unwrap().iter().find(|s| s["title"] == "Archivos").cloned();
+        let names = files.map_or(vec![], |f| f["items"].as_array().unwrap().clone());
+        names.iter().map(|n| n.as_str().unwrap().into()).collect()
+    };
     const FILES: [&str; 3] = ["informe.txt", "informe viejo.txt", "instalar informe.cmd"];
-    let search = |ms: u64, text: &str| {
+    let look_for = |text: &str| {
         if panel().is_some() {
             toggle(false);
         }
-        fake(ms, false, &FILES);
         toggle(true);
         write(text);
         until("escrito", || shows()["query"] == text);
+    };
+    let search = |ms: u64, text: &str| {
+        fake(ms, false, &FILES);
+        look_for(text);
     };
     let both = || titles() == ["Archivos", ""];
     let web = "Buscar en la web «informe»";
@@ -195,6 +136,21 @@ fn archivos() {
     until("sigue escrito", || shows()["query"] == "informe v");
     assert!(both() && shows()["files"]["pending"] == true);
     assert_eq!(selected().as_deref(), Some("informe viejo.txt"));
+
+    // Los que llevan lo escrito a mitad de una palabra llegan después, sin mover lo primero.
+    fake_both(false, (0, &["informe.txt"]), (1500, &["preinforme.txt"]));
+    look_for("informe");
+    until("los primeros", || listed() == ["informe.txt"]);
+    assert!(shows()["files"]["pending"] == true);
+    let all = ["informe.txt", "preinforme.txt"];
+    until("los demás, debajo", || listed() == all);
+    assert_eq!(selected().as_deref(), Some("informe.txt"));
+    // Y no se van y vuelven mientras se buscan otra vez.
+    tap(VK_BACK);
+    until("contestado otra vez", || {
+        assert_eq!(listed(), all);
+        shows()["query"] == "inform" && shows()["files"]["pending"] == false
+    });
 
     // Lo que se eligió no cambia al llegar.
     search(1500, "informe");
@@ -218,22 +174,36 @@ fn archivos() {
     assert!(panel().is_some());
 
     // Con prisa se abre lo mismo que esperando, y no la web.
-    let named = |start: &str, not: &str| {
-        let fits = |s: String| s.starts_with(start) && (not.is_empty() || !s.starts_with(not));
+    let note = |name: &str| {
+        let fits = |t: String| t.strip_prefix(name).is_some_and(|r| r.starts_with(['.', ' ']) && !r.starts_with(" v"));
         win::top_level().into_iter().filter(|h| win::pid(*h) != std::process::id()).find(|h| fits(win::title(*h)))
+    };
+    let opened = |name: &str, ms: u64| {
+        let start = Instant::now();
+        until_ms(ms, "se va el inicio", || panel().is_none());
+        println!("«{name}» a los {} ms", start.elapsed().as_millis());
+        until("abierto", || note(name).is_some());
+        close(id(note(name).unwrap()));
+        until("cerrado", || note(name).is_none());
     };
     search(800, "informe");
     tap(VK_RETURN);
     wait(200);
     assert!(panel().is_some(), "espera a los archivos");
-    let mut note = None;
-    until("abierto", || {
-        note = named("informe", "informe viejo");
-        note.is_some() && panel().is_none()
-    });
-    println!("abierto «{}»", win::title(note.unwrap()));
-    close(id(note.unwrap()));
-    until("cerrado", || named("informe", "").is_none());
+    opened("informe", 5000);
+    // A los que van detrás solo si no hay otra cosa que abrir.
+    fake_both(false, (0, &["informe.txt"]), (60_000, &["preinforme.txt"]));
+    look_for("informe");
+    until("los primeros", || listed() == ["informe.txt"]);
+    tap(VK_RETURN);
+    opened("informe", 1500);
+    fake_both(false, (0, &[]), (800, &["zqinforme.txt"]));
+    look_for("qinforme");
+    until("solo la web", || shows()["files"]["pid"].is_number() && titles() == [""]);
+    tap(VK_RETURN);
+    wait(200);
+    assert!(panel().is_some(), "espera a todos los nombres");
+    opened("zqinforme", 5000);
 
     // Lo que ejecuta algo, solo si se elige.
     search(800, "instalar");
@@ -296,6 +266,8 @@ fn archivos() {
     t.choose("Personalizar");
     t.choose("Archivos en el inicio");
     until("guardado", || std::fs::read_to_string(t.dir.join("tessera.toml")).unwrap().contains("files = false"));
+    // Una vez por cada menú abierto.
+    tap(VK_ESCAPE);
     tap(VK_ESCAPE);
     until("sin menú", || state()["menu"].is_null());
     fake(0, false, &FILES);

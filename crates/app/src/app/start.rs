@@ -89,6 +89,15 @@ enum Act {
     Services,
 }
 
+/// Lo que falta por llegar de los archivos.
+#[derive(Clone, Copy, PartialEq)]
+enum Due {
+    Nothing,
+    /// Solo los que salgan al mirar todos los nombres, que van detrás.
+    Loose,
+    All,
+}
+
 impl Act {
     /// Lo que lo distingue de los demás aunque cambie la lista.
     fn key(&self, index: &Index) -> String {
@@ -158,10 +167,10 @@ pub(super) struct Home {
     found: Vec<Found>,
     /// La búsqueda de Windows está apagada.
     off: bool,
-    /// Número de la última pregunta, y si falta su respuesta.
+    /// Número de la última pregunta y lo que falta de su respuesta.
     asked: u32,
-    pending: bool,
-    /// Lo primero es un acierto claro: los archivos no lo van a cambiar.
+    due: Due,
+    /// Lo que falta no va a cambiar lo primero.
     sure: bool,
     /// Lo que se eligió con las flechas.
     chosen: Option<String>,
@@ -193,7 +202,7 @@ impl Home {
             found: vec![],
             off: false,
             asked: 0,
-            pending: false,
+            due: Due::Nothing,
             sure: false,
             chosen: None,
             entered: false,
@@ -208,6 +217,17 @@ impl Home {
 
     fn searching(&self) -> bool {
         !self.query.trim().is_empty()
+    }
+
+    /// Pregunta por los archivos de lo que hay escrito.
+    fn ask(&self, now: bool) -> bool {
+        let q = Question { n: self.asked, text: self.query.trim().into(), now };
+        self.search.as_ref().is_some_and(|s| s.ask(q).is_ok())
+    }
+
+    /// Lo primero ya no va a cambiar.
+    fn settled(&self) -> bool {
+        self.due == Due::Nothing || self.sure
     }
 
     /// Lo que se elige solo: lo primero, salvo que pueda ejecutar algo o no sea un resultado.
@@ -308,7 +328,7 @@ impl Home {
             "most": self.layout.most(self.height),
             "files": {
                 "pid": self.search.as_ref().and_then(Search::pid),
-                "pending": self.pending,
+                "pending": self.due != Due::Nothing,
                 "off": self.off,
             },
         })
@@ -316,7 +336,7 @@ impl Home {
 }
 
 type Drawn = ((f32, f32), Scene);
-/// Qué hace cada elemento, cómo se enseñan y si lo primero es claro.
+/// Qué hace cada elemento, cómo se enseñan y si lo que falta no cambia lo primero.
 type Shown = (Vec<Act>, Vec<Section>, bool);
 
 impl App {
@@ -362,17 +382,19 @@ impl App {
         self.stop_timer(T_FILES);
         let (on, main) = (self.settings.launcher.files, id(self.main));
         let Some(h) = self.home() else { return };
-        (h.chosen, h.entered, h.pending) = (None, false, false);
+        (h.chosen, h.entered, h.due) = (None, false, Due::Nothing);
         if !on || !files::enough(&h.query) {
             return;
         }
         let wake = move || {
             let _ = unsafe { PostMessageW(Some(hwnd(main)), WM_FILES, WPARAM(0), LPARAM(0)) };
         };
-        let search = h.search.get_or_insert_with(|| Search::open(std::env::current_exe().unwrap_or_default(), wake));
+        h.search.get_or_insert_with(|| Search::open(std::env::current_exe().unwrap_or_default(), wake));
         h.asked += 1;
         // Si no arranca o se cae, quedan los programas y la web hasta que se vuelva a abrir.
-        h.pending = search.ask(Question { n: h.asked, text: h.query.trim().into() }).is_ok();
+        if h.ask(false) {
+            h.due = Due::All;
+        }
     }
 
     /// Recoge la respuesta que haya. Con un botón del ratón pulsado, al soltarlo: lo que hay
@@ -380,13 +402,20 @@ impl App {
     pub(super) fn files_found(&mut self) {
         let Some(h) = self.home().filter(|h| !h.held) else { return };
         let Some(a) = h.search.as_ref().and_then(Search::answer) else { return };
-        (h.found, h.off) = (a.found, a.off);
-        h.pending &= a.n != h.asked;
-        let ready = !h.pending;
+        if a.n == h.asked {
+            h.due = if a.more { Due::Loose } else { Due::Nothing };
+        }
+        h.off = a.off;
+        // Los de antes no se van y vuelven mientras falte una parte.
+        h.found = if a.more { files::join(a.found, std::mem::take(&mut h.found)) } else { a.found };
+        // Se borró lo escrito mientras buscaba.
+        if !h.searching() {
+            return;
+        }
         self.fill_home(true);
         // Ahora mismo: un clic que ya venga de camino elige en lo que se ve.
         self.show_panel();
-        if ready {
+        if self.home().is_some_and(|h| h.settled()) {
             self.enter_now();
         }
     }
@@ -394,8 +423,9 @@ impl App {
     /// Intro. Si los archivos pueden cambiar lo primero, les da un momento para llegar.
     fn enter(&mut self) {
         let Some(h) = self.home() else { return };
-        if h.pending && !h.sure && h.chosen.is_none() {
+        if !h.settled() && h.chosen.is_none() {
             if !std::mem::replace(&mut h.entered, true) {
+                h.ask(true);
                 self.timer(T_FILES, RUSH);
             }
         } else if let Some(i) = h.selected {
@@ -498,7 +528,7 @@ impl App {
         }
         ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
         let sum = search::calculate(&h.query);
-        let sure = sum.is_some() || ranked.first().is_some_and(|r| r.0 >= CLEAR);
+        let clear = sum.is_some() || ranked.first().is_some_and(|r| r.0 >= CLEAR);
 
         let mut found: Vec<(Act, Item)> = vec![];
         let looks = self.settings.launcher.files && files::enough(&h.query);
@@ -507,13 +537,16 @@ impl App {
             let best = files::rank(&h.query, &h.found, now).into_iter().take(files::SHOWN).map(|i| &h.found[i]);
             found.extend(best.map(|f| (Act::File(f.clone()), files::row(f))));
         }
-        // Con aciertos claros, los de letras sueltas solo estorban.
-        if !found.is_empty() || ranked.first().is_some_and(|r| r.0 >= 250) {
+        // Lo que venga suelto va detrás de lo que haya.
+        let sure = clear || (h.due == Due::Loose && !(ranked.is_empty() && found.is_empty()));
+        // Con aciertos claros, los de letras salteadas solo estorban.
+        let solid = |(act, _): &(Act, Item)| matches!(act, Act::File(f) if !f.loose);
+        if found.iter().any(solid) || ranked.first().is_some_and(|r| r.0 >= 250) {
             ranked.retain(|r| r.0 >= CLEAR);
         }
         let most = if found.is_empty() { 40 } else { FEW };
         // Con un programa claro no hace falta decirlo en cada búsqueda.
-        if looks && h.off && !sure {
+        if looks && h.off && !clear {
             let text = tr("La búsqueda de Windows está apagada", "Windows Search is turned off");
             found.push((Act::Services, item(text.into(), tr("Abrir Servicios", "Open Services"), "settings")));
         }

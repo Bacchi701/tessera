@@ -15,6 +15,8 @@ pub struct Found {
     pub runs: bool,
     /// Última modificación, en segundos desde 1970.
     pub changed: u64,
+    /// Salió al mirar todos los nombres: va detrás de los demás.
+    pub loose: bool,
 }
 
 /// Lo que se pide al proceso que busca, y lo que contesta. El número dice a cuál responde.
@@ -22,6 +24,8 @@ pub struct Found {
 pub struct Question {
     pub n: u32,
     pub text: String,
+    /// Ya no se va a escribir más: que no espere por si acaso.
+    pub now: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -29,11 +33,14 @@ pub struct Answer {
     pub n: u32,
     /// La búsqueda de Windows está apagada.
     pub off: bool,
+    /// Falta lo que salga al mirar todos los nombres.
+    pub more: bool,
     pub found: Vec<Found>,
 }
 
-/// Letras desde las que se busca.
+/// Letras desde las que se busca, y desde las que se busca también a mitad de las palabras.
 const FROM: usize = 2;
+const INSIDE: usize = 3;
 /// Filas que se enseñan.
 pub const SHOWN: usize = 8;
 /// Archivos por respuesta. Son más: al seguir escribiendo se eligen entre ellos mientras llega
@@ -48,33 +55,68 @@ const LEAST: i32 = 150;
 const RECENT: f64 = 60.0;
 const HALF: f64 = 30.0;
 
-/// Ya hay letras de sobra para buscar: con una sola saldría cualquier cosa.
-pub fn enough(text: &str) -> bool {
-    text.chars().filter(|c| c.is_alphanumeric()).count() >= FROM
+fn letters(text: &str) -> usize {
+    text.chars().filter(|c| c.is_alphanumeric()).count()
 }
 
-/// La consulta para el índice, o nada si no queda ninguna palabra. Encuentra los nombres que
-/// tienen alguna que empiece por cada una de las escritas, fuera de las carpetas de `skip`.
-pub fn sql(text: &str, skip: &[String]) -> Option<String> {
-    let quoted = |s: &str| s.replace('\'', "''");
-    let words: Vec<String> = text
+/// Ya hay letras de sobra para buscar: con una sola saldría cualquier cosa.
+pub fn enough(text: &str) -> bool {
+    letters(text) >= FROM
+}
+
+/// Consulta de los nombres que tienen alguna palabra que empiece por cada una de las escritas,
+/// fuera de las carpetas de `skip`. Nada si no se ha escrito ninguna. Contesta en milésimas.
+pub fn by_words(text: &str, skip: &[String]) -> Option<String> {
+    let one = |w: String| {
+        // El 0 es el idioma, ninguno. Sin él vale el de Windows, con el que guardó los nombres.
+        // Cada uno parte las palabras a su manera: «l'été» solo sale con el primero, y
+        // «informe-marzo», con el segundo.
+        let has = |language: &str| format!("CONTAINS(System.FileName, '\"{}*\"'{language})", quoted(&w));
+        let simple = w.chars().all(char::is_alphanumeric);
+        if simple { has(", 0") } else { format!("({} OR {})", has(", 0"), has("")) }
+    };
+    let words = text
         .split_whitespace()
         // Las comillas y el asterisco son de la consulta.
         .map(|w| w.replace(|c: char| c == '"' || c == '*' || c.is_control(), ""))
-        .filter(|w| w.chars().any(char::is_alphanumeric))
-        .take(WORDS)
-        .map(|w| format!("\"{}*\"", quoted(&w)))
-        .collect();
+        .filter(|w| w.chars().any(char::is_alphanumeric));
+    select(words.take(WORDS).map(one).collect(), skip)
+}
+
+/// Consulta de los nombres que llevan lo escrito en cualquier sitio, también a mitad de una
+/// palabra o tras un guion, donde el índice no siempre las separa. Windows los mira todos.
+pub fn anywhere(text: &str, skip: &[String]) -> Option<String> {
+    let text = plain(text);
+    if letters(&text) < INSIDE {
+        return None;
+    }
+    let one = |w| format!("System.FileName LIKE '%{}%'", marked(w));
+    select(text.split(' ').take(WORDS).map(one).collect(), skip)
+}
+
+fn quoted(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// Cada letra, con tilde o sin ella.
+fn marked(word: &str) -> String {
+    const MARKS: &str = "áàäâãéèëêíìïîóòöôõúùüûñç";
+    let one = |c: char| {
+        let same: String = MARKS.chars().filter(|m| fold(&m.to_string()).starts_with(c)).collect();
+        if same.is_empty() { c.to_string() } else { format!("[{c}{same}]") }
+    };
+    word.chars().map(one).collect()
+}
+
+fn select(all: Vec<String>, skip: &[String]) -> Option<String> {
     let skip: String =
         skip.iter().map(|f| format!(" AND NOT scope='file:{}'", quoted(&f.replace('\\', "/")))).collect();
-    // El 2 son los ocultos. El 0 es el idioma, ninguno: cada uno parte las palabras a su manera, y
-    // en inglés «l'été» no se encuentra.
-    (!words.is_empty()).then(|| {
+    // El 2 son los ocultos.
+    (!all.is_empty()).then(|| {
         format!(
             "SELECT TOP 200 System.ItemUrl, System.DateModified FROM SystemIndex WHERE scope='file:'{skip} \
-             AND System.FileAttributes <> SOME BITWISE 2 AND CONTAINS(System.FileName, '{}', 0) \
-             ORDER BY System.DateModified DESC",
-            words.join(" AND ")
+             AND System.FileAttributes <> SOME BITWISE 2 AND {} ORDER BY System.DateModified DESC",
+            all.join(" AND ")
         )
     })
 }
@@ -132,6 +174,16 @@ fn plain(s: &str) -> String {
     s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
+/// Los primeros y, detrás, los de `rest` que no estén ya.
+pub fn join(mut first: Vec<Found>, rest: Vec<Found>) -> Vec<Found> {
+    for f in rest {
+        if first.len() < KEPT && first.iter().all(|g| g.path != f.path) {
+            first.push(Found { loose: true, ..f });
+        }
+    }
+    first
+}
+
 /// Los que encajan, del mejor al peor.
 pub fn rank(text: &str, all: &[Found], now: u64) -> Vec<usize> {
     let query = plain(text);
@@ -151,7 +203,7 @@ pub fn rank(text: &str, all: &[Found], now: u64) -> Vec<usize> {
         (best >= LEAST).then(|| best as f64 + RECENT * 0.5f64.powf(days / HALF))
     };
     let mut out: Vec<(usize, f64)> = all.iter().enumerate().filter_map(|(i, f)| Some((i, value(f)?))).collect();
-    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out.sort_by(|a, b| all[a.0].loose.cmp(&all[b.0].loose).then(b.1.total_cmp(&a.1)));
     out.into_iter().map(|(i, _)| i).collect()
 }
 
@@ -218,18 +270,38 @@ mod tests {
 
     #[test]
     fn la_consulta_no_se_sale_de_sus_comillas() {
-        let sql = |text: &str| sql(text, &[]);
-        let has = |text: &str, part: &str| assert!(sql(text).unwrap().contains(part), "{text}: {:?}", sql(text));
-        has("informe  - marzo", r#"System.FileName, '"informe*" AND "marzo*"', 0)"#);
-        has("l'été", r#"'"l''été*"'"#);
-        has("a\" OR \"b*", r#"'"a*" AND "OR*" AND "b*"'"#);
-        has("a\0b", r#"'"ab*"'"#);
-        assert_eq!(sql(&"palabra ".repeat(20)).unwrap().matches("palabra").count(), 8);
+        let has = |text: &str, part: &str| {
+            let sql = by_words(text, &[]).unwrap();
+            assert!(sql.contains(&format!(" AND {part} ORDER BY ")), "{text}: {sql}");
+        };
+        let word = |w: &str| format!("CONTAINS(System.FileName, '\"{w}*\"', 0)");
+        let odd = |w: &str| format!("({} OR CONTAINS(System.FileName, '\"{w}*\"'))", word(w));
+        has("informe  - marzo", &format!("{} AND {}", word("informe"), word("marzo")));
+        has("l'été", &odd("l''été"));
+        has("informe-marzo 7", &format!("{} AND {}", odd("informe-marzo"), word("7")));
+        has("a\" OR \"b*", &format!("{} AND {} AND {}", word("a"), word("OR"), word("b")));
+        has("a\0b", &word("ab"));
+        assert_eq!(by_words(&"palabra ".repeat(20), &[]).unwrap().matches("palabra").count(), 8);
         for text in ["", "  ", "\"", "* - *"] {
-            assert_eq!(sql(text), None);
+            assert_eq!(by_words(text, &[]), None);
         }
-        let without = super::sql("a", &[r"C:\Users\O'Neil\AppData".into()]).unwrap();
+        let without = by_words("a", &[r"C:\Users\O'Neil\AppData".into()]).unwrap();
         assert!(without.contains("scope='file:' AND NOT scope='file:C:/Users/O''Neil/AppData' AND "), "{without}");
+    }
+
+    #[test]
+    fn a_mitad_de_palabra() {
+        let has = |text: &str, part: &str| {
+            let sql = anywhere(text, &[]).unwrap();
+            assert!(sql.contains(&format!(" AND {part} ORDER BY ")), "{text}: {sql}");
+        };
+        has("654", "System.FileName LIKE '%654%'");
+        has("%Kgs_[7]'8", "System.FileName LIKE '%kgs%' AND System.FileName LIKE '%7%' AND System.FileName LIKE '%8%'");
+        has("Kñü", "System.FileName LIKE '%k[nñ][uúùüû]%'");
+        has("12-27", "System.FileName LIKE '%12%' AND System.FileName LIKE '%27%'");
+        for text in ["", "-", "in", "a b"] {
+            assert_eq!(anywhere(text, &[]), None, "{text}");
+        }
     }
 
     #[test]
@@ -261,6 +333,21 @@ mod tests {
         assert_eq!(names("acta"), ["acta b.txt", "acta a.txt"]);
         // Con el reloj atrasado, uno del futuro no se pierde.
         assert_eq!(rank("acta", &[found(r"C:\acta.txt")], 0), [0]);
+    }
+
+    #[test]
+    fn los_sueltos_van_detras() {
+        let loose = |path: &str| Found { loose: true, ..found(path) };
+        let all = join(
+            vec![found(r"C:\a\el informe.txt")],
+            vec![found(r"C:\a\informe.txt"), found(r"C:\a\el informe.txt"), found(r"C:\b\informe.txt")],
+        );
+        assert_eq!(all, [found(r"C:\a\el informe.txt"), loose(r"C:\a\informe.txt"), loose(r"C:\b\informe.txt")]);
+        assert_eq!(rank("informe", &all, NOW), [0, 1, 2]);
+        // Y a mitad de palabra también valen, aunque sea solo una de ellas.
+        assert_eq!(rank("forme", &all, NOW).len(), 3);
+        assert_eq!(rank("forme el", &all, NOW), [0]);
+        assert_eq!(join(vec![], vec![found("x"); 3]).len(), 1);
     }
 
     #[test]

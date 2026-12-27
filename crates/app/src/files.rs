@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
-use tessera_core::files::{self, Answer, Found, KEPT, Question};
+use tessera_core::files::{self, Answer, Found, KEPT, Question, SHOWN};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
@@ -133,7 +133,10 @@ fn follow(talk: &Mutex<Talk>, exe: PathBuf, wake: &impl Fn()) {
 
 // ------------------------------------------------------------ quien contesta
 
-/// Trabajo del proceso que busca: una línea por pregunta y otra por respuesta. Si llegan
+/// Lo que se espera, por si se sigue escribiendo, antes de mirar todos los nombres.
+const PAUSE: Duration = Duration::from_millis(250);
+
+/// Trabajo del proceso que busca: una línea por pregunta y una o dos por respuesta. Si llegan
 /// varias mientras busca, se queda con la última.
 pub fn serve() {
     let next = Arc::new((Mutex::new(None::<Question>), Condvar::new()));
@@ -141,13 +144,13 @@ pub fn serve() {
     std::thread::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let mut index = Index::default();
-        loop {
-            let q = theirs.0.lock().ok().and_then(|q| theirs.1.wait_while(q, |q| q.is_none()).ok()?.take());
-            let Some(q) = q else { break };
-            let mut line = serde_json::to_vec(&answer(&mut index, &q)).unwrap_or_default();
-            line.push(b'\n');
-            let mut out = std::io::stdout().lock();
-            if out.write_all(&line).and_then(|()| out.flush()).is_err() {
+        let (slot, came) = &*theirs;
+        while let Some(q) = slot.lock().ok().and_then(|s| came.wait_while(s, |s| s.is_none()).ok()?.take()) {
+            let nobody_asks = || {
+                let waited = slot.lock().ok().and_then(|s| came.wait_timeout_while(s, PAUSE, |s| s.is_none()).ok());
+                waited.is_some_and(|(s, _)| s.is_none())
+            };
+            if reply(&mut index, q, nobody_asks).is_err() {
                 break;
             }
         }
@@ -162,38 +165,62 @@ pub fn serve() {
     let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
 
-/// Lo que se le dice en las pruebas en lugar de preguntar a Windows.
+/// Contesta en el acto con lo que empieza por lo escrito. Si queda sitio en la lista y nadie
+/// pregunta otra cosa, busca después en todos los nombres y contesta otra vez.
+fn reply(index: &mut Index, q: Question, nobody_asks: impl FnOnce() -> bool) -> std::io::Result<()> {
+    let say = |a: &Answer| {
+        let mut line = serde_json::to_vec(a)?;
+        line.push(b'\n');
+        let mut out = std::io::stdout().lock();
+        out.write_all(&line)?;
+        out.flush()
+    };
+    let script = std::env::var_os("TESSERA_STATE_DIR").and_then(|_| paths::load::<Script>("archivos.json"));
+    let off = script.as_ref().map_or_else(turned_off, |s| s.off);
+    let mut look = |sql: Option<String>, ready: fn(&Script) -> (u64, &Vec<Found>)| match (&script, sql) {
+        (Some(s), Some(_)) => {
+            let (ms, found) = ready(s);
+            std::thread::sleep(Duration::from_millis(ms));
+            found.clone()
+        }
+        (None, Some(sql)) if !off => index.look(&sql),
+        _ => vec![],
+    };
+    let skip = skipped();
+    let found = present(&q.text, look(files::by_words(&q.text, &skip), |s| (s.wait_ms, &s.found)));
+    let rest = files::anywhere(&q.text, &skip).filter(|_| !off && found.len() < SHOWN);
+    let first = Answer { n: q.n, off, more: rest.is_some(), found };
+    say(&first)?;
+    if rest.is_some() && (q.now || nobody_asks()) {
+        let rest = present(&q.text, look(rest, |s| (s.rest_ms, &s.rest)));
+        say(&Answer { more: false, found: files::join(first.found, rest), ..first })?;
+    }
+    Ok(())
+}
+
+/// Lo que se le dice en las pruebas en lugar de preguntar a Windows: lo que contesta a cada una
+/// de las dos consultas y lo que tarda.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Script {
-    wait_ms: u64,
     off: bool,
+    wait_ms: u64,
     found: Vec<Found>,
-}
-
-fn answer(index: &mut Index, q: &Question) -> Answer {
-    let script = std::env::var_os("TESSERA_STATE_DIR").and_then(|_| paths::load::<Script>("archivos.json"));
-    let (off, all) = match script {
-        Some(s) => {
-            std::thread::sleep(Duration::from_millis(s.wait_ms));
-            (s.off, s.found)
-        }
-        None if turned_off() => (true, vec![]),
-        None => (false, index.look(&q.text)),
-    };
-    Answer { n: q.n, off, found: present(&q.text, &all) }
+    rest_ms: u64,
+    rest: Vec<Found>,
 }
 
 /// Los que de verdad están, del mejor al peor. El índice tarda en saber que algo se borró.
-fn present(text: &str, all: &[Found]) -> Vec<Found> {
+fn present(text: &str, all: Vec<Found>) -> Vec<Found> {
     let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
     let seen = |i: usize| {
         let (f, meta) = (all[i].clone(), std::fs::metadata(&all[i].path).ok()?);
         let folder = meta.is_dir();
-        let runs = !folder && f.path.rsplit_once('.').is_some_and(|(_, ext)| runs(ext));
+        let name = f.path.rsplit('\\').next().unwrap_or_default();
+        let runs = !folder && name.rsplit_once('.').is_some_and(|(_, ext)| runs(ext));
         Some(Found { folder, runs, ..f })
     };
-    files::rank(text, all, now).into_iter().filter_map(seen).take(KEPT).collect()
+    files::rank(text, &all, now).into_iter().filter_map(seen).take(KEPT).collect()
 }
 
 /// Lo que Windows da por peligroso y lo que abre un intérprete, si está instalado.
@@ -238,9 +265,8 @@ struct Row {
 }
 
 impl Index {
-    fn look(&mut self, text: &str) -> Vec<Found> {
-        let Some(sql) = files::sql(text, &skipped()) else { return vec![] };
-        self.ask(&sql).unwrap_or_else(|e| {
+    fn look(&mut self, sql: &str) -> Vec<Found> {
+        self.ask(sql).unwrap_or_else(|e| {
             self.session = None;
             // Una vez basta, y sin lo que se buscaba.
             if !std::mem::replace(&mut self.failed, true) {
@@ -334,7 +360,9 @@ mod tests {
 
     #[test]
     fn sabe_que_ejecuta_algo() {
-        assert!(["exe", "CMD", "msi", "vbs", "py", "Ps1", "jar"].into_iter().all(runs));
-        assert!(!["txt", "pdf", "docx", "jpg", "mp4", "zip", ""].into_iter().any(runs));
+        let those = |all: &[&'static str]| all.iter().copied().filter(|e| runs(e)).collect::<Vec<_>>();
+        let run = ["exe", "CMD", "msi", "vbs", "py", "Ps1", "jar"];
+        assert_eq!(those(&run), run);
+        assert_eq!(those(&["txt", "pdf", "docx", "jpg", "mp4", "zip"]), [""; 0]);
     }
 }
