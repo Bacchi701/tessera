@@ -218,7 +218,18 @@ impl Text {
 
     /// Lo mismo en una parte.
     pub fn signs_in(&self, r: Range<usize>) -> usize {
-        self.pieces(r).map(|t| count(t).1).sum()
+        let mut end = 0;
+        let signs = |b: &Block| {
+            let start = end;
+            end += b.len();
+            match r.start.max(start)..r.end.min(end) {
+                // Entero ya sabe cuántas tiene.
+                own if own == (start..end) => b.signs,
+                own if own.start < own.end => count(&b.text()[own.start - start..own.end - start]).1,
+                _ => 0,
+            }
+        };
+        self.blocks.iter().map(signs).sum()
     }
 
     /// Si dice lo mismo que otro.

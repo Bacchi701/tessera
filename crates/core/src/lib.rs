@@ -50,6 +50,7 @@ pub mod sheet;
 pub mod shelf;
 pub mod start;
 pub mod startup;
+pub mod strip;
 pub mod table;
 pub mod tasks;
 pub mod tasks_view;
