@@ -6,6 +6,7 @@ mod comun;
 
 use comun::*;
 use serde_json::Value;
+use std::time::{Duration, Instant};
 use tessera_app::win::{self, hwnd};
 use tessera_core::config::DEFAULT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -92,9 +93,18 @@ fn lo_que_se_abre_queda_delante_y_aparte() {
     close(front());
     until("cerrado", || win::class(hwnd(front())) != "CabinetWClass");
 
+    // Con vidrio, Windows guarda unos segundos lo que usó para dibujar el inicio: casi 1 MB que no
+    // es de ningún montón de Tessera y que se va solo. Lo que cuenta es lo que se queda.
     wait(2000);
-    let after = memory();
-    println!("memoria: {before} MB antes y {after} MB después");
+    let start = Instant::now();
+    let after = loop {
+        let now = memory();
+        if now < before + LEFT_MB || start.elapsed() > Duration::from_secs(10) {
+            break now;
+        }
+        wait(500);
+    };
+    println!("memoria: {before} MB antes y {after} MB después; de más, durante {:?}", start.elapsed());
     assert!(after < before + LEFT_MB, "{before} {after}");
     close(a);
 }
