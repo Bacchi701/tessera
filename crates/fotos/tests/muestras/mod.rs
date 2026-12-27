@@ -2,7 +2,8 @@
 //! comprobar. Los colores van en RGB.
 #![allow(dead_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use tessera_app::board::Picture;
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
@@ -12,6 +13,53 @@ pub const RED: [u8; 3] = [220, 30, 30];
 pub const GREEN: [u8; 3] = [30, 200, 40];
 pub const BLUE: [u8; 3] = [30, 60, 230];
 pub const SAND: [u8; 3] = [240, 230, 120];
+
+pub const COLORS: [[u8; 3]; 4] = [RED, GREEN, BLUE, SAND];
+
+/// Una carpeta que se borra al terminar.
+pub struct Place(pub PathBuf);
+
+impl Place {
+    /// De paso, pone COM en el hilo.
+    pub fn new(name: &str) -> Place {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let dir = std::env::temp_dir().join(format!("tessera-fotos-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Place(dir)
+    }
+    pub fn at(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+    pub fn put(&self, name: &str, data: &[u8]) -> PathBuf {
+        std::fs::write(self.at(name), data).unwrap();
+        self.at(name)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn at(p: &mut Picture, x: i32, y: i32) -> [u8; 4] {
+    let i = y as usize * p.stride() + x as usize * 4;
+    p.pixels()[i..i + 4].try_into().unwrap()
+}
+
+pub fn near(a: [u8; 4], rgb: [u8; 3], by: u8) -> bool {
+    a[3] == 255 && [a[2], a[1], a[0]].iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= by)
+}
+
+/// Los cuatro cuadrantes están en su sitio.
+pub fn check(p: &mut Picture, colors: [[u8; 3]; 4], by: u8, what: &str) {
+    let (w, h) = p.size;
+    let spots = [(w / 4, h / 4), (3 * w / 4, h / 4), (w / 4, 3 * h / 4), (3 * w / 4, 3 * h / 4)];
+    for ((x, y), rgb) in spots.into_iter().zip(colors) {
+        let seen = at(p, x, y);
+        assert!(near(seen, rgb, by), "{what}, en {x},{y}: {seen:?} y no {rgb:?}");
+    }
+}
 
 /// Cuatro cuadrantes: rojo y verde arriba, azul y arena abajo.
 pub fn quarter(x: usize, y: usize, w: usize, h: usize) -> [u8; 3] {
@@ -191,6 +239,13 @@ pub struct Cell {
     pub hundredths: u16,
     pub leaves: u8,
     pub points: Vec<u8>,
+}
+
+/// De un color, salvo su primer punto, que no tapa.
+pub fn gif_cell(at: (u16, u16, u16, u16), hundredths: u16, leaves: u8, color: u8) -> Cell {
+    let mut points = vec![color; at.2 as usize * at.3 as usize];
+    points[0] = 0;
+    Cell { at, hundredths, leaves, points }
 }
 
 /// La paleta es: nada, rojo, verde y azul.

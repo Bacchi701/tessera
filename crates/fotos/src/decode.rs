@@ -300,8 +300,16 @@ impl Source {
         }
     }
 
+    /// De aquí se puede leer con ese detalle.
+    pub fn has(&self, level: (i32, i32)) -> bool {
+        self.size.0 >= level.0 && self.size.1 >= level.1
+    }
+
     /// Se queda con la foto ya descodificada, con ese detalle o más, y suelta el archivo.
     pub fn hold(&mut self, level: (i32, i32)) -> Result<(), Trouble> {
+        if self.decoder.is_none() && self.has(level) {
+            return Ok(());
+        }
         self.keep(level).map_err(|e| failed(&e))
     }
 
@@ -380,54 +388,13 @@ mod tests {
     use super::*;
     use crate::muestras::*;
     use std::path::PathBuf;
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-
-    /// Una carpeta que se borra al terminar.
-    struct Place(PathBuf);
-    impl Place {
-        fn new(name: &str) -> Place {
-            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            let dir = std::env::temp_dir().join(format!("tessera-fotos-{name}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Place(dir)
-        }
-        fn at(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
-        fn put(&self, name: &str, data: &[u8]) -> PathBuf {
-            std::fs::write(self.at(name), data).unwrap();
-            self.at(name)
-        }
-    }
-    impl Drop for Place {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn open(path: &Path) -> Source {
         Codecs::new().unwrap().open(path).unwrap_or_else(|t| panic!("{}: {t:?}", path.display()))
     }
     fn whole(level: (i32, i32)) -> Want {
-        Want { level, part: Rect::new(0, 0, level.0, level.1) }
+        Want::whole(level)
     }
-    fn at(p: &mut Picture, x: i32, y: i32) -> [u8; 4] {
-        let i = y as usize * p.stride() + x as usize * 4;
-        p.pixels()[i..i + 4].try_into().unwrap()
-    }
-    fn near(a: [u8; 4], rgb: [u8; 3], by: u8) -> bool {
-        a[3] == 255 && [a[2], a[1], a[0]].iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= by)
-    }
-    /// Los cuatro cuadrantes están en su sitio.
-    fn check(p: &mut Picture, colors: [[u8; 3]; 4], by: u8, what: &str) {
-        let (w, h) = p.size;
-        let spots = [(w / 4, h / 4), (3 * w / 4, h / 4), (w / 4, 3 * h / 4), (3 * w / 4, 3 * h / 4)];
-        for ((x, y), rgb) in spots.into_iter().zip(colors) {
-            let seen = at(p, x, y);
-            assert!(near(seen, rgb, by), "{what}, en {x},{y}: {seen:?} y no {rgb:?}");
-        }
-    }
-    const COLORS: [[u8; 3]; 4] = [RED, GREEN, BLUE, SAND];
     const SIZE: (usize, usize) = (64, 48);
 
     fn plain_png() -> Vec<u8> {
@@ -614,8 +581,8 @@ mod tests {
     #[test]
     fn un_gif_se_lee_cuadro_a_cuadro() {
         let dir = Place::new("gif");
-        let cell = |at: (u16, u16, u16, u16), hundredths, leaves, c: u8| gif_cell(at, hundredths, leaves, c);
-        let film = [cell((0, 0, 20, 10), 5, 1, 1), cell((4, 2, 8, 6), 0, 2, 2), cell((10, 0, 10, 10), 12, 3, 3)];
+        let film =
+            [gif_cell((0, 0, 20, 10), 5, 1, 1), gif_cell((4, 2, 8, 6), 0, 2, 2), gif_cell((10, 0, 10, 10), 12, 3, 3)];
         let s = open(&dir.put("pelicula.gif", &gif((20, 10), &film)));
         assert_eq!((s.raw, s.cells), ((20, 10), 3));
         let wanted = [
@@ -637,13 +604,6 @@ mod tests {
         assert_eq!(s.cells, 1);
         let mut p = s.read(whole((20, 10))).unwrap();
         assert!(sheer(&mut p) && near(at(&mut p, 5, 5), RED, 0));
-    }
-
-    /// De un color, salvo su primer punto, que no tapa.
-    fn gif_cell(at: (u16, u16, u16, u16), hundredths: u16, leaves: u8, c: u8) -> super::super::muestras::Cell {
-        let mut points = vec![c; at.2 as usize * at.3 as usize];
-        points[0] = 0;
-        super::super::muestras::Cell { at, hundredths, leaves, points }
     }
 
     #[test]

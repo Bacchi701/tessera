@@ -33,6 +33,11 @@ impl Rect {
         let (w, h) = (self.right().min(o.right()) - x, self.bottom().min(o.bottom()) - y);
         (w > 0 && h > 0).then_some(Rect::new(x, y, w, h))
     }
+    /// El rectángulo más pequeño que contiene a los dos.
+    pub fn join(&self, o: &Rect) -> Rect {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        Rect::new(x, y, self.right().max(o.right()) - x, self.bottom().max(o.bottom()) - y)
+    }
     /// Si alguna esquina sigue donde estaba. Al tirar de un borde de una ventana siempre queda
     /// una; al moverla entera, ninguna.
     pub fn keeps_corner(&self, now: &Rect) -> bool {
@@ -128,6 +133,14 @@ mod tests {
         let diagonal = Rect::new(110, 200, 100, 100);
         assert_eq!(neighbor(from, Dir::Right, &[diagonal, recta]), Some(1));
         assert_eq!(neighbor(from, Dir::Left, &[diagonal, recta]), None);
+    }
+
+    #[test]
+    fn juntar_dos_zonas_las_tapa_a_las_dos() {
+        let (a, b) = (Rect::new(10, 20, 30, 40), Rect::new(-5, 50, 20, 30));
+        assert_eq!(a.join(&b), Rect::new(-5, 20, 45, 60));
+        assert_eq!(b.join(&a), a.join(&b));
+        assert_eq!(a.join(&Rect::new(12, 22, 3, 3)), a);
     }
 
     #[test]

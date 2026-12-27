@@ -66,6 +66,18 @@ impl Pose {
         let (a, b) = (back(seen.x, seen.y), back(seen.right(), seen.bottom()));
         RectF::new(a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs())
     }
+
+    /// Para recorrerla como se ve: de qué punto de la guardada sale el primero, y cuánto se anda en
+    /// ella con cada paso a la derecha y con cada fila.
+    pub fn steps(self, raw: (i32, i32)) -> ((i32, i32), (i32, i32), (i32, i32)) {
+        let at = |x: f32, y: f32| {
+            let one = self.stored(RectF::new(x, y, 1.0, 1.0), (raw.0 as f32, raw.1 as f32));
+            (one.x.round() as i32, one.y.round() as i32)
+        };
+        let from = at(0.0, 0.0);
+        let by = |to: (i32, i32)| (to.0 - from.0, to.1 - from.1);
+        (from, by(at(1.0, 0.0)), by(at(0.0, 1.0)))
+    }
 }
 
 /// Dónde se ve la foto: píxeles de la pantalla por cada uno suyo, y el punto de la ventana en
@@ -254,15 +266,22 @@ pub struct Want {
 }
 
 impl Want {
+    pub fn whole(level: (i32, i32)) -> Want {
+        Want { level, part: Rect::new(0, 0, level.0, level.1) }
+    }
+    pub fn is_whole(&self) -> bool {
+        *self == Want::whole(self.level)
+    }
+
     pub fn piece(&self, raw: (i32, i32)) -> Piece {
         let (kx, ky) = (raw.0 as f32 / self.level.0 as f32, raw.1 as f32 / self.level.1 as f32);
         let r = &self.part;
         Piece { of: RectF::new(r.x as f32 * kx, r.y as f32 * ky, r.w as f32 * kx, r.h as f32 * ky), size: (r.w, r.h) }
     }
 
-    /// Todavía vale para lo que se ve ahora.
-    pub fn serves(&self, raw: (i32, i32), pose: Pose, v: &View, room: Size) -> bool {
-        let Some(seen) = stored_view(raw, pose, v, room, 0.0) else { return true };
+    /// Todavía vale para lo que se ve ahora, con `margin` ventanas de más por cada lado.
+    pub fn serves(&self, raw: (i32, i32), pose: Pose, v: &View, room: Size, margin: f32) -> bool {
+        let Some(seen) = stored_view(raw, pose, v, room, margin) else { return true };
         let of = self.piece(raw).of.inset(-1.0);
         let detail = level(raw, v).0 as f32 / self.level.0 as f32;
         // Con mucho detalle de más, al encogerlo salen dientes de sierra.
@@ -329,6 +348,17 @@ pub fn want(raw: (i32, i32), pose: Pose, v: &View, room: Size, base: (i32, i32))
     let (x, w) = span(seen.x, seen.right(), raw.0, level.0);
     let (y, h) = span(seen.y, seen.bottom(), raw.1, level.1);
     Some(Want { level, part: Rect::new(x, y, w, h) })
+}
+
+/// Lo que falta por leer para verla nítida con la foto entera ya leída a `base`: si cabe en la
+/// ventana, ella misma a su tamaño exacto, y si no, un trozo.
+pub fn need(raw: (i32, i32), pose: Pose, v: &View, room: Size, base: (i32, i32)) -> Option<Want> {
+    let place = v.place(pose.size((raw.0 as f32, raw.1 as f32)));
+    if place.w > room.0 + 0.5 || place.h > room.1 + 0.5 {
+        return want(raw, pose, v, room, base);
+    }
+    let level = level(raw, v);
+    (level != base).then_some(Want::whole(level))
 }
 
 /// Qué queda de un cuadro de un GIF cuando le toca al siguiente.
@@ -426,9 +456,7 @@ impl Film {
 }
 
 fn join(a: Option<Rect>, b: Rect) -> Option<Rect> {
-    let Some(a) = a else { return Some(b) };
-    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
-    Some(Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y))
+    Some(a.map_or(b, |a| a.join(&b)))
 }
 
 /// Adónde ir dentro de una carpeta.
@@ -502,6 +530,13 @@ impl Album {
         let at = self.at;
         self.files = files;
         self.at = was.and_then(|w| self.find(&w)).unwrap_or(at.min(self.files.len().saturating_sub(1)));
+    }
+
+    /// Se ha borrado una. Si era la que se ve, pasa a la que ocupa su lugar.
+    pub fn lose(&mut self, name: &str) {
+        let Some(i) = self.find(name) else { return };
+        self.files.remove(i);
+        self.at -= (i < self.at || (self.at > 0 && self.at == self.files.len())) as usize;
     }
 }
 
@@ -806,7 +841,7 @@ mod tests {
                 let v = fit.zoomed(zoom, at, photo, ROOM);
                 let w = want(RAW, pose, &v, ROOM, base).unwrap();
                 assert!(Rect::new(0, 0, w.level.0, w.level.1).covers(&w.part), "{w:?}");
-                assert!(w.serves(RAW, pose, &v, ROOM), "{n} {zoom}");
+                assert!(w.serves(RAW, pose, &v, ROOM, 0.0), "{n} {zoom}");
                 let p = w.piece(RAW);
                 assert_eq!(p.size, (w.part.w, w.part.h));
                 let m = matrix(&p, PHOTO, pose.mirror, pose.turns as f32, &v, true);
@@ -836,12 +871,50 @@ mod tests {
         let pose = Pose::default();
         let v = fit.zoomed(1.0, (960.0, 540.0), PHOTO, ROOM);
         let w = want(RAW, pose, &v, ROOM, (1620, 1080)).unwrap();
-        assert!(w.serves(RAW, pose, &v.moved((200.0, -100.0), PHOTO, ROOM), ROOM), "dentro del margen");
-        assert!(!w.serves(RAW, pose, &v.moved((600.0, 0.0), PHOTO, ROOM), ROOM), "fuera");
-        assert!(w.serves(RAW, pose, &v.zoomed(3.0, (960.0, 540.0), PHOTO, ROOM), ROOM), "no hay más detalle");
+        assert!(w.serves(RAW, pose, &v.moved((200.0, -100.0), PHOTO, ROOM), ROOM, 0.0), "dentro del margen");
+        assert!(!w.serves(RAW, pose, &v.moved((600.0, 0.0), PHOTO, ROOM), ROOM, 0.0), "fuera");
+        assert!(w.serves(RAW, pose, &v.zoomed(3.0, (960.0, 540.0), PHOTO, ROOM), ROOM, 0.0), "no hay más detalle");
         let half = fit.zoomed(0.5, (960.0, 540.0), PHOTO, ROOM);
         let w = want(RAW, pose, &half, ROOM, (1620, 1080)).unwrap();
-        assert!(!w.serves(RAW, pose, &v, ROOM), "al ampliar, falta");
+        assert!(!w.serves(RAW, pose, &v, ROOM, 0.0), "al ampliar, falta");
+    }
+
+    #[test]
+    fn se_pide_otra_vez_antes_de_que_se_acabe() {
+        let pose = Pose::default();
+        let v = View::fitted(PHOTO, ROOM).zoomed(1.0, (960.0, 540.0), PHOTO, ROOM);
+        let w = want(RAW, pose, &v, ROOM, (1620, 1080)).unwrap();
+        let aside = v.moved((250.0, 0.0), PHOTO, ROOM);
+        assert!(w.serves(RAW, pose, &aside, ROOM, 0.0) && !w.serves(RAW, pose, &aside, ROOM, 0.05));
+        // En una esquina de la foto no hay más que pedir.
+        let corner = v.moved((9e9, 9e9), PHOTO, ROOM);
+        let w = want(RAW, pose, &corner, ROOM, (1620, 1080)).unwrap();
+        assert!(w.serves(RAW, pose, &corner, ROOM, 0.1));
+    }
+
+    #[test]
+    fn si_cabe_se_lee_entera_y_al_tamano_exacto() {
+        let pose = Pose::default();
+        let fit = View::fitted(PHOTO, ROOM);
+        assert_eq!(need(RAW, pose, &fit, ROOM, (1620, 1080)), None);
+        // La ventana ha crecido, o ha encogido.
+        for (room, level) in [((2400.0, 1600.0), (2400, 1600)), ((900.0, 1000.0), (900, 600))] {
+            let v = View::fitted(PHOTO, room);
+            let w = need(RAW, pose, &v, room, (1620, 1080)).unwrap();
+            assert_eq!(w, Want::whole(level));
+            assert!(w.is_whole() && w.serves(RAW, pose, &v, room, 0.1));
+        }
+        // Girada cabe a otro tamaño, y la foto se lee como está guardada.
+        let v = View::fitted((4000.0, 6000.0), ROOM);
+        assert_eq!(need(RAW, pose.turned(true), &v, ROOM, (1620, 1080)), Some(Want::whole((1080, 720))));
+        // Una pequeña que se agranda ya está leída entera.
+        let v = View { zoom: 2.0, ..View::fitted((800.0, 500.0), ROOM) };
+        assert_eq!(need((800, 500), pose, &v, ROOM, (800, 500)), None);
+        // La que no cabe, a trozos.
+        let v = fit.zoomed(1.0, (960.0, 540.0), PHOTO, ROOM);
+        let w = need(RAW, pose, &v, ROOM, (1620, 1080));
+        assert_eq!(w, want(RAW, pose, &v, ROOM, (1620, 1080)));
+        assert!(!w.unwrap().is_whole());
     }
 
     fn bgra(colors: &[u8]) -> Vec<u8> {
@@ -919,6 +992,44 @@ mod tests {
         assert_eq!((a.current(), a.place()), (Some("a"), Some((2, 3))), "llegan otras y sigue en la misma");
         a.renew(vec![]);
         assert_eq!((a.current(), a.place()), (None, None));
+    }
+
+    #[test]
+    fn al_tirar_una_que_ya_no_se_ve_sigue_en_la_misma() {
+        let mut a = Album::new(list(&["a.jpg", "b.jpg", "c.jpg"]), "b.jpg");
+        a.lose("A.JPG");
+        assert_eq!((a.current(), a.place()), (Some("b.jpg"), Some((1, 2))));
+        a.lose("no está.jpg");
+        assert_eq!(a.place(), Some((1, 2)));
+        // La que se ve deja su sitio a la siguiente y, si era la última, a la de antes.
+        a.lose("b.jpg");
+        assert_eq!(a.current(), Some("c.jpg"));
+        let mut a = Album::new(list(&["a.jpg", "b.jpg"]), "b.jpg");
+        a.lose("b.jpg");
+        assert_eq!(a.current(), Some("a.jpg"));
+        a.lose("a.jpg");
+        assert_eq!((a.current(), a.place()), (None, None));
+    }
+
+    /// Recorrer la foto como se ve, punto por punto, da los de la guardada donde dice `stored`.
+    #[test]
+    fn de_punto_en_punto_como_se_ve() {
+        let raw = (3, 2);
+        for n in 1..=8 {
+            for extra in 0..4 {
+                let mut pose = Pose::from_exif(n);
+                (0..extra).for_each(|_| pose = pose.turned(true));
+                let (from, right, down) = pose.steps(raw);
+                let size = pose.size((3.0, 2.0));
+                for y in 0..size.1 as i32 {
+                    for x in 0..size.0 as i32 {
+                        let one = pose.stored(RectF::new(x as f32, y as f32, 1.0, 1.0), (3.0, 2.0));
+                        let at = (from.0 + x * right.0 + y * down.0, from.1 + x * right.1 + y * down.1);
+                        assert_eq!(at, (one.x.round() as i32, one.y.round() as i32), "{n}, {extra} vueltas, {x},{y}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

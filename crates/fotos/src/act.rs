@@ -1,0 +1,229 @@
+//! Lo que el visor le pide a Windows: borrar, imprimir, poner de fondo, abrir con otro programa y
+//! elegir una foto. Cada cosa la hace otro proceso que termina con ella, porque Windows carga para
+//! eso decenas de bibliotecas: aquí se quedarían en la memoria y pararían la ventana.
+
+use crate::decode::Codecs;
+use std::ffi::OsString;
+use std::io::Write;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use tessera_app::{frame, log, programs};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, IUnknown, PCWSTR, Result, w};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Job {
+    /// A la Papelera.
+    Delete,
+    Print,
+    Wallpaper,
+    /// Con otro programa, el que se elija.
+    With,
+    /// Elegir otra foto, empezando por esa carpeta.
+    Choose,
+}
+
+pub struct Done {
+    pub job: Job,
+    pub target: PathBuf,
+    /// Salió bien, y nadie lo canceló.
+    pub ok: bool,
+    /// La que se eligió.
+    pub chosen: Option<PathBuf>,
+}
+
+impl Job {
+    const ORDERS: [(Job, &str); 5] = [
+        (Job::Delete, "--papelera"),
+        (Job::Print, "--imprimir"),
+        (Job::Wallpaper, "--fondo"),
+        (Job::With, "--abrir-con"),
+        (Job::Choose, "--elegir"),
+    ];
+
+    pub fn parse(order: &str) -> Option<Job> {
+        Self::ORDERS.into_iter().find(|(_, o)| *o == order).map(|(job, _)| job)
+    }
+    fn order(self) -> &'static str {
+        Self::ORDERS.into_iter().find(|(job, _)| *job == self).map_or("", |(_, o)| o)
+    }
+}
+
+/// Lo manda hacer y avisa cuando termina.
+pub fn start(job: Job, target: PathBuf, done: impl FnOnce(Done) + Send + 'static) {
+    let body = move || {
+        let run = || {
+            let mut c = Command::new(std::env::current_exe()?);
+            c.arg(job.order()).arg(&target).creation_flags(CREATE_NO_WINDOW.0);
+            let child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+            // Quien recibió el clic es el visor, y así lo que salga puede ponerse delante.
+            let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+            child.wait_with_output()
+        };
+        let (ok, chosen) = match run() {
+            Ok(o) => (o.status.success(), unpack(&o.stdout)),
+            Err(e) => {
+                log::line(&format!("{job:?}: {e}"));
+                (false, None)
+            }
+        };
+        done(Done { job, target, ok, chosen });
+    };
+    let _ = std::thread::Builder::new().name("encargo".into()).spawn(body);
+}
+
+fn pack(path: &Path) -> Vec<u8> {
+    path.as_os_str().encode_wide().flat_map(u16::to_le_bytes).collect()
+}
+
+fn unpack(out: &[u8]) -> Option<PathBuf> {
+    let units: Vec<u16> = out.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+    (!units.is_empty()).then(|| OsString::from_wide(&units).into())
+}
+
+/// El trabajo de ese proceso. Devuelve con qué código termina.
+pub fn run(job: Job, target: &Path) -> i32 {
+    let done = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
+        .ok()
+        .and_then(|_| programs::owner())
+        .and_then(|owner| {
+            let file = HSTRING::from(target);
+            match job {
+                Job::Delete => delete(owner, &file),
+                Job::Print => print(owner, &file),
+                Job::Wallpaper => wallpaper(&file),
+                Job::With => with(owner, &file),
+                Job::Choose => choose(owner, &file).map(|chosen| {
+                    let all = chosen.as_deref().map(pack).unwrap_or_default();
+                    std::io::stdout().write_all(&all).is_ok()
+                }),
+            }
+        });
+    match done {
+        Ok(done) => !done as i32,
+        // Cerrar la ventana sin elegir nada no es un fallo.
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => 1,
+        Err(e) => {
+            log::line(&format!("{job:?}: {}", e.message()));
+            1
+        }
+    }
+}
+
+/// Si no cabe en la Papelera o ese disco no tiene, Windows pregunta antes.
+fn delete(owner: HWND, file: &HSTRING) -> Result<bool> {
+    unsafe {
+        let all: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        all.SetOperationFlags(FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING)?;
+        all.SetOwnerWindow(owner)?;
+        let item: IShellItem = SHCreateItemFromParsingName(file, None)?;
+        all.DeleteItem(&item, None)?;
+        all.PerformOperations()?;
+        Ok(!all.GetAnyOperationsAborted()?.as_bool())
+    }
+}
+
+/// Con el asistente de Windows para fotos, sea cual sea el programa con el que se abren.
+fn print(owner: HWND, file: &HSTRING) -> Result<bool> {
+    unsafe {
+        // El asistente va en este proceso y en otro hilo. Mientras dure, tiene esto en la mano.
+        let mut held = 0;
+        let mut alive: Option<IUnknown> = None;
+        SHCreateThreadRef(&mut held, &mut alive)?;
+        SHSetInstanceExplorer(alive.as_ref());
+        let mut kind = HKEY::default();
+        RegOpenKeyExW(HKEY_CLASSES_ROOT, w!(r"SystemFileAssociations\image"), None, KEY_READ, &mut kind).ok()?;
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_CLASSKEY,
+            hwnd: owner,
+            lpVerb: w!("print"),
+            lpFile: PCWSTR(file.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            hkeyClass: kind,
+            ..Default::default()
+        };
+        let done = ShellExecuteExW(&mut info);
+        let _ = RegCloseKey(kind);
+        SHSetInstanceExplorer(None::<&IUnknown>);
+        drop(alive);
+        done?;
+        let held = &raw const held;
+        while held.read_volatile() > 0 {
+            MsgWaitForMultipleObjectsEx(None, 200, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn wallpaper(file: &HSTRING) -> Result<bool> {
+    unsafe {
+        let desktop: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
+        desktop.SetWallpaper(None, file)?;
+    }
+    Ok(true)
+}
+
+/// Solo esta vez: con cuál se abren siempre se elige en la Configuración de Windows.
+fn with(owner: HWND, file: &HSTRING) -> Result<bool> {
+    let what = OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), oaifInFlags: OAIF_EXEC, ..Default::default() };
+    unsafe { SHOpenWithDialog(Some(owner), &what)? };
+    Ok(true)
+}
+
+fn choose(owner: HWND, dir: &HSTRING) -> Result<Option<PathBuf>> {
+    unsafe {
+        let ask: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        let kinds = Codecs::new()?.extensions();
+        let kinds = HSTRING::from(kinds.iter().map(|k| format!("*.{k}")).collect::<Vec<_>>().join(";"));
+        let name = HSTRING::from(if frame::settings().spanish { "Fotos" } else { "Photos" });
+        ask.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(kinds.as_ptr()) }])?;
+        ask.SetOptions(ask.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST)?;
+        if let Ok(at) = SHCreateItemFromParsingName::<_, _, IShellItem>(dir, None) {
+            let _ = ask.SetFolder(&at);
+        }
+        ask.Show(Some(owner))?;
+        let path = ask.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let chosen = PathBuf::from(OsString::from_wide(path.as_wide()));
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(Some(chosen))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn una_ruta_va_y_vuelve() {
+        // También las que Windows admite y no son texto correcto.
+        let odd = PathBuf::from(OsString::from_wide(&[0x43, 0x3A, 0x5C, 0xD800, 0x1F4F, 0x61]));
+        for path in [PathBuf::from(r"C:\Fotos\Ñandú 🦤.jpg"), odd] {
+            assert_eq!(unpack(&pack(&path)), Some(path));
+        }
+        assert_eq!(unpack(&[]), None);
+    }
+
+    #[test]
+    fn cada_encargo_tiene_su_orden() {
+        for (job, order) in Job::ORDERS {
+            assert_eq!((Job::parse(order), job.order()), (Some(job), order));
+            // Las de abrir y enseñar en su carpeta las atiende la parte común.
+            assert!(programs::How::parse(order).is_none());
+        }
+        assert_eq!(Job::parse(r"C:\foto.jpg"), None);
+    }
+}

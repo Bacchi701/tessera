@@ -130,6 +130,8 @@ pub enum Input {
     Text(String),
     /// Empieza o deja de verse.
     Seen(bool),
+    /// Pasa a ser la ventana activa.
+    Front,
     Woken,
     /// Se abrió, o se volvió a abrir, para algo concreto: [`Options::ask`].
     Asked(usize),
@@ -153,8 +155,8 @@ pub trait Program {
     fn draw(&mut self, room: (f32, f32), by: f32, look: &Look, r: &Renderer) -> Scene;
     fn on(&mut self, e: Input, w: &mut Window);
     /// Con tablero, coloca lo suyo como va en este instante. Se llama antes de enseñar la
-    /// ventana, después de atender lo que pase y en cada cuadro mientras algo se mueva. Devuelve
-    /// si lo suyo sigue moviéndose.
+    /// ventana, después de atender lo que pase y en cada cuadro mientras algo se mueva; si pide
+    /// otro dibujo, sale con ese mismo cuadro. Devuelve si lo suyo sigue moviéndose.
     fn step(&mut self, _w: &mut Window, _now: f64) -> bool {
         false
     }
@@ -478,7 +480,12 @@ impl Window {
         self.surface.place_of(c)
     }
 
-    fn now(&self) -> f64 {
+    pub fn has_menu(&self) -> bool {
+        !self.menu.is_empty()
+    }
+
+    /// Los segundos que lleva abierta: la hora de sus movimientos.
+    pub fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
     }
 
@@ -506,15 +513,19 @@ impl Window {
                 || self.menu.iter().any(|l| l.surface.busy()))
     }
 
-    /// Con tablero: el programa coloca lo suyo, y eso y el dibujo salen en el mismo cuadro.
-    fn advance(&mut self, p: &mut dyn Program) {
-        if self.desk.is_none() || !self.seen {
-            return;
+    /// Lo que cambia en un cuadro. Con tablero, el programa coloca lo suyo, y eso y el dibujo salen
+    /// a la vez.
+    fn show(&mut self, p: &mut dyn Program) {
+        let board = self.desk.is_some() && self.seen;
+        if board {
+            let now = self.now();
+            self.lively = p.step(self, now);
         }
-        let now = self.now();
-        self.lively = p.step(self, now);
-        self.lay_back();
-        let Some(d) = &self.desk else { return };
+        self.draw(p);
+        if board {
+            self.lay_back();
+        }
+        let Some(d) = self.desk.as_ref().filter(|_| board) else { return };
         let done = d.board.borrow_mut().commit();
         if let Err(e) = done {
             self.lost(&e);
@@ -546,8 +557,9 @@ impl Window {
         }
     }
 
-    /// Un cuadro de lo que se esté moviendo.
-    fn step(&mut self, p: &mut dyn Program) {
+    /// Un cuadro de lo que se mueve en el dibujo. Lo demás va en [`Window::show`], que se llama
+    /// justo después.
+    fn step(&mut self) {
         let now = self.now();
         let by = self.scroll.at(now);
         self.surface.scroll(by, self.scroll.moves(now), now);
@@ -565,7 +577,6 @@ impl Window {
         for l in &mut self.menu {
             let _ = l.surface.draw(&self.renderer, now);
         }
-        self.advance(p);
     }
 
     fn count(&mut self, drawn: windows::core::Result<bool>) {
@@ -796,6 +807,7 @@ impl Window {
                     self.release(p);
                 } else {
                     self.reload();
+                    p.on(Input::Front, self);
                 }
                 self.look_behind();
             }
@@ -1137,8 +1149,7 @@ fn attend() {
         while let Some(e) = QUEUE.with(|q| q.borrow_mut().pop_front()) {
             window.handle(e, program.as_mut());
         }
-        window.draw(program.as_mut());
-        window.advance(program.as_mut());
+        window.show(program.as_mut());
     });
 }
 
@@ -1239,7 +1250,8 @@ fn stamp() -> Option<SystemTime> {
     std::fs::metadata(paths::config()).and_then(|m| m.modified()).ok()
 }
 
-pub(crate) fn settings() -> Settings {
+/// La configuración de Tessera y, si no se puede leer, la de serie.
+pub fn settings() -> Settings {
     let own = paths::read_config(&paths::config()).and_then(|t| Settings::parse(&t));
     own.or_else(|_| Settings::parse(DEFAULT)).expect("la configuración de serie es válida")
 }
@@ -1409,8 +1421,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         if window.options.ask != 0 {
             program.on(Input::Asked(window.options.ask), &mut window);
         }
-        window.draw(program.as_mut());
-        window.advance(program.as_mut());
+        window.show(program.as_mut());
         FRAME.with(|f| *f.borrow_mut() = Some(Frame { window, program }));
         let _ = ShowWindow(hwnd, if zoomed { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
         // Si la abrió un atajo, nadie le ha cedido el primer plano.
@@ -1454,7 +1465,7 @@ unsafe fn pump() {
             if moving {
                 clock.tick();
                 ask(&|f| {
-                    f.window.step(f.program.as_mut());
+                    f.window.step();
                     true
                 });
             }

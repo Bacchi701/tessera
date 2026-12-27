@@ -1144,6 +1144,7 @@ impl Program for Tasks {
             Input::Text(_) => {}
             // Son de las ventanas con tablero.
             Input::Pointer(_) | Input::Release | Input::Wheel { .. } | Input::Dropped(_) => {}
+            Input::Front => {}
         }
     }
 
