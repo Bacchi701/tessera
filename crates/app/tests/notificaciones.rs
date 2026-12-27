@@ -223,6 +223,10 @@ fn iconos_de_notificacion() {
     let bar = win::taskbar().map(id).unwrap();
     until("los recibe otra vez", || state()["hosting"] == true && shown("Otro nombre") && shown("Tessera"));
     until("la barra nueva también se oculta", || !visible(bar));
+    // Mientras termina de arrancar se pone otra vez delante, y los programas hablan solo con él.
+    // Puede que nadie cambie de ventana en ese rato.
+    let over = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe { SetWindowPos(hwnd(bar), Some(HWND_TOPMOST), 0, 0, 0, 0, over) }.unwrap();
     let after = resident("Programa posterior", 4, None);
     until("uno más", || shown("Programa posterior"));
 
