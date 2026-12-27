@@ -11,6 +11,7 @@ lo demás, en un archivo de texto que se aplica al guardar.
 | Rainmeter | Barra y widgets declarativos con datos del sistema o de tus programas |
 | Windhawk | Vidrio, bordes, esquinas, barra de tareas propia y ajustes de Windows |
 | Administrador de tareas | El suyo, con las siete páginas del de Windows. Si quieres, ocupa su lugar; el de Windows sigue ahí y sale con Ctrl+Alt+Supr |
+| Calculadora de Windows | La suya, con las mismas páginas menos la de moneda, porque Tessera no usa la red. Si quieres, ocupa su lugar |
 | Fotos de Windows | Su visor, que se abre en un instante y no gasta nada mientras miras. Con cuál se abren tus fotos lo eliges en Windows |
 | WinDirStat, WizTree | Su mapa del disco, que enseña qué ocupa cada carpeta y cada archivo |
 
@@ -84,9 +85,21 @@ clic entra en una carpeta, `Retroceso` sale de ella y `F5` la lee otra vez. En �
 su carpeta, se copia su ruta o se manda a la Papelera, siempre con una pregunta antes. Si le
 sueltas encima una carpeta, mira solo esa.
 
+La **calculadora** tiene las páginas de la de Windows: estándar, científica, gráfica, programador,
+cuentas con fechas y los conversores. La operación se ve entera mientras la escribes y se corrige
+en cualquier sitio, y se calcula en el orden de siempre: 2 + 3 × 4 son 14. El historial (`Ctrl` +
+`H`) y la memoria (`Ctrl` + `M` guarda) duran lo que la ventana abierta: lo que calculas no se
+escribe en ningún archivo. `Alt` + `1`…`5` cambia de página y puedes tener varias abiertas.
+
+En «Gráfica» se escriben hasta ocho funciones de x. Se arrastra para moverla, la rueda la acerca
+hacia el puntero (con `Mayús`, solo a lo ancho), y al pasar por una curva se lee lo que vale. Un
+botón cambia las teclas por la lista de sus puntos notables: cortes con los ejes, máximos, mínimos y
+cruces con las demás. De la de Windows le faltan las desigualdades y las variables con un control
+deslizante.
+
 1. Descarga el zip de [Releases](https://github.com/Bacchi701/tessera/releases), extráelo
    en una carpeta fija y abre `tessera.exe`. Aparece un icono junto al reloj. Los
-   cinco ejecutables tienen que quedar en la misma carpeta. No están firmados, así que
+   seis ejecutables tienen que quedar en la misma carpeta. No están firmados, así que
    Windows puede pedir confirmación la primera vez.
 2. Para que arranque con Windows, marca «Iniciar con Windows» en el menú de ese icono.
 3. Lo que no está en los menús se cambia con «Editar la configuración», en el mismo sitio.
@@ -94,8 +107,10 @@ sueltas encima una carpeta, mira solo esa.
 4. Para actualizar, abre la versión nueva: cierra la que estaba y ocupa su lugar,
    también al arrancar con Windows. Si colocas programas de administrador y hay un ayudante
    nuevo, te ofrece cambiarlo; Windows pedirá confirmación.
-5. Tessera te pregunta una vez si su Administrador de tareas debe salir lo abras desde donde
-   lo abras. Se cambia en su menú, con «Ocupar el lugar de las herramientas de Windows».
+5. Tessera te pregunta una vez si su Administrador de tareas y su calculadora deben salir los
+   abras desde donde los abras. Se cambia en su menú, con «Ocupar el lugar de las herramientas de
+   Windows». En el menú Inicio de Windows sigue saliendo su calculadora; en el de Tessera, con el
+   botón derecho sobre la suya se abre la de Windows.
 6. Para abrir tus fotos con Tessera, botón derecho en la barra, **Personalizar**, «Con qué se
    abren las fotos». Se abre la pantalla de Windows, que es donde se elige, tipo por tipo.
 
@@ -107,6 +122,7 @@ sueltas encima una carpeta, mira solo esa.
 | `Windows` + `A` | Centro de control |
 | `Windows` + `X` | Herramientas de Windows |
 | `Ctrl` + `Mayús` + `Esc` | Administrador de tareas de Tessera |
+| Tecla de la calculadora | Calculadora de Tessera |
 | `Windows` + `1`…`9` | Abrir un programa de la barra; con `Mayús`, otra ventana suya |
 | `Windows` + flechas | Mover la ventana por el mosaico; hacia arriba, hasta que ocupa todo |
 | `Windows` + `Ctrl` + `←` `→` | Escritorio anterior o siguiente |
@@ -130,11 +146,11 @@ queda borrar la carpeta. `tesserac
 restore` hace lo mismo desde una terminal, salvo quitar esos dos, que piden permiso de
 administrador.
 
-Tessera es un único proceso. El Administrador de tareas, el visor de fotos y el mapa del disco son
-otros, solo mientras estén abiertos, y el que busca tus archivos, solo mientras buscas en el
-inicio. Si Tessera se cierra de forma inesperada, Windows lo nota y devuelve las ventanas y la
-barra por sí solo: de eso se ocupa una tarea del Programador de tareas, sin horario ni permisos de
-administrador, que Tessera crea la primera vez que se abre.
+Tessera es un único proceso. El Administrador de tareas, la calculadora, el visor de fotos y el
+mapa del disco son otros, solo mientras estén abiertos, y el que busca tus archivos, solo mientras
+buscas en el inicio. Si Tessera se cierra de forma inesperada, Windows lo nota y devuelve las
+ventanas y la barra por sí solo: de eso se ocupa una tarea del Programador de tareas, sin horario ni
+permisos de administrador, que Tessera crea la primera vez que se abre.
 
 ## Documentación
 
@@ -150,6 +166,9 @@ administrador, que Tessera crea la primera vez que se abre.
   [WinRust](https://github.com/HuhDept/WinRust) (MIT, © 2026 Lemxy). El Administrador de
   tareas, el visor de fotos y el mapa del disco toman los suyos como referencia, sin copiar su
   código.
+- La calculadora sigue las páginas, las medidas y el sitio de las teclas de la
+  [de Windows](https://github.com/microsoft/calculator) (MIT, © Microsoft), también sin copiar su
+  código.
 
 ## Compilar
 
@@ -158,6 +177,5 @@ cargo build --release
 ```
 
 La lógica (`crates/core`) se prueba en cualquier sistema con
-`cargo test -p tessera-core`. Las pruebas de `crates/app`, `crates/tareas`, `crates/fotos` y
-`crates/disco` abren ventanas reales y necesitan una sesión de Windows y los ejecutables ya
-compilados.
+`cargo test -p tessera-core`. Las pruebas de los demás abren ventanas reales y necesitan una sesión
+de Windows y los ejecutables ya compilados.

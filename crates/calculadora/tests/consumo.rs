@@ -156,6 +156,7 @@ fn cumple_las_metas() {
         away();
         // Solo tiene sentido que ocupe su lugar si gasta menos. Quietas, ninguna de las dos hace nada.
         assert!(still.ram < resting.ram && typing.own < busy.own, "{still:?} {typing:?} {resting:?} {busy:?}");
+        assert!(drawn.ram < stays.ram && swaying.ram < there.ram, "{drawn:?} {stays:?} {swaying:?} {there:?}");
         assert!(best < fastest, "{best} ms frente a {fastest} ms");
     }
     assert!(still.own <= 0.05 && still.ram <= 12.0, "{still:?}");

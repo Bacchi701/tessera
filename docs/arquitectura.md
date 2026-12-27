@@ -7,6 +7,8 @@ crates/app    Capa de Windows. Produce tessera.exe y tesserac.exe.
 crates/tareas El Administrador de tareas. Produce tessera-tareas.exe con las dos primeras.
 crates/fotos  El visor de fotos. Produce tessera-fotos.exe, también con ellas.
 crates/disco  El mapa del disco. Produce tessera-disco.exe, igual.
+crates/calculadora
+              La calculadora. Produce tessera-calculadora.exe, igual.
 ```
 
 `core` decide y `app` ejecuta. Los eventos de Windows solo se encolan; el hilo
@@ -37,6 +39,7 @@ termina:
 | Encargos del visor | Lo que dure borrar, imprimir, poner de fondo, elegir otra foto o abrirla con otro programa |
 | Mapa del disco | Mientras su ventana esté abierta. Es otro ejecutable, `tessera-disco.exe` |
 | Encargo del mapa | Lo que dure mandar algo a la Papelera |
+| Calculadora | Mientras su ventana esté abierta, uno por ventana. Es otro ejecutable, `tessera-calculadora.exe` |
 | Puente a las herramientas de Windows | Opcional. Un instante, al abrir una |
 | Ayudante de administrador | Opcional. Lo que tarda en colocar una ventana de administrador, o mientras tenga alguna oculta |
 
@@ -224,16 +227,41 @@ Papelera lo que se le pida.
 - **Límites comprobados** (`crates/disco/tests/consumo.rs`): 24 MB y 0,1 % de un núcleo con la
   carpeta de Windows entera ya leída, y lo mismo minimizado.
 
+## Calculadora
+
+Otro programa aparte con la misma ventana. Las cuentas y lo que se ve están en `core`, sin nada de
+Windows, y las que se escriben en el inicio de Tessera las hace el mismo código.
+
+- **Los números** (`number.rs`) son decimales de 38 cifras y se enseñan 16, o 32 en la científica.
+  Por eso 0,1 + 0,2 es 0,3, y 1 ÷ 3 × 3, 1. Las funciones (`math.rs`) se calculan con las mismas
+  cifras. En «Programador» son enteros de 8 a 64 bits (`bits.rs`).
+- **La operación** (`calc.rs`) es una fila de piezas que se calcula entera con cada tecla, y así se
+  puede corregir en cualquier sitio. Lo que está a medias también vale algo: si falta cerrar un
+  paréntesis, se cierra al final.
+- **Las gráficas** (`graph.rs`) usan los números del procesador, que para dibujar sobran
+  (`formula.rs`). La función se mira cada dos puntos de la ventana y más donde se dobla, con un
+  tope, y donde da un salto no se une. Un punto notable se afina hasta donde llegan los números, no
+  hasta donde se ve. Lo que pide el ratón se hace una vez por cuadro, aunque avise más veces.
+- **Comparada con otros programas**: las cuentas y las funciones, con `decimal` y `mpmath`, y los
+  conversores, con `pint`, todos de Python.
+- **Límites comprobados** (`crates/calculadora/tests/consumo.rs`): 12 MB y 0,05 % de un núcleo
+  quieta, también con una gráfica a la vista, y lo mismo minimizada.
+
 ## En el lugar de las herramientas de Windows
 
 Con «Ocupar el lugar de las herramientas de Windows» en el menú de Tessera, su Administrador
-de tareas sale también desde el menú Inicio de Windows, Windows+R u otro programa. Es un
-cambio para todo el equipo y lo confirma un administrador (`replace.rs`).
+de tareas y su calculadora salen también desde Windows+R u otro programa; el primero, además, desde
+el menú Inicio de Windows. Es un cambio para todo el equipo y lo confirma un administrador
+(`replace.rs`).
 
 - **Cómo.** El valor `Debugger` en `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image
   File Execution Options\taskmgr.exe`, lo mismo que hace «Replace Task Manager» en Process
   Explorer. No apunta a un programa de Tessera, sino al puente (`bridge.rs`): una copia de
   `tessera.exe` en Archivos de programa.
+- **La calculadora.** Hay otros programas que se llaman `calc.exe`, y ese valor los desviaría a
+  todos. Su clave lleva `UseFilter` y una parte por archivo, con su ruta entera
+  (`FilterFullPath`): los dos de Windows y ninguno más. El menú Inicio de Windows no abre
+  `calc.exe` sino la aplicación de la Tienda, que no pasa por aquí: desde ahí sigue saliendo.
 - **El puente** pregunta a la Tessera abierta, que contesta desde un hilo aparte aunque el
   resto esté ocupado. Si no dice que sí en 0,8 segundos, el puente abre el de Windows. No lo
   impiden Tessera cerrada, parada o borrada, otra cuenta ni el modo seguro.
@@ -241,7 +269,7 @@ cambio para todo el equipo y lo confirma un administrador (`replace.rs`).
   tiene permisos que el de Tessera nunca tiene. Lo mismo «Ejecutar como administrador» y F12.
 - **Al ponerlo** se comprueba que se abren los dos. Si algo falla se deshace, y si ya lo
   reemplazaba otro programa no se toca. Si un antivirus lo quita, no se vuelve a poner solo.
-- **El único caso malo** es que alguien borre `puente-1.exe` y deje el valor: el de Windows no
+- **El único caso malo** es que alguien borre `puente-2.exe` y deje el valor: el de Windows no
   se abre. Tessera lo nota al abrirla y ofrece dejarlo como estaba.
 
 ## Iconos de notificación
@@ -261,9 +289,10 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
 - **Sin inyección.** Los eventos de ventanas se reciben fuera de proceso.
 - **Teclado.** Los atajos usan `RegisterHotKey`, que solo entrega las combinaciones
   configuradas. La tecla Windows y Alt+Tab no se pueden registrar así y necesitan un
-  gancho (`input.rs`), igual que Ctrl+Mayús+Esc: reconoce esas teclas, deja pasar las demás sin guardarlas ni
-  registrarlas y se quita en los juegos. Con las cuatro opciones de `[keyboard]` y
-  `task_manager` de `[tools]` en `false`, y sin atajos tuyos en teclas que Windows se reserva, no se instala.
+  gancho (`input.rs`), igual que Ctrl+Mayús+Esc y la tecla de la calculadora: reconoce esas teclas,
+  deja pasar las demás sin guardarlas ni registrarlas y se quita en los juegos. Con las cuatro
+  opciones de `[keyboard]` y las dos primeras de `[tools]` en `false`, y sin atajos tuyos en teclas
+  que Windows se reserva, no se instala.
 - **Sin privilegios.** Tessera no se ejecuta como administrador ni instala servicios o
   controladores. Lo que pide esos permisos es opcional y Windows lo confirma cada vez: el
   ayudante y el puente. El ayudante opcional (`helper.rs`) sí es de administrador, pero solo
@@ -291,10 +320,14 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
   otros ni las que no estén en el equipo. En el registro no quedan sus nombres ni sus carpetas.
 - **Lo que hay en tus discos.** El mapa lee nombres y tamaños, y lo que ve se queda en su memoria
   hasta que lo cierras. No lo guarda ni apunta en el registro ningún nombre ni ninguna carpeta.
+- **Lo que calculas.** Las operaciones, el historial, la memoria y las funciones de la gráfica se van
+  al cerrar la ventana y no se escriben en ningún archivo. De una vez a otra solo se recuerdan la
+  página, las medidas elegidas y ajustes como los grados.
 - **Registro de Windows.** Solo escribe en una lista cerrada de valores del usuario
   actual y guarda antes el original. El visor se apunta aparte, en valores que son solo suyos
   (`photos.rs`). La excepción es el reemplazo de las herramientas de
-  Windows, que es del equipo entero: un solo valor por herramienta, y solo si no había otro.
+  Windows, que es del equipo entero: lo justo para desviar cada una, y solo si no había nada de
+  otro programa.
 - **Programas externos.** Solo se lanzan los de tu configuración, sin intérprete de
   comandos. Cualquiera que pueda editar ese archivo puede hacer que Tessera abra
   un programa, igual que con el inicio automático de Windows.

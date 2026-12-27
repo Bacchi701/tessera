@@ -25,6 +25,7 @@ jobs:
       tareas: ${{ steps.toca.outputs.tareas }}
       fotos: ${{ steps.toca.outputs.fotos }}
       disco: ${{ steps.toca.outputs.disco }}
+      calculadora: ${{ steps.toca.outputs.calculadora }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,18 +42,23 @@ jobs:
           ANTES: ${{ github.event.before }}
           AHORA: ${{ github.event.after }}
         run: |
-          tessera=si tareas=si fotos=si disco=si
+          tessera=si tareas=si fotos=si disco=si calculadora=si
           if [ "$BORRADOR" = true ] && cambios=$(git diff --name-only "$ANTES" "$AHORA"); then
             codigo=$(grep -vE '^(docs/|README\.md$|LICENCIAS\.txt$)' <<< "$cambios" || true)
             solo() { ! grep -qvE "^crates/($1)" <<< "$codigo"; }
-            if [ -z "$codigo" ]; then tessera=no tareas=no fotos=no disco=no
+            if [ -z "$codigo" ]; then tessera=no tareas=no fotos=no disco=no calculadora=no
             elif solo 'tareas/|core/src/(tasks|tasks_view|table|services|usage|startup)\.rs$'; then
-              tessera=no fotos=no disco=no
-            elif solo 'fotos/|core/src/(photo|photo_view)\.rs$'; then tessera=no tareas=no disco=no
-            elif solo 'disco/|core/src/(disk|disk_view|treemap)\.rs$'; then tessera=no tareas=no fotos=no
+              tessera=no fotos=no disco=no calculadora=no
+            elif solo 'fotos/|core/src/(photo|photo_view)\.rs$'; then tessera=no tareas=no disco=no calculadora=no
+            elif solo 'disco/|core/src/(disk|disk_view|treemap)\.rs$'; then
+              tessera=no tareas=no fotos=no calculadora=no
+            # Las cuentas en sí (`calc.rs` y lo que usa) las hace también el inicio.
+            elif solo 'calculadora/|core/src/(calculator|calc_view|almanac|units|graph)\.rs$'; then
+              tessera=no tareas=no fotos=no disco=no
             fi
           fi
-          printf '%s=%s\n' tessera $tessera tareas $tareas fotos $fotos disco $disco | tee -a "$GITHUB_OUTPUT"
+          printf '%s=%s\n' tessera $tessera tareas $tareas fotos $fotos disco $disco calculadora $calculadora |
+            tee -a "$GITHUB_OUTPUT"
 
   windows:
     name: Windows
@@ -85,6 +91,11 @@ jobs:
         run: cargo test --locked --release -p tessera-disco --no-fail-fast -- --nocapture
         env:
           RUST_BACKTRACE: 1
+      - name: Pruebas de la calculadora
+        if: ${{ !cancelled() && steps.compilar.outcome == 'success' && needs.nucleo.outputs.calculadora == 'si' }}
+        run: cargo test --locked --release -p tessera-calculadora --no-fail-fast -- --nocapture
+        env:
+          RUST_BACKTRACE: 1
       - name: Pruebas en el escritorio
         if: ${{ !cancelled() && steps.compilar.outcome == 'success' && needs.nucleo.outputs.tessera == 'si' }}
         run: cargo test --locked --release -p tessera --no-fail-fast -- --nocapture
@@ -102,4 +113,5 @@ jobs:
             target/release/tessera-tareas.exe
             target/release/tessera-fotos.exe
             target/release/tessera-disco.exe
+            target/release/tessera-calculadora.exe
           if-no-files-found: warn
