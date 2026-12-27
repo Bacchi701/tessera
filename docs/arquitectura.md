@@ -1,7 +1,7 @@
 # Arquitectura
 
 ```
-crates/core   Lógica pura: disposición, escritorios, configuración, widgets.
+crates/core   Lógica pura: disposición, escritorios, configuración, widgets y dibujo.
               Sin Windows y sin código unsafe. Se prueba en cualquier sistema.
 crates/app    Capa de Windows. Produce tessera.exe y tesserac.exe.
 crates/tareas El Administrador de tareas. Produce tessera-tareas.exe con las dos primeras.
@@ -102,10 +102,19 @@ uno dormido, de menos de 1 MB.
 - **Barra y paneles.** Solo se repinta y se entrega a Windows la zona que cambia. Una
   lista que se desplaza mueve lo que ya estaba pintado y pinta la franja que asoma.
   Cuando no se mueve nada no hay ningún temporizador de animación.
-- **Memoria.** La barra y los widgets se dibujan por CPU y solo cuando cambia el
-  resultado. Crear un dispositivo de GPU costaría decenas de MB para pintar unas
-  pocas veces por minuto. Cada panel carga lo suyo al abrirse y lo suelta entero al
-  cerrarse.
+- **Dibujo.** Todas las ventanas se pintan con el procesador, con código propio y solo cuando
+  cambia el resultado. Un dispositivo de GPU costaría decenas de MB para pintar unas pocas
+  veces por minuto. Direct2D sabe pintar sin ella, pero carga uno por programa: 3 MB y cuatro
+  hilos más, y al mover algo se llevaba ocho de cada diez partes del gasto.
+  - `core/paint.rs` pinta las cajas, los bordes, las curvas y las imágenes sobre la memoria de
+    la ventana. No tiene nada de Windows.
+  - `letters.rs` le pregunta a DirectWrite, que es quien coloca las letras en Windows, dónde va
+    cada una y qué tapa, y lo guarda. Volver a pintar un texto es poner manchas ya hechas.
+  - Tiene que verse como lo deja Direct2D, y las pruebas comparan los textos con él punto por
+    punto. Se aparta en tres cosas, a propósito: los bordes que caen entre dos puntos se tapan
+    con su parte exacta, las líneas se doblan y acaban en redondo, y los emojis salen a color
+    pero sin degradados, que piden cargarlo entero.
+- **Memoria.** Cada panel carga lo suyo al abrirse y lo suelta entero al cerrarse.
 - **Juegos.** Con una ventana a pantalla completa se detienen temporizadores,
   dibujo y animaciones, y se oculta la barra de ese monitor con su vidrio. También con la
   sesión bloqueada o la pantalla apagada. El ahorro de batería quita las animaciones.
@@ -350,6 +359,7 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
 | --- | --- |
 | Rust con Win32 directo | Sin runtime ni recolector de basura; el ejecutable es pequeño |
 | Interfaz dibujada por CPU | Pintarla con la GPU pide un dispositivo propio y decenas de MB; aquí se pinta pocas veces. El compositor de Windows solo se usa para el vidrio, que no lo necesita |
+| Biblioteca de dibujo propia | Direct2D por CPU gastaba varias veces más por cuadro y 3 MB en cada programa. Lo que hace falta son seis formas y poner letras |
 | Vigilar con el Programador de tareas | Ya está en marcha en todos los equipos. Un guardián propio era un proceso más a la vista para no hacer nada |
 | No inyectar código | Estabilidad con cada actualización de Windows y compatibilidad con los sistemas antitrampas. A cambio, no se puede modificar el Explorador por dentro |
 | Ocultar ventanas de otros escritorios | Desaparecen de la barra de tareas y no consumen dibujo. Exige la recuperación descrita arriba |

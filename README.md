@@ -169,6 +169,10 @@ permisos de administrador, que Tessera crea la primera vez que se abre.
 - La calculadora sigue las páginas, las medidas y el sitio de las teclas de la
   [de Windows](https://github.com/microsoft/calculator) (MIT, © Microsoft), también sin copiar su
   código.
+- La corrección del color de las letras es la de
+  [Windows Terminal](https://github.com/microsoft/terminal) (MIT, © Microsoft).
+
+Los avisos de lo que lleva dentro están en [LICENCIAS.txt](LICENCIAS.txt).
 
 ## Compilar
 

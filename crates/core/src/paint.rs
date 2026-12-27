@@ -556,7 +556,7 @@ impl Tone {
     /// Lo que deja una letra de este color según lo que tape de cada punto.
     ///
     /// Es lo que hace Windows con las letras en gris. La fórmula y los números son los que usa
-    /// Windows Terminal (`dwrite_helpers`, MIT, © Microsoft Corporation).
+    /// Windows Terminal (`dwrite_helpers`, MIT, © Microsoft Corporation; aviso en LICENCIAS.txt).
     pub fn table(&self, color: Color) -> Inks {
         const RATIOS: [[f32; 4]; 13] = [
             [0.0, 0.0, 0.0, 0.0],
