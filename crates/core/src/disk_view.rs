@@ -57,6 +57,25 @@ pub struct Row {
     pub note: String,
 }
 
+impl Row {
+    /// Es lo mismo, aunque ahora ocupe otra cosa.
+    pub fn is(&self, other: &Row) -> bool {
+        (self.at, self.item.what, &self.item.name) == (other.at, other.item.what, &other.item.name)
+    }
+}
+
+/// Lo que hay en una caja del mapa de la carpeta `top`.
+pub fn row(cells: &[Cell], n: usize, top: Id) -> Row {
+    let at = cells[n].from.map(|f| cells[f].item.what);
+    let at = if let Some(What::Folder(id)) = at { id } else { top };
+    Row { item: cells[n].item.clone(), at, note: String::new() }
+}
+
+/// En qué caja está.
+pub fn cell(cells: &[Cell], top: Id, of: &Row) -> Option<usize> {
+    (0..cells.len()).find(|n| cells[*n].item.what == of.item.what && row(cells, *n, top).is(of))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Stage {
     #[default]
@@ -604,6 +623,25 @@ pub enum Way {
     Out(RectF),
 }
 
+impl Way {
+    /// Dónde va cada mapa por el camino y cuánto se ve: el que se deja y el que llega, que va encima.
+    /// `t` es de 0 a 1.
+    pub fn at(self, room: (f32, f32), t: f32) -> [(RectF, f32); 2] {
+        let whole = RectF::new(0.0, 0.0, room.0, room.1);
+        let [old, new] = match self {
+            Way::Fade => [whole, whole],
+            Way::In(cell) => zoom(cell, room, t),
+            Way::Out(cell) => {
+                let [outer, inner] = zoom(cell, room, 1.0 - t);
+                [inner, outer]
+            }
+        };
+        // El que se va se queda entero hasta que el otro lo tapa a medias: si no, entre los dos se
+        // vería el fondo.
+        [(old, (2.0 * (1.0 - t)).min(1.0)), (new, t)]
+    }
+}
+
 /// De cada mapa, su carpeta con todas las que la contienen, desde la raíz, y sus cajas.
 pub fn way(from: (&[Id], &[Cell]), to: (&[Id], &[Cell])) -> Way {
     // La caja más honda de las que llevan de una a la otra.
@@ -1019,6 +1057,51 @@ mod tests {
         assert_eq!(go(&[0], &[0, 3]), Way::Fade);
         assert_eq!(go(&[0, 2], &[0, 1]), Way::Fade);
         assert_eq!(go(&[0], &[0]), Way::Fade);
+    }
+
+    #[test]
+    fn una_caja_se_encuentra_otra_vez_aunque_cambie_de_tamano() {
+        let file =
+            |name: &str, size| Piece { what: What::File(Kind::Other), name: name.as_bytes().into(), size, files: 1 };
+        let dir = |id, size| Piece { what: What::Folder(id), name: b"c".as_slice().into(), size, files: 2 };
+        // Dentro de la 7 hay uno que se llama como el de fuera.
+        let cells =
+            treemap::nest(RectF::new(0.0, 0.0, 700.0, 480.0), vec![dir(7, 600), file("a.bin", 300)], &mut |_| {
+                vec![file("a.bin", 400), file("b.bin", 200)]
+            });
+        assert_eq!(cells.len(), 4);
+        for (n, c) in cells.iter().enumerate() {
+            let r = row(&cells, n, 3);
+            assert_eq!((&r.item, r.at), (&c.item, if c.from.is_some() { 7 } else { 3 }));
+            let mut later = r.clone();
+            (later.item.size, later.item.files) = (1, 50);
+            assert!(r.is(&later));
+            assert_eq!(cell(&cells, 3, &later), Some(n));
+            assert_eq!(cells.iter().enumerate().filter(|(m, _)| row(&cells, *m, 3).is(&r)).count(), 1);
+        }
+    }
+
+    #[test]
+    fn un_mapa_da_paso_a_otro_sin_que_se_vea_el_fondo() {
+        let (room, cell) = ((700.0, 480.0), RectF::new(100.0, 50.0, 200.0, 120.0));
+        let whole = RectF::new(0.0, 0.0, room.0, room.1);
+        let near = |a: RectF, b: RectF| [a.x - b.x, a.y - b.y, a.w - b.w, a.h - b.h].iter().all(|d| d.abs() < 0.01);
+        for (way, from) in [(Way::Fade, whole), (Way::In(cell), cell), (Way::Out(cell), whole)] {
+            let [(old, seen), (new, hidden)] = way.at(room, 0.0);
+            assert!(near(old, whole) && (seen, hidden) == (1.0, 0.0), "{way:?} {old:?}");
+            if !matches!(way, Way::Out(_)) {
+                assert!(near(new, from), "{way:?} {new:?}");
+            }
+            let [(old, hidden), (new, seen)] = way.at(room, 1.0);
+            assert!(near(new, whole) && (seen, hidden) == (1.0, 0.0), "{way:?} {new:?}");
+            if let Way::Out(cell) = way {
+                assert!(near(old, cell), "{old:?}");
+            }
+            for i in 0..=20 {
+                let [(_, a), (_, b)] = way.at(room, i as f32 / 20.0);
+                assert!((1.0 - a) * (1.0 - b) < 0.15, "{i}: {a} y {b}");
+            }
+        }
     }
 
     #[test]
