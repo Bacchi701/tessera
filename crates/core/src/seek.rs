@@ -262,6 +262,11 @@ impl Seek {
         }
     }
 
+    /// Aún no se ha buscado nada.
+    pub fn is_idle(&self) -> bool {
+        self.finder.is_none()
+    }
+
     /// Lo que hay que marcar en la hoja.
     pub fn finder(&self) -> Option<&Finder> {
         self.finder.as_ref().filter(|_| matches!(self.tool, Some(Tool::Find | Tool::Replace)))

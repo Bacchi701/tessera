@@ -181,18 +181,21 @@ impl Writer {
         self.open = false;
     }
 
-    /// Cambia varias partes, en orden y sin pisarse, de una vez.
-    pub fn change(&mut self, places: impl IntoIterator<Item = Range<usize>>, new: &str) {
+    /// Cambia varias partes, en orden y sin pisarse, de una vez. Devuelve dónde queda lo que había en `at`.
+    pub fn change(&mut self, places: impl IntoIterator<Item = Range<usize>>, new: &str, at: usize) -> usize {
         let places: Vec<_> = places.into_iter().collect();
         if places.is_empty() {
-            return;
+            return at;
         }
         let new = self.fit(new);
-        // Cada cambio de antes del cursor lo mueve, y uno que lo tenga dentro lo deja al final.
-        let head = self.pick.head;
-        let before = places.iter().take_while(|r| r.start < head);
-        let head = before.fold(head, |to, r| to + new.len() - r.len().min(head - r.start));
+        // A un sitio lo mueve cada cambio de antes de él, y uno que lo tenga dentro lo deja al final.
+        let moved = |at: usize| {
+            let before = places.iter().take_while(|r| r.start < at);
+            before.fold(at, |to, r| to + new.len() - r.len().min(at - r.start))
+        };
+        let (head, at) = (moved(self.pick.head), moved(at));
         self.swap(self.text.with(places, &new), Pick { from: head, head });
+        at
     }
 
     /// Lleva lo elegido a otro sitio, y lo deja elegido.
@@ -212,12 +215,12 @@ impl Writer {
         self.swap(text, Pick { from, head: from + what.len() });
     }
 
-    /// Cambia con qué acaban las líneas, todas.
-    pub fn set_eol(&mut self, eol: Eol) {
+    /// Cambia con qué acaban las líneas, todas. Devuelve dónde queda lo que había en `at`.
+    pub fn set_eol(&mut self, eol: Eol, at: usize) -> usize {
         self.eol = eol;
         let other = self.text.ends().filter(|(_, e)| *e != eol);
         let places: Vec<_> = other.map(|(at, e)| at..at + e.text().len()).collect();
-        self.change(places, "\n");
+        self.change(places, "\n", at)
     }
 
     fn turn(&mut self, back: bool) {
@@ -493,13 +496,14 @@ mod tests {
     fn varias_partes_se_cambian_de_una_vez() {
         let mut w = writer("uno dos uno dos uno");
         w.go(12, false);
-        w.change([0..3, 8..11, 16..19], "cuatro");
+        // En medio de una parte que cambia, al final de ella.
+        assert_eq!(w.change([0..3, 8..11, 16..19], "cuatro", 9), 17);
         assert_eq!((all(&w).as_str(), w.picked()), ("cuatro dos cuatro dos cuatro", 18..18));
         assert!(w.undo() && !w.can_undo());
         assert_eq!((all(&w).as_str(), w.picked()), ("uno dos uno dos uno", 12..12));
         w.redo();
         assert_eq!(all(&w), "cuatro dos cuatro dos cuatro");
-        w.change([], "nada");
+        assert_eq!(w.change([], "nada", 9), 9);
         w.undo();
         assert!(!w.can_undo(), "no cambiar nada no es un paso");
     }
@@ -526,7 +530,7 @@ mod tests {
         let mut w = writer("a\r\nb\nc\rd\r\n");
         assert_eq!(w.eol(), Eol::Crlf);
         w.go(5, false);
-        w.set_eol(Eol::Lf);
+        w.set_eol(Eol::Lf, 0);
         assert_eq!((all(&w).as_str(), w.eol(), w.head()), ("a\nb\nc\nd\n", Eol::Lf, 4));
         typed(&mut w, "\n");
         assert_eq!(all(&w), "a\nb\n\nc\nd\n");
@@ -535,7 +539,7 @@ mod tests {
         assert_eq!((all(&w).as_str(), w.eol()), ("a\r\nb\nc\rd\r\n", Eol::Crlf));
         // Sin ninguna línea, vale para las que vengan.
         let mut w = writer("");
-        w.set_eol(Eol::Cr);
+        w.set_eol(Eol::Cr, 0);
         typed(&mut w, "a\nb");
         assert_eq!(all(&w), "a\rb");
     }
@@ -570,7 +574,7 @@ mod tests {
                     1 => w.go(at, true),
                     2 => w.put(part),
                     3 => w.bring(at, d.below(2) == 0),
-                    4 => w.set_eol([Eol::Crlf, Eol::Lf, Eol::Cr][d.below(3)]),
+                    4 => drop(w.set_eol([Eol::Crlf, Eol::Lf, Eol::Cr][d.below(3)], 0)),
                     5 => {
                         w.send();
                         w.sent(true);

@@ -261,17 +261,42 @@ impl Pad {
         self.hand = Hand::Idle;
     }
 
-    /// Cambia varias partes de una vez. El cursor se queda a la misma altura.
-    pub fn change(&mut self, places: Vec<Range<usize>>, new: &str, t: &dyn Typist) {
-        let from = self.spot();
-        let y = self.view(t).place(from).map(|(_, y)| y);
+    /// Elige todo. Lo que se ve no se mueve.
+    pub fn all(&mut self) {
+        self.place(0.into(), false);
+        self.place(self.writer.text().len().into(), true);
+        self.hand = Hand::Idle;
+    }
+
+    /// Lleva la barra a un sitio, de 0 a 1.
+    pub fn jump(&mut self, to: f32, t: &dyn Typist) {
         self.stop();
-        self.writer.change(places, new);
+        self.view(t).drag(to);
+    }
+
+    /// Cambia varias partes de una vez.
+    pub fn change(&mut self, places: Vec<Range<usize>>, new: &str, t: &dyn Typist) {
+        self.steady(t, |w, at| w.change(places, new, at));
+    }
+
+    /// Cambia con qué acaban las líneas.
+    pub fn set_eol(&mut self, eol: Eol, t: &dyn Typist) {
+        self.steady(t, |w, at| w.set_eol(eol, at));
+    }
+
+    /// Cambia muchas cosas a la vez. El renglón del cursor se queda a la misma altura y, si no se ve, el
+    /// primero de los que se ven. `change` dice dónde queda lo que había en un sitio.
+    fn steady(&mut self, t: &dyn Typist, change: impl FnOnce(&mut Writer, usize) -> usize) {
+        let head = self.spot();
+        let v = self.view(t);
+        let (at, y) = match v.place(head) {
+            Some((_, y)) => (head.at, y),
+            None => (v.seen()[0].piece.at.start, v.seen()[0].y),
+        };
+        self.stop();
+        let to = change(&mut self.writer, at);
         (self.late, self.goal, self.hand) = (false, None, Hand::Idle);
-        if let Some(y) = y {
-            let to = self.spot();
-            self.view(t).show(to, y);
-        }
+        self.view(t).show(to.into(), y);
     }
 
     /// El sitio más cercano a un punto, y la letra. También si el punto está en ella.
@@ -651,6 +676,76 @@ mod tests {
         assert!(!p.step(0.0, T) && p.caret(T).is_none(), "la rueda no mueve el cursor");
         p.write("x", T);
         assert_eq!(p.caret(T).unwrap().y, 0.0, "pero escribir vuelve a él");
+    }
+
+    #[test]
+    fn elegir_todo_no_mueve_lo_que_se_ve() {
+        let mut p = pad(&"línea\r\n".repeat(100));
+        p.wheel(400.0, 0.0, 0.0);
+        p.step(0.0, T);
+        let top = p.view(T).seen()[0].piece.at.start;
+        p.all();
+        assert_eq!((p.writer.picked(), p.writer.head()), (0..800, 800));
+        assert_eq!((top, p.view(T).seen()[0].piece.at.start), (160, 160));
+        // Ni al pintarlo, ni si sobra un clic a medias.
+        p.press((0.0, 0.0), 1, false, T);
+        p.all();
+        p.drag((50.0, 50.0), T);
+        assert_eq!((p.writer.picked(), p.view(T).seen()[0].piece.at.start), (0..800, 160));
+    }
+
+    #[test]
+    fn cambiar_los_saltos_no_mueve_nada() {
+        let mut p = pad(&"línea\r\n".repeat(100));
+        p.go(Bottom, false, T);
+        p.go(Rows(-3), false, T);
+        p.go(Right, true, T);
+        let place = |p: &mut Pad| {
+            let s = p.spot();
+            (p.view(T).place(s), p.writer.text().line_at(s.at))
+        };
+        let before = place(&mut p);
+        assert!(before.0.is_some());
+        p.set_eol(Eol::Lf, T);
+        assert_eq!((p.writer.text().len(), p.writer.eol()), (700, Eol::Lf));
+        assert_eq!(place(&mut p), before);
+        // Aunque no haya ninguno, los que se escriban serán así.
+        let mut p = pad("a");
+        p.set_eol(Eol::Cr, T);
+        p.write("\n", T);
+        assert_eq!(seen(&p), "\r|a");
+    }
+
+    #[test]
+    fn cambiar_muchas_cosas_no_mueve_lo_que_se_mira() {
+        // El cursor está arriba del todo, y se mira más abajo.
+        let mut p = pad(&"línea uno\r\n".repeat(100));
+        p.wheel(410.0, 0.0, 0.0);
+        p.step(0.0, T);
+        let top = |p: &mut Pad| {
+            let (at, y) = (p.view(T).seen()[0].piece.at.start, p.view(T).seen()[0].y);
+            (p.writer.text().line_at(at), y)
+        };
+        assert_eq!(top(&mut p), (20, -10));
+        p.set_eol(Eol::Lf, T);
+        assert_eq!(top(&mut p), (20, -10));
+        let all = (0..100).map(|i| i * 11 + 7..i * 11 + 10);
+        p.change(all.collect(), "muchos", T);
+        assert_eq!((top(&mut p), &*p.writer.text().read(0..28)), ((20, -10), "línea muchos\nlínea muchos\n"));
+    }
+
+    #[test]
+    fn la_barra_lleva_a_un_sitio() {
+        let mut p = pad(&"línea\r\n".repeat(100));
+        // Lo que quedara por desplazarse se olvida.
+        p.wheel(400.0, 0.0, 1.0);
+        p.step(0.1, T);
+        p.jump(1.0, T);
+        assert_eq!(p.view(T).bar().unwrap().0, 1.0);
+        assert!(!p.step(0.2, T));
+        assert_eq!(p.view(T).bar().unwrap().0, 1.0);
+        p.jump(0.0, T);
+        assert_eq!((p.view(T).bar().unwrap().0, p.writer.head()), (0.0, 0));
     }
 
     #[test]

@@ -8,6 +8,7 @@ use crate::codec::{Code, Contents, Kind};
 use crate::pad::Pad;
 use crate::text::{Eol, Text};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// Cómo estaba un archivo: cuándo se cambió y lo que medía.
@@ -379,12 +380,20 @@ impl Docs {
     /// El nombre de cada una y, si hay otra que se llame igual, el de su carpeta.
     pub fn labels(&self) -> Vec<(String, Option<String>)> {
         let names: Vec<_> = self.all.iter().map(|d| (d.name(), d.path.as_deref())).collect();
-        let folder = |i: usize, name: &str, path: Option<&str>| {
-            let others = names.iter().enumerate().filter(|(j, _)| *j != i);
-            let is_twice = others.map(|(_, o)| o).any(|o| o.1.is_some() && is_same(&o.0, name));
-            path.filter(|_| is_twice).map(|p| split(split(p).0).1.to_string())
+        let mut times = HashMap::new();
+        for (name, _) in names.iter().filter(|n| n.1.is_some()) {
+            *times.entry(name.to_lowercase()).or_insert(0) += 1;
+        }
+        let label = |(name, path): (String, Option<&str>)| {
+            let path = path.filter(|_| times[&name.to_lowercase()] > 1);
+            let folder = path.map(|p| split(split(p).0).1.to_string());
+            (name, folder)
         };
-        names.iter().enumerate().map(|(i, (name, path))| (name.clone(), folder(i, name, *path))).collect()
+        names.into_iter().map(label).collect()
+    }
+
+    pub fn get(&mut self, id: u64) -> Option<&mut Doc> {
+        self.all.iter_mut().find(|d| d.id == id)
     }
 
     /// En qué puesto está una.
