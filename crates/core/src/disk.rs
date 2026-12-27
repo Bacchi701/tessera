@@ -167,12 +167,15 @@ impl Largest {
         Self { most, heap: BinaryHeap::new() }
     }
 
-    /// Uno de ese tamaño entraría.
-    pub fn wants(&self, size: u64) -> bool {
-        self.heap.len() < self.most || self.heap.peek().is_some_and(|l| l.0.size < size)
+    /// Lo que tiene que ocupar otro para entrar. Lo que no ocupa nada no entra.
+    pub fn least(&self) -> u64 {
+        self.heap.peek().filter(|_| self.heap.len() >= self.most).map_or(1, |l| l.0.size + 1)
     }
 
     pub fn add(&mut self, size: u64, at: Id, name: &[u8]) {
+        if size < self.least() {
+            return;
+        }
         self.heap.push(Reverse(Large { size, at, name: name.into() }));
         if self.heap.len() > self.most {
             self.heap.pop();
@@ -286,17 +289,17 @@ mod tests {
     #[test]
     fn se_queda_con_los_mas_grandes() {
         let mut l = Largest::new(3);
+        l.add(0, 4, b"nada");
+        assert_eq!((l.least(), l.sorted().len()), (1, 0));
         for (size, name) in [(5, "e"), (9, "a"), (1, "z"), (7, "c"), (8, "b"), (2, "y")] {
-            if l.wants(size) {
-                l.add(size, 4, name.as_bytes());
-            }
+            l.add(size, 4, name.as_bytes());
         }
         let all: Vec<_> = l.sorted().iter().map(|f| (f.size, String::from_utf8_lossy(&f.name).to_string())).collect();
         assert_eq!(all, [(9, "a".into()), (8, "b".into()), (7, "c".into())]);
-        assert!(!l.wants(7) && l.wants(8));
+        assert_eq!(l.least(), 8);
         // Los de una carpeta que ya no está.
         l.keep(|f| f.size != 8);
-        assert!(l.wants(1) && l.sorted().len() == 2);
+        assert_eq!((l.least(), l.sorted().len()), (1, 2));
     }
 
     #[test]

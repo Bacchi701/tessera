@@ -12,6 +12,7 @@ pub mod command;
 pub mod config;
 pub mod cpu;
 pub mod disk;
+pub mod disk_view;
 pub mod edit;
 pub mod files;
 pub mod geom;
