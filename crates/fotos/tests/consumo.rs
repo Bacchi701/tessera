@@ -18,31 +18,6 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, w};
 
-/// Por ciento de un núcleo del programa y del compositor de Windows, y MB propios.
-#[derive(Debug)]
-struct Cost {
-    own: f64,
-    dwm: f64,
-    ram: f64,
-}
-
-impl std::fmt::Display for Cost {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{:.2} % de un núcleo y {:.1} MB; Windows al componerlo, {:.2} %", self.own, self.ram, self.dwm)
-    }
-}
-
-/// Lo que gastan entre todos mientras se hace algo.
-fn cost(pids: &[u32], during: impl FnOnce()) -> Cost {
-    let dwm = compositor();
-    let now = || (pids.iter().map(|p| cpu_ms(*p)).sum::<f64>(), cpu_ms(dwm));
-    let (before, start) = (now(), Instant::now());
-    during();
-    let (after, tenths) = (now(), start.elapsed().as_secs_f64() * 10.0);
-    let ram = pids.iter().map(|p| memory(*p)).sum();
-    Cost { own: (after.0 - before.0) / tenths, dwm: (after.1 - before.1) / tenths, ram }
-}
-
 /// La foto está en la pantalla, donde sea: se ven sus cuatro colores.
 fn seen() -> bool {
     let screen = win::screens()[0].full;
@@ -100,14 +75,14 @@ fn cumple_las_metas() {
     for _ in 0..4 {
         until("sin foto", || !seen());
         let start = Instant::now();
-        let t = Fotos::start(DEFAULT, Some(&photo));
+        let t = Aparte::fotos(DEFAULT, Some(&photo));
         until("la foto", seen);
         best = best.min(start.elapsed().as_millis());
         drop(t);
     }
     println!("desde abrir hasta ver la foto: {best} ms");
 
-    let t = Fotos::start(DEFAULT, Some(&photo));
+    let t = Aparte::fotos(DEFAULT, Some(&photo));
     let pid = [t.child.id()];
     until("la foto", seen);
     let first = cost(&pid, quiet(2));
