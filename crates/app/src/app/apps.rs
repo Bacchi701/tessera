@@ -140,13 +140,15 @@ impl App {
         self.owners.retain(|h, _| shown.contains(h));
         self.calls.retain(|h, _| shown.contains(h));
 
+        let photos = if self.settings.spanish { "Fotos" } else { "Photos" };
         let entry = |index: &Index, key: String| {
             // Lo que no está en la lista se abre por su ruta, si es eso lo que se sabe.
             let (name, launch) = match index.by_id(&key).map(|i| &index.apps[i]) {
                 Some(a) => (a.name.clone(), programs::address(&a.id)),
                 None if key.contains(PATH) => {
-                    let stem = Path::new(&key).file_stem().unwrap_or_default();
-                    (stem.to_string_lossy().to_string(), key.clone())
+                    let stem = Path::new(&key).file_stem().unwrap_or_default().to_string_lossy();
+                    let name = if stem == "tessera-fotos" { photos.into() } else { stem.to_string() };
+                    (name, key.clone())
                 }
                 None => Default::default(),
             };
