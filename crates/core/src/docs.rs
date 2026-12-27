@@ -223,6 +223,10 @@ pub struct Docs {
     doubts: Vec<Question>,
     /// Los archivos que se han abierto o guardado, para la lista de recientes.
     pub used: Vec<String>,
+    /// Las que se acaban de leer porque se han querido abrir, y no porque estuvieran abiertas.
+    pub opened: Vec<u64>,
+    /// Lo no guardado se recuerda de una vez para otra.
+    pub keeps: bool,
     /// De las que hay que preguntar dónde se guardan. Se está preguntando por la primera.
     names: Vec<u64>,
     /// Las que se están cerrando.
@@ -337,6 +341,8 @@ impl Docs {
             asks: vec![],
             doubts: vec![],
             used: vec![],
+            opened: vec![],
+            keeps: true,
             names: vec![],
             leaving: vec![],
             quits: None,
@@ -381,7 +387,8 @@ impl Docs {
         names.iter().enumerate().map(|(i, (name, path))| (name.clone(), folder(i, name, *path))).collect()
     }
 
-    fn place(&self, id: u64) -> Option<usize> {
+    /// En qué puesto está una.
+    pub fn place(&self, id: u64) -> Option<usize> {
         self.all.iter().position(|d| d.id == id)
     }
 
@@ -486,7 +493,7 @@ impl Docs {
         let d = &mut self.all[i];
         // Lo que ya se está viendo no hay que volver a preguntarlo la próxima vez.
         d.is_odd |= c.text.contains('\0');
-        let (text, is_first) = (Text::new(c.text), !d.is_ready());
+        let (text, is_first, is_new) = (Text::new(c.text), !d.is_ready(), d.mark.is_none());
         if is_first || d.errand.kind.is_some() {
             let place = d.place();
             d.pad.load(text);
@@ -502,6 +509,7 @@ impl Docs {
         d.notice = c.is_damaged.then_some(Notice::Damaged);
         if is_first {
             self.used.extend(d.path.clone());
+            self.opened.extend(is_new.then_some(d.id));
             self.save_now(i);
         }
     }
@@ -686,7 +694,8 @@ impl Docs {
     }
 
     /// Cierra la ventana. Si no se va a recordar lo que hay, pregunta antes.
-    pub fn quit(&mut self, keeps: bool) {
+    pub fn quit(&mut self) {
+        let keeps = self.keeps;
         let stays = |d: &&Doc| self.is_busy(d) || !keeps && !d.is_clean();
         self.leaving = self.all.iter().filter(stays).map(|d| d.id).collect();
         self.quits = Some(keeps);
@@ -840,17 +849,21 @@ impl Docs {
         }
     }
 
-    /// Lo que se recordaría de cada una.
+    /// Lo que se recordaría de cada una. Si no se quiere recordar nada, lo que aún no se ha leído y solo
+    /// está aparte.
     fn list(&self) -> Vec<Item> {
-        let all = self.all.iter().filter(|d| !d.is_ready() || d.path.is_some() || !d.is_clean());
-        all.map(|d| (d.id, d.path.clone(), d.code, d.is_clean())).collect()
+        let has = |d: &&Doc| match self.keeps {
+            true => !d.is_ready() || d.path.is_some() || !d.is_clean(),
+            false => !d.is_ready() && d.aside.is_some(),
+        };
+        self.all.iter().filter(has).map(|d| (d.id, d.path.clone(), d.code, d.is_clean())).collect()
     }
 
     /// Lo que ocupa lo que falta por apuntar aparte, si falta algo.
     pub fn unkept(&self) -> Option<usize> {
         let is_new = |d: &&Doc| {
             let stamp = d.aside.as_ref().and_then(|a| a.stamp);
-            d.is_ready() && !d.is_clean() && stamp != Some(d.pad.writer.text().stamp())
+            self.keeps && d.is_ready() && !d.is_clean() && stamp != Some(d.pad.writer.text().stamp())
         };
         let mut texts = self.all.iter().filter(is_new).map(|d| d.pad.writer.text().len()).peekable();
         let is_some = texts.peek().is_some() || self.list() != self.listed || !self.trash.is_empty();
@@ -865,7 +878,7 @@ impl Docs {
             if !d.is_ready() {
                 continue;
             }
-            if d.is_clean() {
+            if d.is_clean() || !self.keeps {
                 self.trash.extend(d.aside.take().map(|a| a.name));
                 continue;
             }
@@ -1168,8 +1181,14 @@ mod tests {
             (session, n)
         }
 
+        fn quit(&mut self, keeps: bool) {
+            self.d.keeps = keeps;
+            self.d.quit();
+        }
+
         /// Se cierra de golpe y se vuelve a abrir.
         fn again(&mut self) {
+            self.d.keeps = true;
             let (session, _) = self.keep();
             self.late.clear();
             self.clock += 1;
@@ -1523,14 +1542,14 @@ mod tests {
         let mut w = World::new(FILES);
         w.open(&[UNO]);
         w.write_in("!");
-        w.d.quit(true);
+        w.quit(true);
         w.serve();
         assert!(w.closed && w.doubt().is_none(), "se recuerda: no hace falta preguntar");
         w.closed = false;
         w.d.add();
         w.write_in("nota");
         w.open(&[DOS]);
-        w.d.quit(false);
+        w.quit(false);
         w.serve();
         assert_eq!((w.doubt(), w.d.at()), (Some(Doubt::Unsaved), 0));
         w.answer(Answer::Discard);
@@ -1538,7 +1557,7 @@ mod tests {
         // Si al final no se cierra, no se ha perdido nada de lo que se iba a dejar.
         w.answer(Answer::Cancel);
         assert_eq!((w.tabs(), w.closed), (vec!["*uno.txt".into(), "*nota".into(), "dos.txt".into()], false));
-        w.d.quit(false);
+        w.quit(false);
         w.serve();
         w.answer(Answer::Discard);
         w.names = vec![("C:\\nota.txt", UTF8)];
@@ -1839,6 +1858,52 @@ mod tests {
     }
 
     #[test]
+    fn si_no_se_quiere_recordar_no_queda_nada_aparte() {
+        let mut w = World::new(FILES);
+        w.write_in("nota");
+        w.open(&[UNO]);
+        w.write_in("!");
+        assert_eq!(w.keep().1, 2);
+        w.d.keeps = false;
+        assert_eq!(w.d.unkept(), Some(0), "hay algo que borrar");
+        assert_eq!((w.keep().0.tabs, w.asides.len(), w.d.unkept()), (vec![], 0, None));
+        w.write_in("?");
+        assert_eq!(w.d.unkept(), None);
+        // Al volver a quererlo se apunta entero.
+        w.d.keeps = true;
+        assert_eq!((w.d.unkept(), w.keep().1, w.asides.len()), (Some(14), 2, 2));
+        // Lo que no se ha llegado a leer solo está aparte: se queda hasta que se vea. Un archivo, no.
+        w.open(&[DOS]);
+        w.d.show(1);
+        w.again();
+        w.d.keeps = false;
+        assert_eq!((w.keep().0.tabs.len(), w.asides.len(), w.d.unkept()), (1, 1, None));
+        w.d.show(0);
+        w.serve();
+        assert_eq!((w.text().as_str(), w.keep().0.tabs, w.asides.len()), ("nota", vec![], 0));
+    }
+
+    #[test]
+    fn se_sabe_cuales_se_acaban_de_abrir() {
+        let mut w = World::new(FILES);
+        w.open(&[UNO]);
+        let id = w.d.now().id;
+        assert_eq!(std::mem::take(&mut w.d.opened), [id]);
+        // Las que ya estaban, no, ni aunque se vuelvan a leer.
+        w.open(&[UNO]);
+        w.d.read_as(ANSI.kind);
+        w.put(UNO, b"otra cosa");
+        w.look();
+        assert_eq!((w.text().as_str(), w.d.opened.as_slice()), ("otra cosa", &[][..]));
+        w.again();
+        assert_eq!((w.text().as_str(), w.d.opened.as_slice()), ("otra cosa", &[][..]));
+        // Ni la que se crea porque no estaba.
+        w.open(&["C:\\nueva.txt"]);
+        w.answer(Answer::Create);
+        assert_eq!(w.d.opened, []);
+    }
+
+    #[test]
     fn se_junta_lo_de_varias_ventanas() {
         let mut a = World::new(FILES);
         a.open(&[UNO]);
@@ -1998,7 +2063,7 @@ mod tests {
         // Y la ventana, aunque se recuerde lo que hay.
         w.write_in("!");
         w.d.save(0);
-        w.d.quit(true);
+        w.quit(true);
         w.run();
         assert!(w.d.asks.is_empty() && !w.closed);
         w.write_in("?");
@@ -2008,7 +2073,7 @@ mod tests {
         w.closed = false;
         w.broken = Some(Trouble::Other("No hay sitio.".into()));
         w.d.save(0);
-        w.d.quit(true);
+        w.quit(true);
         w.serve();
         assert!(!w.closed && w.doubt().is_some());
         w.answer(Answer::Cancel);
@@ -2084,7 +2149,7 @@ mod tests {
         let (i, path) = (d.below(w.d.all().len()), PATHS[d.below(PATHS.len())]);
         let codes = [UTF8, ANSI, UTF16];
         w.names = vec![(PATHS[d.below(PATHS.len())], codes[d.below(3)]); d.below(3)];
-        let what = d.below(24);
+        let what = d.below(25);
         match what {
             0 | 1 => w.d.open(vec![path.into()]),
             2 => w.d.add(),
@@ -2122,8 +2187,9 @@ mod tests {
             }
             18 => w.broken = [None, Some(Trouble::Other("No".into()))][d.below(2)].clone(),
             19 => w.again(),
-            20 => w.d.quit(d.below(2) == 0),
-            21 => w.d.read_as([Kind::Utf8, Kind::Ansi(WESTERN)][d.below(2)]),
+            20 => w.d.quit(),
+            21 => w.d.keeps = d.below(3) > 0,
+            22 => w.d.read_as([Kind::Utf8, Kind::Ansi(WESTERN)][d.below(2)]),
             _ if w.d.now().is_ready() => w.write_in(&format!("<{n}>")),
             _ => {}
         }
