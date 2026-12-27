@@ -5,7 +5,7 @@
 mod comun;
 
 use comun::*;
-use tessera_app::win::{self, hwnd, id};
+use tessera_app::win::{self, hwnd};
 use tessera_core::config::DEFAULT;
 use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
@@ -117,6 +117,7 @@ fn deja_ver_lo_de_detras() {
         capture(&format!("v-panel-{name}"));
         t.ask("toggle controls");
         until("sin panel", || panel().is_none());
+        until("el teclado vuelve del panel", || front() == a);
         right_click(at.0, at.1);
         until("menú", || t.item("Personalizar").is_some());
         wait(500);
@@ -129,6 +130,7 @@ fn deja_ver_lo_de_detras() {
         }
         tap(VK_ESCAPE);
         until("sin menú", || t.item("Personalizar").is_none());
+        until("el teclado vuelve del menú", || front() == a);
     }
 
     // Quieto no trabaja nadie.
@@ -199,7 +201,7 @@ fn deja_ver_lo_de_detras() {
     tap(VK_ESCAPE);
     tap(VK_ESCAPE);
     tap(VK_ESCAPE);
-    until("de vuelta", || id(unsafe { GetForegroundWindow() }) == a);
+    until("de vuelta", || front() == a);
 
     // Si lo que compone la pantalla se reinicia, el vidrio vuelve a enseñar lo de detrás.
     let below = open("debajo", Shape { style: WS_POPUP, color: 0x1010E0, ..NORMAL });

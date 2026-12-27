@@ -62,11 +62,11 @@ uno dormido, de menos de 1 MB.
   - El **líquido** parte de la imagen viva del escritorio y de las ventanas que de verdad
     quedan detrás (`behind.rs`), como las de las vistas previas. En los bordes entra también,
     encogido, lo que hay más allá (`core/lens.rs`), y por eso doblan como una lente. Encima,
-    un desenfoque corto y una curva que baja lo muy claro para que se lea. Las imágenes siguen
-    solas a lo que pinta cada programa; dónde está cada ventana se lo dice Tessera cuando
-    Windows avisa de un cambio, y con la que se arrastra, en cada cuadro. Sin ningún vidrio a
-    la vista, como en un juego, se sueltan. No se captura la pantalla: los puntos no llegan a
-    este programa.
+    un desenfoque corto, que se apaga hacia el canto para que se vea cómo dobla, y una curva
+    que baja lo muy claro para que se lea. Las imágenes siguen solas a lo que pinta cada
+    programa; dónde está cada ventana se lo dice Tessera cuando Windows avisa de un cambio, y
+    con la que se arrastra, en cada cuadro. Sin ningún vidrio a la vista, como en un juego, se
+    sueltan. No se captura la pantalla: los puntos no llegan a este programa.
   - Lo que cuesta no se ve en Tessera sino en `dwm.exe`. Por eso las imágenes van sueltas y no
     en la única que Windows ofrece de toda la pantalla, que obliga a rehacer el vidrio con
     cualquier aviso, y por eso todo se junta antes de desenfocar: una imagen usada a varios
@@ -76,7 +76,8 @@ uno dormido, de menos de 1 MB.
     desenfoque que Windows ofrece a los programas. Por si en alguna edición cerraran el
     programa, se apunta antes de usarlas (`vidrio.json`) y se borra al verlo puesto: con dos
     arranques fallidos se queda el esmerilado hasta la versión siguiente. Igual si el
-    compositor se reinicia dos veces recién puesto.
+    compositor se reinicia dos veces seguidas recién puesto. De esto, y de volver a ponerlo
+    después de cualquier otro reinicio, se ocupa `glazier.rs`.
 - **Programas que tardan.** El tamaño mínimo de una ventana se le pregunta a su programa
   desde otro hilo, porque mientras carga puede no contestar. Hasta que atiende se le ve
   en su hueco gracias al escenario, segundo y medio como mucho, y la tardanza no se toma

@@ -163,9 +163,9 @@ impl Style {
             Value::Choice(D2D1_BORDER_MODE_HARD.0 as u32),
         ];
         let soft = effect(CLSID_D2D1GaussianBlur, blur, vec![behind.clone()]);
-        let soft = effect(CLSID_D2D1AlphaMask, vec![], vec![soft, named(h!("medio"))?]);
+        let sharp = effect(CLSID_D2D1AlphaMask, vec![], vec![behind, named(h!("canto"))?]);
         let over = Value::Choice(D2D1_COMPOSITE_MODE_SOURCE_OVER.0 as u32);
-        let seen = effect(CLSID_D2D1Composite, vec![over], vec![behind, soft]);
+        let seen = effect(CLSID_D2D1Composite, vec![over], vec![soft, sharp]);
         let (gain, power, lift) = if self.tone.is_light() { (0.4, 1.0, 0.6) } else { (0.62, 0.65, 0.0) };
         let mut curve = vec![];
         for _ in 0..3 {
@@ -310,26 +310,26 @@ pub(crate) fn window(more: WINDOW_EX_STYLE) -> Result<HWND> {
 const BEVEL: f32 = 16.0;
 const BEND: f32 = 30.0;
 
-/// Radio del dibujo del que sale la máscara del medio.
-const DOT: f32 = 32.0;
-
-/// Un punto que se desvanece hacia fuera. Partido en nueve y estirado por el centro, da para
-/// cualquier vidrio una máscara que vale todo en la parte plana y nada en el canto.
-fn dot(c: &Compositor) -> Result<CompositionSurfaceBrush> {
-    let fade = c.CreateRadialGradientBrush()?;
-    for (at, alpha) in [(0.0, 255), (1.0, 0)] {
-        let color = windows::UI::Color { A: alpha, R: 255, G: 255, B: 255 };
-        fade.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, color)?)?;
-    }
-    let size = Vector2 { x: 2.0 * DOT + 1.0, y: 2.0 * DOT + 1.0 };
-    let drawing = c.CreateSpriteVisual()?;
-    drawing.SetSize(size)?;
-    drawing.SetBrush(&fade)?;
+/// Una imagen con lo que dibuja `of`, sin estirar. Cuánto ocupa se le dice después.
+fn image(c: &Compositor, of: &ContainerVisual) -> Result<(CompositionVisualSurface, CompositionSurfaceBrush)> {
     let surface = c.CreateVisualSurface()?;
-    surface.SetSourceVisual(&drawing)?;
-    surface.SetSourceSize(size)?;
+    surface.SetSourceVisual(of)?;
     let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
-    brush.SetStretch(CompositionStretch::Fill)?;
+    brush.SetStretch(CompositionStretch::None)?;
+    brush.SetHorizontalAlignmentRatio(0.0)?;
+    brush.SetVerticalAlignmentRatio(0.0)?;
+    Ok((surface, brush))
+}
+
+/// Un color que se apaga desde un lado hasta el de enfrente.
+fn fade(c: &Compositor, from: (f32, f32), to: (f32, f32)) -> Result<CompositionLinearGradientBrush> {
+    let brush = c.CreateLinearGradientBrush()?;
+    brush.SetStartPoint(Vector2 { x: from.0, y: from.1 })?;
+    brush.SetEndPoint(Vector2 { x: to.0, y: to.1 })?;
+    for (at, alpha) in [(0.0, 255), (1.0, 0)] {
+        let color = windows::UI::Color { A: alpha, ..BLACK };
+        brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, color)?)?;
+    }
     Ok(brush)
 }
 
@@ -410,7 +410,18 @@ impl Tile {
 /// Lo que comparten los trozos de vidrio líquido de una ventana.
 struct Kit {
     factory: CompositionEffectFactory,
-    dot: CompositionSurfaceBrush,
+    /// Los cuatro lados del canto: izquierda, derecha, arriba y abajo.
+    fades: [CompositionLinearGradientBrush; 4],
+}
+
+impl Kit {
+    fn new(c: &Compositor, style: &Style, scale: f32) -> Result<Kit> {
+        let (left, right, top, bottom) = ((0.0, 0.5), (1.0, 0.5), (0.5, 0.0), (0.5, 1.0));
+        Ok(Kit {
+            factory: c.CreateEffectFactory(&style.liquid(scale)?)?,
+            fades: [fade(c, left, right)?, fade(c, right, left)?, fade(c, top, bottom)?, fade(c, bottom, top)?],
+        })
+    }
 }
 
 /// Un trozo de vidrio líquido: una cuadrícula en la que el centro enseña lo de detrás tal cual
@@ -420,41 +431,41 @@ struct Kit {
 struct Lens {
     cut: Cut,
     bent: CompositionVisualSurface,
-    /// Dónde se ve desenfocado.
-    middle: CompositionNineGridBrush,
+    /// Dónde se ve nítido: cuatro tiras que se apagan hacia dentro, juntas en otra imagen.
+    rim: CompositionVisualSurface,
+    strips: Vec<SpriteVisual>,
     /// Lo de detrás, con el origen en la esquina del vidrio.
     near: RedirectVisual,
     /// Lo que no tapa ninguna imagen, como una pantalla sin fondo, es negro.
     black: SpriteVisual,
     cells: Vec<Tile>,
-    /// De dónde salen las celdas y dónde se juntan.
-    _held: [ContainerVisual; 2],
+    /// De dónde salen las celdas, dónde se juntan, y dónde las tiras.
+    _held: [ContainerVisual; 3],
 }
 
 impl Lens {
     fn new(c: &Compositor, view: &View, kit: &Kit) -> Result<Lens> {
-        let (source, grid) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
+        let (source, grid, edge) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?, c.CreateContainerVisual()?);
         let near = c.CreateRedirectVisualWithSourceVisual(&view.all)?;
         source.Children()?.InsertAtTop(&near)?;
         let black = c.CreateSpriteVisual()?;
         black.SetBrush(&c.CreateColorBrushWithColor(BLACK)?)?;
         grid.Children()?.InsertAtTop(&black)?;
         let cells = (0..SPANS * SPANS).map(|_| Tile::new(c, &source, &grid)).collect::<Result<_>>()?;
-        let bent = c.CreateVisualSurface()?;
-        bent.SetSourceVisual(&grid)?;
-        let image = c.CreateSurfaceBrushWithSurface(&bent)?;
-        image.SetStretch(CompositionStretch::None)?;
-        image.SetHorizontalAlignmentRatio(0.0)?;
-        image.SetVerticalAlignmentRatio(0.0)?;
-        let middle = c.CreateNineGridBrush()?;
-        middle.SetSource(&kit.dot)?;
-        middle.SetInsets(DOT)?;
+        let strip = |fade| -> Result<SpriteVisual> {
+            let strip = c.CreateSpriteVisual()?;
+            strip.SetBrush(fade)?;
+            edge.Children()?.InsertAtTop(&strip)?;
+            Ok(strip)
+        };
+        let strips = kit.fades.iter().map(strip).collect::<Result<_>>()?;
+        let ((bent, behind), (rim, sharp)) = (image(c, &grid)?, image(c, &edge)?);
         let brush = kit.factory.CreateBrush()?;
-        brush.SetSourceParameter(h!("detras"), &image)?;
-        brush.SetSourceParameter(h!("medio"), &middle)?;
+        brush.SetSourceParameter(h!("detras"), &behind)?;
+        brush.SetSourceParameter(h!("canto"), &sharp)?;
         let cut = Cut::new(c)?;
         cut.sprite.SetBrush(&brush)?;
-        Ok(Lens { cut, bent, middle, near, black, cells, _held: [source, grid] })
+        Ok(Lens { cut, bent, rim, strips, near, black, cells, _held: [source, grid, edge] })
     }
 
     fn shape(&self, r: RectF, radius: f32, scale: f32) -> Result<()> {
@@ -464,8 +475,15 @@ impl Lens {
         for (i, cell) in self.cells.iter().enumerate() {
             cell.shape(xs[i % SPANS], ys[i / SPANS])?;
         }
-        self.middle.SetInsetScales(bevel / DOT)?;
+        let (tall, wide) = (Vector2 { x: bevel, y: size.y }, Vector2 { x: size.x, y: bevel });
+        let (right, bottom) = (size.x - bevel, size.y - bevel);
+        let places = [(0.0, 0.0, tall), (right, 0.0, tall), (0.0, 0.0, wide), (0.0, bottom, wide)];
+        for (strip, (x, y, size)) in self.strips.iter().zip(places) {
+            strip.SetOffset(Vector3 { x, y, z: 0.0 })?;
+            strip.SetSize(size)?;
+        }
         self.black.SetSize(size)?;
+        self.rim.SetSourceSize(size)?;
         self.bent.SetSourceSize(size)
     }
 }
@@ -517,9 +535,7 @@ impl Pane {
             target.SetRoot(&root)?;
             let shadow = floats.then(|| Shadow::new(c, &root, scale)).transpose()?;
             let kit = match &glass.maker {
-                Maker::Liquid(_) => {
-                    Some(Kit { factory: c.CreateEffectFactory(&glass.style.liquid(scale)?)?, dot: dot(c)? })
-                }
+                Maker::Liquid(_) => Some(Kit::new(c, &glass.style, scale)?),
                 Maker::Frosted { .. } => None,
             };
             Ok((target, root, shadow, kit))
