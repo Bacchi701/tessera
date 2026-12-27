@@ -9,8 +9,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use tessera_app::trash::{Doomed, End};
 use tessera_app::{frame, log, programs, replace};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
@@ -19,7 +18,7 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HRESULT, HSTRING, IUnknown, PCWSTR, Ref, Result, implement, w};
+use windows::core::{HSTRING, IUnknown, PCWSTR, Result, w};
 
 /// Con este código termina el proceso si lo ha borrado para siempre.
 const GONE: i32 = 2;
@@ -105,7 +104,7 @@ pub fn run(job: Job, target: &Path) -> i32 {
         .and_then(|owner| {
             let file = HSTRING::from(target);
             match job {
-                Job::Delete => return delete(owner, &file),
+                Job::Delete => return delete(owner, file),
                 Job::Print => print(owner, &file)?,
                 Job::Wallpaper => wallpaper(&file)?,
                 Job::With => with(owner, &file)?,
@@ -127,106 +126,23 @@ pub fn run(job: Job, target: &Path) -> i32 {
     }
 }
 
-/// Lo que Windows dice de un borrado.
-#[derive(Default)]
-struct Fate {
-    /// Solo se quería saber qué haría: se le para antes de que borre nada.
-    trial: bool,
-    recycles: AtomicBool,
-    binned: AtomicBool,
+/// Si no puede ir a la Papelera se pregunta siempre antes. Cuando no cabe lo hace Windows.
+fn delete(owner: HWND, file: HSTRING) -> Result<i32> {
+    let text = file.to_string_lossy();
+    let photo = Doomed::new(owner, file)?;
+    let end = match photo.refused(0) {
+        None => photo.bin()?,
+        Some(_) if for_good(&text) => photo.erase()?,
+        Some(_) => End::Kept,
+    };
+    Ok(match end {
+        End::Binned => 0,
+        End::Kept => 1,
+        End::Gone => GONE,
+    })
 }
 
-#[implement(IFileOperationProgressSink)]
-struct Watch(Arc<Fate>);
-
-type Item<'a> = Ref<'a, IShellItem>;
-
-impl IFileOperationProgressSink_Impl for Watch_Impl {
-    fn PreDeleteItem(&self, how: u32, _: Item) -> Result<()> {
-        self.0.recycles.store(how & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0, Relaxed);
-        if self.0.trial { Err(E_ABORT.into()) } else { Ok(()) }
-    }
-    fn PostDeleteItem(&self, _: u32, _: Item, _: HRESULT, binned: Item) -> Result<()> {
-        self.0.binned.store(binned.is_some(), Relaxed);
-        Ok(())
-    }
-    fn StartOperations(&self) -> Result<()> {
-        Ok(())
-    }
-    fn FinishOperations(&self, _: HRESULT) -> Result<()> {
-        Ok(())
-    }
-    fn PreRenameItem(&self, _: u32, _: Item, _: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-    fn PostRenameItem(&self, _: u32, _: Item, _: &PCWSTR, _: HRESULT, _: Item) -> Result<()> {
-        Ok(())
-    }
-    fn PreMoveItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-    fn PostMoveItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR, _: HRESULT, _: Item) -> Result<()> {
-        Ok(())
-    }
-    fn PreCopyItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-    fn PostCopyItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR, _: HRESULT, _: Item) -> Result<()> {
-        Ok(())
-    }
-    fn PreNewItem(&self, _: u32, _: Item, _: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-    fn PostNewItem(&self, _: u32, _: Item, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Item) -> Result<()> {
-        Ok(())
-    }
-    fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> {
-        Ok(())
-    }
-    fn ResetTimer(&self) -> Result<()> {
-        Ok(())
-    }
-    fn PauseTimer(&self) -> Result<()> {
-        Ok(())
-    }
-    fn ResumeTimer(&self) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// Si no puede ir a la Papelera se pregunta siempre antes. Cuando no cabe lo hace Windows; con ella
-/// apagada no preguntaría, y por eso se mira primero si iría.
-fn delete(owner: HWND, file: &HSTRING) -> Result<i32> {
-    unsafe {
-        let item: IShellItem = SHCreateItemFromParsingName(file, None)?;
-        let all = |fate: &Arc<Fate>, how: FILEOPERATION_FLAGS| {
-            let all: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            all.SetOperationFlags(how)?;
-            all.SetOwnerWindow(owner)?;
-            all.DeleteItem(&item, &IFileOperationProgressSink::from(Watch(fate.clone())))?;
-            all.PerformOperations()?;
-            all.GetAnyOperationsAborted()
-        };
-        let trial = Arc::new(Fate { trial: true, ..Default::default() });
-        let _ = all(&trial, FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NO_UI);
-        let how = if trial.recycles.load(Relaxed) {
-            FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING
-        } else if for_good(file) {
-            FOF_NOCONFIRMATION
-        } else {
-            return Ok(1);
-        };
-        let fate = Arc::new(Fate::default());
-        Ok(match all(&fate, how)?.as_bool() {
-            true => 1,
-            false if fate.binned.load(Relaxed) => 0,
-            false => GONE,
-        })
-    }
-}
-
-fn for_good(file: &HSTRING) -> bool {
-    let file = file.to_string_lossy();
+fn for_good(file: &str) -> bool {
     let name = file.rsplit('\\').next().unwrap_or_default();
     let text = if frame::settings().spanish {
         format!("¿Borrar «{name}» para siempre?\n\nNo puede ir a la Papelera.")
