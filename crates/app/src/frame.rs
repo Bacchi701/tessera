@@ -27,13 +27,16 @@ use tessera_core::ui::{Color, Op, RectF, Scene, Scroll};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::RemoteDesktop::*;
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, INFINITE, ReleaseMutex, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -44,6 +47,8 @@ pub const WM_DESCRIBE: u32 = WM_APP + 1;
 const WM_WAKE: u32 = WM_APP + 2;
 /// Le pasa algo a la ventana de otro programa: qué aviso es y de cuál.
 const WM_OTHER: u32 = WM_APP + 3;
+/// Otra copia ha pasado unos archivos, que están en [`HANDED`].
+const WM_HANDED: u32 = WM_APP + 4;
 
 /// `DWMWA_REDIRECTIONBITMAP_ALPHA`, desde Windows 11 24H2.
 const SEE_THROUGH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(39);
@@ -94,6 +99,30 @@ pub struct Options {
     pub live: bool,
     /// Puede haber varias abiertas.
     pub many: bool,
+    /// Se le pueden soltar archivos encima, y pasárselos otra copia: [`Input::Dropped`].
+    pub drops: bool,
+}
+
+/// El puntero del ratón sobre la ventana.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pointer {
+    #[default]
+    Arrow,
+    /// El de escribir.
+    Text,
+    Hidden,
+}
+
+impl Pointer {
+    fn show(self) {
+        let load = |shape| unsafe { LoadCursorW(None, shape) }.ok();
+        let shape = match self {
+            Pointer::Arrow => load(IDC_ARROW),
+            Pointer::Text => load(IDC_IBEAM),
+            Pointer::Hidden => None,
+        };
+        unsafe { SetCursor(shape) };
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -133,8 +162,8 @@ pub enum Input {
     Text(String),
     /// Empieza o deja de verse.
     Seen(bool),
-    /// Pasa a ser la ventana activa.
-    Front,
+    /// Pasa a ser la ventana activa, o deja de serlo.
+    Front(bool),
     Woken,
     /// Se abrió, o se volvió a abrir, para algo concreto: [`Options::ask`].
     Asked(usize),
@@ -149,7 +178,15 @@ pub enum Input {
         at: (i32, i32),
         mods: Mods,
     },
-    /// Con tablero, se sueltan archivos encima.
+    /// Con [`Options::live`], la rueda que va a los lados, o dos dedos en un panel táctil: hacia la
+    /// derecha, positivo.
+    Sideways {
+        turns: f32,
+        at: (i32, i32),
+    },
+    /// El botón del medio, pulsado y soltado sobre lo mismo.
+    Middle(Command),
+    /// Con [`Options::drops`], unos archivos para abrir.
     Dropped(Vec<PathBuf>),
 }
 
@@ -162,6 +199,16 @@ pub trait Program {
     /// otro dibujo, sale con ese mismo cuadro. Devuelve si lo suyo sigue moviéndose.
     fn step(&mut self, _w: &mut Window, _now: f64) -> bool {
         false
+    }
+    /// Se pide cerrarla: con la «x», con el teclado o desde la barra de tareas.
+    fn close(&mut self, w: &mut Window) {
+        w.close();
+    }
+    /// Windows se apaga o cierra la sesión, y puede que después no haya otra ocasión: hay que dejarlo
+    /// todo guardado antes de volver. Si no se puede, devuelve por qué, y Windows se lo pregunta a quien
+    /// lo use.
+    fn ending(&mut self, _w: &mut Window) -> Option<String> {
+        None
     }
     /// Lo que quiere recordar para la próxima vez.
     fn keep(&self) -> Value;
@@ -244,8 +291,12 @@ pub struct Window {
     dragging: bool,
     /// Lo pulsado lo arrastra el programa: se sigue dibujando, y al soltarlo no es un clic.
     grabbed: bool,
+    /// Lo mismo con el botón del medio, que no detiene nada.
+    middle: Option<Command>,
     /// Media letra de las que Windows manda en dos partes.
     half: Option<u16>,
+    /// Dónde se le ha dicho a Windows que está el cursor de escribir.
+    caret: Option<Rect>,
     moved_at: Option<Instant>,
     seen: bool,
     locked: bool,
@@ -431,12 +482,37 @@ impl Window {
         }
     }
 
-    /// Esconde el puntero mientras esté sobre la ventana.
-    pub fn hide_pointer(&self, on: bool) {
-        if HIDDEN.replace(on) != on {
-            let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.ok();
-            unsafe { SetCursor(arrow.filter(|_| !on)) };
+    /// Qué puntero se ve mientras esté sobre la ventana.
+    pub fn pointer(&self, p: Pointer) {
+        if POINTER.replace(p) != p {
+            p.show();
         }
+    }
+
+    /// Dónde está el cursor de escribir, si lo hay. Lo dibuja el programa; se le dice a Windows para que
+    /// lo sigan la lupa y los lectores de pantalla, y para que salgan al lado las ventanas que ayudan a
+    /// escribir, como la de los emojis o las del japonés.
+    pub fn caret(&mut self, at: Option<RectF>) {
+        let h = self.surface.hwnd;
+        let px = |v: f32| (v * self.surface.scale).round() as i32;
+        // Solo hay uno para todas las ventanas: es de la que tiene el teclado.
+        let at = at.filter(|_| unsafe { GetFocus() } == h);
+        let at = at.map(|r| Rect::new(px(r.x), px(r.y), px(r.w).max(1), px(r.h).max(1)));
+        if at == self.caret {
+            return;
+        }
+        let size = |r: Option<Rect>| r.map(|r| (r.w, r.h));
+        unsafe {
+            if let Some(r) = at {
+                if size(at) != size(self.caret) {
+                    let _ = CreateCaret(h, None, r.w, r.h);
+                }
+                let _ = SetCaretPos(r.x, r.y);
+            } else {
+                let _ = DestroyCaret();
+            }
+        }
+        self.caret = at;
     }
 
     pub fn is_full(&self) -> bool {
@@ -844,13 +920,14 @@ impl Window {
                 self.settle(p);
             }
             WM_ACTIVATE => {
-                if wp & 0xFFFF == WA_INACTIVE as usize {
+                let on = wp & 0xFFFF != WA_INACTIVE as usize;
+                if on {
+                    self.reload();
+                } else {
                     self.close_menu();
                     self.release(p);
-                } else {
-                    self.reload();
-                    p.on(Input::Front, self);
                 }
+                p.on(Input::Front(on), self);
                 self.look_behind();
             }
             WM_TIMER if wp == T_BEHIND => self.look_behind(),
@@ -934,6 +1011,22 @@ impl Window {
                 let mods = Mods { ctrl: wp & 0x8 != 0, shift: wp & 0x4 != 0, alt: false };
                 p.on(Input::Wheel { turns, at: (x - at.x, y - at.y), mods }, self);
             }
+            WM_MOUSEHWHEEL if self.options.live => {
+                self.close_menu();
+                let (turns, at) = ((wp >> 16) as i16 as f32 / WHEEL_DELTA as f32, self.surface.rect);
+                p.on(Input::Sideways { turns, at: (x - at.x, y - at.y) }, self);
+            }
+            WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+                let had = !self.menu.is_empty();
+                self.close_menu();
+                self.middle = self.at((x, y)).filter(|_| !had).cloned();
+            }
+            WM_MBUTTONUP => {
+                let on = self.middle.take().filter(|on| self.at((x, y)) == Some(on));
+                if let Some(on) = on {
+                    p.on(Input::Middle(on), self);
+                }
+            }
             // Los botones del ratón para ir atrás y adelante valen lo que sus teclas.
             WM_XBUTTONDOWN => {
                 self.close_menu();
@@ -942,10 +1035,15 @@ impl Window {
             }
             WM_DROPFILES => {
                 let files = dropped(HDROP(wp as _));
-                if self.desk.is_some() && !files.is_empty() {
+                if self.options.drops && !files.is_empty() {
                     win::to_front(self.surface.hwnd);
                     p.on(Input::Dropped(files), self);
                 }
+            }
+            WM_HANDED => {
+                let files = HANDED.take();
+                self.to_front();
+                p.on(Input::Dropped(files), self);
             }
             WM_MOUSEWHEEL => {
                 self.close_menu();
@@ -1008,18 +1106,25 @@ impl Window {
                 v["menu"] = if items.is_empty() { Value::Null } else { items.into() };
                 let _ = paths::save(&name, &v);
             }
-            WM_CLOSE => self.close(),
-            _ if msg == come() => unsafe {
-                if IsIconic(self.surface.hwnd).as_bool() {
-                    let _ = ShowWindow(self.surface.hwnd, SW_RESTORE);
-                }
-                win::to_front(self.surface.hwnd);
+            WM_CLOSE => p.close(self),
+            _ if msg == come() => {
+                self.to_front();
                 if wp != 0 {
                     p.on(Input::Asked(wp), self);
                 }
-            },
+            }
             _ => {}
         }
+    }
+
+    /// Se pone delante, aunque estuviera minimizada.
+    fn to_front(&self) {
+        unsafe {
+            if IsIconic(self.surface.hwnd).as_bool() {
+                let _ = ShowWindow(self.surface.hwnd, SW_RESTORE);
+            }
+        }
+        win::to_front(self.surface.hwnd);
     }
 
     /// Se suelta el botón, y el programa se entera si sigue el puntero.
@@ -1163,8 +1268,10 @@ thread_local! {
     /// Tamaño mínimo, con el marco, y color del fondo.
     static MIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static BACK: Cell<u32> = const { Cell::new(0) };
-    /// El puntero no se ve sobre la ventana.
-    static HIDDEN: Cell<bool> = const { Cell::new(false) };
+    static POINTER: Cell<Pointer> = const { Cell::new(Pointer::Arrow) };
+    /// Lo de [`Options::drops`], y los archivos que ha pasado otra copia, hasta que les toque.
+    static DROPS: Cell<bool> = const { Cell::new(false) };
+    static HANDED: RefCell<Vec<PathBuf>> = const { RefCell::new(vec![]) };
 }
 
 /// Mensaje con el que otra copia pide que esta se ponga delante.
@@ -1229,12 +1336,45 @@ impl Drop for Hook {
     }
 }
 
+fn is_menu(h: HWND) -> bool {
+    win::style(h).1.contains(WS_EX_NOACTIVATE)
+}
+
+/// Windows se apaga, o cierra la sesión, y no espera a que nos toque: lo que haya que guardar se guarda
+/// ahora. Devuelve si por esta ventana puede seguir. Con `for_sure`, ya no hay vuelta atrás.
+fn ending(h: HWND, for_sure: bool) -> bool {
+    attend();
+    FRAME.with(|f| {
+        let Ok(mut f) = f.try_borrow_mut() else { return true };
+        let Some(Frame { window, program }) = f.as_mut() else { return true };
+        let why = program.ending(window).filter(|_| !for_sure);
+        if let Some(why) = &why {
+            let _ = unsafe { ShutdownBlockReasonCreate(h, PCWSTR(wide(why).as_ptr())) };
+        } else {
+            window.remember(program.keep());
+        }
+        why.is_none()
+    })
+}
+
+/// Lleva al lado del cursor la ventana que ayuda a escribir.
+fn follow_caret(h: HWND) {
+    let mut at = POINT::default();
+    unsafe {
+        let ime = ImmGetContext(h);
+        if GetCaretPos(&mut at).is_ok() && !ime.is_invalid() {
+            let form = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: at, ..Default::default() };
+            let _ = ImmSetCompositionWindow(ime, &form);
+        }
+        let _ = ImmReleaseContext(h, ime);
+    }
+}
+
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let mut out = LRESULT(0);
         match msg {
-            // Los menús.
-            WM_MOUSEACTIVATE if win::style(h).1.contains(WS_EX_NOACTIVATE) => return LRESULT(MA_NOACTIVATE as isize),
+            WM_MOUSEACTIVATE if is_menu(h) => return LRESULT(MA_NOACTIVATE as isize),
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT if win::style(h).0.contains(WS_CAPTION) => {
                 let mut ps = PAINTSTRUCT::default();
@@ -1263,8 +1403,28 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let r = win::from_rect(*(lp.0 as *const RECT));
                 let _ = SetWindowPos(h, None, r.x, r.y, r.w, r.h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
-            WM_SETCURSOR if HIDDEN.get() && lp.0 as u16 as u32 == HTCLIENT => {
-                SetCursor(None);
+            WM_SETCURSOR if lp.0 as u16 as u32 == HTCLIENT && POINTER.get() != Pointer::Arrow && !is_menu(h) => {
+                POINTER.get().show();
+                return LRESULT(1);
+            }
+            // La ventana en la que Windows va juntando las letras del chino o del japonés.
+            WM_IME_STARTCOMPOSITION => {
+                follow_caret(h);
+                return DefWindowProcW(h, msg, wp, lp);
+            }
+            WM_QUERYENDSESSION if !is_menu(h) => return LRESULT(ending(h, false) as isize),
+            WM_ENDSESSION if !is_menu(h) => {
+                if wp.0 != 0 {
+                    ending(h, true);
+                } else {
+                    let _ = ShutdownBlockReasonDestroy(h);
+                }
+                return out;
+            }
+            WM_COPYDATA => {
+                let Some(files) = handed(lp) else { return out };
+                HANDED.with(|all| all.borrow_mut().extend(files));
+                QUEUE.with(|q| q.borrow_mut().push_back((h.0 as isize, WM_HANDED, 0, 0)));
                 return LRESULT(1);
             }
             // Alt con una tecla lo atiende el programa: que Windows no pite. Con el espacio saca el menú
@@ -1331,6 +1491,40 @@ fn call(class: PCWSTR, ask: usize, only: HANDLE) -> Other {
         }
     }
     Other::Stuck
+}
+
+/// Distingue lo que pasa [`hand`] de lo que pueda mandar cualquier otro programa.
+const FILES: usize = 0x5445_5353;
+/// Lo que pueden medir entre todos los nombres que se pasan, en letras.
+const MOST: usize = 1 << 20;
+
+/// Le pasa unos archivos a una ventana abierta que los admita, que se pone delante. Devuelve si los ha
+/// cogido.
+pub fn hand(h: HWND, files: &[PathBuf]) -> bool {
+    let all: Vec<u16> = files.iter().flat_map(|f| wide(&f.to_string_lossy())).collect();
+    let data = COPYDATASTRUCT { dwData: FILES, cbData: (all.len() * 2) as u32, lpData: all.as_ptr() as _ };
+    let mut answer = 0;
+    unsafe {
+        let _ = AllowSetForegroundWindow(win::pid(h));
+        let (flags, data) = (SMTO_ABORTIFHUNG, LPARAM(&raw const data as isize));
+        SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), data, flags, 2000, Some(&mut answer));
+    }
+    all.len() <= MOST && answer == 1
+}
+
+/// Lo que manda [`hand`]. Windows ya lo ha copiado en la memoria de este proceso.
+fn handed(lp: LPARAM) -> Option<Vec<PathBuf>> {
+    use std::os::windows::ffi::OsStringExt;
+    let data = unsafe { (lp.0 as *const COPYDATASTRUCT).as_ref() }.filter(|d| d.dwData == FILES && DROPS.get())?;
+    let long = data.cbData as usize / 2;
+    let mut all = vec![0u16; long];
+    if long > MOST || data.lpData.is_null() && long > 0 {
+        return None;
+    }
+    // Puede no estar alineado.
+    unsafe { std::ptr::copy_nonoverlapping(data.lpData as *const u8, all.as_mut_ptr() as *mut u8, long * 2) };
+    let names = all.split(|c| *c == 0).filter(|n| !n.is_empty());
+    Some(names.map(|n| std::ffi::OsString::from_wide(n).into()).collect())
 }
 
 /// Dónde abrirla: donde estaba, si sigue siendo una pantalla, o en el centro de la que
@@ -1424,8 +1618,9 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         };
         if let Some(d) = &desk {
             surface.host(d.board.clone(), FRONT_LAYER);
-            DragAcceptFiles(hwnd, true);
         }
+        DROPS.set(o.drops);
+        DragAcceptFiles(hwnd, o.drops);
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let mut window = Window {
             look: settings.look.clone(),
@@ -1451,7 +1646,9 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             held: None,
             dragging: false,
             grabbed: false,
+            middle: None,
             half: None,
+            caret: None,
             moved_at: None,
             // Se dibuja antes de enseñarla: así no aparece vacía.
             seen: true,

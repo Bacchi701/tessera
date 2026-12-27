@@ -53,6 +53,7 @@ fn main() {
         board: false,
         live: false,
         many: false,
+        drops: false,
     };
     let code = frame::run(options, |waker, kept| Box::new(pages::Tasks::new(waker, kept)));
     if code == frame::STUCK {

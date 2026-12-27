@@ -1142,9 +1142,9 @@ impl Program for Tasks {
             Input::Key(k, m) => self.key(k, m, w),
             Input::Text(t) if self.tab.sheet().is_some() => self.filter(|f| f.push_str(&t), w),
             Input::Text(_) => {}
-            // Son de las ventanas con tablero.
-            Input::Pointer(_) | Input::Release | Input::Wheel { .. } | Input::Dropped(_) => {}
-            Input::Front => {}
+            Input::Front(_) | Input::Middle(_) => {}
+            // Son de las ventanas que los piden.
+            Input::Pointer(_) | Input::Release | Input::Wheel { .. } | Input::Sideways { .. } | Input::Dropped(_) => {}
         }
     }
 

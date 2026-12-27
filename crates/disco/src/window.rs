@@ -885,7 +885,7 @@ impl Program for Browser {
         let now = w.now();
         let act = |c: &Command| if let Command::Pick(n) = c { self.acts.get(*n).copied() } else { None };
         match e {
-            Input::Front => self.ask_disks(),
+            Input::Front(true) => self.ask_disks(),
             Input::Woken => self.woken = true,
             Input::Pointer(at) => self.pointer = at,
             Input::Press { on, right } => {

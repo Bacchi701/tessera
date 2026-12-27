@@ -204,7 +204,7 @@ impl Program for Desk {
                 }
                 self.follow(was, w);
             }
-            Input::Seen(true) | Input::Front => self.look_again(w),
+            Input::Seen(true) | Input::Front(true) => self.look_again(w),
             _ => {}
         }
     }

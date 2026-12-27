@@ -23,6 +23,7 @@ fn main() {
         board: false,
         live: true,
         many: true,
+        drops: false,
     };
     std::process::exit(frame::run(options, |_, kept| Box::new(window::Desk::new(kept))));
 }
