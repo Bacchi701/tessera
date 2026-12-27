@@ -225,6 +225,8 @@ pub struct Notes {
     /// La pregunta que se ve, y cuál de sus respuestas vale con Intro.
     asked: Option<Question>,
     mark: usize,
+    /// Cuándo se contestó a una con el ratón.
+    replied: f64,
     /// Cuándo se hizo algo por última vez.
     awake: f64,
     /// Desde cuándo falta algo por apuntar aparte, y cuándo toca hacerlo.
@@ -311,6 +313,7 @@ impl Notes {
             turned: 0.0,
             asked: None,
             mark: 0,
+            replied: f64::NEG_INFINITY,
             awake: 0.0,
             unkept: None,
             waits: None,
@@ -557,9 +560,14 @@ impl Notes {
             }
             Act::ReadAs(kind) => self.docs.read_as(kind),
             Act::Settle(reload) => self.docs.settle(reload),
-            Act::Answer(a) => self.answer(a),
+            // Con dos clics seguidos se contestaría también a la siguiente, sin haberla leído.
+            Act::Answer(a) if kit.now - self.replied >= self.here.double => {
+                self.replied = kit.now;
+                self.answer(a);
+            }
             Act::Menu(m) => self.asks.push(Ask::Menu(m)),
-            Act::Date | Act::Sheet | Act::Field(_) | Act::Down | Act::Across | Act::Strip | Act::Veil => {}
+            Act::Date | Act::Answer(_) => {}
+            Act::Sheet | Act::Field(_) | Act::Down | Act::Across | Act::Strip | Act::Veil => {}
         }
     }
 
@@ -845,6 +853,23 @@ impl Notes {
             Act::Tab(id) | Act::Close(Some(id)) => Some(Menu::Tab(id)),
             Act::Strip | Act::Menu(Menu::Tabs) => Some(Menu::Tabs),
             _ => None,
+        }
+    }
+
+    /// Si ahí el puntero es el de los textos: con él se pone el cursor, o se elige.
+    pub fn is_text(&mut self, on: Option<&Act>, at: (f32, f32), kit: &Kit) -> bool {
+        let field = match (self.grip, on) {
+            _ if self.asked.is_some() => return false,
+            (Grip::Pad(field), _) => field,
+            (Grip::None, Some(Act::Sheet)) => None,
+            (Grip::None, Some(Act::Field(i))) => Some(*i),
+            _ => return false,
+        };
+        let p = self.fit(kit);
+        let d = self.docs.now();
+        match field {
+            Some(i) => self.seek.fields[i].picks(within(&p.fields[i], at), kit.field),
+            None => d.is_ready() && d.pad.picks(within(&p.sheet, at), kit.page),
         }
     }
 
@@ -1806,6 +1831,68 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dos_clics_no_contestan_a_dos_preguntas() {
+        let mut d = Desk::new();
+        for t in ["uno", "dos", "tres"] {
+            d.write(t);
+            d.key("ctrl+n");
+        }
+        let last = d.n.doc().id;
+        d.act(Act::CloseOthers(last));
+        let now = |d: &mut Desk, wait: f64| {
+            d.now += wait;
+            d.click(Act::Answer(Answer::Discard));
+            d.names().join(" ")
+        };
+        assert_eq!(now(&mut d, 0.0), "dos tres ");
+        assert_eq!(now(&mut d, 0.2), "dos tres ");
+        assert_eq!(now(&mut d, 0.4), "tres ");
+        // Con el teclado cada respuesta es una pulsación.
+        d.keys("right enter");
+        assert_eq!(d.names(), [""]);
+    }
+
+    #[test]
+    fn el_puntero_de_los_textos_solo_sale_donde_se_escribe() {
+        let mut d = Desk::new();
+        d.write("hola mundo");
+        d.key("ctrl+f");
+        let is = |d: &mut Desk, on: Act, at| d.n.is_text(Some(&on), at, &d.kit());
+        let (in_text, in_field) = (d.at(2.5, 0.0), d.n.fit(&d.kit()).fields[WHAT]);
+        let in_field = (in_field.x + 12.0, in_field.y + 5.0);
+        assert!(is(&mut d, Act::Sheet, in_text) && is(&mut d, Act::Field(WHAT), in_field));
+        for on in [Act::Down, Act::Strip, Act::New] {
+            assert!(!is(&mut d, on, in_text));
+        }
+        assert!(!d.n.is_text(None, in_text, &d.kit()));
+        // En lo elegido, no: desde ahí se lleva a otro sitio.
+        d.write("la");
+        assert!(!is(&mut d, Act::Field(WHAT), in_field) || d.picked() == "la");
+        assert_eq!(d.picked(), "la");
+        assert!(!is(&mut d, Act::Sheet, in_text));
+        d.key("shift+home");
+        assert!(!is(&mut d, Act::Field(WHAT), in_field));
+        // Mientras se elige sigue saliendo aunque se pase por encima de otra cosa.
+        d.press(6.5, 0.0, false);
+        assert!(is(&mut d, Act::Down, in_text) && d.n.is_text(None, in_text, &d.kit()));
+        d.n.release(false, &d.kit());
+        assert!(!is(&mut d, Act::Down, in_text));
+        let bar = (895.0, 100.0);
+        d.n.press(&Act::Down, bar, false, &d.kit());
+        assert!(!is(&mut d, Act::Sheet, in_text));
+        d.n.release(false, &d.kit());
+        // Con una pregunta delante no hay donde escribir, ni mientras se abre un archivo.
+        assert!(is(&mut d, Act::Sheet, in_text));
+        d.key("ctrl+w");
+        assert!(!is(&mut d, Act::Sheet, in_text));
+        d.key("right");
+        d.key("enter");
+        d.n.open(vec!["C:\\a.txt".into()]);
+        d.step();
+        assert!(!is(&mut d, Act::Sheet, in_text));
+    }
+
+    #[test]
     fn mientras_se_abre_no_se_toca() {
         let mut d = Desk::new();
         d.files.insert("C:\\a.txt".into(), ("uno\nuno".into(), 1));
@@ -2334,6 +2421,10 @@ pub(crate) mod tests {
             }
             25 => d.n.open(vec![some_path(dice)]),
             26 => d.n.asks.push(Ask::Menu([Menu::File, Menu::Edit, Menu::View][dice.below(3)])),
+            27 => {
+                let on = under(d, at);
+                d.n.is_text(on.as_ref(), at, &d.kit());
+            }
             _ if d.n.docs.asks.is_empty() => {}
             _ => {
                 let bad = |dice: &mut Dice| {

@@ -313,6 +313,15 @@ impl Pad {
         is_on && self.writer.picked().contains(&letter)
     }
 
+    /// Si con el ratón ahí se elige texto. Si no, es que se lleva lo elegido.
+    pub fn picks(&mut self, at: (f32, f32), t: &dyn Typist) -> bool {
+        match self.hand {
+            Hand::Idle => !self.is_on(at, t),
+            Hand::Picks { .. } => true,
+            Hand::Holds { .. } | Hand::Carries { .. } => false,
+        }
+    }
+
     /// Se pulsa. `times` es cuántas veces seguidas: letra, palabra o línea.
     pub fn press(&mut self, at: (f32, f32), times: u8, picking: bool, t: &dyn Typist) {
         self.stop();
@@ -852,6 +861,27 @@ mod tests {
         assert_eq!(seen(&p), "uno [dos |]tres");
         p.aim((111.0, 5.0), T);
         assert_eq!(seen(&p), "uno dos tre|s");
+    }
+
+    #[test]
+    fn el_puntero_dice_si_se_elige_o_se_lleva() {
+        let mut p = pad("uno dos tres");
+        assert!(p.picks((52.0, 5.0), T));
+        p.pick(4..8, T);
+        assert_eq!([12.0, 41.0, 79.0, 81.0].map(|x| p.picks((x, 5.0), T)), [true, false, false, true]);
+        assert!(p.picks((52.0, 150.0), T), "debajo del texto no se toca nada");
+        // Lo que se está haciendo con el botón pulsado no cambia por pasar por otro sitio.
+        p.press((52.0, 5.0), 1, false, T);
+        assert!(!p.picks((52.0, 5.0), T));
+        p.drag((12.0, 5.0), T);
+        assert!(!p.picks((12.0, 5.0), T));
+        p.let_go();
+        p.press((12.0, 5.0), 1, false, T);
+        p.drag((61.0, 5.0), T);
+        assert_eq!(seen(&p), "u[no do|]s tres");
+        assert!(p.picks((41.0, 5.0), T));
+        p.release(false, T);
+        assert!(!p.picks((41.0, 5.0), T));
     }
 
     #[test]

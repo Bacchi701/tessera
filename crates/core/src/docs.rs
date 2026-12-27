@@ -456,6 +456,14 @@ impl Docs {
         self.at = self.all.len() - 1;
     }
 
+    /// Enseña una sin usar, y si no la hay, la añade.
+    pub fn blank(&mut self) {
+        match self.all.iter().position(Doc::is_blank) {
+            Some(i) => self.show(i),
+            None => self.add(),
+        }
+    }
+
     /// Abre esos archivos. Los que ya lo están, se enseñan.
     pub fn open(&mut self, paths: Vec<String>) {
         for path in paths {
@@ -1254,6 +1262,22 @@ mod tests {
         assert!(w.d.now().is_clean());
         w.open(&[OTRO]);
         assert_eq!(w.d.all().len(), 6);
+    }
+
+    #[test]
+    fn la_que_nadie_ha_usado_vale_de_nueva() {
+        let mut w = World::new(FILES);
+        w.d.blank();
+        assert_eq!((w.tabs(), w.d.at()), (vec!["".into()], 0));
+        w.open(&[UNO]);
+        w.d.blank();
+        assert_eq!((w.tabs(), w.d.at()), (vec!["uno.txt".into(), "".into()], 1));
+        w.d.show(0);
+        w.d.blank();
+        assert_eq!((w.d.all().len(), w.d.at()), (2, 1));
+        w.write_in("algo");
+        w.d.blank();
+        assert_eq!((w.tabs(), w.d.at()), (vec!["uno.txt".into(), "*algo".into(), "".into()], 2));
     }
 
     #[test]
