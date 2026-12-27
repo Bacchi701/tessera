@@ -412,6 +412,19 @@ impl Calc {
         }
     }
 
+    /// Cambia las cifras que caben en un número. Lo que hay escrito sigue valiendo lo mismo.
+    pub fn set_digits(&mut self, digits: usize) {
+        self.digits = digits;
+        (self.pieces, self.at) = shorten(&self.pieces, self.at, digits);
+        self.again = shorten(&self.again, 0, digits).0;
+    }
+
+    /// El número que toca el cursor es solo una parte de lo escrito.
+    pub fn partly(&self) -> bool {
+        let end = run(&self.pieces, self.at).filter(|r| r.start < self.at).map_or(self.at, |r| r.end);
+        self.out.is_none() && operand(&self.pieces, end).is_some_and(|r| r.len() < self.pieces.len())
+    }
+
     fn rules(&self) -> Rules {
         Rules { angle: self.angle, bits: self.bits }
     }
@@ -809,22 +822,16 @@ impl Calc {
             }
             let number = &self.pieces[r.clone()];
             let exp = number.iter().position(|p| *p == Piece::Exp).map_or(r.end, |i| r.start + i);
-            let figures = |p: &[Piece]| p.iter().filter(|p| matches!(p, Piece::Digit(_))).count();
             if self.at > exp {
-                if figures(&self.pieces[exp..r.end]) >= POWERS {
+                if self.pieces[exp..r.end].iter().filter(|p| matches!(p, Piece::Digit(_))).count() >= POWERS {
                     return;
                 }
             } else if self.at == r.start + 1 && self.pieces[r.start] == Piece::Digit(0) {
                 // Un cero delante no dice nada.
                 self.pieces[r.start] = Piece::Digit(d);
                 return;
-            } else {
-                let zero = |p: &&Piece| matches!(p, Piece::Digit(0) | Piece::Point);
-                let before = &self.pieces[r.start..exp];
-                let some = figures(before) - figures(&before[..before.iter().take_while(zero).count()]);
-                if some >= self.digits && self.bits.is_none() {
-                    return;
-                }
+            } else if figures(number) >= self.digits && self.bits.is_none() {
+                return;
             }
         }
         self.put(Piece::Digit(d));
@@ -1070,7 +1077,9 @@ impl Calc {
     /// Vuelve a una operación del historial.
     pub fn recall(&mut self, n: usize) {
         let Some(e) = self.history.get(n).cloned() else { return };
-        let (Some(from), Some(to)) = (e.bits, self.bits) else { return self.finish(e.pieces, Ok(e.value)) };
+        let (Some(from), Some(to)) = (e.bits, self.bits) else {
+            return self.finish(shorten(&e.pieces, 0, self.digits).0, Ok(e.value));
+        };
         let pieces = respell(&e.pieces, 0, from, to).0;
         let out = eval(&pieces, self.rules()).unwrap_or(to.fit(e.value));
         self.finish(pieces, Ok(out));
@@ -1215,6 +1224,32 @@ fn whole(digits: &[Piece], base: Base) -> u128 {
         let d = if let Piece::Digit(d) = p { *d } else { 0 };
         n.saturating_mul(base.radix().into()).saturating_add(d.into())
     })
+}
+
+/// Los números con más cifras de las que caben pasan a ser números ya calculados, que se enseñan
+/// redondeados y valen lo mismo. También dice dónde queda el cursor.
+fn shorten(pieces: &[Piece], at: usize, most: usize) -> (Vec<Piece>, usize) {
+    let (mut out, mut caret, mut i) = (vec![], at, 0);
+    while i < pieces.len() {
+        let r = if in_number(pieces, i) { run(pieces, i).unwrap_or(i..i + 1) } else { i..i + 1 };
+        let long = figures(&pieces[r.clone()]) > most;
+        match number(&pieces[r.clone()]).filter(|_| long) {
+            Some(n) => {
+                caret -= if at > i { r.end.min(at) - i - 1 } else { 0 };
+                out.push(Piece::Value(n));
+            }
+            None => out.extend_from_slice(&pieces[r.clone()]),
+        }
+        i = r.end;
+    }
+    (out, caret)
+}
+
+/// Las cifras que dicen algo en un número: los ceros de delante, no.
+fn figures(number: &[Piece]) -> usize {
+    let zero = |p: &&Piece| matches!(p, Piece::Digit(0) | Piece::Point);
+    let digits = number.iter().take_while(|p| **p != Piece::Exp).skip_while(zero);
+    digits.filter(|p| matches!(p, Piece::Digit(_))).count()
 }
 
 /// Lo escrito en una base, en otra. También dice dónde queda el cursor.
@@ -1558,6 +1593,12 @@ impl Format {
             Some(b) => b.text(b.wrap(n.whole().unwrap_or(0)), self.marks.group),
             None => self.marks.dress(&n.text(self.digits, self.style)),
         }
+    }
+
+    /// Un número para otro programa: con las cifras seguidas y el menos de los teclados.
+    pub fn plain(&self, n: Num) -> String {
+        let marks = Marks { group: None, ..self.marks };
+        Format { marks, ..*self }.number(n).replace('−', "-").replace(' ', "")
     }
 
     /// Cómo se lee, y dónde cae cada pulsación en el texto.
@@ -2098,6 +2139,48 @@ mod tests {
             ("5 EXP 10 INICIO SUPR", "10", ""),
             ("7*5 EXP 10 ← ← ← ⌫", "7 × 10", "70"),
         ]);
+    }
+
+    /// De Científica a Estándar: lo que se escribió con más cifras de las que caben sigue valiendo lo mismo.
+    #[test]
+    fn con_menos_cifras_lo_escrito_no_cambia() {
+        let mut c = Calc::new(32);
+        go(&mut c, "1234567890.12345678901234567890-3.5 EXP 10*0.1");
+        c.set_digits(16);
+        assert_eq!(c.format(ES, true).line(c.line().0).0, "1.234.567.890,123457 − 3,5e+10 × 0,1");
+        assert_eq!(c.line().1, c.line().0.len());
+        go(&mut c, "=");
+        c.digits = 32;
+        assert_eq!(c.format(ES, true).number(c.value().unwrap()), "−2.265.432.109,8765432109876543211");
+        // El cursor se queda en su sitio, y si estaba dentro del número, detrás.
+        let mut c = Calc::new(32);
+        go(&mut c, "12345678901234567890123+45 ← ←");
+        c.set_digits(16);
+        assert_eq!(c.line().1, 2);
+        go(&mut c, "INICIO → 6");
+        assert_eq!(c.format(ES, true).line(c.line().0).0, "6 + 45");
+    }
+
+    #[test]
+    fn se_sabe_si_queda_algo_mas_que_el_numero() {
+        for (what, part) in [("", false), ("12", false), ("12+", false), ("12+3", true), ("12+3 =", false)] {
+            assert_eq!(c(what).partly(), part, "{what}");
+        }
+        assert!(c("(3 ±").partly() && c("√ 9").partly() && c("12+34 ← ← ←").partly());
+        assert!(!c("3 ±").partly());
+    }
+
+    #[test]
+    fn lo_que_se_copia_se_entiende_en_cualquier_sitio() {
+        for (what, text) in [("1234567.5 ± =", "-1234567,5"), ("10 10ˣ ² ⌫ =", "10000000000"), ("2 EXP -30 =", "2e-30")]
+        {
+            let c = c(what);
+            assert_eq!(c.format(ES, true).plain(c.value().unwrap()), text, "{what}");
+        }
+        let mut c = p(Base::Hex, 32, "A ± =");
+        assert_eq!(c.format(ES, true).plain(c.value().unwrap()), "FFFFFFF6");
+        c.set_bits(Bits { base: Base::Dec, width: 32 });
+        assert_eq!(c.format(ES, true).plain(c.value().unwrap()), "-10");
     }
 
     #[test]
