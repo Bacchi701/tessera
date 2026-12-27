@@ -69,6 +69,11 @@ impl Tree {
         first..end
     }
 
+    /// Unos archivos de una carpeta ya no están.
+    pub fn less(&mut self, at: Id, files: u32, size: u64) {
+        self.sum(at, |f| (f.files, f.size) = (f.files.saturating_sub(files), f.size.saturating_sub(size)));
+    }
+
     /// Lo que cambia en una carpeta cambia en todas las que la contienen.
     fn sum(&mut self, mut at: Id, change: impl Fn(&mut Folder)) {
         loop {
@@ -95,7 +100,7 @@ impl Tree {
     /// aprovecha: es poco, y sus números no pueden pasar a ser otros.
     pub fn forget(&mut self, id: Id) {
         let (files, size) = (self.at(id).files, self.at(id).size);
-        self.sum(id, |f| (f.files, f.size) = (f.files - files, f.size - size));
+        self.less(id, files, size);
         self.folders[id as usize].child = NONE;
     }
 
@@ -194,6 +199,60 @@ impl Largest {
     }
 }
 
+/// Lo que no se ofrece borrar: lo que necesitan Windows y los programas, y las carpetas de cada
+/// usuario.
+pub struct Guard {
+    /// Ni ellas ni nada de lo que llevan dentro.
+    closed: Vec<String>,
+    /// Ellas no. Lo que llevan dentro, sí.
+    kept: Vec<String>,
+}
+
+impl Guard {
+    /// Lo que pone Windows en la raíz de un disco, también en los que no son el suyo.
+    const CLOSED: [&str; 20] = [
+        "$recycle.bin",
+        "$winreagent",
+        "boot",
+        "bootmgr",
+        "bootnxt",
+        "config.msi",
+        "documents and settings",
+        "dumpstack.log",
+        "dumpstack.log.tmp",
+        "efi",
+        "hiberfil.sys",
+        "pagefile.sys",
+        "perflogs",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "recovery",
+        "swapfile.sys",
+        "system volume information",
+        "windows",
+    ];
+
+    pub fn new(closed: impl IntoIterator<Item = String>, kept: impl IntoIterator<Item = String>) -> Self {
+        Self { closed: closed.into_iter().map(plain).collect(), kept: kept.into_iter().map(plain).collect() }
+    }
+
+    pub fn allows(&self, path: &str) -> bool {
+        let path = plain(path.into());
+        // De un disco solo queda la letra.
+        let Some((_, rest)) = path.split_once('\\') else { return false };
+        let first = rest.split('\\').next().unwrap_or_default();
+        let holds = |a: &str, b: &str| b.strip_prefix(a).is_some_and(|r| r.is_empty() || r.starts_with('\\'));
+        let needed = Self::CLOSED.contains(&first) || self.closed.iter().any(|c| holds(c, &path) || holds(&path, c));
+        !needed && rest != "users" && !self.kept.iter().any(|k| holds(&path, k))
+    }
+}
+
+/// Windows no distingue mayúsculas en los nombres.
+fn plain(path: String) -> String {
+    path.trim_end_matches('\\').to_lowercase()
+}
+
 /// De qué es un archivo, por cómo acaba su nombre.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -278,6 +337,69 @@ mod tests {
         assert_eq!((t.size(ROOT), t.files(ROOT), t.children(a).count()), (0, 0, 0));
         t.read(a, &["nueva"], 1, 50);
         assert_eq!((t.size(ROOT), names(&t, t.children(a))), (50, vec!["nueva".into()]));
+    }
+
+    #[test]
+    fn un_archivo_menos_se_descuenta_de_las_que_lo_contienen() {
+        let mut t = Tree::new(br"D:\");
+        let a = t.read(ROOT, &["a"], 0, 0).start;
+        let b = t.read(a, &["b"], 2, 500).start;
+        t.read(b, &[""; 0], 1, 40);
+        t.less(a, 1, 300);
+        assert_eq!([ROOT, a, b].map(|i| (t.files(i), t.size(i))), [(2, 240), (2, 240), (1, 40)]);
+        // Ha crecido desde que se leyó: no puede quedar debiendo, ni al quitar después lo demás.
+        t.less(b, 1, 10_000);
+        assert_eq!([ROOT, a, b].map(|i| (t.files(i), t.size(i))), [(1, 0), (1, 0), (0, 0)]);
+        t.read(b, &[""; 0], 1, 70);
+        t.cut(b);
+        assert_eq!((t.size(ROOT), t.children(a).count()), (0, 0));
+    }
+
+    #[test]
+    fn lo_que_windows_necesita_no_se_ofrece_borrarlo() {
+        let own = |p: &str| p.replace('~', r"C:\Users\Ana");
+        let g = Guard::new(
+            [r"C:\Windows", r"E:\Programas raros", r"~\AppData\Local\Packages"].map(own),
+            ["~", r"~\Documents", r"D:\Fotos\Mías", r"~\AppData\Local"].map(own),
+        );
+        for no in [
+            // Los discos.
+            r"C:\",
+            r"D:\",
+            // Lo cerrado, lo que lleva dentro y las que lo contienen.
+            r"C:\Windows",
+            r"c:\windows\TEMP",
+            r"E:\Programas raros\Juego\datos.pak",
+            r"~\appdata\local\packages\Una",
+            // Las del usuario, y las que las contienen.
+            r"C:\Users",
+            "~",
+            r"~\Documents",
+            r"D:\Fotos",
+            r"D:\fotos\mías",
+            r"~\AppData",
+            // En la raíz de cualquier disco, lo que pone Windows.
+            r"C:\pagefile.sys",
+            r"D:\$Recycle.Bin\S-1-5",
+            r"D:\System Volume Information",
+            r"F:\Windows\System32",
+            r"F:\Program Files (x86)\Algo",
+            r"C:\ProgramData\Algo",
+        ] {
+            assert!(!g.allows(&own(no)), "{no}");
+        }
+        for yes in [
+            r"~\Documents\tesis.docx",
+            r"~\Downloads\juego.iso",
+            r"~\AppData\Local\Temp\x",
+            r"D:\Fotos\Mías\2019",
+            r"D:\Fotos\otras",
+            r"D:\Juegos\Windows",
+            r"C:\Windows.old",
+            r"C:\Users\Ana María",
+        ] {
+            assert!(g.allows(&own(yes)), "{yes}");
+        }
     }
 
     #[test]

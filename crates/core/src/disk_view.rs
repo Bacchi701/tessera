@@ -588,6 +588,25 @@ pub fn map(cells: &[Cell], spanish: bool, k: &Look, m: &dyn Measure) -> Vec<Op> 
     s.ops
 }
 
+/// Al entrar en una caja del mapa, dónde van por el camino el mapa que se deja y el de dentro: el
+/// primero se amplía hasta que la caja llena el hueco, y el otro va encima de ella. `t` es de 0 a 1;
+/// al revés, es salir.
+pub fn zoom(cell: RectF, room: (f32, f32), t: f32) -> [RectF; 2] {
+    // De un lado: cuánto se ha ampliado, y lo que queda fuera por delante. Se amplía lo mismo en
+    // cada instante, que es como parece que va a la misma velocidad.
+    let axis = |at: f32, long: f32, room: f32| {
+        let part = (long / room).clamp(0.001, 1.0);
+        let seen = part.powf(t);
+        (1.0 / seen, if part < 1.0 { at * (1.0 - seen) / (1.0 - part) } else { 0.0 })
+    };
+    let (kx, x) = axis(cell.x, cell.w, room.0);
+    let (ky, y) = axis(cell.y, cell.h, room.1);
+    [
+        RectF::new(-x * kx, -y * ky, room.0 * kx, room.1 * ky),
+        RectF::new((cell.x - x) * kx, (cell.y - y) * ky, cell.w * kx, cell.h * ky),
+    ]
+}
+
 /// Lo que se puede hacer con una fila o con una caja. `delete` es si se puede borrar.
 pub fn menu(row: &Row, tab: Tab, delete: bool, spanish: bool) -> (Vec<Item<usize>>, Vec<Act>) {
     let mut acts = vec![];
@@ -902,6 +921,35 @@ mod tests {
             assert!(all.contains(&t), "{t} {all:?}");
         }
         assert!(all.iter().any(|t| t.contains("no deja ver")), "{all:?}");
+    }
+
+    #[test]
+    fn al_entrar_en_una_caja_crece_hasta_llenar_el_hueco() {
+        let room = (700.0, 480.0);
+        let whole = RectF::new(0.0, 0.0, room.0, room.1);
+        let near = |a: RectF, b: RectF| [a.x - b.x, a.y - b.y, a.w - b.w, a.h - b.h].iter().all(|d| d.abs() < 0.5);
+        for cell in [
+            RectF::new(350.0, 120.0, 140.0, 48.0),
+            RectF::new(0.0, 0.0, 700.0, 48.0),
+            RectF::new(690.0, 470.0, 10.0, 10.0),
+            whole,
+        ] {
+            let [outer, inner] = zoom(cell, room, 0.0);
+            assert!(near(outer, whole) && near(inner, cell), "{cell:?} {outer:?} {inner:?}");
+            let mut last = inner;
+            for i in 0..=20 {
+                let [outer, inner] = zoom(cell, room, i as f32 / 20.0);
+                // La caja sigue estando en su sitio del mapa de fuera, que siempre tapa el hueco.
+                let (kx, ky) = (outer.w / room.0, outer.h / room.1);
+                let there = RectF::new(outer.x + cell.x * kx, outer.y + cell.y * ky, cell.w * kx, cell.h * ky);
+                assert!(near(there, inner), "{cell:?} {i} {there:?} {inner:?}");
+                assert!(outer.x <= 0.01 && outer.y <= 0.01, "{outer:?}");
+                assert!(outer.right() >= room.0 - 0.01 && outer.bottom() >= room.1 - 0.01, "{outer:?}");
+                assert!(inner.w >= last.w - 0.01 && inner.h >= last.h - 0.01);
+                last = inner;
+            }
+            assert!(near(last, whole), "{cell:?} {last:?}");
+        }
     }
 
     #[test]
