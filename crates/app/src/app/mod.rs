@@ -148,6 +148,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             push(Event::Message(h, msg, 0, 0));
             return LRESULT(0);
         }
+        _ if win::presses(msg) => push(Event::Message(h, WM_MOUSEMOVE, wp.0, lp.0)),
         _ => {}
     }
     push(Event::Message(h, msg, wp.0, lp.0));
