@@ -208,6 +208,17 @@ impl Largest {
     }
 }
 
+/// Por qué algo no puede ir a la Papelera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum No {
+    /// Ahí no la hay, o está apagada.
+    Bin,
+    /// Es más grande que ella: esto es lo que admite.
+    Room(u64),
+    /// Su ruta es demasiado larga.
+    Long,
+}
+
 /// Lo que no se ofrece borrar: lo que necesitan Windows y los programas, y las carpetas de cada
 /// usuario.
 pub struct Guard {

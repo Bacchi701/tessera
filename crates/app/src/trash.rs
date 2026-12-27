@@ -2,8 +2,10 @@
 //! eso aquí se mira primero si iría.
 
 use crate::win::wide;
+use std::path::{Component, Path};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use tessera_core::disk::No;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::*;
@@ -22,13 +24,11 @@ pub enum End {
     Kept,
 }
 
-/// Por qué no puede ir a la Papelera.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum No {
-    /// Ahí no la hay, o está apagada.
-    Bin,
-    /// Es más grande que ella: esto es lo que admite.
-    Room(u64),
+/// Si Windows entiende una ruta tal como está. A los nombres les quita los puntos y los espacios del
+/// final, y lo que se le pidiera para esa lo haría con otra.
+pub fn is_exact(path: &Path) -> bool {
+    let kept = |part: Component| !matches!(part.as_os_str().as_encoded_bytes().last(), Some(b'.' | b' '));
+    path.components().all(kept) && std::path::absolute(path).is_ok_and(|p| p == path)
 }
 
 /// Algo que se quiere borrar.
@@ -41,6 +41,9 @@ pub struct Doomed {
 impl Doomed {
     /// Con COM iniciado en este hilo. Lo que pregunte Windows sale delante de `owner`.
     pub fn new(owner: HWND, path: HSTRING) -> Result<Self> {
+        if !is_exact(path.to_os_string().as_ref()) {
+            return Err(ERROR_INVALID_NAME.into());
+        }
         let item = unsafe { SHCreateItemFromParsingName(&path, None) }?;
         Ok(Self { owner, item, path })
     }
@@ -50,7 +53,7 @@ impl Doomed {
         let trial = Arc::new(Fate { trial: true, ..Default::default() });
         let _ = self.perform(&trial, FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NO_UI);
         if !trial.recycles.load(Relaxed) {
-            return Some(No::Bin);
+            return Some(if self.path.len() < MAX_PATH as usize { No::Bin } else { No::Long });
         }
         capacity(&self.path).filter(|most| size > *most).map(No::Room)
     }
@@ -174,5 +177,35 @@ impl IFileOperationProgressSink_Impl for Watch_Impl {
     }
     fn ResumeTimer(&self) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Así Windows no cambia nada de una ruta.
+    fn exact(path: &Path) -> PathBuf {
+        format!(r"\\?\{}", path.display()).into()
+    }
+
+    /// Windows quita los puntos y los espacios del final: pedirle que borre «raro.» borraba «raro».
+    #[test]
+    fn no_se_borra_otra_cosa_con_casi_el_mismo_nombre() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let dir = std::env::temp_dir().join(format!("tessera-papelera-{}", std::process::id()));
+        let doomed = |p: &Path| Doomed::new(HWND::default(), HSTRING::from(p)).is_ok();
+        for (good, bad) in [("raro", "raro."), ("raro", "raro "), ("nota.txt", "nota.txt. ."), (r"en\uno", r"en \uno")]
+        {
+            for name in [good, bad] {
+                let path = exact(&dir.join(name));
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "x").unwrap();
+            }
+            assert!(doomed(&dir.join(good)), "{good}");
+            assert!(!doomed(&dir.join(bad)), "{bad}");
+        }
+        std::fs::remove_dir_all(exact(&dir)).unwrap();
     }
 }

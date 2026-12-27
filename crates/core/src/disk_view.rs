@@ -3,7 +3,7 @@
 //! que va alrededor de su hueco.
 
 use crate::command::Command;
-use crate::disk::{Id, Kind};
+use crate::disk::{Id, Kind, No};
 use crate::menu::Item;
 use crate::panels::{Look, glyph};
 use crate::treemap::{Cell, Item as Piece, TITLE, What};
@@ -705,25 +705,31 @@ pub fn question(name: &str, size: u64, files: Option<u32>, spanish: bool) -> Str
     }
 }
 
-/// Lo que se dice si no puede ir. `most` es lo que admite la Papelera, si es que la hay.
-pub fn refusal(name: &str, size: u64, most: Option<u64>, spanish: bool) -> String {
-    let room = most.map(|m| (amount(size, spanish), amount(m, spanish)));
+/// Lo que se dice si no puede ir.
+pub fn refusal(name: &str, size: u64, no: No, spanish: bool) -> String {
+    let size = amount(size, spanish);
     if spanish {
-        let why = match room {
-            Some((size, most)) => {
+        let why = match no {
+            No::Bin => format!("«{name}» no puede ir a la Papelera: está apagada, o ese disco no tiene."),
+            No::Room(most) => {
+                let most = amount(most, spanish);
                 format!("«{name}» no cabe en la Papelera: ocupa {size}, y en la de ese disco caben {most}.")
             }
-            None => format!("«{name}» no puede ir a la Papelera: está apagada, o ese disco no tiene."),
+            No::Long => format!("«{name}» no puede ir a la Papelera: su ruta es demasiado larga."),
         };
         format!(
             "{why}\n\nDesde aquí no se borra nada para siempre. ¿Abrir su carpeta en el Explorador para hacerlo desde allí?"
         )
     } else {
-        let why = match room {
-            Some((size, most)) => format!(
-                "“{name}” doesn’t fit in the Recycle Bin: it takes up {size}, and that drive’s bin holds {most}."
-            ),
-            None => format!("“{name}” can’t go to the Recycle Bin: it’s turned off, or that drive has none."),
+        let why = match no {
+            No::Bin => format!("“{name}” can’t go to the Recycle Bin: it’s turned off, or that drive has none."),
+            No::Room(most) => {
+                let most = amount(most, spanish);
+                format!(
+                    "“{name}” doesn’t fit in the Recycle Bin: it takes up {size}, and that drive’s bin holds {most}."
+                )
+            }
+            No::Long => format!("“{name}” can’t go to the Recycle Bin: its path is too long."),
         };
         format!("{why}\n\nNothing is deleted permanently from here. Open its folder in File Explorer to do it there?")
     }
@@ -1168,9 +1174,11 @@ mod tests {
         let t = question("disco.iso", 5 * GB, None, false);
         assert!(t.contains("“disco.iso”") && t.contains("5.00 GB") && !t.contains("files"), "{t}");
         // Si no cabe se dice cuánto cabe; si no hay Papelera, no.
-        let t = refusal("copia.vhdx", 45 * GB, Some(13 * GB), true);
+        let t = refusal("copia.vhdx", 45 * GB, No::Room(13 * GB), true);
         assert!(t.contains("45,0 GB") && t.contains("13,0 GB") && t.contains("para siempre"), "{t}");
-        let t = refusal("copia.vhdx", 45 * GB, None, true);
-        assert!(!t.contains("GB") && t.contains("para siempre"), "{t}");
+        let t = refusal("copia.vhdx", 45 * GB, No::Bin, true);
+        assert!(!t.contains("GB") && t.contains("apagada") && t.contains("para siempre"), "{t}");
+        let t = refusal("copia.vhdx", 45 * GB, No::Long, true);
+        assert!(!t.contains("apagada") && t.contains("larga") && t.contains("para siempre"), "{t}");
     }
 }

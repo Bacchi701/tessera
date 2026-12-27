@@ -4,7 +4,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use tessera_app::programs::{self, How};
-use tessera_app::trash::{Doomed, End, No};
+use tessera_app::trash::{Doomed, End};
 use tessera_app::{frame, log, replace};
 use tessera_core::disk::Guard;
 use tessera_core::disk_view::{question, refusal};
@@ -80,8 +80,7 @@ fn ask(t: &Target) -> Result<End> {
         let go = yes(&question(&name, t.size, t.files, spanish));
         return if go { own.bin() } else { Ok(End::Kept) };
     };
-    let most = if let No::Room(most) = no { Some(most) } else { None };
-    if yes(&refusal(&name, t.size.max(long), most, spanish)) {
+    if yes(&refusal(&name, t.size.max(long), no, spanish)) {
         programs::open_here(How::Folder, &t.path.to_string_lossy())?;
     }
     Ok(End::Kept)

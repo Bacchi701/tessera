@@ -17,7 +17,7 @@ use tessera_app::board::{self, Place};
 use tessera_app::frame::{Input, Mods, Program, Waker, Window};
 use tessera_app::programs::{self, How};
 use tessera_app::surface::{self, Renderer};
-use tessera_app::trash::End;
+use tessera_app::trash::{self, End};
 use tessera_app::{clipboard, log};
 use tessera_core::anim::Track;
 use tessera_core::command::Command;
@@ -748,7 +748,8 @@ impl Browser {
         }
         let path = self.path(row);
         let guard = self.guard.get_or_insert_with(act::guard);
-        if !guard.allows(&path.to_string_lossy()) || self.doing.iter().any(|d| d.path == path) {
+        let doing = self.doing.iter().any(|d| d.path == path);
+        if doing || !trash::is_exact(&path) || !guard.allows(&path.to_string_lossy()) {
             return false;
         }
         let how = unsafe { GetFileAttributesW(&HSTRING::from(path.as_path())) };

@@ -214,10 +214,13 @@ Papelera lo que se le pida.
 - **El mapa** (`core/treemap.rs`, `map.rs`) lo pinta otro hilo en una sola imagen, y pasar de una
   carpeta a otra es ampliarla o encogerla en el compositor de Windows, como las fotos. Mientras se
   lee se rehace dos veces por segundo, pero no cuando estás apuntando a algo.
-- **Borrar** (`act.rs`). Lo hace otro proceso, que siempre pregunta, y lo elegido es que no. Desde
-  aquí nada se borra para siempre: si no puede ir a la Papelera, se dice por qué y se ofrece abrir
-  su carpeta. No se ofrece con lo de Windows, los programas, las carpetas de cada usuario ni lo
-  marcado como del sistema, ni antes de haberlo leído todo.
+- **Borrar** (`act.rs`). Lo hace otro proceso, que siempre pregunta, y lo elegido es que no. Si no
+  puede ir a la Papelera no se borra: se dice por qué y se ofrece abrir su carpeta. Solo queda un
+  caso en el que Windows pregunta si borrarlo para siempre: una carpeta con algo dentro de ruta
+  demasiado larga para la Papelera.
+- **Lo que no se ofrece borrar**: lo de Windows, los programas, las carpetas de cada usuario y lo
+  marcado como del sistema. Tampoco nada antes de haberlo leído todo, ni lo que tenga un nombre
+  acabado en punto o en espacio: Windows se lo quita, y borraría otra cosa.
 - **Límites comprobados** (`crates/disco/tests/consumo.rs`): 24 MB y 0,1 % de un núcleo con la
   carpeta de Windows entera ya leída, y lo mismo minimizado.
 

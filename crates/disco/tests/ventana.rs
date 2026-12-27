@@ -8,6 +8,7 @@ mod comun;
 use comun::*;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Instant;
 use tessera_app::clipboard;
 use tessera_app::win::{self, hwnd};
@@ -367,6 +368,31 @@ fn borrar(m: &Mapa, dir: &Place, root: &str) {
     tap(VK_ESCAPE);
     mark(FILE_ATTRIBUTE_NORMAL);
     m.when("sin menú", |v| v["menu"].is_null());
+
+    // Ni un nombre que Windows cambiaría por su cuenta: quitaría el punto y se borraría otra cosa.
+    let odd = |name: &str| PathBuf::from(format!(r"\\?\{}", dir.at(name).display()));
+    for (name, long) in [("raro", MB), ("raro.", 3 * MB)] {
+        std::fs::write(odd(name), vec![7; long as usize]).unwrap();
+    }
+    tap(VK_F5);
+    let is_there = |v: &Value| names(v).iter().any(|n| n == "raro.") && v["stage"] == "Done" && v["waiting"] == false;
+    m.when("los raros", is_there);
+    for (name, can) in [("raro.", false), ("raro", true)] {
+        let (x, y) = rect(&m.row(name)["rect"]).center();
+        glide((x, y));
+        right_click(x, y);
+        let v = m.when("el menú", |v| !v["menu"].is_null());
+        assert_eq!(can_delete(&v), can, "{name}: {v:#}");
+        tap(VK_ESCAPE);
+        m.when("sin menú", |v| v["menu"].is_null());
+    }
+    // Tampoco pidiéndoselo directamente.
+    let mut direct = Command::new(exe("tessera-disco.exe"));
+    direct.args(["--papelera", "5", "-"]).arg(dir.at("raro."));
+    assert_eq!(direct.status().unwrap().code(), Some(1));
+    for name in ["raro", "raro."] {
+        std::fs::remove_file(odd(name)).unwrap();
+    }
 }
 
 /// Sin decirle nada, el disco de Windows. Mientras lo lee ya se puede mirar, y cerrarla no espera.
