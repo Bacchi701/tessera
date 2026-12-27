@@ -27,6 +27,7 @@ termina:
 | Índice de programas e iconos | Un par de segundos cuando cambian los programas instalados |
 | Qué suena | Un instante al abrir los ajustes rápidos |
 | Abrir un programa | Hasta que enseña su ventana, tres segundos como mucho. Windows carga para ello decenas de bibliotecas, que así no se quedan en Tessera ni detienen su dibujo |
+| Buscar archivos | Desde la segunda letra que escribes en el inicio hasta que lo cierras. Es quien pregunta al índice de Windows |
 | Repaso | Un instante después de que Tessera termine, para devolver lo que hubiera quedado a medias |
 | Administrador de tareas | Mientras su ventana esté abierta. Es otro ejecutable, `tessera-tareas.exe` |
 | Puente a las herramientas de Windows | Opcional. Un instante, al abrir una |
@@ -113,6 +114,23 @@ final por palabras de su nombre. Los más usados salen de lo que Windows ya apun
 propio inicio (UserAssist) y de lo que se abre desde Tessera; lo de hace un mes cuenta la
 mitad. Lo que se fija, se pliega o se cambia de grupo se guarda en `inicio.json`.
 
+Los **archivos** salen del índice que Windows ya mantiene (`files.rs`): no hay otro servicio ni
+otro índice. Solo se buscan nombres. Pregunta un proceso aparte, y si se escribe deprisa solo
+contesta a lo último.
+
+- Contesta dos veces. En el acto, con los nombres que tienen palabras que empiezan por las
+  escritas. Si queda sitio en la lista y nadie sigue escribiendo, con los que las llevan en
+  cualquier otra parte, que van debajo: en `informe-marzo.docx` el índice solo ve la palabra
+  «informe», y para encontrar «marzo» Windows tiene que mirar todos los nombres. Con 10.000
+  archivos son unas 20 milésimas de procesador.
+- Mientras llega una respuesta se enseñan los de la anterior que todavía encajan, y así la
+  lista no parpadea. Al llegar no cambia lo que elegiste con las flechas, y con un botón del
+  ratón pulsado espera a que lo sueltes.
+- Intro abre lo mismo con prisa que sin ella: si los archivos pueden cambiar lo primero, los
+  espera dos segundos como mucho.
+- Lo que al abrirse ejecuta algo no se elige solo. Lo borrado hace un momento no sale, y
+  tampoco lo que guardan los programas en `AppData` y `ProgramData`.
+
 ## Administrador de tareas
 
 Es un programa aparte para que Tessera no gaste más por tenerlo. Ocupa el lugar del de
@@ -185,6 +203,10 @@ programa dueño de cada icono igual que los manda Windows.
   navegador. El registro local no guarda títulos de ventanas. Cuántas veces abres cada
   programa se anota solo en tu equipo, en `usos.json`, para ordenar el inicio; lo que
   apunta Windows se lee al abrirlo y no se guarda.
+- **Lo que buscas.** Se pregunta al índice de Windows, en el mismo equipo. Va al proceso que
+  busca por su entrada y no por la línea de órdenes, que cualquier programa puede leer, y no se
+  escribe en ningún sitio. Si algo no se puede abrir, el registro dice qué clase de archivo era
+  y no su nombre. Tessera no enciende la búsqueda de Windows ni cambia qué carpetas mira.
 - **Archivos de otros.** De Steam solo se leen los suyos, con un tamaño máximo y solo en
   discos del equipo; de las direcciones que haya en el menú Inicio solo se admiten las de
   sus juegos.
