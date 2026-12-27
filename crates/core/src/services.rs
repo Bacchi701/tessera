@@ -81,6 +81,26 @@ pub fn group_of(command: &str) -> String {
     words.skip_while(|w| !w.eq_ignore_ascii_case("-k")).nth(1).unwrap_or_default().into()
 }
 
+/// Con qué cuenta corre un servicio.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Account {
+    System,
+    LocalService,
+    NetworkService,
+    Other(String),
+}
+
+/// La cuenta de un servicio, por cómo la escribe Windows en su configuración.
+pub fn account(name: &str) -> Account {
+    let own = name.rsplit('\\').next().unwrap_or(name);
+    match own.replace(' ', "").to_ascii_lowercase().as_str() {
+        "" | "localsystem" | "system" => Account::System,
+        "localservice" => Account::LocalService,
+        "networkservice" => Account::NetworkService,
+        _ => Account::Other(own.into()),
+    }
+}
+
 /// Si su nombre puede ir en una orden sin que signifique otra cosa.
 pub fn is_plain(id: &str) -> bool {
     let plain = |c: char| c.is_alphanumeric() || " _.$-()@#+{}".contains(c);
@@ -162,6 +182,19 @@ mod tests {
         assert_eq!(group_of(r#""C:\tools\Apache24\bin\httpd.exe" -k runservice"#), "");
         assert_eq!(group_of(r"C:\Windows\system32\svchost.exe -k"), "");
         assert_eq!(group_of(""), "");
+    }
+
+    #[test]
+    fn la_cuenta_de_cada_servicio() {
+        for system in ["", "LocalSystem", r".\LocalSystem", r"NT AUTHORITY\SYSTEM"] {
+            assert_eq!(account(system), Account::System, "{system}");
+        }
+        assert_eq!(account(r"NT AUTHORITY\LocalService"), Account::LocalService);
+        assert_eq!(account(r"nt authority\networkservice"), Account::NetworkService);
+        assert_eq!(account(r"NT Authority\Network Service"), Account::NetworkService);
+        assert_eq!(account(r".\Ana"), Account::Other("Ana".into()));
+        assert_eq!(account(r"NT SERVICE\MSSQLSERVER"), Account::Other("MSSQLSERVER".into()));
+        assert_eq!(account("ana@casa.local"), Account::Other("ana@casa.local".into()));
     }
 
     #[test]

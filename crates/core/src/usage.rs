@@ -71,6 +71,16 @@ pub fn sum(all: impl IntoIterator<Item = Record>, drives: &[(String, String)]) -
     out.into_values().collect()
 }
 
+/// Una ruta como la escribe Windows por dentro, con la letra de su unidad.
+pub fn dos_path(path: &str, drives: &[(String, String)]) -> Option<String> {
+    let after = |start: &str| match path.split_at_checked(start.len()) {
+        Some((a, b)) if a.eq_ignore_ascii_case(start) && b.starts_with('\\') => Some(b),
+        _ => None,
+    };
+    let drive = |(inside, letter): &(String, String)| Some(format!("{letter}{}", after(inside)?));
+    drives.iter().find_map(drive).or_else(|| Some(format!("\\{}", after(r"\Device\Mup")?)))
+}
+
 /// De quién es una anotación que lleva una ruta, y si es de un paquete de la Tienda.
 fn program(path: &str, drives: &[(String, String)]) -> (String, bool) {
     let mut path = path;
@@ -82,13 +92,7 @@ fn program(path: &str, drives: &[(String, String)]) -> (String, bool) {
     if let Some(family) = store {
         return (family, true);
     }
-    let after = |start: &str| match path.split_at_checked(start.len()) {
-        Some((a, b)) if a.eq_ignore_ascii_case(start) && b.starts_with('\\') => Some(b),
-        _ => None,
-    };
-    let drive = |(inside, letter): &(String, String)| Some(format!("{letter}{}", after(inside)?));
-    let dos = drives.iter().find_map(drive).or_else(|| Some(format!("\\{}", after(r"\Device\Mup")?)));
-    (dos.unwrap_or_else(|| path.into()), false)
+    (dos_path(path, drives).unwrap_or_else(|| path.into()), false)
 }
 
 /// La familia de un paquete: su nombre completo sin la versión ni el procesador.
@@ -209,6 +213,19 @@ mod tests {
         names.sort();
         assert_eq!(names, ["System", r"\Device\Otro\y.exe", r"\\casa\x.exe"]);
         assert!(sum([record("", 9)], &[]).is_empty());
+    }
+
+    #[test]
+    fn las_rutas_de_dentro_con_su_letra() {
+        let dos = |p: &str| dos_path(p, &drives());
+        assert_eq!(dos(r"\Device\HarddiskVolume30\a\b.exe"), Some(r"D:\a\b.exe".into()));
+        assert_eq!(dos(r"\DEVICE\harddiskvolume3\a.exe"), Some(r"C:\a.exe".into()));
+        assert_eq!(dos(r"\Device\Mup\casa\x.exe"), Some(r"\\casa\x.exe".into()));
+        for none in
+            ["", "System", r"\Device\HarddiskVolume3", r"\Device\HarddiskVolume4\a.exe", "ñ", r"\Device\ñandú\a"]
+        {
+            assert_eq!(dos(none), None, "{none}");
+        }
     }
 
     fn program(name: &str, cpu_ms: u64, net: u64) -> Program {

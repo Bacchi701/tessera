@@ -43,6 +43,39 @@ pub enum Sort {
     Group,
 }
 
+impl Sort {
+    const NAMES: [(Sort, &str); 13] = [
+        (Sort::Name, "name"),
+        (Sort::Cpu, "cpu"),
+        (Sort::Memory, "memory"),
+        (Sort::Disk, "disk"),
+        (Sort::Network, "network"),
+        (Sort::Notices, "notices"),
+        (Sort::Pid, "pid"),
+        (Sort::State, "state"),
+        (Sort::User, "user"),
+        (Sort::Bits, "bits"),
+        (Sort::About, "about"),
+        (Sort::Service, "service"),
+        (Sort::Group, "group"),
+    ];
+
+    /// Con qué nombre se recuerda.
+    pub fn name(self) -> &'static str {
+        Self::NAMES.iter().find(|(s, _)| *s == self).map_or("", |(_, n)| n)
+    }
+
+    pub fn named(name: &str) -> Option<Sort> {
+        Self::NAMES.iter().find(|(_, n)| *n == name).map(|(s, _)| *s)
+    }
+
+    /// Hacia dónde se ordena la primera vez: el texto, de la A a la Z; lo que se gasta, de más a
+    /// menos.
+    pub fn starts_up(self) -> bool {
+        !matches!(self, Sort::Cpu | Sort::Memory | Sort::Disk | Sort::Network | Sort::Notices)
+    }
+}
+
 /// Una columna. La del nombre no está aquí: va delante y se queda con lo que sobra.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Column {
@@ -190,6 +223,7 @@ pub fn ordered(mut groups: Vec<(Row, Vec<Row>)>, sheet: &Sheet, v: &View) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tasks_view::Tab;
 
     const fn column(sort: Sort, from: f32) -> Column {
         Column { sort, title: ("a", "b"), wide: 60.0, from, figure: true }
@@ -248,6 +282,19 @@ mod tests {
         let held = Some(["d", "b", "z"].map(|n| Key::Service(n.into())).into());
         // Lo nuevo, detrás.
         assert_eq!(names(&ordered(all.into(), &SHEET, &View { held, ..View::default() })), "d b a c");
+    }
+
+    #[test]
+    fn se_recuerda_por_que_se_ordena() {
+        for tab in Tab::ALL {
+            for c in tab.sheet().map_or(&[][..], |s| s.columns) {
+                assert!(!c.sort.name().is_empty() && Sort::named(c.sort.name()) == Some(c.sort), "{c:?}");
+                // Las cifras de lo que gasta, de más a menos. El número de proceso no es un gasto.
+                assert_eq!(c.sort.starts_up(), !c.figure || c.sort == Sort::Pid, "{c:?}");
+            }
+        }
+        assert!(Sort::named("name") == Some(Sort::Name) && Sort::Name.starts_up());
+        assert_eq!(Sort::named("nada"), None);
     }
 
     #[test]

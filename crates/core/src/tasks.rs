@@ -367,6 +367,40 @@ pub fn keeper(file: &str, session: u32, system: &str) -> String {
     }
 }
 
+/// Para qué procesador es un programa, por el número que le pone Windows.
+pub fn bits(machine: u16) -> &'static str {
+    match machine {
+        0x8664 => "x64",
+        0x014c => "x86",
+        0xaa64 => "ARM64",
+        0x01c4 => "ARM",
+        _ => "",
+    }
+}
+
+/// El número de un ejecutable, que va al principio del archivo.
+pub fn machine_of(start: &[u8]) -> Option<u16> {
+    let at = u32::from_le_bytes(start.strip_prefix(b"MZ")?.get(0x3a..0x3e)?.try_into().ok()?);
+    let head = start.get(at as usize..)?.strip_prefix(b"PE\0\0")?;
+    Some(u16::from_le_bytes(head.get(..2)?.try_into().ok()?))
+}
+
+/// Los procesos que salieron de uno, directa o indirectamente, y él el primero.
+pub fn tree(all: &[Process], root: Id) -> Vec<Id> {
+    let mut out: Vec<Id> = all.iter().map(|p| p.id).filter(|i| *i == root).collect();
+    let mut next = 0;
+    while let Some(up) = out.get(next).copied() {
+        next += 1;
+        for p in all {
+            // Un padre que nació después es otro con el número reutilizado.
+            if p.parent == up.pid && p.id.born >= up.born && p.id.pid != 0 && !out.contains(&p.id) {
+                out.push(p.id);
+            }
+        }
+    }
+    out
+}
+
 fn tenths(v: f64) -> u64 {
     (v * 10.0).round().max(0.0) as u64
 }
@@ -726,6 +760,35 @@ mod tests {
         assert_eq!((keeper("dwm.exe", 1, "x"), keeper("fontdrvhost.exe", 0, "x")), ("DWM-1".into(), "UMFD-0".into()));
         // De los demás no se inventa nada.
         assert_eq!(keeper("svchost.exe", 0, "SYSTEM"), "");
+    }
+
+    #[test]
+    fn para_que_procesador_es() {
+        assert_eq!([0x8664, 0x14c, 0xaa64, 7].map(bits), ["x64", "x86", "ARM64", ""]);
+        let mut file = vec![0u8; 0x90];
+        file[..2].copy_from_slice(b"MZ");
+        file[0x3c] = 0x80;
+        file[0x80..0x86].copy_from_slice(&[b'P', b'E', 0, 0, 0x64, 0x86]);
+        assert_eq!(machine_of(&file), Some(0x8664));
+        // Cortado, o que no es un ejecutable.
+        assert_eq!(machine_of(&file[..0x85]), None);
+        assert_eq!(machine_of(&file[..0x20]), None);
+        file[0x81] = 0;
+        assert_eq!(machine_of(&file), None);
+        file[0x3c..0x40].copy_from_slice(&[0xff; 4]);
+        assert_eq!(machine_of(&file), None);
+    }
+
+    #[test]
+    fn un_proceso_y_los_que_salieron_de_el() {
+        let from = |pid: u32, born: u64, parent: u32| Process { parent, ..p(pid, born) };
+        // 40 dice ser hijo de 10, pero nació antes: es un número reutilizado. 50 y 60, en círculo.
+        let all = [from(10, 5, 1), from(20, 6, 10), from(30, 7, 20), from(40, 2, 10), from(50, 8, 60), from(60, 8, 50)];
+        assert_eq!(tree(&all, id(10, 5)), [id(10, 5), id(20, 6), id(30, 7)]);
+        assert_eq!(tree(&all, id(50, 8)).len(), 2);
+        // El número 0 es «padre» de lo que no lo tiene.
+        assert_eq!(tree(&[from(0, 0, 0), from(4, 0, 0)], id(4, 0)), [id(4, 0)]);
+        assert!(tree(&all, id(10, 9)).is_empty());
     }
 
     #[test]
