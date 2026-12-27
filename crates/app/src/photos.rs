@@ -17,6 +17,9 @@ use windows::core::PCWSTR;
 /// La pantalla de Windows en la que se elige qué abre Tessera.
 pub const CHOOSE: &str = "ms-settings:defaultapps?registeredAppUser=Tessera";
 
+/// Cómo se llama el visor donde salen también los de otros, en español y en inglés.
+pub const NAME: (&str, &str) = ("Fotos de Tessera", "Tessera Photos");
+
 /// Cómo se llama lo que abre el visor. No puede cambiar: es lo que apunta Windows al elegirlo.
 const KIND: &str = "Tessera.Foto";
 
@@ -38,7 +41,7 @@ fn entries(base: &str, exe: &str) -> Vec<(String, String, String)> {
         one(&format!(r"{class}\DefaultIcon"), "", &format!("{icon},-72")),
         // Entre comillas: sin ellas una ruta con espacios podría lanzar otro programa.
         one(&format!(r"{class}\shell\open\command"), "", &format!("\"{exe}\" \"%1\"")),
-        one(&format!(r"{class}\Application"), "ApplicationName", "Fotos de Tessera"),
+        one(&format!(r"{class}\Application"), "ApplicationName", NAME.0),
         one(&format!(r"{class}\Application"), "ApplicationIcon", &format!("{exe},0")),
         one(&about, "ApplicationName", "Tessera"),
         one(&about, "ApplicationDescription", "Visor de fotos"),

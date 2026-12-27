@@ -77,10 +77,11 @@ fn abrir_con() {
         view["name"] == "una foto.jpg" && view["place"] == json!([1, 1])
     });
     assert_eq!(win::pid(win::hwnd(find(FOTOS).unwrap())), win::pid(win::hwnd(front())), "no sale delante");
-    // En la barra, con su nombre y no con el de su ejecutable.
-    let state = t.ask("query state");
-    let apps = state["apps"].as_array().unwrap();
-    assert!(apps.iter().any(|a| a["name"] == "Fotos"), "{apps:?}");
+    // En la barra, con ese mismo nombre y no con el de su ejecutable.
+    until("en la barra", || {
+        let state = t.ask("query state");
+        state["apps"].as_array().unwrap().iter().any(|a| a["name"] == "Fotos de Tessera")
+    });
     gone(FOTOS);
 
     set(&t, false);
