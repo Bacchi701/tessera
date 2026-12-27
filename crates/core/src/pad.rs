@@ -48,8 +48,6 @@ enum Hand {
 const CARET: f32 = 1.0;
 /// Lo que hay que mover el ratón para que no sea un clic.
 const STEP: f32 = 4.0;
-/// Lo que tarda en pasar una página, en segundos.
-const TURN: f32 = 0.2;
 /// Lo que asoma por cada lado: hay letras que se salen de su hueco, y el cursor puede ir justo al final.
 const SIDE: f32 = 4.0;
 /// Lo que puede haberse desplazado la lista antes de volver a contar desde cero, en píxeles. Con números
@@ -72,8 +70,10 @@ pub struct Pad {
     done: i32,
     /// Se está pasando de página: al acabar tiene que verse el cursor.
     turning: bool,
-    /// El cursor se ha puesto sin saber si se veía.
+    /// El cursor se ha puesto sin saber si se ve: hay que enseñarlo.
     is_lost: bool,
+    /// Se veía la última vez que se pintó.
+    is_seen: bool,
     /// La hora del último cuadro, si sigue moviéndose.
     since: Option<f64>,
     /// Lo que ha subido la lista en la que se pinta, en píxeles: así cada renglón sigue en su sitio de
@@ -95,6 +95,7 @@ impl Pad {
             done: 0,
             turning: false,
             is_lost: false,
+            is_seen: false,
             since: None,
             by: 0,
         }
@@ -120,7 +121,9 @@ impl Pad {
         self.is_lost = true;
     }
 
+    /// Cambia lo que cabe. Si se estaba viendo el cursor, se sigue viendo.
     pub fn fit(&mut self, shape: Shape) {
+        self.is_lost |= self.is_seen && shape != self.shape;
         self.shape = shape;
     }
 
@@ -225,8 +228,8 @@ impl Pad {
         self.goal = matches!(m, Move::Rows(_)).then_some(x);
     }
 
-    /// Una página hacia abajo, o hacia arriba.
-    pub fn turn(&mut self, down: bool, picking: bool, now: f64, t: &dyn Typist) {
+    /// Una página hacia abajo, o hacia arriba, en ese tiempo.
+    pub fn turn(&mut self, down: bool, picking: bool, now: f64, seconds: f32, t: &dyn Typist) {
         if self.glide.goal() == 0.0 {
             self.show(t);
         }
@@ -234,7 +237,7 @@ impl Pad {
         // Se conserva un renglón de la anterior.
         let rows = (high / row.max(1) - 1).max(1) * if down { 1 } else { -1 };
         self.step_to(Move::Rows(rows), picking, t);
-        self.wheel((rows * row) as f32 / scale, now, TURN);
+        self.wheel((rows * row) as f32 / scale, now, seconds);
         (self.hand, self.turning) = (Hand::Idle, true);
     }
 
@@ -444,8 +447,9 @@ impl Pad {
 
     /// Pinta lo que se ve con la esquina en ese sitio.
     pub fn draw(&mut self, on: &mut Scene, at: (f32, f32), ink: &Ink, t: &dyn Typist) {
-        let Shape { wide, letter, high, row, scale, wrap } = self.shape;
-        let caret = ink.caret.and_then(|color| Some((self.caret(t)?, color)));
+        let Shape { wide, letter, high, row, scale, wrap, .. } = self.shape;
+        let caret = self.caret(t);
+        self.is_seen = caret.is_some();
         let by = self.by;
         let v = self.view(t);
         let (left, seen) = (at.0 - v.left(), v.seen());
@@ -486,7 +490,7 @@ impl Pad {
                 flow: Flow::Rows(wrap.then_some(wide)),
             });
         }
-        if let Some((r, color)) = caret {
+        if let Some((r, color)) = caret.zip(ink.caret) {
             on.rect(RectF::new(at.0 + r.x, at.1 + r.y + by as f32 / scale, r.w, r.h), 0.0, color);
         }
         on.ops.push(Op::Scroll(None));
@@ -504,7 +508,7 @@ mod tests {
 
     /// Veinte letras a lo ancho y diez renglones de veinte píxeles.
     fn shape() -> Shape {
-        Shape { wide: 200.0, letter: 10.0, high: 200, row: 20, scale: 1.0, wrap: true }
+        Shape { wide: 200.0, letter: 10.0, high: 200, row: 20, scale: 1.0, wrap: true, font: 0 }
     }
 
     fn pad(t: &str) -> Pad {
@@ -654,14 +658,14 @@ mod tests {
         let mut p = pad(&"línea\r\n".repeat(100));
         go(&mut p, &[Rows(3), Right, Right]);
         let at = p.caret(T).unwrap();
-        p.turn(true, false, 0.0, T);
+        p.turn(true, false, 0.0, 0.2, T);
         while p.step(9.0, T) {}
         assert_eq!((p.caret(T).unwrap(), p.writer.text().line_at(p.spot().at)), (at, 12));
-        p.turn(false, true, 10.0, T);
+        p.turn(false, true, 10.0, 0.2, T);
         while p.step(19.0, T) {}
         assert_eq!((p.caret(T).unwrap(), p.writer.picked().len()), (at, 9 * 8));
         // Por el camino, el cursor va con el texto.
-        p.turn(true, false, 20.0, T);
+        p.turn(true, false, 20.0, 0.2, T);
         assert!(p.step(20.01, T));
         let y = p.caret(T).map(|c| c.y);
         assert!(y.is_none_or(|y| y > at.y), "{y:?}");
@@ -670,11 +674,16 @@ mod tests {
         assert_eq!(p.caret(T).unwrap().y, at.y);
         assert!(!p.step(20.02, T));
         // En las puntas, a la primera y a la última.
-        p.turn(false, false, 30.0, T);
-        p.turn(false, false, 30.0, T);
+        p.turn(false, false, 30.0, 0.2, T);
+        p.turn(false, false, 30.0, 0.2, T);
         assert_eq!(p.writer.text().line_at(p.spot().at), 0);
-        (0..12).for_each(|_| p.turn(true, false, 40.0, T));
+        (0..12).for_each(|_| p.turn(true, false, 40.0, 0.2, T));
         assert_eq!(p.spot().at, p.writer.text().len());
+        // Sin animaciones, de golpe.
+        go(&mut p, &[Top]);
+        p.turn(true, false, 50.0, 0.0, T);
+        assert!(!p.step(50.0, T));
+        assert_eq!((p.caret(T).unwrap().y, p.writer.text().line_at(p.spot().at)), (0.0, 9));
     }
 
     #[test]
@@ -895,6 +904,28 @@ mod tests {
         assert_eq!(found, [&rect(50.0, 40.0, 20.0, 4), &rect(90.0, 40.0, 20.0, 4), &rect(30.0, 60.0, 20.0, 4)]);
     }
 
+    #[test]
+    fn el_cursor_se_sigue_viendo_aunque_quepa_menos() {
+        let font = Font::new("", 1.0, 1);
+        let ink = |caret| Ink { font: &font, text: Color::default(), picked: Color::default(), caret, found: None };
+        let mut p = pad(&"línea\r\n".repeat(100));
+        go(&mut p, &[Rows(9)]);
+        p.draw(&mut Scene::default(), (0.0, 0.0), &ink(None), T);
+        p.fit(Shape { high: 100, ..shape() });
+        assert_eq!(p.caret(T).unwrap().y, 80.0);
+        // Al haber más sitio no se mueve nada.
+        p.draw(&mut Scene::default(), (0.0, 0.0), &ink(None), T);
+        p.fit(shape());
+        assert_eq!(p.caret(T).unwrap().y, 80.0);
+        // Si no se veía, tampoco.
+        p.wheel(400.0, 0.0, 0.0);
+        p.step(0.0, T);
+        let top = p.view(T).seen()[0].piece.at.start;
+        p.draw(&mut Scene::default(), (0.0, 0.0), &ink(None), T);
+        p.fit(Shape { high: 100, ..shape() });
+        assert_eq!((p.caret(T), p.view(T).seen()[0].piece.at.start), (None, top));
+    }
+
     /// Un campo de una línea, como el de buscar: lo que no cabe se va hacia un lado.
     #[test]
     fn un_campo_de_una_linea() {
@@ -929,7 +960,7 @@ mod tests {
                     6 => p.undo(T),
                     7 => p.redo(T),
                     8 => {
-                        p.turn(is_on, d.below(2) > 0, now, T);
+                        p.turn(is_on, d.below(2) > 0, now, 0.2, T);
                         p.step(now + 9.0, T);
                     }
                     _ => is_key = false,
@@ -946,7 +977,7 @@ mod tests {
                         2 => drop(p.release(is_on, T)),
                         3 => p.aim(at, T),
                         4 => p.wheel(at.1 * 3.0, now, 0.1),
-                        5 => p.turn(is_on, d.below(2) > 0, now, T),
+                        5 => p.turn(is_on, d.below(2) > 0, now, 0.2, T),
                         6 => p.fit(crate::page::tests::some_shape(&mut d)),
                         _ => drop(p.step(now, T)),
                     }

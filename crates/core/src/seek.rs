@@ -159,7 +159,8 @@ impl Seek {
     /// esté.
     pub fn changed(&mut self, sheet: &mut Pad, t: &dyn Typist) {
         if self.prepare() {
-            let at = self.origin;
+            // La hoja puede haber cambiado desde entonces.
+            let at = sheet.writer.text().near(self.origin);
             let to = self.after(sheet.writer.text(), at).unwrap_or(at..at);
             sheet.pick(to, t);
         }
@@ -284,7 +285,7 @@ mod tests {
 
     impl Desk {
         fn new(t: &str) -> Self {
-            let shape = Shape { wide: 200.0, letter: 10.0, high: 200, row: 20, scale: 1.0, wrap: true };
+            let shape = Shape { wide: 200.0, letter: 10.0, high: 200, row: 20, scale: 1.0, wrap: true, font: 0 };
             let mut sheet = Pad::new(Text::new(t.into()), Eol::Crlf);
             sheet.fit(shape);
             let mut s = Seek::default();
@@ -373,6 +374,32 @@ mod tests {
         d.erase();
         assert_eq!((d.picked(), d.found()), (12..12, Found::Idle));
         assert_eq!(d.go(true), 12..12);
+    }
+
+    #[test]
+    fn se_sigue_buscando_aunque_la_hoja_haya_encogido() {
+        let mut d = Desk::new("uno dos uno dos");
+        d.sheet.pick(15..15, T);
+        d.open(Tool::Find);
+        d.write("do");
+        d.sheet.pick(0..15, T);
+        d.sheet.write("dos", T);
+        // Cambiar cómo se busca no pasa por el campo, y lo de la otra vez ya no existe.
+        d.s.whole = true;
+        d.s.changed(&mut d.sheet, T);
+        assert_eq!(d.picked(), 3..3);
+        d.write("s");
+        assert_eq!(d.picked(), 0..3);
+        // O cae a mitad de una letra.
+        let mut d = Desk::new("abñ");
+        d.sheet.pick(1..1, T);
+        d.open(Tool::Find);
+        d.write("ñ");
+        d.sheet.pick(0..4, T);
+        d.sheet.write("ñb", T);
+        d.s.case = true;
+        d.s.changed(&mut d.sheet, T);
+        assert_eq!(d.picked(), 0..2);
     }
 
     #[test]

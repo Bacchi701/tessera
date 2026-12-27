@@ -228,6 +228,8 @@ pub struct Shape {
     pub scale: f32,
     /// Lo que no cabe a lo ancho sigue en otro renglón.
     pub wrap: bool,
+    /// Un número distinto para cada letra: con otra, los renglones no son los mismos aunque midan igual.
+    pub font: u64,
 }
 
 /// Dónde está el cursor.
@@ -905,7 +907,7 @@ pub(crate) mod tests {
 
     pub fn some_shape(d: &mut Dice) -> Shape {
         let (wide, high) = ((10 + d.below(300)) as f32, d.below(260) as i32);
-        Shape { wide, high, row: 15 + d.below(10) as i32, letter: 10.0, scale: 1.0, wrap: d.below(3) > 0 }
+        Shape { wide, high, row: 15 + d.below(10) as i32, letter: 10.0, scale: 1.0, wrap: d.below(3) > 0, font: 0 }
     }
 
     /// Un sitio cualquiera en el que puede estar el cursor.
@@ -976,7 +978,7 @@ pub(crate) mod tests {
 
     #[test]
     fn estirar_y_encoger_la_ventana_no_mueve_el_texto() {
-        let shape = Shape { wide: 200.0, high: 200, row: 20, letter: 10.0, scale: 1.0, wrap: true };
+        let shape = Shape { wide: 200.0, high: 200, row: 20, letter: 10.0, scale: 1.0, wrap: true, font: 0 };
         let mut k = Desk::new("una frase corta que da para varios renglones\r\n".repeat(30), shape);
         k.view().roll(1230);
         assert_eq!(k.down(), 1230);
@@ -997,7 +999,7 @@ pub(crate) mod tests {
 
     #[test]
     fn la_barra_va_de_punta_a_punta() {
-        let shape = Shape { wide: 200.0, high: 200, row: 20, letter: 10.0, scale: 1.0, wrap: true };
+        let shape = Shape { wide: 200.0, high: 200, row: 20, letter: 10.0, scale: 1.0, wrap: true, font: 0 };
         assert_eq!(Desk::new("cabe\nentero".into(), shape).view().bar(), None);
         for seed in 1..=100 {
             let mut d = Dice::new(seed);
@@ -1157,7 +1159,7 @@ pub(crate) mod tests {
 
     #[test]
     fn de_palabra_en_palabra() {
-        let shape = Shape { wide: 200.0, high: 200, row: 20, letter: 10.0, scale: 1.0, wrap: true };
+        let shape = Shape { wide: 200.0, high: 200, row: 20, letter: 10.0, scale: 1.0, wrap: true, font: 0 };
         let t = "¿Qué  tal, año_2? \t\r\n\r\nfin";
         let mut k = Desk::new(t.into(), shape);
         let mut path = |m: Move, mut at: usize| {

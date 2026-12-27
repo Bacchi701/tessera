@@ -1204,7 +1204,7 @@ mod tests {
     }
 
     fn shape() -> Shape {
-        Shape { wide: 200.0, letter: 10.0, high: 200, row: 20, scale: 1.0, wrap: true }
+        Shape { wide: 200.0, letter: 10.0, high: 200, row: 20, scale: 1.0, wrap: true, font: 0 }
     }
 
     const FILES: &[(&str, &str)] = &[
