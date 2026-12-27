@@ -23,7 +23,7 @@ use windows_numerics::Matrix3x2;
 pub const CLASS: PCWSTR = w!("TesseraHoja");
 
 /// Lo que mide la hoja de un solo color antes de estirarla.
-const PLAIN: i32 = 8;
+pub const PLAIN: i32 = 8;
 
 /// Lo que siguen juntas una hoja y la que la sustituye.
 const OVERLAP: Duration = Duration::from_millis(60);

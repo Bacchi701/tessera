@@ -650,7 +650,7 @@ mod tests {
         check(&mut p, COLORS, 2, "abrir");
         // Y avisa a la ventana cuando ya la hay.
         let (tx, rx) = std::sync::mpsc::channel();
-        r.tell(move || drop(tx.send(())));
+        r.tell(move || tx.send(()).unwrap_or_default());
         let n = r.open(dir.at("no-esta.png"));
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let reply = next(&r, "no está");

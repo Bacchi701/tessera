@@ -896,6 +896,12 @@ impl Window {
                 let mods = Mods { ctrl: wp & 0x8 != 0, shift: wp & 0x4 != 0, alt: false };
                 p.on(Input::Wheel { turns, at: (x - at.x, y - at.y), mods }, self);
             }
+            // Los botones del ratón para ir atrás y adelante valen lo que sus teclas.
+            WM_XBUTTONDOWN => {
+                self.close_menu();
+                let key = if (wp >> 16) as u16 == XBUTTON1 { VK_BROWSER_BACK } else { VK_BROWSER_FORWARD };
+                p.on(Input::Key(key, Mods::default()), self);
+            }
             WM_DROPFILES => {
                 let files = dropped(HDROP(wp as _));
                 if self.desk.is_some() && !files.is_empty() {

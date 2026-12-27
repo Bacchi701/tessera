@@ -262,11 +262,11 @@ fn apartados() {
     let mut again = Command::new(exe("tessera-tareas.exe")).spawn().unwrap();
     until("otra vez", || find(TAREAS).is_some());
     let h = find(TAREAS).unwrap();
-    until("donde estaba", || view_of(h, &dir)["page"] == "history");
+    until("donde estaba", || view_of(h, &dir, "tareas")["page"] == "history");
     tessera_app::win::to_front(hwnd(h));
     until("al frente", || front() == h);
     chord(&[VK_CONTROL, VK_6]);
-    until("con su orden", || view_of(h, &dir)["sort"] == json!(["memory", false]));
+    until("con su orden", || view_of(h, &dir, "tareas")["sort"] == json!(["memory", false]));
     close(h);
     let _ = again.wait();
 }
