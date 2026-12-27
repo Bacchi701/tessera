@@ -6,6 +6,7 @@ crates/core   Lógica pura: disposición, escritorios, configuración, widgets.
 crates/app    Capa de Windows. Produce tessera.exe y tesserac.exe.
 crates/tareas El Administrador de tareas. Produce tessera-tareas.exe con las dos primeras.
 crates/fotos  El visor de fotos. Produce tessera-fotos.exe, también con ellas.
+crates/disco  El mapa del disco. Produce tessera-disco.exe, igual.
 ```
 
 `core` decide y `app` ejecuta. Los eventos de Windows solo se encolan; el hilo
@@ -34,6 +35,8 @@ termina:
 | Historial de aplicaciones | Un instante, al abrir esa página del Administrador de tareas |
 | Visor de fotos | Mientras su ventana esté abierta, uno por ventana. Es otro ejecutable, `tessera-fotos.exe` |
 | Encargos del visor | Lo que dure borrar, imprimir, poner de fondo, elegir otra foto o abrirla con otro programa |
+| Mapa del disco | Mientras su ventana esté abierta. Es otro ejecutable, `tessera-disco.exe` |
+| Encargo del mapa | Lo que dure mandar algo a la Papelera |
 | Puente a las herramientas de Windows | Opcional. Un instante, al abrir una |
 | Ayudante de administrador | Opcional. Lo que tarda en colocar una ventana de administrador, o mientras tenga alguna oculta |
 
@@ -194,6 +197,30 @@ Es un programa aparte, con la misma ventana (`frame.rs`) que el Administrador de
 - **Límites comprobados** (`crates/fotos/tests/consumo.rs`): 16 MB y 0,1 % de un núcleo con una foto
   de 24 megapíxeles a la vista, y lo mismo minimizado.
 
+## Mapa del disco
+
+Otro programa aparte con la misma ventana. Solo mira: lo único que puede cambiar es mandar a la
+Papelera lo que se le pida.
+
+- **Lectura** (`walk.rs`). Varios hilos recorren las carpetas a la vez, con menos prioridad que lo
+  que estés usando; en un disco de los que giran, solo dos. Windows da juntos los nombres y los
+  tamaños de cada carpeta, y no se abre ningún archivo ni se baja nada de la nube. La carpeta en la
+  que entras se lee antes que las demás.
+- **Lo que cuenta** es lo que ocupa cada archivo en el disco, no lo que dice medir. Casi todos los
+  de Windows tienen varios nombres y solo se cuentan una vez, igual que cualquiera de más de 1 MB.
+  Los enlaces a otras carpetas no se siguen. Lo que Windows no deja ver sale aparte.
+- **Memoria** (`core/disk.rs`). Se guardan las carpetas y no los archivos: los de las que se ven se
+  vuelven a leer al dibujarlas. Con 1.200.000 archivos son 17 MB.
+- **El mapa** (`core/treemap.rs`, `map.rs`) lo pinta otro hilo en una sola imagen, y pasar de una
+  carpeta a otra es ampliarla o encogerla en el compositor de Windows, como las fotos. Mientras se
+  lee se rehace dos veces por segundo, pero no cuando estás apuntando a algo.
+- **Borrar** (`act.rs`). Lo hace otro proceso, que siempre pregunta, y lo elegido es que no. Desde
+  aquí nada se borra para siempre: si no puede ir a la Papelera, se dice por qué y se ofrece abrir
+  su carpeta. No se ofrece con lo de Windows, los programas, las carpetas de cada usuario ni lo
+  marcado como del sistema, ni antes de haberlo leído todo.
+- **Límites comprobados** (`crates/disco/tests/consumo.rs`): 24 MB y 0,1 % de un núcleo con la
+  carpeta de Windows entera ya leída, y lo mismo minimizado.
+
 ## En el lugar de las herramientas de Windows
 
 Con «Ocupar el lugar de las herramientas de Windows» en el menú de Tessera, su Administrador
@@ -259,6 +286,8 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
 - **Las fotos.** Una foto puede venir de cualquiera. Las leen los códecs de Windows, que se
   actualizan con él, con un tamaño máximo, y en el programa que las lee no entran bibliotecas de
   otros ni las que no estén en el equipo. En el registro no quedan sus nombres ni sus carpetas.
+- **Lo que hay en tus discos.** El mapa lee nombres y tamaños, y lo que ve se queda en su memoria
+  hasta que lo cierras. No lo guarda ni apunta en el registro ningún nombre ni ninguna carpeta.
 - **Registro de Windows.** Solo escribe en una lista cerrada de valores del usuario
   actual y guarda antes el original. El visor se apunta aparte, en valores que son solo suyos
   (`photos.rs`). La excepción es el reemplazo de las herramientas de
