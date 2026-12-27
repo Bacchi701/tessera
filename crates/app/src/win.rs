@@ -478,6 +478,14 @@ fn screen(m: HMONITOR) -> Option<Screen> {
     })
 }
 
+/// La pantalla en la que cae un sitio, entera.
+pub fn screen_at(r: Rect) -> Option<Rect> {
+    let r = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let known = unsafe { GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut mi) };
+    known.as_bool().then(|| from_rect(mi.rcMonitor))
+}
+
 pub fn monitor_of(h: HWND) -> isize {
     screen(unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) }).map_or(0, |s| s.id)
 }

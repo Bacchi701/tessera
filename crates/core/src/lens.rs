@@ -31,25 +31,33 @@ const CUTS: [f32; 2] = [0.25, 1.0];
 pub const SPANS: usize = 2 * CUTS.len() + 1;
 
 /// Reparte un lado de `n` píxeles. Los `bevel` de cada borde son curvos y enseñan, encogido,
-/// también lo que hay hasta `bend` más allá, como el canto de una lente. El centro es plano.
-pub fn spans(n: f32, bevel: f32, bend: f32) -> [Span; SPANS] {
+/// también lo que hay hasta `bend` más allá, por el principio y por el final, como el canto de
+/// una lente. El centro es plano.
+pub fn spans(n: f32, bevel: f32, bend: [f32; 2]) -> [Span; SPANS] {
     // En un trozo muy pequeño no caben los dos bordes enteros.
     let bevel = bevel.round().min((n / 2.0).floor()).max(0.0);
-    let from = |t: f32| {
+    let from = |t: f32, bend: f32| {
         let u = 1.0 - t / bevel.max(1.0);
         t - bend * (1.0 - (1.0 - u * u).max(0.0).sqrt())
     };
     // En píxeles enteros, para que los tramos no se pisen ni dejen un hilo entre ellos.
     let cut = |i: usize| if i == 0 { 0.0 } else { (bevel * CUTS[i - 1]).round() };
-    let edge = |i: usize| Span { at: (cut(i), cut(i + 1)), of: (from(cut(i)), from(cut(i + 1))) };
+    let edge =
+        |i: usize, bend: f32| Span { at: (cut(i), cut(i + 1)), of: (from(cut(i), bend), from(cut(i + 1), bend)) };
     std::array::from_fn(|i| match i.cmp(&CUTS.len()) {
-        Ordering::Less => edge(i),
+        Ordering::Less => edge(i, bend[0]),
         Ordering::Equal => Span { at: (bevel, n - bevel), of: (bevel, n - bevel) },
         Ordering::Greater => {
-            let s = edge(SPANS - 1 - i);
+            let s = edge(SPANS - 1 - i, bend[1]);
             Span { at: (n - s.at.1, n - s.at.0), of: (n - s.of.1, n - s.of.0) }
         }
     })
+}
+
+/// Lo que puede doblar por cada extremo un lado de `n` que empieza en `at`, sin pasar de `most`:
+/// más allá de la pantalla, que va de `from` a `to`, no hay nada que enseñar.
+pub fn room(at: f32, n: f32, (from, to): (f32, f32), most: f32) -> [f32; 2] {
+    [at - from, to - at - n].map(|r| r.clamp(0.0, most))
 }
 
 /// Decide qué ventanas se ven a través del vidrio. Se le va contando lo que hay en la pantalla,
@@ -93,10 +101,10 @@ mod tests {
     fn los_tramos_cubren_el_lado_sin_huecos() {
         for (n, bevel) in [(400.0, 16.0), (36.0, 12.6), (120.0, 24.0), (1920.0, 32.0)] {
             let bend = 1.9 * bevel;
-            let s = spans(n, bevel, bend);
+            let s = spans(n, bevel, [bend, 5.0]);
             assert_eq!((s[0].at.0, s[SPANS - 1].at.1), (0.0, n));
             // De un extremo a otro enseña lo que hay hasta `bend` más allá.
-            assert_eq!((s[0].of.0, s[SPANS - 1].of.1), (-bend, n + bend));
+            assert_eq!((s[0].of.0, s[SPANS - 1].of.1), (-bend, n + 5.0));
             for w in s.windows(2) {
                 assert_eq!(w[0].at.1, w[1].at.0, "{s:?}");
                 assert!((w[0].of.1 - w[1].of.0).abs() < 1e-3, "{s:?}");
@@ -109,7 +117,7 @@ mod tests {
 
     #[test]
     fn el_centro_va_tal_cual_y_los_bordes_encogen_mas_cuanto_mas_fuera() {
-        let s = spans(400.0, 16.0, 30.0);
+        let s = spans(400.0, 16.0, [30.0; 2]);
         let scale = |i: usize| s[i].fit().0;
         assert_eq!(s[2].fit(), (1.0, -16.0));
         assert!(scale(0) < scale(1) && scale(1) < 1.0, "{s:?}");
@@ -127,12 +135,25 @@ mod tests {
     fn en_un_trozo_diminuto_no_hay_tramos_al_reves() {
         for n in 1..60 {
             for bevel in [0.0, 0.4, 1.0, 5.0, 16.0, 40.0] {
-                let s = spans(n as f32, bevel, 30.0);
+                let s = spans(n as f32, bevel, [30.0; 2]);
                 assert!(s.iter().all(|s| s.width() >= 0.0 && s.of.1 >= s.of.0), "{n} {bevel}: {s:?}");
                 assert!(s.iter().all(|s| s.fit().0 > 0.0 && s.fit().0 <= 1.0), "{n} {bevel}: {s:?}");
                 assert_eq!(s.iter().map(Span::width).sum::<f32>(), n as f32);
             }
         }
+    }
+
+    #[test]
+    fn no_se_asoma_fuera_de_la_pantalla() {
+        // Una barra a 8 píxeles del borde de abajo y a 60 del de la izquierda.
+        assert_eq!(room(1032.0, 40.0, (0.0, 1080.0), 30.0), [30.0, 8.0]);
+        assert_eq!(room(60.0, 1860.0, (0.0, 1920.0), 30.0), [30.0, 0.0]);
+        // Escondiéndose, con una parte ya fuera; y en la pantalla de la izquierda.
+        assert_eq!(room(1060.0, 40.0, (0.0, 1080.0), 30.0), [30.0, 0.0]);
+        assert_eq!(room(-1910.0, 100.0, (-1920.0, 0.0), 30.0), [10.0, 30.0]);
+        // Por donde no dobla, enseña lo que tiene detrás tal cual.
+        let s = spans(40.0, 16.0, [30.0, 0.0]);
+        assert!(s[0].fit().0 < 0.5 && s[SPANS - 1].fit().0 == 1.0, "{s:?}");
     }
 
     const BAR: Rect = Rect::new(0, 1040, 1920, 40);

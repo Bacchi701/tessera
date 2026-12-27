@@ -73,6 +73,19 @@ fn deja_ver_lo_de_detras() {
     until("y vuelve", || warm() > 60);
     place(at.0 + 300);
     until("se aparta", || warm() < 40);
+    // Sobre algo claro se lee también lo secundario, como la fecha, y por el canto no asoma lo
+    // negro de más allá de la pantalla.
+    let full = win::screens()[0].full;
+    place(full.right() - 260);
+    paint(below, 0xF4F4F4, false);
+    let status = t.button("Panel(Controls)").unwrap();
+    let date = Rect::new(status.x + status.w / 4, status.y + 6, status.w * 2 / 5, status.h - 12);
+    until("claro hasta el canto", || pixel(date.x, full.bottom() - 12) & 255 > 90);
+    let seen = contrast(date);
+    println!("la fecha resalta {seen} sobre fondo claro");
+    capture("v-barra-clara");
+    assert!(seen > 45, "la fecha no se lee sobre fondo claro");
+    paint(below, 0x1010E0, false);
     place(at.0 - 200);
     until("vuelve a pasar", || warm() > 60);
     let _ = unsafe { ShowWindowAsync(hwnd(below), SW_MINIMIZE) };
@@ -213,7 +226,6 @@ fn deja_ver_lo_de_detras() {
     // También si nadie lo miraba, como en un juego. Dos veces seguidas no sería casualidad y se
     // quedaría el esmerilado: se deja pasar un rato.
     wait(10_500);
-    let full = win::screens()[0].full;
     let game = window("juego", true);
     unsafe { SetWindowPos(hwnd(game), None, 0, 0, full.w, full.h, SWP_NOZORDER) }.unwrap();
     until("en pausa", || stats()["activity"]["fullscreen"] == true);

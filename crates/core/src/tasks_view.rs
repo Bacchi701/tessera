@@ -202,7 +202,7 @@ pub fn processes(p: &Processes, room: (f32, f32), by: f32, k: &Look, m: &dyn Mea
     let mark = |s: &mut Scene, sort: Sort, r: RectF| {
         if p.view.sort == sort {
             let at = RectF::new(r.x + (r.w - 12.0) / 2.0, r.y - 1.0, 12.0, 8.0);
-            s.text(at, glyph(if p.view.up { "up" } else { "down" }), &k.symbols(7.0), k.accent, Align::Center);
+            s.text(at, glyph(if p.view.up { "up" } else { "down" }), &k.symbols(7.0), k.ink(), Align::Center);
         }
     };
     let r = head(area.x, name_w);
