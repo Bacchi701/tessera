@@ -428,6 +428,14 @@ pub fn to_front(h: HWND) {
     }
 }
 
+/// Un aviso de pulsar o de soltar. Lleva dicho dónde, y Windows lo da a menudo antes que el del
+/// movimiento que llevó hasta allí: quien solo siguiera los movimientos soltaría lo que arrastra en el
+/// sitio anterior. Por eso cada ventana se da, delante de estos, el del movimiento que falta.
+pub fn presses(msg: u32) -> bool {
+    let down = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
+    down || matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP)
+}
+
 /// Enseña u oculta una ventana propia sin cambiar cuál tapa a cuál. `ShowWindow`, además de
 /// enseñarla, la pone delante de las demás.
 pub fn set_visible(h: HWND, on: bool) {
