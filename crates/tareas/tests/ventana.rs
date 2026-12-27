@@ -14,6 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 #[test]
 fn ventana() {
     force_effects();
+    backdrop();
     let mut t = Tareas::start(DEFAULT);
     wait(1500);
     println!("vidrio: {}", t.view()["glass"]);

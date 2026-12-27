@@ -30,6 +30,7 @@ impl std::fmt::Display for Cost {
 #[test]
 fn cumple_las_metas() {
     force_effects();
+    backdrop();
     // Uno que gasta procesador, para que la lista cambie de orden.
     let script = "$t=Get-Date; while(((Get-Date)-$t).TotalSeconds -lt 420){ 1..20000 | % {$_*2} | Out-Null; Start-Sleep -m 300 }";
     let mut noise = Command::new("powershell").args(["-NoProfile", "-Command", script]).spawn().unwrap();
