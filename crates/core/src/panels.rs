@@ -129,10 +129,10 @@ pub(crate) fn glyph(name: &str) -> String {
 
 impl Look {
     pub(crate) fn font(&self, size: f32, weight: u16) -> Font {
-        Font { family: self.font.clone(), size, weight }
+        Font::new(&self.font, size, weight)
     }
     pub(crate) fn symbols(&self, size: f32) -> Font {
-        Font { family: SYMBOLS.into(), size, weight: 400 }
+        Font::new(SYMBOLS, size, 400)
     }
     pub fn hover(&self) -> Color {
         self.text.faded(0.09)

@@ -978,7 +978,7 @@ mod tests {
         let text = |text: &str, color| Op::Text {
             rect: RectF::new(3.0, 4.0, 40.0, 20.0),
             text: text.into(),
-            font: Font { family: String::new(), size: 13.0, weight: 400 },
+            font: Font::new("", 13.0, 400),
             color,
             flow: Flow::Line(Align::Left),
         };

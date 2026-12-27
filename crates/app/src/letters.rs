@@ -42,8 +42,8 @@ pub struct Letters {
     params: IDWriteRenderingParams,
     tone: Tone,
     writer: ComObject<Writer>,
-    formats: RefCell<HashMap<Kind, IDWriteTextFormat>>,
-    grids: RefCell<HashMap<(Kind, u32), Grid>>,
+    formats: RefCell<HashMap<u64, IDWriteTextFormat>>,
+    grids: RefCell<HashMap<u64, Grid>>,
     sizes: RefCell<Shelf<u64, (f32, f32)>>,
     lines: RefCell<Shelf<u64, Rc<[Run]>>>,
     blocks: RefCell<Shelf<u64, Block>>,
@@ -51,11 +51,16 @@ pub struct Letters {
     inks: RefCell<Shelf<[u8; 4], Rc<Inks>>>,
 }
 
-/// El tipo de una letra, su tamaño y su grosor.
-type Kind = (String, u32, u16);
+/// Lo que distingue una letra de otra.
+fn kind(f: &Font) -> impl Hash {
+    (&f.family, f.size.to_bits(), f.weight, f.italic)
+}
 
-fn kind(f: &Font) -> Kind {
-    (f.family.clone(), f.size.to_bits(), f.weight)
+/// Con qué se guarda algo que ya está hecho.
+fn mark(of: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    of.hash(&mut h);
+    h.finish()
 }
 
 /// Cómo va un texto en renglones con una letra, a un tamaño de píxel.
@@ -188,7 +193,7 @@ impl Letters {
     }
 
     fn format(&self, f: &Font) -> Result<IDWriteTextFormat> {
-        let key = kind(f);
+        let key = mark(kind(f));
         if let Some(t) = self.formats.borrow().get(&key) {
             return Ok(t.clone());
         }
@@ -212,7 +217,7 @@ impl Letters {
                 family,
                 self.collection(family),
                 DWRITE_FONT_WEIGHT(f.weight as i32),
-                DWRITE_FONT_STYLE_NORMAL,
+                if f.italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL },
                 DWRITE_FONT_STRETCH_NORMAL,
                 f.size,
                 w!("es"),
@@ -223,7 +228,7 @@ impl Letters {
 
     /// Cómo van los renglones con esa letra. A lo alto, en píxeles enteros: así todos se pintan igual.
     fn grid(&self, f: &Font, scale: f32) -> Result<Grid> {
-        let key = (kind(f), scale.to_bits());
+        let key = mark((kind(f), scale.to_bits()));
         if let Some(known) = self.grids.borrow().get(&key) {
             return Ok(known.clone());
         }
@@ -283,10 +288,7 @@ impl Letters {
 
     /// Un texto en renglones ya colocado.
     fn block(&self, text: &str, f: &Font, wide: Option<f32>, scale: f32) -> Block {
-        let mut h = DefaultHasher::new();
-        let numbers = [f.size, scale, wide.unwrap_or(-1.0)].map(f32::to_bits);
-        (text, &f.family, f.weight, numbers).hash(&mut h);
-        let key = h.finish();
+        let key = mark((text, kind(f), scale.to_bits(), wide.map(f32::to_bits)));
         if let Some(known) = self.blocks.borrow().get(&key) {
             return known;
         }
@@ -304,9 +306,7 @@ impl Letters {
     /// Lo que mide un texto en una sola línea.
     pub fn measure(&self, text: &str, font: &Font) -> (f32, f32) {
         // Mientras algo se mueve se pregunta lo mismo en cada cuadro.
-        let mut h = DefaultHasher::new();
-        (text, &font.family, font.size.to_bits(), font.weight).hash(&mut h);
-        let key = h.finish();
+        let key = mark((text, kind(font)));
         if let Some(known) = self.sizes.borrow().get(&key) {
             return known;
         }
@@ -344,10 +344,7 @@ impl Letters {
 
     /// Un texto en una línea ya colocado, con todo contado desde la esquina de su hueco.
     fn line(&self, t: &Written, align: Align) -> Rc<[Run]> {
-        let mut h = DefaultHasher::new();
-        let numbers = [t.font.size, t.rect.w, t.rect.h, t.scale].map(f32::to_bits);
-        (t.text, &t.font.family, t.font.weight, numbers, align as u8).hash(&mut h);
-        let key = h.finish();
+        let key = mark((t.text, kind(t.font), [t.rect.w, t.rect.h, t.scale].map(f32::to_bits), align as u8));
         if let Some(known) = self.lines.borrow().get(&key) {
             return known;
         }
@@ -737,7 +734,7 @@ mod tests {
     ];
 
     fn font(family: &str, size: f32, weight: u16) -> Font {
-        Font { family: family.into(), size, weight }
+        Font::new(family, size, weight)
     }
 
     fn ours(l: &Letters, t: &Written) -> Vec<Dot> {
@@ -819,6 +816,8 @@ mod tests {
             ("\u{E767}\u{E712}\u{E8BB}", font("Segoe Fluent Icons", 16.0, 400)),
             ("Ωmega 日本 Привет", font("Segoe UI Variable Text", 15.0, 500)),
             ("fn main() {}", font("Consolas", 14.0, 400)),
+            ("fn main() {}", Font { italic: true, ..font("Consolas", 14.0, 400) }),
+            ("Nota al margen", Font { italic: true, ..font("Segoe UI Variable Text", 15.0, 400) }),
             ("a שלום عربي b", font("Segoe UI Variable Text", 15.0, 400)),
         ];
         let mut wrong = vec![];
@@ -967,6 +966,24 @@ mod tests {
                 let f = font(family, size, weight);
                 let text = "Administración de equipos 日本 😀 Ω \u{E767}";
                 assert_eq!(own.measure(text, &f), windows.measure(text, &f), "{f:?}");
+            }
+        }
+    }
+
+    /// Aunque se pinten una detrás de otra con todo lo demás igual.
+    #[test]
+    fn la_cursiva_no_se_confunde_con_la_que_no_lo_es() {
+        let l = Letters::new().unwrap();
+        for family in ["Consolas", "Segoe UI Variable Text"] {
+            for flow in [Flow::Line(Align::Left), Flow::Rows(None)] {
+                let show = |italic| {
+                    let font = &Font { italic, ..font(family, 22.0, 400) };
+                    let rect = RectF::new(4.0, 4.0, 400.0, 50.0);
+                    ours(&l, &Written { rect, text: "nota", font, color: LIGHT, flow, scale: 1.0, by: 0.0, clip: CLIP })
+                };
+                let (plain, italic) = (show(false), show(true));
+                assert!(apart(&plain, &italic).1 > 50, "{family}, {flow:?}: sale igual");
+                assert!(plain == show(false));
             }
         }
     }

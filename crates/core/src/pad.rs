@@ -849,7 +849,7 @@ mod tests {
 
     #[test]
     fn lo_que_se_pinta() {
-        let font = Font { family: "Consolas".into(), size: 14.0, weight: 400 };
+        let font = Font::new("Consolas", 14.0, 400);
         let color = |r| Color { r, g: 0, b: 0, a: 255 };
         let ink = Ink { font: &font, text: color(1), picked: color(2), caret: Some(color(3)), found: None };
         let mut p = pad("uno\r\n\r\ndos y medio que no cabe\r\nfin");
@@ -953,7 +953,7 @@ mod tests {
                 }
                 let (t, r) = (p.writer.text().clone(), p.writer.picked());
                 assert!(r.end <= t.len() && t.near(r.start) == r.start && t.near(r.end) == r.end);
-                let font = Font { family: String::new(), size: 1.0, weight: 1 };
+                let font = Font::new("", 1.0, 1);
                 let c = Color::default();
                 p.draw(
                     &mut Scene::default(),

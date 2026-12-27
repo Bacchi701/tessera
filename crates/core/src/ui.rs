@@ -108,6 +108,13 @@ pub struct Font {
     pub family: String,
     pub size: f32,
     pub weight: u16,
+    pub italic: bool,
+}
+
+impl Font {
+    pub fn new(family: impl Into<String>, size: f32, weight: u16) -> Self {
+        Self { family: family.into(), size, weight, italic: false }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
@@ -883,7 +890,7 @@ mod tests {
         }
     }
     fn text(t: &str) -> Node {
-        let font = Font { family: "x".into(), size: 10.0, weight: 400 };
+        let font = Font::new("x", 10.0, 400);
         node(Kind::Text { text: Template::parse(t).unwrap(), font, align: Align::Left })
     }
     fn app(i: usize) -> AppCell {
@@ -985,7 +992,7 @@ mod tests {
     #[test]
     fn la_marca_del_escritorio_pasa_por_medio() {
         let accent = Color::parse("#ff0000").unwrap();
-        let font = Font { family: "x".into(), size: 10.0, weight: 400 };
+        let font = Font::new("x", 10.0, 400);
         let n = node(Kind::Workspaces { font, accent });
         let cell = |index| WsCell { index, shown: 1.0, leaving: false };
         let mut d = Data { workspaces: [1, 2, 5].map(cell).into(), ..Default::default() };
