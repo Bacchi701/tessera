@@ -2,6 +2,7 @@
 //! cualquier sitio, lo que vale mientras se escribe y lo que vale al final.
 
 use crate::bits::{Base, Bits, figure};
+use crate::formula::Formula;
 use crate::math::Angle;
 use crate::number::{Fault, Num, Out, Style};
 use std::ops::Range;
@@ -103,6 +104,8 @@ pub enum Piece {
     Value(Num),
     Pi,
     E,
+    /// El número que cambia, en las gráficas.
+    X,
     Op(Op),
     Post(Post),
     Func(Func),
@@ -122,6 +125,7 @@ pub enum Key {
     Exp,
     Pi,
     E,
+    X,
     Op(Op),
     Post(Post),
     Func(Func),
@@ -156,6 +160,8 @@ pub struct Format {
     pub marks: Marks,
     pub spanish: bool,
     pub bits: Option<Bits>,
+    /// Lleva una x, y se multiplica con un punto.
+    pub x: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -180,6 +186,8 @@ pub struct Calc {
     pub style: Style,
     /// Solo enteros, en esa base y con esos bits.
     bits: Option<Bits>,
+    /// Se puede escribir la x, que no se sabe cuánto vale.
+    x: bool,
     /// La última, la primera.
     pub memory: Vec<Num>,
     pub history: Vec<Entry>,
@@ -195,7 +203,7 @@ enum Next {
 
 /// Por qué no hay número todavía.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Wrong {
+pub(crate) enum Wrong {
     Unfinished,
     Fault(Fault),
 }
@@ -222,12 +230,12 @@ fn is_power(f: Func) -> bool {
 /// Delante de esto puede haber un número, o detrás.
 fn starts(p: Piece) -> bool {
     use Piece::*;
-    matches!(p, Digit(_) | Point | Value(_) | Pi | E) || opens(p)
+    matches!(p, Digit(_) | Point | Value(_) | Pi | E | X) || opens(p)
 }
 
 fn ends(p: Piece) -> bool {
     use Piece::*;
-    matches!(p, Digit(_) | Point | Exp | Value(_) | Pi | E | Post(_)) || closes(p)
+    matches!(p, Digit(_) | Point | Exp | Value(_) | Pi | E | X | Post(_)) || closes(p)
 }
 
 /// Es una cifra de un número, o algo que va dentro de él.
@@ -265,7 +273,7 @@ fn operand(pieces: &[Piece], at: usize) -> Option<Range<usize>> {
     }
     let last = i.checked_sub(1)?;
     let start = match pieces[last] {
-        Piece::Value(_) | Piece::Pi | Piece::E => last,
+        Piece::Value(_) | Piece::Pi | Piece::E | Piece::X => last,
         p if closes(p) => opening(pieces, last)?,
         _ => run(pieces, i).filter(|r| r.start < i)?.start,
     };
@@ -307,6 +315,7 @@ fn named(word: &str, whole: bool) -> Option<Piece> {
     let func = match word {
         "pi" | "π" => return Some(Piece::Pi),
         "e" => return Some(Piece::E),
+        "x" => return Some(Piece::X),
         "mod" => return Some(Piece::Op(Op::Mod)),
         "ʸ√" => return Some(Piece::Op(Op::Root)),
         "logᵧ" => return Some(Piece::Op(Op::Log)),
@@ -375,6 +384,11 @@ impl Calc {
         Calc { digits, ..Calc::default() }
     }
 
+    /// Para escribir una función de x.
+    pub fn with_x(digits: usize) -> Calc {
+        Calc { x: true, ..Calc::new(digits) }
+    }
+
     pub fn out(&self) -> Option<Out> {
         self.out
     }
@@ -385,7 +399,7 @@ impl Calc {
     }
 
     pub fn format(&self, marks: Marks, spanish: bool) -> Format {
-        Format { digits: self.digits, style: self.style, marks, spanish, bits: self.bits }
+        Format { digits: self.digits, style: self.style, marks, spanish, bits: self.bits, x: self.x }
     }
 
     pub fn bits(&self) -> Option<Bits> {
@@ -434,6 +448,7 @@ impl Calc {
         use Op::*;
         match (key, self.bits) {
             (Key::Digit(d), b) => u32::from(d) < b.map_or(10, |b| b.base.radix()),
+            (Key::X, _) => self.x,
             (Key::Point | Key::Exp | Key::Pi | Key::E | Key::Post(_), b) => b.is_none(),
             (Key::Op(Add | Sub | Mul | Div | Mod), _) => true,
             (Key::Op(op), b) => b.is_some() != matches!(op, Pow | Root | Log),
@@ -547,7 +562,8 @@ impl Calc {
                 return false;
             }
         }
-        let Some(all) = words(&letters, self.bits.is_some()) else { return false };
+        let all = words(&letters, self.bits.is_some());
+        let Some(all) = all.filter(|all| self.x || !all.contains(&Piece::X)) else { return false };
         self.cut(r);
         for p in &all {
             match p {
@@ -618,9 +634,13 @@ impl Calc {
                     self.put(Piece::Exp);
                 }
             }
-            Key::Pi | Key::E => {
+            Key::Pi | Key::E | Key::X => {
                 self.settle(Next::Other);
-                self.put(if key == Key::Pi { Piece::Pi } else { Piece::E });
+                self.put(match key {
+                    Key::Pi => Piece::Pi,
+                    Key::E => Piece::E,
+                    _ => Piece::X,
+                });
             }
             Key::Op(op) => self.operator(op),
             Key::Post(p) => {
@@ -701,7 +721,12 @@ impl Calc {
                     let writing = (i + 1..=end).contains(&self.at);
                     let alone = i == 0 || !in_number(&self.pieces, i - 1);
                     if alone || !matches!(self.pieces.get(end), Some(Piece::Digit(_))) && !writing {
-                        self.cut_out(i..end);
+                        // 3e−π no lleva exponente: es 3 × e − π.
+                        if !alone && end == i + 2 && self.pieces.get(end).is_some_and(|p| starts(*p)) {
+                            (self.pieces[i], self.pieces[i + 1]) = (Piece::E, Piece::Op(Op::Sub));
+                        } else {
+                            self.cut_out(i..end);
+                        }
                         continue;
                     }
                 }
@@ -774,6 +799,8 @@ impl Calc {
             '+' => Key::Op(Op::Add),
             '-' | '−' | '–' => Key::Op(Op::Sub),
             '*' | '×' | '·' | '⋅' => Key::Op(Op::Mul),
+            // Detrás de una e puede ser la de «exp».
+            'x' | 'X' if self.x && self.pieces[self.letters()] != [Piece::Letter('e')] => Key::X,
             'x' | 'X' if !whole && self.letters().is_empty() => Key::Op(Op::Mul),
             '/' | '÷' => Key::Op(Op::Div),
             '^' => Key::Op(Op::Pow),
@@ -1027,6 +1054,13 @@ impl Calc {
             Some(out) => out.ok(),
             None => eval(&self.ready()?, self.rules()).ok(),
         }
+    }
+
+    /// Lo escrito, listo para repetirlo con muchas x. Nada si aún no significa nada.
+    pub fn formula(&self) -> Option<Formula> {
+        let mut f = Formula::new(self.angle);
+        read(&self.ready()?, &mut f).ok()?;
+        Some(f)
     }
 
     fn equals(&mut self) {
@@ -1365,7 +1399,7 @@ fn plain(number: &str, marks: Marks) -> Option<String> {
 /// Es algo más que un número escrito.
 fn is_operation(pieces: &[Piece]) -> bool {
     use Piece::*;
-    pieces.iter().any(|p| matches!(p, Op(_) | Post(_) | Func(_) | Pi | E))
+    pieces.iter().any(|p| matches!(p, Op(_) | Post(_) | Func(_) | Pi | E | X))
 }
 
 /// Con qué números se opera.
@@ -1376,23 +1410,78 @@ struct Rules {
 }
 
 fn eval(pieces: &[Piece], rules: Rules) -> Result<Num, Wrong> {
-    let mut r = Reader { pieces, i: 0, rules, carry: false };
+    read(pieces, &mut Exact { rules, carry: false })
+}
+
+/// Lee una operación y se la va dando, en su orden, a quien haga las cuentas.
+fn read<W: Worker>(pieces: &[Piece], by: &mut W) -> Result<W::Value, Wrong> {
+    let mut r = Reader { pieces, i: 0, by };
     let out = r.read(0)?;
     if r.i < pieces.len() { Err(Wrong::Unfinished) } else { Ok(out.value) }
 }
 
-struct Reader<'a> {
-    pieces: &'a [Piece],
-    i: usize,
+/// Quien hace las cuentas de una línea según se lee.
+pub(crate) trait Worker {
+    type Value: Copy;
+    fn number(&mut self, n: Num) -> Self::Value;
+    /// Unas cifras escritas en la base que se esté usando, si no es decimal.
+    fn whole(&mut self, _: &[Piece]) -> Option<Self::Value> {
+        None
+    }
+    fn x(&mut self) -> Option<Self::Value> {
+        None
+    }
+    fn minus(&mut self, n: Self::Value) -> Self::Value;
+    fn binary(&mut self, op: Op, a: Self::Value, b: Self::Value) -> Result<Self::Value, Fault>;
+    fn post(&mut self, p: Post, n: Self::Value) -> Result<Self::Value, Fault>;
+    fn function(&mut self, f: Func, n: Self::Value) -> Result<Self::Value, Fault>;
+}
+
+/// Con todas las cifras, o con enteros de tantos bits.
+struct Exact {
     rules: Rules,
     /// El bit que se salió la última vez que se giró con él.
     carry: bool,
 }
 
+impl Worker for Exact {
+    type Value = Num;
+
+    fn number(&mut self, n: Num) -> Num {
+        n
+    }
+    fn whole(&mut self, digits: &[Piece]) -> Option<Num> {
+        self.rules.bits.map(|b| Num::int(b.wrap(whole(digits, b.base) as i128)))
+    }
+    fn minus(&mut self, n: Num) -> Num {
+        self.rules.bits.map_or(-n, |b| b.fit(-n))
+    }
+    fn binary(&mut self, op: Op, a: Num, b: Num) -> Out {
+        let Some(bits) = self.rules.bits else { return binary(op, a, b) };
+        let whole = |n: Num| bits.wrap(n.whole().unwrap_or(0));
+        bits.binary(op, whole(a), whole(b)).map(Num::int)
+    }
+    fn post(&mut self, p: Post, n: Num) -> Out {
+        post(p, n)
+    }
+    fn function(&mut self, f: Func, n: Num) -> Out {
+        match self.rules.bits {
+            Some(b) => b.function(f, b.wrap(n.whole().unwrap_or(0)), &mut self.carry).map(Num::int),
+            None => function(f, n, self.rules.angle),
+        }
+    }
+}
+
+struct Reader<'a, W> {
+    pieces: &'a [Piece],
+    i: usize,
+    by: &'a mut W,
+}
+
 /// Lo que vale un trozo. 10 % vale 0,1, pero sumado a otro número es el 10 % de ese número.
 #[derive(Clone, Copy)]
-struct Part {
-    value: Num,
+struct Part<V> {
+    value: V,
     percent: bool,
 }
 
@@ -1411,19 +1500,19 @@ fn rank(op: Op) -> u8 {
     }
 }
 
-impl Reader<'_> {
-    fn read(&mut self, least: u8) -> Result<Part, Wrong> {
+impl<W: Worker> Reader<'_, W> {
+    fn read(&mut self, least: u8) -> Result<Part<W::Value>, Wrong> {
         let first = self.first()?;
         self.follow(first, least)
     }
 
     /// Un número con las operaciones que le siguen, si mandan al menos tanto como se dice.
-    fn follow(&mut self, mut left: Part, least: u8) -> Result<Part, Wrong> {
+    fn follow(&mut self, mut left: Part<W::Value>, least: u8) -> Result<Part<W::Value>, Wrong> {
         while let Some(p) = self.pieces.get(self.i).copied() {
             let op = match p {
                 Piece::Post(p) => {
                     self.i += 1;
-                    left = Part { value: post(p, left.value)?, percent: p == Post::Percent };
+                    left = Part { value: self.by.post(p, left.value)?, percent: p == Post::Percent };
                     continue;
                 }
                 Piece::Op(op) => op,
@@ -1437,13 +1526,13 @@ impl Reader<'_> {
             // 2^3^2 es 2^(3^2), y −2^2, −(2^2).
             let right = self.read(rank(op) + u8::from(op != Op::Pow))?;
             let part = right.percent && matches!(op, Op::Add | Op::Sub);
-            let by = if part { left.value * right.value } else { right.value };
-            left = Part { value: self.binary(op, left.value, by)?, percent: false };
+            let by = if part { self.by.binary(Op::Mul, left.value, right.value)? } else { right.value };
+            left = Part { value: self.by.binary(op, left.value, by)?, percent: false };
         }
         Ok(left)
     }
 
-    fn first(&mut self) -> Result<Part, Wrong> {
+    fn first(&mut self) -> Result<Part<W::Value>, Wrong> {
         let p = self.pieces.get(self.i).copied().ok_or(Wrong::Unfinished)?;
         self.i += 1;
         let value = match p {
@@ -1463,20 +1552,18 @@ impl Reader<'_> {
                     // 10^(3)² es 10^9, como se lee.
                     of = self.follow(Part { value: of, percent: false }, rank(Op::Pow))?.value;
                 }
-                match self.rules.bits {
-                    Some(b) => Num::int(b.function(f, b.wrap(of.whole().unwrap_or(0)), &mut self.carry)?),
-                    None => function(f, of, self.rules.angle)?,
-                }
+                self.by.function(f, of)?
             }
-            Piece::Value(v) => v,
-            Piece::Pi => Num::PI,
-            Piece::E => Num::E,
+            Piece::Value(v) => self.by.number(v),
+            Piece::Pi => self.by.number(Num::PI),
+            Piece::E => self.by.number(Num::E),
+            Piece::X => self.by.x().ok_or(Wrong::Unfinished)?,
             Piece::Digit(_) | Piece::Point => {
                 let r = run(self.pieces, self.i).unwrap_or(self.i..self.i);
                 self.i = r.end;
-                match self.rules.bits {
-                    Some(b) => Num::int(b.wrap(whole(&self.pieces[r], b.base) as i128)),
-                    None => number(&self.pieces[r]).ok_or(Wrong::Unfinished)?,
+                match self.by.whole(&self.pieces[r.clone()]) {
+                    Some(n) => n,
+                    None => self.by.number(number(&self.pieces[r]).ok_or(Wrong::Unfinished)?),
                 }
             }
             _ => return Err(Wrong::Unfinished),
@@ -1484,19 +1571,13 @@ impl Reader<'_> {
         Ok(Part { value, percent: false })
     }
 
-    fn minus(&mut self) -> Result<Part, Wrong> {
+    fn minus(&mut self) -> Result<Part<W::Value>, Wrong> {
         let of = self.read(MINUS)?;
-        Ok(Part { value: self.rules.bits.map_or(-of.value, |b| b.fit(-of.value)), ..of })
-    }
-
-    fn binary(&self, op: Op, a: Num, b: Num) -> Out {
-        let Some(bits) = self.rules.bits else { return binary(op, a, b) };
-        let whole = |n: Num| bits.wrap(n.whole().unwrap_or(0));
-        bits.binary(op, whole(a), whole(b)).map(Num::int)
+        Ok(Part { value: self.by.minus(of.value), ..of })
     }
 
     /// Lo que hay hasta que se cierra, o hasta el final.
-    fn inside(&mut self, first: Part) -> Result<Part, Wrong> {
+    fn inside(&mut self, first: Part<W::Value>) -> Result<Part<W::Value>, Wrong> {
         let all = self.follow(first, 0)?;
         self.i += usize::from(self.i < self.pieces.len());
         Ok(all)
@@ -1651,6 +1732,7 @@ impl Format {
                 }
                 Piece::Pi => "π",
                 Piece::E => "e",
+                Piece::X => "x",
                 Piece::Neg => "−",
                 Piece::Open => "(",
                 Piece::Close => ")",
@@ -1675,6 +1757,7 @@ impl Format {
                 Piece::Op(op) => match op {
                     Op::Add => " + ",
                     Op::Sub => " − ",
+                    Op::Mul if self.x => "·",
                     Op::Mul => " × ",
                     Op::Div => " ÷ ",
                     Op::Mod => " mod ",
@@ -1836,6 +1919,42 @@ mod tests {
             .map(|(keys, got, want)| format!("«{keys}»: {got:?} y no {want:?}"))
             .collect();
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// En las gráficas la x es un número más, que no se sabe cuál es.
+    #[test]
+    fn con_una_x() {
+        for (keys, line) in [
+            ("x", "x"),
+            ("2x+1", "2·x + 1"),
+            ("x2", "x·2"),
+            ("x^2-3x", "x^2 − 3·x"),
+            ("x²", "x²"),
+            ("3/x", "3 ÷ x"),
+            ("xx", "x·x"),
+            ("(x+1)(x-1)", "(x + 1)·(x − 1)"),
+            ("sen(x)", "sen(x)"),
+            ("senx", "sen(x"),
+            ("exp(x)", "e^(x)"),
+            ("ex+1", "e·x + 1"),
+            ("2pix", "2·π·x"),
+            ("x √", "√(x)"),
+            ("x ±", "−x"),
+            ("x 1/x", "x⁻¹"),
+            ("2x ⌫", "2·"),
+            ("3e-x", "3·e − x"),
+        ] {
+            let mut c = Calc::with_x(16);
+            go(&mut c, keys);
+            assert_eq!(text(&c), line, "{keys}");
+            // Con una x no hay nada que calcular.
+            assert_eq!(c.value().is_none(), line.contains('x'), "{keys}");
+        }
+        // Fuera de ellas multiplica, y no hay manera de escribir otra.
+        all(&[("3x4", "3 × 4", "12"), ("2ex", "2ex", "")]);
+        let mut c = Calc::new(16);
+        c.press(Key::X);
+        assert_eq!(text(&c), "");
     }
 
     #[test]

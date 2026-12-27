@@ -21,6 +21,7 @@ pub mod disk;
 pub mod disk_view;
 pub mod edit;
 pub mod files;
+pub mod formula;
 pub mod geom;
 pub mod keys;
 pub mod layout;
