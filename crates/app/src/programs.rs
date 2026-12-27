@@ -1,6 +1,7 @@
 //! Programas externos: comandos de atajos y datos definidos en `[[source]]`.
 //! Siempre se lanzan directamente, sin `cmd` ni PowerShell de por medio.
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tessera_core::bridge;
-use tessera_core::catalog::is_steam_game;
+use tessera_core::catalog::{Group, is_steam_game};
 use tessera_core::config::Program;
 use tessera_core::files::discreet;
 use windows::Win32::Foundation::*;
@@ -18,7 +19,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use crate::{log, replace, win};
+use crate::{log, photos, replace, win};
 
 /// Clase de la ventana desde la que se abren los programas: Tessera no la toma por uno.
 pub const OWNER: &str = "TesseraAbrir";
@@ -111,6 +112,27 @@ pub fn open_as(how: How, target: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Se llama a sí mismo para algo que Windows hace cargando decenas de bibliotecas: así se van con ese
+/// proceso, y lo que enseñe no para la ventana. Espera a que termine: con qué código, y lo que ha
+/// escrito.
+pub fn errand(args: &[&OsStr]) -> (Option<i32>, Vec<u8>) {
+    let run = || {
+        let mut c = Command::new(std::env::current_exe()?);
+        c.args(args).creation_flags(CREATE_NO_WINDOW);
+        let child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        // Quien recibió el clic es este, y así lo que salga puede ponerse delante.
+        let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+        child.wait_with_output()
+    };
+    match run() {
+        Ok(o) => (o.status.code(), o.stdout),
+        Err(e) => {
+            log::line(&format!("encargo: {e}"));
+            (None, vec![])
+        }
+    }
+}
+
 /// Un programa de Tessera que ocupa el lugar de uno de Windows.
 pub struct Own {
     /// Cómo se le nombra al pedirlo desde fuera.
@@ -147,6 +169,48 @@ pub fn stands_for(path: &str) -> Option<String> {
     let dir = own_dir()?;
     let same = |o: &&Own| dir.join(o.exe).display().to_string().eq_ignore_ascii_case(path);
     OWN.iter().find(same).map(Own::original)
+}
+
+/// Un programa de Tessera que no ocupa el lugar de ninguno: sale en el inicio con los demás.
+pub struct Extra {
+    /// Con lo que se guarda. Su ruta no sirve: cambia si se mueve la carpeta de Tessera.
+    pub id: &'static str,
+    exe: &'static str,
+    /// En español y en inglés.
+    pub name: (&'static str, &'static str),
+    pub group: Group,
+}
+
+pub const DISK: Extra = Extra {
+    id: "tessera:disco",
+    exe: "tessera-disco.exe",
+    name: ("Mapa del disco", "Disk map"),
+    group: Group::Utilities,
+};
+
+const PHOTOS: Extra = Extra {
+    id: "tessera:fotos",
+    exe: "tessera-fotos.exe",
+    // Como sale en la lista de Windows para abrir una foto.
+    name: photos::NAME,
+    group: Group::Media,
+};
+
+pub const EXTRA: [Extra; 2] = [DISK, PHOTOS];
+
+impl Extra {
+    /// Dónde está, si está junto a `tessera.exe`.
+    pub fn path(&self) -> Option<PathBuf> {
+        Some(own_dir()?.join(self.exe)).filter(|p| p.is_file())
+    }
+    pub fn by_id(id: &str) -> Option<Extra> {
+        EXTRA.into_iter().find(|e| e.id.eq_ignore_ascii_case(id))
+    }
+    /// El que es este ejecutable.
+    pub fn of(path: &str) -> Option<Extra> {
+        let dir = own_dir()?;
+        EXTRA.into_iter().find(|e| dir.join(e.exe).display().to_string().eq_ignore_ascii_case(path))
+    }
 }
 
 /// El Administrador de tareas de Windows.
@@ -307,7 +371,11 @@ pub const LISTED: &str = r"shell:AppsFolder\";
 
 /// Con qué se abre un programa de la lista de instalados.
 pub fn address(id: &str) -> String {
-    if is_steam_game(id) { id.into() } else { format!("{LISTED}{id}") }
+    match Extra::by_id(id).and_then(|e| e.path()) {
+        Some(path) => path.display().to_string(),
+        None if is_steam_game(id) => id.into(),
+        None => format!("{LISTED}{id}"),
+    }
 }
 
 /// Ejecuta en segundo plano y entrega la primera línea de la salida. `running`
@@ -354,6 +422,22 @@ mod tests {
         assert_eq!(verdict(Some(false), false, at(0)), Some(false));
         assert_eq!(verdict(None, true, at(1)), Some(true));
         assert_eq!([verdict(None, false, at(4)), verdict(None, false, at(5))], [None, Some(false)]);
+    }
+
+    #[test]
+    fn los_de_tessera_se_abren_por_donde_estan() {
+        for e in EXTRA {
+            assert_eq!(e.path(), None);
+            let path = own_dir().unwrap().join(e.exe);
+            std::fs::write(&path, "").unwrap();
+            let to = address(e.id);
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(to, path.display().to_string());
+            assert_eq!(Extra::of(&to.to_uppercase()).map(|o| o.id), Some(e.id));
+        }
+        assert!(Extra::of(r"D:\otra\tessera-disco.exe").is_none());
+        assert_eq!(address("steam://rungameid/10"), "steam://rungameid/10");
+        assert_eq!(address("Otro.Programa"), r"shell:AppsFolder\Otro.Programa");
     }
 
     #[test]

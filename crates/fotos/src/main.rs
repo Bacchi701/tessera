@@ -39,7 +39,8 @@ fn main() {
             return;
         }
     }
-    nothing_of_others();
+    // Una foto puede venir de cualquiera.
+    win::nothing_of_others();
     // Se empieza a leer antes de que haya ventana.
     let mut reader = reader::Reader::new();
     let first = args.first().and_then(|p| std::path::absolute(p).ok()).map(|p| (reader.open(p.clone()), p));
@@ -56,19 +57,6 @@ fn main() {
         many: true,
     };
     std::process::exit(frame::run(options, |waker, _| Box::new(viewer::Viewer::new(reader, first, waker))));
-}
-
-/// Una foto puede venir de cualquiera. En el programa que las lee no entran las bibliotecas que
-/// otros meten en todos, ni las que no están en el equipo o las dejó algo sin permisos.
-#[cfg(windows)]
-fn nothing_of_others() {
-    use windows::Win32::System::Threading::*;
-    // Los valores son los de `PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY` y
-    // `PROCESS_MITIGATION_IMAGE_LOAD_POLICY`: nada de otros programas; ni remotas ni de poca
-    // confianza, y antes las de Windows.
-    for (policy, value) in [(ProcessExtensionPointDisablePolicy, 1u32), (ProcessImageLoadPolicy, 0b111)] {
-        let _ = unsafe { SetProcessMitigationPolicy(policy, (&raw const value).cast(), 4) };
-    }
 }
 
 #[cfg(not(windows))]

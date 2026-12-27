@@ -46,7 +46,7 @@ fn is_drawn(v: &Value, colors: [[u8; 3]; 4]) -> bool {
     good && !spots.is_empty()
 }
 
-struct Visor(Fotos);
+struct Visor(Aparte);
 
 impl Visor {
     fn view(&self) -> Value {
@@ -114,7 +114,7 @@ fn visor() {
     let dir = Place::new("visor");
     fill(&dir);
     let start = Instant::now();
-    let mut t = Visor(Fotos::start(DEFAULT, Some(&dir.at("2.png"))));
+    let mut t = Visor(Aparte::fotos(DEFAULT, Some(&dir.at("2.png"))));
     println!("la ventana sale en {:?}", start.elapsed());
 
     // Lo primero que se ve ya es la foto, y enseguida se sabe cuál es de todas.
@@ -136,7 +136,7 @@ fn visor() {
     borrar(&t, &dir);
 
     // Otra a la vez, y sin foto.
-    let empty = Visor(Fotos::start(DEFAULT, None));
+    let empty = Visor(Aparte::fotos(DEFAULT, None));
     let v = empty.when("vacía", |v| v["trouble"] == "Empty");
     assert!(v["buttons"].as_array().unwrap().iter().any(|b| b["act"] == "Choose"), "{v}");
     wait(400);

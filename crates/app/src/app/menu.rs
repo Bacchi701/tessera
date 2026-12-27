@@ -227,7 +227,7 @@ impl App {
     /// Lo que más se busca con el clic derecho en la barra de Windows.
     fn tools(&self) -> Items {
         let tr = self.tr();
-        vec![
+        let mut v = vec![
             open("tasks", tr("Administrador de tareas", "Task Manager"), tool("Taskmgr.exe"))
                 .keys(tr("Ctrl+Mayús+Esc", "Ctrl+Shift+Esc")),
             open("settings", tr("Configuración de Windows", "Windows settings"), "ms-settings:").keys("Win+I"),
@@ -238,7 +238,11 @@ impl App {
             )
             .keys("Win+E"),
             open("terminal", "Terminal", self.terminal()),
-        ]
+        ];
+        if let Some(path) = programs::DISK.path() {
+            v.push(open("disk", tr(programs::DISK.name.0, programs::DISK.name.1), path.display().to_string()));
+        }
+        v
     }
 
     /// Con qué se abre la Terminal, o PowerShell si no está instalada.
@@ -744,8 +748,11 @@ impl App {
             Item::switch("", g.title(self.settings.spanish), g == group, Act::Home(app.id.clone(), Tweak::Group(g)))
         });
         v.push(Item::more("move", tr("Mover al grupo", "Move to group"), groups.collect()));
-        v.push(Item::line());
-        v.push(open("delete", tr("Desinstalar", "Uninstall"), "ms-settings:appsfeatures"));
+        // Los de Tessera no se desinstalan por separado.
+        if programs::Extra::by_id(id).is_none() {
+            v.push(Item::line());
+            v.push(open("delete", tr("Desinstalar", "Uninstall"), "ms-settings:appsfeatures"));
+        }
         v
     }
 

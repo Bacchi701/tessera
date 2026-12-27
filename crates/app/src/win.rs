@@ -66,6 +66,17 @@ pub fn system_libraries_only() {
     let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
 }
 
+/// En los programas que leen lo que puede venir de cualquiera no entran las bibliotecas que otros
+/// meten en todos, ni las que no están en el equipo o las dejó algo sin permisos.
+pub fn nothing_of_others() {
+    // Los valores son los de `PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY` y
+    // `PROCESS_MITIGATION_IMAGE_LOAD_POLICY`: nada de otros programas; ni remotas ni de poca
+    // confianza, y antes las de Windows.
+    for (policy, value) in [(ProcessExtensionPointDisablePolicy, 1u32), (ProcessImageLoadPolicy, 0b111)] {
+        let _ = unsafe { SetProcessMitigationPolicy(policy, (&raw const value).cast(), 4) };
+    }
+}
+
 /// Busca una función que puede faltar en versiones antiguas de Windows.
 ///
 /// # Safety

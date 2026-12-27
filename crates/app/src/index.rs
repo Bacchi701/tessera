@@ -5,7 +5,7 @@
 
 use crate::surface::Pixels;
 use crate::win::{self, wide};
-use crate::{icons, paths, programs, steam};
+use crate::{frame, icons, paths, programs, steam};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -21,7 +21,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::*;
 use windows::core::{Interface, PCWSTR, PWSTR};
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const NAME: &str = "programas.json";
 const MENU: &str = r"Microsoft\Windows\Start Menu\Programs";
 /// Prioridad baja y sin ventana de consola.
@@ -108,8 +108,9 @@ impl Index {
         if id.is_empty() && path.eq_ignore_ascii_case(&shell.display().to_string()) {
             return self.by_id("Microsoft.Windows.Explorer");
         }
+        let extra = || self.by_id(programs::Extra::of(path)?.id);
         let near = || housed(path, self.apps.iter().map(|a| a.target.as_str()));
-        self.by_id(id).or_else(|| self.by_target(path)).or_else(near)
+        self.by_id(id).or_else(extra).or_else(|| self.by_target(path)).or_else(near)
     }
 }
 
@@ -261,6 +262,14 @@ pub fn build(side: u32) -> windows::core::Result<()> {
         let Some(group) = catalog.group(&facts) else { continue };
         let app = App { name: g.name, id: g.id, target: g.folder, group, ..Default::default() };
         found.push((app, Picture::File(g.icon)));
+    }
+    let spanish = frame::settings().spanish;
+    for e in programs::EXTRA {
+        let Some(path) = e.path() else { continue };
+        let Some(item) = parse(&path) else { continue };
+        let name = if spanish { e.name.0 } else { e.name.1 }.into();
+        let app = App { name, id: e.id.into(), target: path.display().to_string(), plain: true, group: e.group };
+        found.push((app, Picture::Item(item)));
     }
     found.sort_by_cached_key(|(a, _)| fold(&a.name));
 

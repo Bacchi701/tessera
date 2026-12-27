@@ -39,6 +39,7 @@ pub mod stage;
 pub mod steam;
 pub mod surface;
 pub mod thumbs;
+pub mod trash;
 pub mod tray;
 pub mod tweaks;
 pub mod usage;

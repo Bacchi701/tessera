@@ -239,32 +239,41 @@ fn choose_in(view: impl Fn() -> Value, text: &str) {
     click(x, y);
 }
 
-/// El visor de fotos de Tessera. Si hay una Tessera en marcha, usa su carpeta.
-pub struct Fotos {
+/// Un programa de Tessera que va aparte. Si hay una Tessera en marcha, usa su carpeta.
+pub struct Aparte {
     pub child: Child,
     pub hwnd: isize,
+    name: &'static str,
     dir: PathBuf,
     own: bool,
 }
 
 pub const FOTOS: &str = "TesseraFotos";
+pub const DISCO: &str = "TesseraDisco";
 
-impl Fotos {
-    /// Sin ninguna, se abre vacío.
-    pub fn start(config: &str, photo: Option<&Path>) -> Self {
+impl Aparte {
+    /// El visor de fotos. Sin ninguna, se abre vacío.
+    pub fn fotos(config: &str, photo: Option<&Path>) -> Self {
+        Self::start("fotos", FOTOS, config, photo)
+    }
+    /// El mapa del disco. Sin ninguna carpeta, el del disco de Windows.
+    pub fn disco(config: &str, dir: Option<&Path>) -> Self {
+        Self::start("disco", DISCO, config, dir)
+    }
+    fn start(name: &'static str, class: &str, config: &str, target: Option<&Path>) -> Self {
         let (dir, own) = place(config);
-        let mut child = Command::new(exe("tessera-fotos.exe")).args(photo).spawn().unwrap();
-        let ours = |pid: u32| win::top_level().into_iter().find(|h| win::class(*h) == FOTOS && win::pid(*h) == pid);
+        let mut child = Command::new(exe(&format!("tessera-{name}.exe"))).args(target).spawn().unwrap();
+        let ours = |pid: u32| win::top_level().into_iter().find(|h| win::class(*h) == class && win::pid(*h) == pid);
         until("la ventana", || {
             assert!(child.try_wait().unwrap().is_none(), "se cerró solo");
             ours(child.id()).is_some_and(|h| visible(id(h)))
         });
         let hwnd = ours(child.id()).map(id).unwrap();
-        Self { child, hwnd, dir, own }
+        Self { child, hwnd, name, dir, own }
     }
     /// Lo que enseña ahora mismo.
     pub fn view(&self) -> Value {
-        view_of(self.hwnd, &self.dir, "fotos")
+        view_of(self.hwnd, &self.dir, self.name)
     }
     /// Pulsa un elemento de su menú.
     pub fn choose(&self, text: &str) {
@@ -272,10 +281,10 @@ impl Fotos {
     }
 }
 
-impl Drop for Fotos {
+impl Drop for Aparte {
     fn drop(&mut self) {
         if std::thread::panicking() && self.child.try_wait().is_ok_and(|s| s.is_none()) {
-            eprintln!("--- fotos\n{:#}", self.view());
+            eprintln!("--- {}\n{:#}", self.name, self.view());
         }
         close(self.hwnd);
         wait(500);
@@ -674,6 +683,31 @@ pub fn memory(pid: u32) -> f64 {
         let _ = CloseHandle(h);
         m.PrivateWorkingSetSize as f64 / 1_048_576.0
     }
+}
+
+/// Por ciento de un núcleo del programa y del compositor de Windows, y MB propios.
+#[derive(Debug)]
+pub struct Cost {
+    pub own: f64,
+    pub dwm: f64,
+    pub ram: f64,
+}
+
+impl std::fmt::Display for Cost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{:.2} % de un núcleo y {:.1} MB; Windows al componerlo, {:.2} %", self.own, self.ram, self.dwm)
+    }
+}
+
+/// Lo que gastan entre todos mientras se hace algo.
+pub fn cost(pids: &[u32], during: impl FnOnce()) -> Cost {
+    let dwm = compositor();
+    let now = || (pids.iter().map(|p| cpu_ms(*p)).sum::<f64>(), cpu_ms(dwm));
+    let (before, start) = (now(), Instant::now());
+    during();
+    let (after, tenths) = (now(), start.elapsed().as_secs_f64() * 10.0);
+    let ram = pids.iter().map(|p| memory(*p)).sum();
+    Cost { own: (after.0 - before.0) / tenths, dwm: (after.1 - before.1) / tenths, ram }
 }
 
 pub fn alive(pid: u32) -> bool {

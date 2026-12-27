@@ -12,6 +12,7 @@ lo demás, en un archivo de texto que se aplica al guardar.
 | Windhawk | Vidrio, bordes, esquinas, barra de tareas propia y ajustes de Windows |
 | Administrador de tareas | El suyo, con las siete páginas del de Windows. Si quieres, ocupa su lugar; el de Windows sigue ahí y sale con Ctrl+Alt+Supr |
 | Fotos de Windows | Su visor, que se abre en un instante y no gasta nada mientras miras. Con cuál se abren tus fotos lo eliges en Windows |
+| WinDirStat, WizTree | Su mapa del disco, que enseña qué ocupa cada carpeta y cada archivo |
 
 ## Qué no hace
 
@@ -39,9 +40,10 @@ Tessera sustituye a la barra de tareas:
 
 El **botón derecho** da acciones rápidas en cada cosa:
 
-- En un hueco de la barra: Administrador de tareas, configuración, capturas, el mosaico
-  y **Personalizar**: vidrio líquido o esmerilado y cuánto se transparenta, animaciones,
-  colores, tamaño de la barra o que se esconda sola y vuelva al llevar el ratón al borde.
+- En un hueco de la barra: Administrador de tareas, mapa del disco, configuración, capturas,
+  el mosaico y **Personalizar**: vidrio líquido o esmerilado y cuánto se transparenta,
+  animaciones, colores, tamaño de la barra o que se esconda sola y vuelva al llevar el ratón al
+  borde.
   Si pides vidrio y Windows no lo permite, ahí pone por qué y se activa con un clic.
 - En un programa: sus ventanas, abrirlo como administrador, abrir su carpeta, llevarlo a
   otro escritorio, sacarlo del mosaico, cerrarlo o terminarlo.
@@ -75,9 +77,16 @@ tamaño y las flechas pasan a la siguiente de la carpeta, en el orden del Explor
 se imprime, se pone de fondo o se abre con otro programa. Nunca cambia el archivo: girar solo
 cambia lo que ves.
 
+El **mapa del disco** enseña qué ocupa el espacio. Cada carpeta y cada archivo es una caja, más
+grande cuanto más ocupa y con un color según lo que sea. Se puede mirar mientras va leyendo. Un
+clic entra en una carpeta, `Retroceso` sale de ella y `F5` la lee otra vez. En «Los más grandes»
+(`Ctrl` + `Tab`) están los archivos que más ocupan de todo el disco. Con el botón derecho se abre
+su carpeta, se copia su ruta o se manda a la Papelera, siempre con una pregunta antes. Si le
+sueltas encima una carpeta, mira solo esa.
+
 1. Descarga el zip de [Releases](https://github.com/Bacchi701/tessera/releases), extráelo
    en una carpeta fija y abre `tessera.exe`. Aparece un icono junto al reloj. Los
-   cuatro ejecutables tienen que quedar en la misma carpeta. No están firmados, así que
+   cinco ejecutables tienen que quedar en la misma carpeta. No están firmados, así que
    Windows puede pedir confirmación la primera vez.
 2. Para que arranque con Windows, marca «Iniciar con Windows» en el menú de ese icono.
 3. Lo que no está en los menús se cambia con «Editar la configuración», en el mismo sitio.
@@ -121,11 +130,11 @@ queda borrar la carpeta. `tesserac
 restore` hace lo mismo desde una terminal, salvo quitar esos dos, que piden permiso de
 administrador.
 
-Tessera es un único proceso. El Administrador de tareas y el visor de fotos son otros, solo
-mientras estén abiertos, y el que busca tus archivos, solo mientras buscas en el inicio. Si Tessera se cierra de forma
-inesperada, Windows lo nota y devuelve las ventanas y la barra por sí solo: de eso se ocupa
-una tarea del Programador de tareas, sin horario ni permisos de administrador, que Tessera
-crea la primera vez que se abre.
+Tessera es un único proceso. El Administrador de tareas, el visor de fotos y el mapa del disco son
+otros, solo mientras estén abiertos, y el que busca tus archivos, solo mientras buscas en el
+inicio. Si Tessera se cierra de forma inesperada, Windows lo nota y devuelve las ventanas y la
+barra por sí solo: de eso se ocupa una tarea del Programador de tareas, sin horario ni permisos de
+administrador, que Tessera crea la primera vez que se abre.
 
 ## Documentación
 
@@ -139,7 +148,8 @@ crea la primera vez que se abre.
   licencia MIT/Apache-2.0.
 - Recibir los iconos de notificación y separar las herramientas de Windows se aprendió de
   [WinRust](https://github.com/HuhDept/WinRust) (MIT, © 2026 Lemxy). El Administrador de
-  tareas y el visor de fotos toman los suyos como referencia, sin copiar su código.
+  tareas, el visor de fotos y el mapa del disco toman los suyos como referencia, sin copiar su
+  código.
 
 ## Compilar
 
@@ -148,5 +158,6 @@ cargo build --release
 ```
 
 La lógica (`crates/core`) se prueba en cualquier sistema con
-`cargo test -p tessera-core`. Las pruebas de `crates/app`, `crates/tareas` y `crates/fotos` abren
-ventanas reales y necesitan una sesión de Windows y los ejecutables ya compilados.
+`cargo test -p tessera-core`. Las pruebas de `crates/app`, `crates/tareas`, `crates/fotos` y
+`crates/disco` abren ventanas reales y necesitan una sesión de Windows y los ejecutables ya
+compilados.

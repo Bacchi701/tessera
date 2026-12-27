@@ -3,7 +3,7 @@
 //! cambió. No se crea un dispositivo de GPU, que por sí solo ocuparía decenas de
 //! MB, y en reposo el coste es cero.
 
-use crate::board::{self, Board, Place};
+use crate::board::{self, Board, Picture, Place};
 use crate::glass::{Glass, Pane, Piece};
 use crate::log;
 use crate::win::{self, wide};
@@ -184,6 +184,13 @@ impl Renderer {
     fn layout(&self, text: &str, f: &Font, w: f32, h: f32) -> Result<IDWriteTextLayout> {
         let units: Vec<u16> = text.encode_utf16().collect();
         unsafe { self.dwrite.CreateTextLayout(&units, &self.format(f)?, w, h) }
+    }
+
+    /// Una imagen suelta, para una hoja del tablero.
+    pub fn picture(&self, ops: &[Op], size: (i32, i32), scale: f32) -> Result<Picture> {
+        let mut c = Canvas::new(Rect::new(0, 0, size.0, size.1))?;
+        unsafe { self.draw(&c, ops, scale, &[c.area], false) }?;
+        Ok(std::mem::replace(&mut c.picture, Picture::new(1, 1)?))
     }
 
     /// Vuelve a pintar unas zonas del lienzo, en píxeles de la ventana.
@@ -413,12 +420,12 @@ fn rectf(r: RectF) -> D2D_RECT_F {
     D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }
 }
 
-/// Mapa de bits en el que se pinta la superficie, o un trozo de ella.
+/// Imagen en la que se pinta la superficie, o un trozo de ella.
 struct Canvas {
     /// Distinto en cada uno, aunque Windows vuelva a dar el mismo `dc`.
     id: u64,
     dc: HDC,
-    bitmap: HBITMAP,
+    picture: Picture,
     old: HGDIOBJ,
     /// Lo que cubre de la ventana, en píxeles.
     area: Rect,
@@ -428,31 +435,14 @@ impl Canvas {
     fn new(area: Rect) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let picture = Picture::new(area.w, area.h)?;
         unsafe {
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() {
                 return Err(windows::core::Error::from_thread());
             }
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: area.w,
-                    biHeight: -area.h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = std::ptr::null_mut();
-            match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(bitmap) => Ok(Self { id, dc, bitmap, old: SelectObject(dc, bitmap.into()), area }),
-                Err(e) => {
-                    let _ = DeleteDC(dc);
-                    Err(e)
-                }
-            }
+            let old = SelectObject(dc, picture.bitmap.into());
+            Ok(Self { id, dc, picture, old, area })
         }
     }
 
@@ -465,8 +455,8 @@ impl Canvas {
 impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe {
+            // La imagen se borra después, ya sin nadie que la tenga elegida.
             SelectObject(self.dc, self.old);
-            let _ = DeleteObject(self.bitmap.into());
             let _ = DeleteDC(self.dc);
         }
     }
@@ -1070,7 +1060,7 @@ mod tests {
         let mut d = DIBSECTION::default();
         unsafe {
             let _ = GdiFlush();
-            GetObjectW(c.bitmap.into(), size_of::<DIBSECTION>() as i32, Some(&mut d as *mut _ as _));
+            GetObjectW(c.picture.bitmap.into(), size_of::<DIBSECTION>() as i32, Some(&mut d as *mut _ as _));
             std::slice::from_raw_parts(d.dsBm.bmBits as *const [u8; 4], (c.area.w * c.area.h) as usize).to_vec()
         }
     }
@@ -1142,6 +1132,26 @@ mod tests {
                 assert!(want.iter().zip(now).all(|(p, q)| p.abs_diff(*q) <= 1), "({x}, {y}): {want:?} y {now:?}");
             }
         }
+    }
+
+    /// Una imagen suelta se dibuja igual, en cualquier hilo con su propio `Renderer`.
+    #[test]
+    fn una_imagen_suelta_queda_igual_que_en_un_lienzo() {
+        let s = island(&Renderer::new().unwrap());
+        let all = Rect::new(0, 0, 450, 84);
+        let ops = s.ops.clone();
+        let mut p = std::thread::spawn(move || {
+            let r = Renderer::new().unwrap();
+            let _ = r.picture(&ops, (30, 30), 1.0).unwrap();
+            r.picture(&ops, (all.w, all.h), 1.5).unwrap()
+        })
+        .join()
+        .unwrap();
+        let (r, canvas) = (Renderer::new().unwrap(), Canvas::new(all).unwrap());
+        unsafe { r.draw(&canvas, &s.ops, 1.5, &[all], false) }.unwrap();
+        assert_eq!(p.size, (450, 84));
+        let own = p.pixels().as_chunks::<4>().0.to_vec();
+        assert!(own.iter().any(|p| p[3] > 200) && own == pixels(&canvas), "no es lo mismo");
     }
 
     #[test]
