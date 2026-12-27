@@ -8,9 +8,11 @@
 //! que escriba Windows (`\r\n`), Linux (`\n`) o un Mac antiguo (`\r`), y se deja como esté.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Con qué acaba una línea.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -142,6 +144,14 @@ fn after(t: &str, mut n: usize) -> usize {
     (from..b.len()).filter(ends).nth(n - 1).map_or(b.len(), |i| i + 1)
 }
 
+/// Un trozo de la lista y lo que hay antes que él.
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    i: usize,
+    start: usize,
+    breaks: usize,
+}
+
 #[derive(Clone)]
 pub struct Text {
     /// Nunca falta uno, y entre dos no se parte ni una letra ni un salto de línea.
@@ -149,6 +159,9 @@ pub struct Text {
     len: usize,
     breaks: usize,
     signs: usize,
+    stamp: u64,
+    /// El último trozo que se buscó. Casi siempre se pregunta por algo que está al lado.
+    near: Cell<Mark>,
 }
 
 impl Default for Text {
@@ -159,12 +172,19 @@ impl Default for Text {
 
 impl Text {
     pub fn new(all: String) -> Self {
-        let mut t = Self { blocks: cut(all), len: 0, breaks: 0, signs: 0 };
+        Self::made(cut(all))
+    }
+
+    fn made(blocks: Vec<Block>) -> Self {
+        let mut t = Self { blocks, len: 0, breaks: 0, signs: 0, stamp: 0, near: Cell::default() };
         t.sum();
         t
     }
 
     fn sum(&mut self) {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        self.stamp = LAST.fetch_add(1, Ordering::Relaxed);
+        self.near.take();
         (self.len, self.breaks, self.signs) = (0, 0, 0);
         for b in &self.blocks {
             self.len += b.len();
@@ -192,38 +212,43 @@ impl Text {
         self.signs
     }
 
+    /// El primer trozo que llega hasta donde se busca: lo dice `reach`, con lo que hay antes y después
+    /// de cada uno. Si no llega ninguno, el último.
+    fn seek(&self, reach: impl Fn(usize, usize) -> bool) -> Mark {
+        let mut m = self.near.get();
+        while m.i > 0 && reach(m.start, m.breaks) {
+            m.i -= 1;
+            (m.start, m.breaks) = (m.start - self.blocks[m.i].len(), m.breaks - self.blocks[m.i].breaks);
+        }
+        while m.i + 1 < self.blocks.len() {
+            let next = (m.start + self.blocks[m.i].len(), m.breaks + self.blocks[m.i].breaks);
+            if reach(next.0, next.1) {
+                break;
+            }
+            m = Mark { i: m.i + 1, start: next.0, breaks: next.1 };
+        }
+        self.near.set(m);
+        m
+    }
+
     /// El trozo en el que cae un sitio y dónde empieza. El final es del último.
     fn find(&self, at: usize) -> (usize, usize) {
-        let mut start = 0;
-        for (i, b) in self.blocks.iter().enumerate() {
-            if at < start + b.len() {
-                return (i, start);
-            }
-            start += b.len();
-        }
-        let last = self.blocks.len() - 1;
-        (last, start - self.blocks[last].len())
+        let m = self.seek(|end, _| at < end);
+        (m.i, m.start)
     }
 
     /// En qué línea está un sitio. La primera es la cero.
     pub fn line_at(&self, at: usize) -> usize {
-        let (i, start) = self.find(at);
-        let before: usize = self.blocks[..i].iter().map(|b| b.breaks).sum();
-        before + count(&self.blocks[i].text()[..at - start]).0
+        let m = self.seek(|end, _| at < end);
+        m.breaks + count(&self.blocks[m.i].text()[..at - m.start]).0
     }
 
     fn start_of(&self, line: usize) -> usize {
-        let (mut left, mut start) = (line, 0);
         if line == 0 {
             return 0;
         }
-        for b in &self.blocks {
-            if left <= b.breaks {
-                return start + after(b.text(), left);
-            }
-            (left, start) = (left - b.breaks, start + b.len());
-        }
-        self.len
+        let m = self.seek(|_, breaks| line <= breaks);
+        m.start + after(self.blocks[m.i].text(), line - m.breaks)
     }
 
     /// De dónde a dónde va una línea, sin su salto. Las que no hay son la última.
@@ -232,9 +257,65 @@ impl Text {
         if n >= self.breaks {
             return start..self.len;
         }
-        let next = self.start_of(n + 1);
-        let pair = next - start >= 2 && self.byte(next - 2) == b'\r' && self.byte(next - 1) == b'\n';
-        start..next - if pair { 2 } else { 1 }
+        start..self.above(self.start_of(n + 1)).unwrap_or(start)
+    }
+
+    /// Dónde empieza la línea en la que está un sitio.
+    pub fn start(&self, at: usize) -> usize {
+        // Lo que se sabe buscar deprisa es una sola letra.
+        let last = |t: &str| {
+            let from = t.rfind('\n').map_or(0, |i| i + 1);
+            t[from..].rfind('\r').map(|i| from + i + 1).or((from > 0).then_some(from))
+        };
+        let (i, start) = self.find(at);
+        if let Some(n) = last(&self.blocks[i].text()[..at - start]) {
+            return start + n;
+        }
+        let mut end = start;
+        for b in self.blocks[..i].iter().rev() {
+            if let Some(n) = Some(b).filter(|b| b.breaks > 0).and_then(|b| last(b.text())) {
+                return end - b.len() + n;
+            }
+            end -= b.len();
+        }
+        0
+    }
+
+    /// Dónde acaba, sin su salto.
+    pub fn end(&self, at: usize) -> usize {
+        let first = |t: &str| {
+            let to = t.find('\n').unwrap_or(t.len());
+            t[..to].find('\r').or((to < t.len()).then_some(to))
+        };
+        let (i, start) = self.find(at);
+        if let Some(n) = first(&self.blocks[i].text()[at - start..]) {
+            return at + n;
+        }
+        let mut from = start + self.blocks[i].len();
+        for b in &self.blocks[i + 1..] {
+            if let Some(n) = Some(b).filter(|b| b.breaks > 0).and_then(|b| first(b.text())) {
+                return from + n;
+            }
+            from += b.len();
+        }
+        self.len
+    }
+
+    /// Dónde empieza la que sigue a la que acaba ahí.
+    pub fn below(&self, end: usize) -> Option<usize> {
+        let is_pair = || self.byte(end) == b'\r' && end + 1 < self.len && self.byte(end + 1) == b'\n';
+        (end < self.len).then(|| end + 1 + is_pair() as usize)
+    }
+
+    /// Dónde acaba la de antes de la que empieza ahí.
+    pub fn above(&self, start: usize) -> Option<usize> {
+        let is_pair = || start > 1 && self.byte(start - 2) == b'\r' && self.byte(start - 1) == b'\n';
+        (start > 0).then(|| start - 1 - is_pair() as usize)
+    }
+
+    /// Un número que cambia con el texto: dos con el mismo son iguales.
+    pub fn stamp(&self) -> u64 {
+        self.stamp
     }
 
     fn byte(&self, at: usize) -> u8 {
@@ -325,9 +406,7 @@ impl Text {
             all += &b.text()[from - start..];
             cut(all).into_iter().for_each(&mut add);
         }
-        let mut t = Self { blocks: made, len: 0, breaks: 0, signs: 0 };
-        t.sum();
-        t
+        Self::made(made)
     }
 
     /// Lo que ocupa de más tener este texto además de otro del que salió, en bytes.
@@ -401,10 +480,15 @@ pub(crate) mod tests {
         let starts = starts(model);
         assert_eq!(t.lines(), starts.len(), "{model:?}");
         assert_eq!(t.signs(), model.chars().count() - model.matches("\r\n").count(), "{model:?}");
+        let mut lines: Vec<Range<usize>> = vec![];
         for (n, start) in starts.iter().enumerate() {
-            let all = &model[*start..starts.get(n + 1).copied().unwrap_or(model.len())];
+            let next = starts.get(n + 1).copied();
+            let all = &model[*start..next.unwrap_or(model.len())];
             let end = start + all.trim_end_matches(['\r', '\n']).len();
             assert_eq!(t.line(n), *start..end, "la línea {n} de {model:?}");
+            let above = lines.last().map(|l| l.end);
+            assert_eq!((t.above(*start), t.below(end)), (above, next), "al lado de la {n} de {model:?}");
+            lines.push(*start..end);
         }
         assert_eq!(t.line(starts.len() + 3), t.line(starts.len() - 1));
         for at in 0..=model.len() + 2 {
@@ -413,7 +497,9 @@ pub(crate) mod tests {
                 good -= 1;
             }
             assert_eq!(t.near(at), good, "{at} de {model:?}");
-            assert_eq!(t.line_at(good), starts.iter().filter(|s| **s <= good).count() - 1, "{good} de {model:?}");
+            let n = starts.iter().filter(|s| **s <= good).count() - 1;
+            assert_eq!(t.line_at(good), n, "{good} de {model:?}");
+            assert_eq!(t.start(good)..t.end(good), lines[n], "{good} de {model:?}");
         }
     }
 
@@ -489,6 +575,17 @@ pub(crate) mod tests {
         let (before, after) = (own(&t), own(&t.with(std::iter::once(500..510), "x")));
         let same = before.iter().filter(|p| after.contains(p)).count();
         assert!(same >= before.len() - 3, "{same} de {}", before.len());
+    }
+
+    #[test]
+    fn se_sabe_si_es_el_mismo_texto() {
+        let mut t = Text::new("uno\ndos".into());
+        let copy = t.clone();
+        assert_eq!(t.stamp(), copy.stamp());
+        t.replace(0..1, "U");
+        assert_ne!(t.stamp(), copy.stamp());
+        assert_ne!(copy.with(std::iter::once(0..1), "U").stamp(), copy.stamp());
+        assert_ne!(Text::default().stamp(), Text::default().stamp());
     }
 
     #[test]
