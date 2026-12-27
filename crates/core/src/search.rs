@@ -3,6 +3,8 @@
 /// Minúsculas y sin tildes, para que «calculo» encuentre «Cálculo».
 pub fn fold(s: &str) -> String {
     s.chars()
+        // Algunos programas escriben la tilde como un signo aparte, detrás de su letra.
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
         .flat_map(char::to_lowercase)
         .map(|c| match c {
             'á' | 'à' | 'ä' | 'â' | 'ã' => 'a',
