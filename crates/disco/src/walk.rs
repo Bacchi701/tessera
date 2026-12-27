@@ -18,6 +18,9 @@ use windows::core::PCWSTR;
 const LARGEST: usize = 200;
 /// Lo que se le pide a Windows de cada vez, en palabras de 8 bytes.
 const BLOCK: usize = 64 * 1024 / 8;
+/// Desde este tamaño se mira si el archivo se ha contado ya con otro nombre. Mirarlos todos serían
+/// decenas de megas en la memoria.
+const BIG: u64 = 1 << 20;
 /// La marca de los enlaces que llevan a otro sitio, como `IsReparseTagNameSurrogate`.
 const ELSEWHERE: u32 = 0x2000_0000;
 
@@ -33,8 +36,8 @@ pub struct State {
     /// Las que faltan por leer, y las que se dejan para cuando no quede ninguna otra.
     todo: Vec<Id>,
     last: Vec<Id>,
-    /// Lo que se ha contado de cada archivo de la carpeta de Windows, por su número: casi todos
-    /// tienen dos nombres o más, y solo ocupan una vez.
+    /// Lo que se ha contado de cada archivo grande y de todos los de la carpeta de Windows, por su
+    /// número. Casi todos los de Windows tienen dos nombres o más, y solo ocupan una vez.
     seen: HashMap<i64, u64>,
     /// Los hilos que están con una.
     busy: u32,
@@ -158,7 +161,7 @@ impl Shared {
             s.missing |= id == ROOT;
         }
         for l in &found.large {
-            if !(found.shared && s.seen.contains_key(&l.id)) {
+            if !s.seen.contains_key(&l.id) {
                 s.largest.add(l.size, id, l.name.as_encoded_bytes());
             }
         }
@@ -198,9 +201,9 @@ struct Found {
     folders: Vec<Name>,
     files: u32,
     size: u64,
-    /// Está en la carpeta de Windows, donde un archivo puede haberse contado ya con otro nombre.
+    /// Está en la carpeta de Windows, donde casi todos pueden haberse contado ya con otro nombre.
     shared: bool,
-    /// En ella, lo que ocupa cada uno, que no va en `size`.
+    /// Lo que ocupan los que hay que mirar si se han contado ya, que no va en `size`.
     each: Vec<(i64, u64)>,
     /// Los que podrían estar entre los más grandes.
     large: Vec<File>,
@@ -299,7 +302,7 @@ impl Found {
     }
 
     fn add(&mut self, size: u64, id: i64) {
-        if self.shared { self.each.push((id, size)) } else { self.size += size }
+        if self.shared || size >= BIG { self.each.push((id, size)) } else { self.size += size }
     }
 }
 
@@ -432,6 +435,21 @@ mod tests {
         walk
     }
 
+    /// Quien hace copias de seguridad lo lee todo aunque no le dejen, y en la CI las pruebas pueden
+    /// nacer con ese permiso puesto.
+    fn without_backup() {
+        use windows::Win32::Security::*;
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token).unwrap();
+            let mut off = TOKEN_PRIVILEGES { PrivilegeCount: 1, ..Default::default() };
+            LookupPrivilegeValueW(None, SE_BACKUP_NAME, &mut off.Privileges[0].Luid).unwrap();
+            AdjustTokenPrivileges(token, false, Some(&off), 0, None, None).unwrap();
+            let _ = CloseHandle(token);
+        }
+    }
+
     fn sizes(t: &Tree) -> Vec<(String, u32, u64)> {
         let mut all: Vec<_> =
             t.children(ROOT).map(|c| (String::from_utf8_lossy(t.name(c)).into(), t.files(c), t.size(c))).collect();
@@ -506,6 +524,7 @@ mod tests {
         p.dir("cerrada");
         p.put(r"cerrada\secreto", 200_000);
         p.put("a la vista", 60_000);
+        without_backup();
         let who = std::env::var("USERNAME").unwrap();
         let shut = |how: &[&str]| {
             assert!(Command::new("icacls").arg(p.0.join("cerrada")).args(how).output().unwrap().status.success());
@@ -558,6 +577,20 @@ mod tests {
         std::fs::OpenOptions::new().append(true).open(one).unwrap().write_all(&[7; 800_000]).unwrap();
         let (_, system, _, store, _) = measure();
         assert!(about(system + store, 1_200_000), "{system} {store}");
+    }
+
+    #[test]
+    fn uno_grande_con_dos_nombres_cuenta_una_vez() {
+        let p = Place::new("nombres");
+        p.dir("uno");
+        p.dir("dos");
+        let one = p.put(r"uno\juego.pak", 3_000_000);
+        std::fs::hard_link(&one, p.0.join(r"dos\el mismo.pak")).unwrap();
+        p.put(r"dos\otro.pak", 2_000_000);
+        let walk = walked(&p.0);
+        let s = walk.state();
+        assert!(about(s.tree.size(ROOT), 5_000_000) && s.tree.files(ROOT) == 3, "{:?}", sizes(&s.tree));
+        assert_eq!(s.largest.sorted().len(), 2);
     }
 
     #[test]
