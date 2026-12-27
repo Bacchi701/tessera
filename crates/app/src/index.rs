@@ -5,7 +5,7 @@
 
 use crate::surface::Pixels;
 use crate::win::{self, wide};
-use crate::{icons, paths, steam};
+use crate::{icons, paths, programs, steam};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -100,6 +100,9 @@ impl Index {
 
     /// El programa al que pertenece una ventana, por cómo se identifica y por su ejecutable.
     pub fn owner(&self, id: &str, path: &str) -> Option<usize> {
+        // Uno de Tessera cuenta como el de Windows al que reemplaza: mismo nombre y botón.
+        let own = programs::stands_for(path);
+        let path = own.as_deref().unwrap_or(path);
         // El Explorador es el único que no dice quién es.
         let shell = win::windows_dir().join("explorer.exe");
         if id.is_empty() && path.eq_ignore_ascii_case(&shell.display().to_string()) {
@@ -107,6 +110,16 @@ impl Index {
         }
         let near = || housed(path, self.apps.iter().map(|a| a.target.as_str()));
         self.by_id(id).or_else(|| self.by_target(path)).or_else(near)
+    }
+}
+
+impl Index {
+    /// El ejecutable que hay detrás de una dirección de la lista de programas, o la propia
+    /// ruta. El identificador no lo dice cuando el acceso directo lleva argumentos.
+    pub fn exe_of<'a>(&'a self, target: &'a str) -> &'a str {
+        let id = target.strip_prefix(programs::LISTED);
+        let known = id.and_then(|id| self.by_id(id)).map(|i| self.apps[i].target.as_str());
+        known.filter(|t| !t.is_empty()).unwrap_or(target)
     }
 }
 

@@ -20,7 +20,7 @@ use crate::stage::Stage;
 use crate::surface::{self, Renderer, Surface};
 use crate::tray::Tray;
 use crate::win::{self, Kind, Screen, id, wide};
-use crate::{autostart, guard, helper, ipc, log, notify, paths, programs, tweaks};
+use crate::{autostart, bridge, guard, helper, ipc, log, notify, paths, programs, replace, tweaks};
 use bars::{PATIENCE, Placed, What};
 use menu::{About, At};
 use serde_json::json;
@@ -31,6 +31,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use tessera_core::anim::Easing;
+use tessera_core::bridge::State;
 use tessera_core::command::{Command, Media, Panel, Power};
 use tessera_core::config::{self, Corners, Layer, Settings};
 use tessera_core::geom::{Dir, Rect};
@@ -40,7 +41,7 @@ use tessera_core::panels::Look;
 use tessera_core::policy::Activity;
 use tessera_core::rules;
 use tessera_core::template::Source;
-use tessera_core::ui::{Color, Data};
+use tessera_core::ui::Data;
 use tessera_core::wm::{Limit, Outcome, Wm};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -74,6 +75,8 @@ const WM_VOLUME: u32 = WM_APP + 10;
 const WM_ICONS: u32 = WM_APP + 11;
 /// Contestó un programa al que se preguntó por el tamaño mínimo de su ventana.
 const WM_ANSWER: u32 = WM_APP + 12;
+/// Terminó de ponerse o quitarse el reemplazo de las herramientas de Windows.
+const WM_REPLACED: u32 = WM_APP + 13;
 
 pub(crate) const CLASS_MAIN: PCWSTR = w!("TesseraMain");
 
@@ -569,9 +572,9 @@ impl App {
             if let Err(e) = tweaks::revert_all() {
                 log::line(&e);
             }
-            // Está en una carpeta de administrador: lo confirma el usuario.
-            if helper::installed() {
-                helper::elevate(helper::REMOVE, self.main);
+            // Está en sitios de administrador: lo confirma el usuario, una sola vez.
+            if helper::installed() || replace::state() != State::Off {
+                helper::elevate(replace::LEAVE, self.main);
             }
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -815,6 +818,11 @@ impl App {
                     self.try_add(id(h));
                 }
                 self.arrange(true);
+            }
+            WM_REPLACED => {
+                if let Some(o) = replace::Outcome::ALL.get(wp) {
+                    self.tray.notify("Herramientas de Windows", &o.text());
+                }
             }
             WM_DENIED => {
                 self.elevated.insert(wp as isize);
@@ -1586,7 +1594,7 @@ impl App {
                 win::set_dwm(w, DWMWA_WINDOW_CORNER_PREFERENCE, c.0 as u32);
             }
             if b.enabled {
-                win::set_dwm(w, DWMWA_BORDER_COLOR, colorref(if active { b.active } else { b.inactive }));
+                win::set_dwm(w, DWMWA_BORDER_COLOR, win::colorref(if active { b.active } else { b.inactive }));
             }
         }
         let o = &self.settings.opacity;
@@ -1729,6 +1737,18 @@ impl App {
             log::line(&e);
             self.tray.notify("Tessera", &e);
         }
+    }
+
+    /// Abre algo elegido en la barra, el inicio o un menú: con el programa de Tessera que
+    /// ocupa su lugar, si lo hay.
+    fn open(&self, how: programs::How, target: &str) -> Result<(), String> {
+        let exe = self.index.exe_of(target);
+        let own = programs::stand_in(exe).filter(|_| how == programs::How::Normal && self.settings.tools.task_manager);
+        match own {
+            Some(own) => programs::open_own(own, &[], exe.into()),
+            None => programs::open_as(how, target)?,
+        }
+        Ok(())
     }
 
     fn run_command(&mut self, cmd: &Command) {
@@ -1891,13 +1911,14 @@ impl App {
     /// ninguna, para no añadir ni un microsegundo a sus pulsaciones.
     fn watch_keys(&mut self) {
         let k = &self.settings.keyboard;
-        let some = k.win || k.alt_tab || k.hold_for_help || !self.hooked.is_empty();
+        let tasks = self.settings.tools.task_manager && programs::stand_in(&programs::task_manager()).is_some();
+        let some = k.win || k.alt_tab || k.hold_for_help || tasks || !self.hooked.is_empty();
         if !some || self.fullscreen.is_some() || self.activity.locked {
             self.keys = None;
         } else if self.keys.is_none() {
             let one = |(chord, c): &(Chord, Command)| Shortcut { chord: *chord, tiled: matches!(c, Command::Snap(_)) };
             let shortcuts = self.hooked.iter().map(one).collect();
-            let watch = input::Watch { win: k.win, alt_tab: k.alt_tab, help: k.hold_for_help, shortcuts };
+            let watch = input::Watch { win: k.win, alt_tab: k.alt_tab, help: k.hold_for_help, tasks, shortcuts };
             self.keys = Keys::new(id(self.main), watch);
             if self.keys.is_none() {
                 log::line("no se pudieron vigilar la tecla Windows y Alt+Tab");
@@ -1959,6 +1980,16 @@ impl App {
         });
     }
 
+    /// Pone o quita el reemplazo de las herramientas de Windows.
+    fn change_tools(&self, on: bool) {
+        let main = id(self.main);
+        std::thread::spawn(move || {
+            let main = win::hwnd(main);
+            let done = replace::change(on, main) as usize;
+            let _ = unsafe { PostMessageW(Some(main), WM_REPLACED, WPARAM(done), LPARAM(0)) };
+        });
+    }
+
     fn unregister_keys(&mut self) {
         for i in 0..self.hotkeys.len() {
             let _ = unsafe { UnregisterHotKey(Some(self.main), i as i32) };
@@ -1969,6 +2000,7 @@ impl App {
     fn register_keys(&mut self) {
         self.unregister_keys();
         self.hooked.clone_from(&self.settings.win_keys);
+        bridge::allow(&self.settings.tools);
         let mut taken = 0;
         for (chord, cmd) in &self.settings.keys {
             let i = self.hotkeys.len() as i32;
@@ -2168,10 +2200,6 @@ fn listen(hook: &mut Option<HWINEVENTHOOK>, event: u32, w: HWND) {
         let new = SetWinEventHook(event, event, None, Some(on_win_event), pid, thread, WINEVENT_OUTOFCONTEXT);
         *hook = (!new.is_invalid()).then_some(new);
     }
-}
-
-fn colorref(c: Color) -> u32 {
-    (c.b as u32) << 16 | (c.g as u32) << 8 | c.r as u32
 }
 
 /// Conjunto privado, conjunto de trabajo y memoria privada propios, en MB.

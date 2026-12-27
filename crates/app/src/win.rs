@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use tessera_core::geom::Rect;
+use tessera_core::ui::Color;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -90,6 +91,30 @@ pub type SharedThumbnail = unsafe extern "system" fn(
 /// `DwmpCreateSharedThumbnailVisual`: la imagen viva de una ventana, para DirectComposition.
 pub fn shared_thumbnail() -> Option<SharedThumbnail> {
     unsafe { dwm_numbered(147) }
+}
+
+/// Un dato de los permisos de este proceso.
+fn token<T: Default>(what: TOKEN_INFORMATION_CLASS) -> Option<T> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let (mut v, mut n) = (T::default(), 0);
+        let r = GetTokenInformation(token, what, Some(&mut v as *mut T as _), size_of::<T>() as u32, &mut n);
+        let _ = CloseHandle(token);
+        r.is_ok().then_some(v)
+    }
+}
+
+/// Se abrió como administrador. Hacen falta las dos cosas: con el control de cuentas apagado
+/// todo está elevado, y hay permisos recortados que dicen ser completos.
+pub fn elevated() -> bool {
+    let full = token::<TOKEN_ELEVATION_TYPE>(TokenElevationType) == Some(TokenElevationTypeFull);
+    full && token::<TOKEN_ELEVATION>(TokenElevation).is_some_and(|e| e.TokenIsElevated != 0)
+}
+
+/// La cuenta es de administrador, y este proceso va con los permisos corrientes.
+pub fn split() -> bool {
+    token::<TOKEN_ELEVATION_TYPE>(TokenElevationType) == Some(TokenElevationTypeLimited)
 }
 
 /// Identificador del usuario en Windows.
@@ -490,4 +515,16 @@ pub fn is_fullscreen(h: HWND) -> bool {
         }
         window_rect(h).is_some_and(|r| r.covers(&s.full))
     }
+}
+
+/// Renglones que avanza la rueda, según la Configuración de Windows.
+pub fn wheel_lines() -> f32 {
+    let mut n = 3u32;
+    let to = Some(&mut n as *mut u32 as _);
+    let _ = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, to, Default::default()) };
+    n.clamp(1, 30) as f32
+}
+
+pub fn colorref(c: Color) -> u32 {
+    (c.b as u32) << 16 | (c.g as u32) << 8 | c.r as u32
 }

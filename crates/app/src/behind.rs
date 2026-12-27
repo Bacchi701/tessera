@@ -54,12 +54,14 @@ fn sight(h: HWND) -> Option<(Sight, Option<Rect>)> {
     // Lo que deja pasar el ratón son capas que otros programas ponen sobre toda la pantalla,
     // casi siempre vacías.
     let through = ex.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT);
-    if !st.contains(WS_VISIBLE) || st.contains(WS_MINIMIZE) || through || win::is_cloaked(h) {
+    // Las de otro programa de Tessera dejan ver su vidrio, que es otra ventana.
+    let ours = win::class(h).starts_with("Tessera");
+    if !st.contains(WS_VISIBLE) || st.contains(WS_MINIMIZE) || (through && !ours) || win::is_cloaked(h) {
         return None;
     }
     let alpha = if ex.contains(WS_EX_LAYERED) { opacity(h) } else { 255 };
     let at = win::visible_rect(h).filter(|r| r.w > 0 && r.h > 0 && alpha > 0)?;
-    let clear = ex.contains(WS_EX_LAYERED) || ex.contains(WS_EX_NOREDIRECTIONBITMAP) || win::is_desktop(h);
+    let clear = ours || ex.contains(WS_EX_LAYERED) || ex.contains(WS_EX_NOREDIRECTIONBITMAP) || win::is_desktop(h);
     // Por las esquinas redondas se ve lo de debajo.
     let round = if unsafe { IsZoomed(h) }.as_bool() { 0.0 } else { stage::corner(h) };
     Some((Sight { window: win::id(h), at, alpha }, (!clear).then(|| at.inset(round.ceil() as i32))))
@@ -280,6 +282,10 @@ impl View {
     /// Las ventanas que se ven a través de algún vidrio, de la de más arriba a la de más abajo.
     fn sights(&self) -> Vec<Sight> {
         let (me, desktop) = (std::process::id(), unsafe { GetShellWindow() });
+        // Ninguna de las propias: los vidrios se verían a sí mismos. Ni, desde un programa
+        // aparte, los vidrios de Tessera: si uno viera al otro, se redibujarían los dos sin parar.
+        let apart = unsafe { FindWindowW(crate::app::CLASS_MAIN, None) }.is_ok_and(|h| win::pid(h) != me);
+        let own = |h| win::pid(h) == me || (apart && win::class(h) == "TesseraGlass");
         let (panes, scene) = (self.panes.borrow(), self.scene.borrow());
         let (mut through, mut out) = (Through::default(), vec![]);
         let mut hidden = None;
@@ -292,13 +298,12 @@ impl View {
                     out.extend(shown.map(|&(window, at)| Sight { window, at, alpha: 255 }));
                     hidden = Some(s.area);
                 }
-            } else if win::pid(h) != me
-                && h != desktop
+            } else if h != desktop
+                && !own(h)
                 && let Some((w, solid)) = sight(h)
                 && hidden.is_none_or(|area: Rect| area.overlap(&w.at).is_none())
                 && through.window(w.at, solid)
             {
-                // Las propias no: los vidrios se verían a sí mismos.
                 out.push(w);
             }
         }

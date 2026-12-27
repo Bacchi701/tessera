@@ -79,6 +79,20 @@ fn un_solo_proceso_que_windows_vigila() {
     let _ = guard::remove_task();
     spawn_limited(exe.to_str().unwrap());
     until("en marcha", || request("query state").is_ok());
+    // Ofrece una vez ocupar el lugar de las herramientas de Windows.
+    let question = || find("#32770").filter(|h| win::title(win::hwnd(*h)) == "Tessera");
+    until("la pregunta", || question().is_some());
+    // Y se ve: es casi blanca, y debajo está la Terminal, casi negra.
+    let shown = Instant::now();
+    until("la pregunta a la vista", || {
+        let r = question().and_then(|h| win::visible_rect(win::hwnd(h))).unwrap();
+        lightness(r.inset(20)) > 170
+    });
+    println!("a la vista a los {:?}", shown.elapsed());
+    capture("t-ofrece");
+    let no = WPARAM(IDNO.0 as usize);
+    let _ = unsafe { PostMessageW(question().map(win::hwnd), WM_COMMAND, no, LPARAM(0)) };
+    until("contestada", || question().is_none());
     wait(3000);
     let all = processes();
     println!("{all:?} {}", request("query stats").unwrap()["data"]);
@@ -128,6 +142,8 @@ fn un_solo_proceso_que_windows_vigila() {
     chord(&[VK_CONTROL, VK_MENU, VK_SHIFT, VK_F9]);
     until("bloc de notas", || find("Notepad").is_some());
     let note = find("Notepad").unwrap();
+    // Se pone delante cuando acaba de cargar, no al enseñarse.
+    wait(1500);
     for (i, tree) in [&[] as &[&str], &["/T"]].into_iter().enumerate() {
         until("la otra delante", || {
             win::to_front(win::hwnd(b));

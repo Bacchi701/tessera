@@ -5,15 +5,11 @@
 mod comun;
 
 use comun::*;
-use tessera_app::win::{self, hwnd, id};
+use tessera_app::win::{self, hwnd};
 use tessera_core::config::DEFAULT;
 use tessera_core::geom::Rect;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-
-fn find(class: &str) -> Option<isize> {
-    win::top_level().into_iter().find(|h| win::class(*h) == class && win::in_taskbar(*h, false)).map(id)
-}
 
 #[test]
 fn clic_derecho_y_atajos() {
@@ -49,11 +45,13 @@ fn clic_derecho_y_atajos() {
     until("el teclado vuelve", || front() == b);
     right_click(empty, y);
     t.choose("Administrador de tareas");
-    until("administrador de tareas", || find("TaskManagerWindow").is_some());
+    until("administrador de tareas", || find(TAREAS).is_some());
     assert_eq!(menu(), 0);
-    let tasks = find("TaskManagerWindow").unwrap();
-    until("delante", || front() == tasks);
+    until("delante", || find(TAREAS) == Some(front()));
     wait(900);
+    // Se cierra para que no tape a ninguna: aquí no caben cuatro.
+    gone(TAREAS);
+    until("en su sitio", || settled(&t, a) && settled(&t, b));
 
     // Pulsar en otra parte lo cierra.
     right_click(empty, y);
@@ -132,6 +130,15 @@ fn clic_derecho_y_atajos() {
     tap(VK_ESCAPE);
     tap(VK_ESCAPE);
     until("cerrado también", || menu() == 0);
+    // El reemplazo de las herramientas de Windows, apagado: aquí nadie lo ha puesto.
+    right_click(empty, y);
+    t.choose("Tessera");
+    until("el interruptor", || t.item("Ocupar el lugar de las").is_some_and(|i| i["on"] == false));
+    wait(400);
+    capture("m-tessera");
+    tap(VK_ESCAPE);
+    tap(VK_ESCAPE);
+    until("cerrado el de Tessera", || menu() == 0);
     right_click(space.0, space.1);
     t.choose("Ir a este escritorio");
     until("en el tercero", || visible(gone));
@@ -211,12 +218,20 @@ fn clic_derecho_y_atajos() {
     assert_eq!(front(), me);
 
     // «Finalizar tarea» acaba con un programa que no se quiere cerrar.
-    let i = state()["apps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .position(|p| p["windows"].as_array().is_some_and(|w| w.contains(&tasks.into())));
-    let on = t.button(&format!("App({})", i.unwrap())).unwrap().center();
+    right_click(empty, y);
+    t.choose("Administrador de tareas");
+    until("otra vez delante", || find(TAREAS) == Some(front()));
+    let tasks = find(TAREAS).unwrap();
+    let icon = || {
+        let state = state();
+        let mut apps = state["apps"].as_array().unwrap().iter();
+        let i = apps.position(|p| p["windows"].as_array().is_some_and(|w| w.contains(&tasks.into())))?;
+        t.button(&format!("App({i})"))
+    };
+    until("en la barra", || icon().is_some());
+    // Al entrar en la barra, los iconos se apartan.
+    wait(900);
+    let on = icon().unwrap().center();
     right_click(on.0, on.1);
     t.choose("Finalizar tarea");
     until("terminado", || !unsafe { IsWindow(Some(hwnd(tasks))) }.as_bool());

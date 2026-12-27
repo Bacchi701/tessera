@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anim;
+pub mod bridge;
 pub mod catalog;
 pub mod command;
 pub mod config;
@@ -25,6 +26,9 @@ pub mod rules;
 pub mod search;
 pub mod sheet;
 pub mod start;
+pub mod startup;
+pub mod tasks;
+pub mod tasks_view;
 pub mod template;
 pub mod ui;
 pub mod wm;

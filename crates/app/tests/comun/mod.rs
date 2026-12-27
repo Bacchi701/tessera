@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
@@ -10,10 +10,11 @@ use tessera_app::win::{self, hwnd, id};
 use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 pub struct Tessera {
     pub child: Option<Child>,
@@ -23,18 +24,22 @@ pub struct Tessera {
 
 impl Tessera {
     pub fn start(config: &str) -> Self {
-        Self::launch(config, false, None)
+        Self::launch(&exe("tessera.exe"), config, false, None)
     }
     /// Como si una vez anterior hubiera dejado un archivo en su carpeta.
     pub fn start_after(config: &str, name: &str, text: &str) -> Self {
-        Self::launch(config, false, Some((name, text)))
+        Self::launch(&exe("tessera.exe"), config, false, Some((name, text)))
+    }
+    /// Una copia que está en otra carpeta.
+    pub fn start_from(exe: &Path, config: &str) -> Self {
+        Self::launch(exe, config, false, None)
     }
     /// Con los permisos de un programa corriente, aunque la prueba sea de
     /// administrador: así Windows le impide tocar las ventanas de la prueba.
     pub fn start_limited(config: &str) -> Self {
-        Self::launch(config, true, None)
+        Self::launch(&exe("tessera.exe"), config, true, None)
     }
-    fn launch(config: &str, limited: bool, left: Option<(&str, &str)>) -> Self {
+    fn launch(exe: &Path, config: &str, limited: bool, left: Option<(&str, &str)>) -> Self {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
@@ -50,9 +55,8 @@ impl Tessera {
             std::env::set_var("TESSERA_CONFIG_DIR", &dir);
             std::env::set_var("TESSERA_STATE_DIR", &dir);
         }
-        let exe = env!("CARGO_BIN_EXE_tessera");
         let child = (!limited).then(|| Command::new(exe).spawn().unwrap());
-        let pid = child.as_ref().map_or_else(|| spawn_limited(exe), Child::id);
+        let pid = child.as_ref().map_or_else(|| spawn_limited(&exe.display().to_string()), Child::id);
         let t = Self { child, pid, dir };
         until("arranque", || t.try_ask("query state").is_ok());
         t
@@ -110,10 +114,152 @@ impl Drop for Tessera {
     }
 }
 
+/// Un ejecutable de Tessera ya compilado. `CARGO_BIN_EXE_…` solo existe para los del propio
+/// paquete.
+pub fn exe(name: &str) -> PathBuf {
+    let own = std::env::current_exe().unwrap();
+    let found = own.ancestors().skip(1).map(|d| d.join(name)).find(|p| p.is_file());
+    found.unwrap_or_else(|| panic!("falta {name}: antes hay que compilar todo con `cargo build --release`"))
+}
+
+/// El Administrador de tareas de Tessera. Si hay una Tessera en marcha, usa su carpeta.
+pub struct Tareas {
+    pub child: Child,
+    pub hwnd: isize,
+    dir: PathBuf,
+    own: bool,
+}
+
+pub const TAREAS: &str = "TesseraTareas";
+/// El Administrador de tareas de Windows.
+pub const WINDOWS: &str = "TaskManagerWindow";
+
+pub fn find(class: &str) -> Option<isize> {
+    win::top_level().into_iter().find(|h| win::class(*h) == class && win::in_taskbar(*h, false)).map(id)
+}
+
+/// La cierra. Su proceso tiene que terminar con ella: si no, la siguiente no saldría.
+pub fn gone(class: &str) {
+    if let Some(h) = find(class) {
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, win::pid(win::hwnd(h))) };
+        close(h);
+        until("cerrado", || find(class).is_none());
+        if let Ok(p) = process {
+            let start = Instant::now();
+            let end = unsafe { WaitForSingleObject(p, 3000) };
+            println!("{class}: proceso fuera en {:?}", start.elapsed());
+            assert_eq!(end, WAIT_OBJECT_0, "{class}: sigue el proceso");
+            let _ = unsafe { CloseHandle(p) };
+        }
+    }
+    wait(500);
+}
+
+/// El hilo de la ventana de Tessera, parado o en marcha.
+pub fn main_thread(stop: bool) {
+    unsafe {
+        let main = FindWindowW(w!("TesseraMain"), None).unwrap();
+        let id = GetWindowThreadProcessId(main, None);
+        let t = OpenThread(THREAD_SUSPEND_RESUME, false, id).unwrap();
+        if stop {
+            SuspendThread(t)
+        } else {
+            ResumeThread(t)
+        };
+        let _ = CloseHandle(t);
+    }
+}
+
+impl Tareas {
+    pub fn start(config: &str) -> Self {
+        Self::start_after(config, "")
+    }
+    /// `kept` es lo que recuerda de la última vez.
+    pub fn start_after(config: &str, kept: &str) -> Self {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let shared =
+            std::env::var_os("TESSERA_STATE_DIR").map(PathBuf::from).filter(|d| d.join("tessera.toml").is_file());
+        let own = shared.is_none();
+        let dir = shared.unwrap_or_else(|| std::env::temp_dir().join(format!("tareas-prueba-{}", std::process::id())));
+        if own {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("tessera.toml"), config).unwrap();
+            unsafe {
+                std::env::set_var("TESSERA_CONFIG_DIR", &dir);
+                std::env::set_var("TESSERA_STATE_DIR", &dir);
+            }
+        }
+        if !kept.is_empty() {
+            std::fs::write(dir.join("tareas.json"), kept).unwrap();
+        }
+        let mut child = Command::new(exe("tessera-tareas.exe")).spawn().unwrap();
+        until("la ventana", || {
+            assert!(child.try_wait().unwrap().is_none(), "se cerró solo");
+            find(TAREAS).is_some()
+        });
+        let t = Self { child, hwnd: find(TAREAS).unwrap(), dir, own };
+        until("dos lecturas", || t.view()["count"].as_u64() >= Some(2) || t.view()["page"] == "startup");
+        t
+    }
+    /// Lo que enseña ahora mismo.
+    pub fn view(&self) -> Value {
+        view_of(self.hwnd, &self.dir)
+    }
+    pub fn rows(&self) -> Vec<Value> {
+        self.view()["rows"].as_array().cloned().unwrap_or_default()
+    }
+    /// Pulsa un elemento de su menú.
+    pub fn choose(&self, text: &str) {
+        let find = || {
+            let v = self.view();
+            v["menu"].as_array()?.iter().find(|i| i["text"].as_str().is_some_and(|t| t.starts_with(text))).cloned()
+        };
+        until(text, || find().is_some_and(|i| i["active"] == true));
+        let (x, y) = rect(&find().unwrap()["rect"]).center();
+        click(x, y);
+    }
+}
+
+/// Lo que enseña el Administrador de tareas que usa esa carpeta.
+pub fn view_of(h: isize, dir: &Path) -> Value {
+    let file = dir.join("tareas-vista.json");
+    let _ = std::fs::remove_file(&file);
+    let _ = unsafe { PostMessageW(Some(hwnd(h)), tessera_app::frame::WM_DESCRIBE, WPARAM(0), LPARAM(0)) };
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if let Some(v) = std::fs::read(&file).ok().and_then(|d| serde_json::from_slice(&d).ok()) {
+            return v;
+        }
+        wait(5);
+    }
+    capture("fallo");
+    panic!("el Administrador de tareas no contesta");
+}
+
+impl Drop for Tareas {
+    fn drop(&mut self) {
+        if std::thread::panicking() && self.child.try_wait().is_ok_and(|s| s.is_none()) {
+            let mut v = self.view();
+            v["rows"] = v["rows"].as_array().map_or(0, Vec::len).into();
+            eprintln!("--- tareas\n{v:#}");
+        }
+        close(self.hwnd);
+        wait(500);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if self.own {
+            eprintln!("--- registro\n{}", std::fs::read_to_string(self.dir.join("tessera.log")).unwrap_or_default());
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
 pub fn spawn_limited(exe: &str) -> u32 {
     use windows::Win32::Security::*;
-    use windows::Win32::System::Threading::*;
-    use windows::core::{PWSTR, w};
+    use windows::core::PWSTR;
     unsafe {
         let (mut own, mut token) = (HANDLE::default(), HANDLE::default());
         OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own).unwrap();
@@ -133,10 +279,14 @@ pub fn spawn_limited(exe: &str) -> u32 {
     }
 }
 
-pub fn until(what: &str, mut f: impl FnMut() -> bool) {
+pub fn until(what: &str, f: impl FnMut() -> bool) {
+    until_ms(10_000, what, f);
+}
+
+pub fn until_ms(ms: u64, what: &str, mut f: impl FnMut() -> bool) {
     let start = Instant::now();
     while !f() {
-        if start.elapsed() > Duration::from_secs(10) {
+        if start.elapsed() > Duration::from_millis(ms) {
             let h = unsafe { GetForegroundWindow() };
             println!("al frente: {} {} «{}»", id(h), win::class(h), win::title(h));
             capture("fallo");
@@ -343,6 +493,16 @@ pub fn looks(at: (i32, i32), color: u32) -> bool {
     same
 }
 
+/// El color de varios puntos, de una sola mirada. Con vidrio, mirar cada uno cuesta un cuadro.
+pub fn pixels(at: &[(i32, i32)]) -> Vec<u32> {
+    let (info, px) = shot();
+    let color = |&(x, y): &(i32, i32)| {
+        let i = (((info.biHeight - 1 - y) * info.biWidth + x) * 4) as usize;
+        px[i] as u32 | (px[i + 1] as u32) << 8 | (px[i + 2] as u32) << 16
+    };
+    at.iter().map(color).collect()
+}
+
 /// Deja en el registro una captura de pantalla reducida, para poder verla desde
 /// la integración continua. Se toma al instante; la conversión viene después.
 pub fn capture(name: &str) {
@@ -369,6 +529,18 @@ pub fn contrast(r: Rect) -> u32 {
         (low, high) = (low.min(now), high.max(now));
     }
     high - low
+}
+
+/// Lo claro que es de media un trozo de la pantalla, de 0 a 255.
+pub fn lightness(r: Rect) -> u32 {
+    let (info, px) = shot();
+    let light = |x: i32, y: i32| {
+        let at = (((info.biHeight - 1 - y) * info.biWidth + x) * 4) as usize;
+        px[at..at + 3].iter().map(|c| *c as u32).sum::<u32>() / 3
+    };
+    let sum: u32 =
+        (r.y..r.bottom()).flat_map(|y| (r.x..r.right()).map(move |x| (x, y))).map(|(x, y)| light(x, y)).sum();
+    sum / (r.w * r.h) as u32
 }
 
 /// El proceso que compone la pantalla. Lo que le cuesta un vidrio no sale en el gasto de

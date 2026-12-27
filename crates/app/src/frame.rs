@@ -1,0 +1,1030 @@
+//! Ventana corriente con el aspecto de Tessera: marco, bucle, desplazamiento y menú.
+//! La usan los programas que van aparte; cada uno pone solo su contenido.
+//!
+//! Como en [`crate::app`], el procedimiento de ventana solo encola. La excepción es mover
+//! o cambiar de tamaño: Windows entra entonces en su propio bucle y se atiende desde él.
+
+use crate::glass::Style;
+use crate::glazier::{Glazier, NoGlass};
+use crate::surface::{self, Renderer, Surface};
+use crate::win::{self, wheel_lines, wide};
+use crate::{animator, log, paths, sample};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant, SystemTime};
+use tessera_core::anim::Track;
+use tessera_core::command::Command;
+use tessera_core::config::{DEFAULT, Settings};
+use tessera_core::geom::Rect;
+use tessera_core::menu::{self, Does, Item};
+use tessera_core::panels::Look;
+use tessera_core::ui::{Op, RectF, Scene, Scroll};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::RemoteDesktop::*;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, INFINITE, ReleaseMutex, TerminateProcess, WaitForSingleObject,
+};
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, w};
+
+/// Con `TESSERA_STATE_DIR`, escribe [`Program::describe`] en un archivo. Para las pruebas.
+pub const WM_DESCRIBE: u32 = WM_APP + 1;
+const WM_WAKE: u32 = WM_APP + 2;
+/// Le pasa algo a la ventana de otro programa: qué aviso es y de cuál.
+const WM_OTHER: u32 = WM_APP + 3;
+
+/// `DWMWA_REDIRECTIONBITMAP_ALPHA`, desde Windows 11 24H2.
+const SEE_THROUGH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(39);
+/// Reloj que mira qué hay detrás del vidrio.
+const T_BEHIND: usize = 1;
+
+/// Lo que avanza una lista por cada renglón de los que mueve la rueda, en puntos.
+const LINE: f32 = 32.0;
+const GLIDE: f32 = 0.24;
+/// El orden de una lista se respeta mientras el puntero se haya movido hace poco.
+const BUSY: Duration = Duration::from_secs(2);
+
+/// La otra copia abierta no contesta.
+pub const STUCK: i32 = 2;
+
+pub struct Options {
+    pub class: PCWSTR,
+    /// En español y en inglés.
+    pub title: (&'static str, &'static str),
+    /// En puntos.
+    pub size: (f32, f32),
+    pub min: (f32, f32),
+    /// Dónde se recuerda, en la carpeta de estado.
+    pub memory: &'static str,
+    /// Lo que se pide al abrirla, para [`Input::Asked`]. Cero, nada.
+    pub ask: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl Mods {
+    fn held() -> Self {
+        let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+        Self { ctrl: down(VK_CONTROL), shift: down(VK_SHIFT), alt: down(VK_MENU) }
+    }
+    fn pack(self) -> isize {
+        self.ctrl as isize | (self.shift as isize) << 1 | (self.alt as isize) << 2
+    }
+    fn unpack(v: isize) -> Self {
+        Self { ctrl: v & 1 != 0, shift: v & 2 != 0, alt: v & 4 != 0 }
+    }
+}
+
+/// Lo que pasa en la ventana, ya traducido.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    Press {
+        on: Option<Command>,
+        right: bool,
+    },
+    Click(Command),
+    Double(Command),
+    /// Clic derecho o tecla Menú: dónde saldría el menú, en píxeles de la pantalla.
+    Menu((i32, i32)),
+    /// Elemento elegido del menú abierto con [`Window::menu`].
+    Chosen(usize),
+    Key(VIRTUAL_KEY, Mods),
+    Text(String),
+    /// Empieza o deja de verse.
+    Seen(bool),
+    Woken,
+    /// Se abrió, o se volvió a abrir, para algo concreto: [`Options::ask`].
+    Asked(usize),
+}
+
+pub trait Program {
+    /// Qué se ve en un hueco de `room` puntos con la lista subida `by`.
+    fn draw(&mut self, room: (f32, f32), by: f32, look: &Look, r: &Renderer) -> Scene;
+    fn on(&mut self, e: Input, w: &mut Window);
+    /// Lo que quiere recordar para la próxima vez.
+    fn keep(&self) -> Value;
+    /// Para las pruebas.
+    fn describe(&self, w: &Window) -> Value;
+}
+
+/// Despierta a la ventana desde otro hilo.
+#[derive(Clone, Copy)]
+pub struct Waker(isize);
+
+impl Waker {
+    pub fn wake(&self) {
+        let _ = unsafe { PostMessageW(Some(win::hwnd(self.0)), WM_WAKE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Memory {
+    rect: Rect,
+    #[serde(default)]
+    zoomed: bool,
+    #[serde(default)]
+    own: Value,
+}
+
+struct Menu {
+    surface: Surface,
+    items: Vec<Item<usize>>,
+    selected: Option<usize>,
+}
+
+pub struct Window {
+    options: Options,
+    surface: Surface,
+    renderer: Renderer,
+    settings: Settings,
+    /// El aspecto con el que se dibuja: el de la configuración, o el que va sobre vidrio.
+    look: Look,
+    glazier: Glazier,
+    /// Mientras se ve el vidrio: si cambia la ventana activa o se arrastra alguna.
+    others: Vec<Hook>,
+    /// Los pasos de la que se arrastra.
+    dragged: Option<Hook>,
+    /// Cuándo se guardó la configuración que se está usando.
+    stamp: Option<SystemTime>,
+    scroll: Track,
+    /// Lo subida que estaba la lista cuando se dibujó.
+    drawn_at: f32,
+    /// Dónde está lo último que se quiso enseñar, para el menú del teclado.
+    focus: Option<RectF>,
+    menu: Option<Menu>,
+    /// Botón pulsado: lo que había debajo. Hasta soltarlo no se cambia el dibujo, para que
+    /// un clic no pueda acabar en otra cosa.
+    held: Option<Option<Command>>,
+    dragging: bool,
+    /// Media letra de las que Windows manda en dos partes.
+    half: Option<u16>,
+    moved_at: Option<Instant>,
+    seen: bool,
+    locked: bool,
+    stale: bool,
+    quit: bool,
+    started: Instant,
+    /// Último sitio sin maximizar.
+    normal: Rect,
+    paints: u64,
+}
+
+impl Window {
+    /// Hay que volver a dibujar.
+    pub fn refresh(&mut self) {
+        self.stale = true;
+    }
+
+    /// Mueve la lista lo justo para que se vea una zona de ella.
+    pub fn reveal(&mut self, r: RectF) {
+        self.focus = Some(r);
+        let Some(s) = self.list() else { return };
+        let to = self.scroll.goal().max(r.bottom() - s.clip.bottom()).min(r.y - s.clip.y);
+        self.slide(to, GLIDE * 0.7);
+    }
+
+    /// Abre un menú. Lo elegido llega como [`Input::Chosen`].
+    pub fn menu(&mut self, items: Vec<Item<usize>>, at: (i32, i32)) {
+        let screens = win::screens();
+        let Some(screen) = screens.iter().find(|s| s.full.contains(at.0, at.1)).or(screens.first()) else { return };
+        let items = menu::tidy(items);
+        if items.is_empty() {
+            return;
+        }
+        let surface = match Surface::panel(screen.id, screen.scale, false) {
+            Ok(s) => s,
+            Err(e) => return log::line(&format!("menú: {}", e.message())),
+        };
+        let mut m = Menu { surface, items, selected: None };
+        (m.surface.animated, m.surface.hover) = (false, self.look.hover());
+        m.surface.glass = self.glazier.glass.clone();
+        let ((w, h), _) = menu::draw(&m.items, None, &self.look, &self.renderer);
+        let px = |v: f32| (v * screen.scale).round() as i32;
+        let (w, h, area) = (px(w), px(h), screen.work);
+        let x = if at.0 + w > area.right() { at.0 - w } else { at.0 };
+        let y = if at.1 + h > area.bottom() { at.1 - h } else { at.1 };
+        m.surface.rect = Rect::new(x.max(area.x), y.max(area.y), w, h);
+        self.menu = Some(m);
+        self.draw_menu();
+        if let Some(m) = &mut self.menu {
+            m.surface.show(true);
+        }
+    }
+
+    /// El puntero se ha movido hace nada, o hay un menú abierto: que no cambie el orden.
+    pub fn busy(&self) -> bool {
+        self.menu.is_some() || self.held.is_some() || self.moved_at.is_some_and(|t| t.elapsed() < BUSY)
+    }
+
+    pub fn close(&mut self) {
+        self.quit = true;
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.surface.hwnd
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn renderer(&self) -> &Renderer {
+        &self.renderer
+    }
+
+    pub fn is_seen(&self) -> bool {
+        self.seen
+    }
+
+    /// El hueco para dibujar, en puntos.
+    pub fn room(&self) -> (f32, f32) {
+        let r = self.surface.rect;
+        (r.w as f32 / self.surface.scale, r.h as f32 / self.surface.scale)
+    }
+
+    pub fn scrolled(&self) -> f32 {
+        self.scroll.goal()
+    }
+
+    /// Dónde está en la pantalla lo que da una orden, si se ve.
+    pub fn place_of(&self, c: &Command) -> Option<Rect> {
+        self.surface.place_of(c)
+    }
+
+    fn now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    /// Lo que dura un movimiento; cero si se apagaron las animaciones.
+    fn pace(&self, seconds: f32) -> f32 {
+        if self.settings.animations.enabled { seconds } else { 0.0 }
+    }
+
+    fn list(&self) -> Option<Scroll> {
+        self.surface.scene.ops.iter().find_map(|o| if let Op::Scroll(s) = o { *s } else { None })
+    }
+
+    fn slide(&mut self, to: f32, seconds: f32) {
+        let most = self.list().map_or(0.0, |s| (s.long - s.clip.h).max(0.0));
+        let (now, seconds) = (self.now(), self.pace(seconds));
+        self.scroll.go(to.clamp(0.0, most), now, seconds);
+    }
+
+    fn moving(&self) -> bool {
+        self.seen
+            && (self.surface.busy()
+                || self.scroll.moves(self.now())
+                || self.menu.as_ref().is_some_and(|m| m.surface.busy()))
+    }
+
+    /// Un cuadro de lo que se esté moviendo.
+    fn step(&mut self) {
+        let now = self.now();
+        let by = self.scroll.at(now);
+        self.surface.scroll(by, self.scroll.moves(now), now);
+        // Lo que asoma necesita sus iconos.
+        let half = self.list().map_or(f32::MAX, |s| s.clip.h / 3.0);
+        if (by - self.drawn_at).abs() > half || (by != self.drawn_at && !self.scroll.moves(now)) {
+            self.stale = true;
+        }
+        let drawn = self.surface.draw(&self.renderer, now);
+        self.count(drawn);
+        if let Some(m) = &mut self.menu {
+            let _ = m.surface.draw(&self.renderer, now);
+        }
+    }
+
+    fn count(&mut self, drawn: windows::core::Result<bool>) {
+        match drawn {
+            Ok(d) => self.paints += d as u64,
+            Err(e) => log::line(&format!("dibujo: {}", e.message())),
+        }
+    }
+
+    fn draw(&mut self, p: &mut dyn Program) {
+        let waits = self.held.is_some() && !self.dragging;
+        if !self.stale || !self.seen || waits || self.surface.rect.w <= 0 || self.surface.rect.h <= 0 {
+            return;
+        }
+        self.stale = false;
+        let now = self.now();
+        let by = self.scroll.at(now);
+        let mut scene = p.draw(self.room(), by, &self.look, &self.renderer);
+        let list = scene.ops.iter().find_map(|o| if let Op::Scroll(s) = o { *s } else { None });
+        let most = list.map_or(0.0, |s| (s.long - s.clip.h).max(0.0));
+        if by > most || self.scroll.goal() > most {
+            // La lista ha encogido: se dibuja otra vez, ya en su sitio.
+            self.scroll = Track::new(most);
+            scene.scroll(most);
+            self.stale = true;
+        }
+        self.drawn_at = self.scroll.at(now);
+        let drawn = self.surface.present(&self.renderer, self.surface.rect, scene, now);
+        self.count(drawn);
+    }
+
+    fn draw_menu(&mut self) {
+        let now = self.now();
+        let Some(m) = &mut self.menu else { return };
+        let (_, scene) = menu::draw(&m.items, m.selected, &self.look, &self.renderer);
+        if let Err(e) = m.surface.present(&self.renderer, m.surface.rect, scene, now) {
+            log::line(&format!("menú: {}", e.message()));
+        }
+    }
+
+    /// Lo que cambia al moverla, taparla o darle otro tamaño.
+    fn settle(&mut self, p: &mut dyn Program) {
+        let h = self.surface.hwnd;
+        let (mut r, mut at) = (RECT::default(), POINT::default());
+        let shown = unsafe {
+            let _ = GetClientRect(h, &mut r);
+            let _ = ClientToScreen(h, &mut at);
+            IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
+        };
+        if shown {
+            let rect = Rect::new(at.x, at.y, r.right, r.bottom);
+            self.stale |= (rect.w, rect.h) != (self.surface.rect.w, self.surface.rect.h);
+            let moved = rect != self.surface.rect;
+            self.surface.rect = rect;
+            if moved {
+                self.menu = None;
+                if let Err(e) = self.surface.place() {
+                    log::line(&format!("vidrio: {}", e.message()));
+                }
+            }
+            self.surface.monitor = win::monitor_of(h);
+            if !unsafe { IsZoomed(h) }.as_bool() {
+                self.normal = rect;
+            }
+        }
+        let seen = shown && !self.locked;
+        self.surface.follow(seen);
+        if seen != self.seen {
+            self.seen = seen;
+            self.stale = true;
+            self.watch_behind();
+            if !seen {
+                self.menu = None;
+                self.surface.sleep(&self.renderer);
+                surface::give_back();
+            }
+            p.on(Input::Seen(seen), self);
+        }
+    }
+
+    fn theme(&mut self) {
+        let k = &self.settings.look;
+        let (h, back) = (self.surface.hwnd, win::colorref(k.background));
+        win::set_dwm(h, DWMWA_USE_IMMERSIVE_DARK_MODE, !k.background.is_light() as u32);
+        win::set_dwm(h, DWMWA_CAPTION_COLOR, back);
+        win::set_dwm(h, DWMWA_TEXT_COLOR, win::colorref(k.text));
+        BACK.set(back);
+        self.surface.animated = self.settings.animations.enabled;
+        self.glaze();
+        self.renderer.clear_cache();
+        self.stale = true;
+    }
+
+    /// Pone o quita el vidrio, según lo pedido y lo que permita Windows ahora.
+    fn glaze(&mut self) {
+        let g = self.settings.glass;
+        let h = self.surface.hwnd;
+        // Hace falta que Windows respete la opacidad de lo dibujado en una ventana corriente.
+        let on = 1u32;
+        let clear = || unsafe { DwmSetWindowAttribute(h, SEE_THROUGH, (&raw const on).cast(), 4) }.is_ok();
+        let can = g.enabled && NoGlass::now(sample::battery_saver()).is_none() && clear();
+        let style = Style { kind: g.style, tone: self.settings.look.background, saturation: g.saturation };
+        self.glazier.set(can.then_some(style));
+        let glass = self.glazier.glass.clone();
+        let solid = &self.settings.look;
+        let look = match &glass {
+            Some(made) => solid.over_glass(made.style.kind.tint(g.panels)),
+            None => solid.clone(),
+        };
+        self.stale |= look != self.look || glass.is_some() != self.surface.glass.is_some();
+        self.look = look;
+        (self.surface.glass, self.surface.hover) = (glass, self.look.hover());
+        self.watch_behind();
+    }
+
+    /// Mientras se ve el vidrio se entera de qué ventanas pasan por detrás; y si Windows no puede
+    /// ponerlo, por si es solo un momento, se le pide otra vez.
+    fn watch_behind(&mut self) {
+        let h = Some(self.surface.hwnd);
+        let on = self.glazier.glass.is_some() && self.seen;
+        if !on {
+            (self.others, self.dragged) = (vec![], None);
+        } else if self.others.is_empty() {
+            let of = [
+                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+            ];
+            self.others = of.map(|(first, last)| Hook::new(first, last, None)).into();
+        }
+        unsafe {
+            if on || self.is_missing() {
+                SetTimer(h, T_BEHIND, 1000, None);
+            } else {
+                let _ = KillTimer(h, T_BEHIND);
+            }
+        }
+    }
+
+    /// Falta el vidrio que se pidió, y puede volver en cualquier momento.
+    fn is_missing(&self) -> bool {
+        self.seen && self.settings.glass.enabled && self.glazier.is_waiting()
+    }
+
+    fn on_other(&mut self, event: u32, h: HWND) {
+        match event {
+            EVENT_SYSTEM_MOVESIZESTART => {
+                self.dragged = Some(Hook::new(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, Some(h)));
+            }
+            EVENT_SYSTEM_MOVESIZEEND => self.dragged = None,
+            EVENT_OBJECT_LOCATIONCHANGE if self.glazier.glass.as_ref().is_none_or(|g| g.moved(h).is_ok()) => return,
+            _ => {}
+        }
+        self.look_behind();
+    }
+
+    /// Cuáles son las ventanas de detrás y en qué orden están.
+    fn look_behind(&mut self) {
+        if (self.seen && self.glazier.look().is_err()) || self.is_missing() {
+            self.glaze();
+        }
+    }
+
+    /// Relee la configuración si se guardó otra.
+    fn reload(&mut self) {
+        let stamp = stamp();
+        if stamp != self.stamp {
+            self.stamp = stamp;
+            self.settings = settings();
+            self.theme();
+        }
+    }
+
+    fn remember(&self, own: Value) {
+        let zoomed = unsafe { IsZoomed(self.surface.hwnd) }.as_bool();
+        if let Err(e) = paths::save(self.options.memory, &Memory { rect: self.normal, zoomed, own }) {
+            log::line(&e);
+        }
+    }
+
+    fn handle(&mut self, e: Event, p: &mut dyn Program) {
+        let (h, msg, wp, lp) = e;
+        if msg == WM_OTHER {
+            return self.on_other(wp as u32, win::hwnd(lp));
+        }
+        if let Some(m) = &self.menu
+            && m.surface.hwnd.0 as isize == h
+        {
+            return self.on_menu(msg, wp, lp, p);
+        }
+        if self.surface.hwnd.0 as isize != h {
+            return;
+        }
+        let now = self.now();
+        let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+        match msg {
+            WM_WINDOWPOSCHANGED | WM_SHOWWINDOW | WM_SIZE | WM_EXITSIZEMOVE => self.settle(p),
+            WM_DPICHANGED => {
+                self.surface.scale = (wp & 0xFFFF) as f32 / 96.0;
+                set_min(&self.options, self.surface.scale);
+                self.renderer.clear_cache();
+                self.surface.renew();
+                self.stale = true;
+                self.settle(p);
+            }
+            // Había que reponer algo y no se pudo en el momento.
+            WM_PAINT => {
+                self.surface.renew();
+                self.stale = true;
+            }
+            WM_WTSSESSION_CHANGE => {
+                match wp as u32 {
+                    WTS_SESSION_LOCK => self.locked = true,
+                    WTS_SESSION_UNLOCK => self.locked = false,
+                    _ => {}
+                }
+                self.settle(p);
+            }
+            WM_ACTIVATE => {
+                if wp & 0xFFFF == WA_INACTIVE as usize {
+                    self.menu = None;
+                    self.let_go();
+                } else {
+                    self.reload();
+                }
+                self.look_behind();
+            }
+            WM_TIMER if wp == T_BEHIND => self.look_behind(),
+            WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE => self.glaze(),
+            WM_DWMCOMPOSITIONCHANGED => {
+                self.glazier.fell();
+                self.glaze();
+            }
+            WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => self.menu = None,
+            WM_CAPTURECHANGED => self.let_go(),
+            WM_MOUSEMOVE => {
+                self.moved_at = Some(Instant::now());
+                if self.dragging {
+                    return self.drag(y);
+                }
+                self.surface.point(Some((x, y)), now);
+                let mut t = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: self.surface.hwnd,
+                    ..Default::default()
+                };
+                let _ = unsafe { TrackMouseEvent(&mut t) };
+            }
+            WM_MOUSELEAVE => {
+                self.moved_at = None;
+                self.surface.point(None, now);
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
+                if self.menu.take().is_some() && msg != WM_RBUTTONDOWN {
+                    return;
+                }
+                let on = self.surface.hit(x, y).map(|h| h.command.clone());
+                self.held = Some(on.clone());
+                unsafe { SetCapture(self.surface.hwnd) };
+                if on == Some(Command::Scrollbar) {
+                    self.dragging = msg != WM_RBUTTONDOWN;
+                    return self.drag(y);
+                }
+                self.surface.point(Some((x, y)), now);
+                self.surface.press(true, now);
+                p.on(Input::Press { on: on.clone(), right: msg == WM_RBUTTONDOWN }, self);
+                if let Some(c) = on.filter(|_| msg == WM_LBUTTONDBLCLK) {
+                    p.on(Input::Double(c), self);
+                }
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP => {
+                let Some(on) = self.held.take() else { return };
+                let dragged = self.dragging;
+                self.let_go();
+                if dragged {
+                    return;
+                }
+                let same = self.surface.hit(x, y).map(|h| h.command.clone()) == on;
+                match on {
+                    _ if msg == WM_RBUTTONUP && same => {
+                        let r = self.surface.rect;
+                        p.on(Input::Menu((r.x + x, r.y + y)), self);
+                    }
+                    Some(c) if msg == WM_LBUTTONUP && same => p.on(Input::Click(c), self),
+                    _ => {}
+                }
+            }
+            WM_MOUSEWHEEL => {
+                self.menu = None;
+                self.moved_at = Some(Instant::now());
+                let turns = -((wp >> 16) as i16 as f32) / WHEEL_DELTA as f32;
+                let page = self.list().map_or(0.0, |s| s.clip.h);
+                let by = turns * (wheel_lines() * LINE).min(page);
+                let seconds = if turns.abs() < 1.0 { GLIDE / 4.0 } else { GLIDE };
+                self.slide(self.scroll.goal() + by, seconds);
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let mods = Mods::unpack(lp);
+                let key = VIRTUAL_KEY(wp as u16);
+                if self.menu.is_some() {
+                    return self.menu_key(key, p);
+                }
+                if key == VK_APPS || (key == VK_F10 && mods.shift) {
+                    let by = self.list().map_or(0.0, |s| s.by);
+                    let at = self.focus.unwrap_or_default();
+                    let r = self.surface.on_screen(RectF { y: at.y - by, ..at });
+                    return p.on(Input::Menu(r.center()), self);
+                }
+                p.on(Input::Key(key, mods), self);
+            }
+            WM_CHAR => {
+                let c = wp as u16;
+                let units: Vec<u16> = self.half.take().into_iter().chain([c]).collect();
+                if (0xD800..0xDC00).contains(&c) {
+                    self.half = Some(c);
+                } else if let Some(m) = &self.menu {
+                    let letter = char::from_u32(c as u32).unwrap_or(' ');
+                    match menu::by_letter(&m.items, m.selected, letter) {
+                        Some((n, true)) => self.choose(n, p),
+                        Some((n, false)) => self.select(Some(n)),
+                        None => {}
+                    }
+                } else {
+                    let text: String = String::from_utf16_lossy(&units).chars().filter(|c| !c.is_control()).collect();
+                    if !text.is_empty() {
+                        p.on(Input::Text(text), self);
+                    }
+                }
+            }
+            WM_WAKE => p.on(Input::Woken, self),
+            WM_DESCRIBE if std::env::var_os("TESSERA_STATE_DIR").is_some() => {
+                let name = self.options.memory.replace(".json", "-vista.json");
+                let mut v = p.describe(self);
+                v["window"] = (self.surface.hwnd.0 as isize).into();
+                v["glass"] = self.glazier.glass.as_ref().map(|g| format!("{:?}", g.style.kind)).into();
+                v["paints"] = self.paints.into();
+                v["menu"] = self.menu.as_ref().map_or(Value::Null, |m| {
+                    let item = |(n, i): (usize, &Item<usize>)| {
+                        let rect = m.surface.place_of(&Command::Pick(n));
+                        serde_json::json!({ "text": i.text, "active": i.active(), "rect": rect })
+                    };
+                    m.items.iter().enumerate().map(item).collect()
+                });
+                let _ = paths::save(&name, &v);
+            }
+            WM_CLOSE => self.close(),
+            _ if msg == come() => unsafe {
+                if IsIconic(self.surface.hwnd).as_bool() {
+                    let _ = ShowWindow(self.surface.hwnd, SW_RESTORE);
+                }
+                win::to_front(self.surface.hwnd);
+                if wp != 0 {
+                    p.on(Input::Asked(wp), self);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    /// Se suelta el botón, o Windows le da el ratón a otra ventana.
+    fn let_go(&mut self) {
+        self.held = None;
+        self.dragging = false;
+        let now = self.now();
+        self.surface.press(false, now);
+        let _ = unsafe { ReleaseCapture() };
+    }
+
+    fn drag(&mut self, y: i32) {
+        if let Some(to) = self.surface.scene.scrolled_to(y as f32 / self.surface.scale) {
+            self.scroll = Track::new(to);
+            let now = self.now();
+            self.surface.scroll(to, false, now);
+            self.stale = true;
+        }
+    }
+
+    fn on_menu(&mut self, msg: u32, _: usize, lp: isize, p: &mut dyn Program) {
+        let Some(m) = &self.menu else { return };
+        let on = m.surface.hit(lp as i16 as i32, (lp >> 16) as i16 as i32).map(|h| h.command.clone());
+        let on = on.and_then(|c| if let Command::Pick(n) = c { Some(n) } else { None });
+        match (msg, on) {
+            (WM_MOUSEMOVE, _) if on != m.selected => self.select(on),
+            (WM_LBUTTONUP | WM_RBUTTONUP, Some(n)) => self.choose(n, p),
+            _ => {}
+        }
+    }
+
+    fn select(&mut self, n: Option<usize>) {
+        if let Some(m) = &mut self.menu {
+            m.selected = n;
+            self.draw_menu();
+        }
+    }
+
+    fn choose(&mut self, n: usize, p: &mut dyn Program) {
+        let Some(m) = self.menu.take() else { return };
+        if let Some(Does::Act(a) | Does::Switch(_, a)) = m.items.get(n).map(|i| &i.does) {
+            p.on(Input::Chosen(*a), self);
+        }
+    }
+
+    fn menu_key(&mut self, key: VIRTUAL_KEY, p: &mut dyn Program) {
+        let Some(m) = &self.menu else { return };
+        match key {
+            VK_DOWN | VK_TAB => self.select(menu::step(&m.items, m.selected, 1)),
+            VK_UP => self.select(menu::step(&m.items, m.selected, -1)),
+            VK_HOME => self.select(menu::step(&m.items, None, 1)),
+            VK_END => self.select(menu::step(&m.items, None, -1)),
+            VK_RETURN => {
+                if let Some(n) = m.selected {
+                    self.choose(n, p);
+                }
+            }
+            VK_ESCAPE | VK_APPS => self.menu = None,
+            _ => {}
+        }
+    }
+}
+
+type Event = (isize, u32, usize, isize);
+
+struct Frame {
+    window: Window,
+    program: Box<dyn Program>,
+}
+
+thread_local! {
+    static QUEUE: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
+    static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
+    /// Windows está moviendo la ventana y nuestro bucle no corre.
+    static MODAL: Cell<bool> = const { Cell::new(false) };
+    /// Tamaño mínimo, con el marco, y color del fondo.
+    static MIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    static BACK: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Mensaje con el que otra copia pide que esta se ponga delante.
+fn come() -> u32 {
+    thread_local!(static COME: u32 = unsafe { RegisterWindowMessageW(w!("Tessera.Ven")) });
+    COME.with(|c| *c)
+}
+
+fn set_min(o: &Options, scale: f32) {
+    let px = |v: f32| (v * scale).round() as i32;
+    let mut r = RECT { left: 0, top: 0, right: px(o.min.0), bottom: px(o.min.1) };
+    let dpi = (scale * 96.0).round() as u32;
+    let _ = unsafe { AdjustWindowRectExForDpi(&mut r, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi) };
+    MIN.set((r.right - r.left, r.bottom - r.top));
+}
+
+/// Atiende lo encolado y dibuja. Si ya se está en ello, lo nuevo espera su turno.
+fn attend() {
+    FRAME.with(|f| {
+        let Ok(mut f) = f.try_borrow_mut() else { return };
+        let Some(Frame { window, program }) = f.as_mut() else { return };
+        while let Some(e) = QUEUE.with(|q| q.borrow_mut().pop_front()) {
+            window.handle(e, program.as_mut());
+        }
+        window.draw(program.as_mut());
+    });
+}
+
+/// Un aviso sobre las ventanas de otros programas. Al soltarlo deja de llegar.
+struct Hook(HWINEVENTHOOK);
+
+impl Hook {
+    /// Con `of`, solo los del hilo de esa ventana.
+    fn new(first: u32, last: u32, of: Option<HWND>) -> Self {
+        unsafe extern "system" fn on_event(_: HWINEVENTHOOK, e: u32, h: HWND, object: i32, child: i32, _: u32, _: u32) {
+            if object == OBJID_WINDOW.0 && child == 0 && !h.is_invalid() {
+                QUEUE.with(|q| q.borrow_mut().push_back((0, WM_OTHER, e as usize, win::id(h))));
+            }
+        }
+        let (mut pid, how) = (0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let thread = of.map_or(0, |h| unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) });
+        Self(unsafe { SetWinEventHook(first, last, None, Some(on_event), pid, thread, how) })
+    }
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        let _ = unsafe { UnhookWinEvent(self.0) };
+    }
+}
+
+unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let mut out = LRESULT(0);
+        match msg {
+            // Los menús.
+            WM_MOUSEACTIVATE if win::style(h).1.contains(WS_EX_NOACTIVATE) => return LRESULT(MA_NOACTIVATE as isize),
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT if win::style(h).0.contains(WS_CAPTION) => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                let zone = win::from_rect(ps.rcPaint);
+                let done = FRAME.with(|f| {
+                    let f = f.try_borrow();
+                    f.is_ok_and(|f| f.as_ref().is_some_and(|f| f.window.surface.expose(dc, zone)))
+                });
+                if !done {
+                    let brush = CreateSolidBrush(COLORREF(BACK.get()));
+                    FillRect(dc, &ps.rcPaint, brush);
+                    let _ = DeleteObject(brush.into());
+                }
+                let _ = EndPaint(h, &ps);
+                if done {
+                    return out;
+                }
+            }
+            WM_GETMINMAXINFO => {
+                let (w, h) = MIN.get();
+                (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: w, y: h };
+                return out;
+            }
+            WM_DPICHANGED => {
+                let r = win::from_rect(*(lp.0 as *const RECT));
+                let _ = SetWindowPos(h, None, r.x, r.y, r.w, r.h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            WM_ENTERSIZEMOVE => MODAL.set(true),
+            WM_EXITSIZEMOVE => MODAL.set(false),
+            WM_CLOSE | WM_DESCRIBE | WM_WAKE => {}
+            _ if msg == come() => out = LRESULT(1),
+            _ => out = DefWindowProcW(h, msg, wp, lp),
+        }
+        // Cuando se atienda, Ctrl o Mayús pueden estar ya sueltas: se apunta cómo están ahora.
+        let extra = if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) { Mods::held().pack() } else { lp.0 };
+        QUEUE.with(|q| q.borrow_mut().push_back((h.0 as isize, msg, wp.0, extra)));
+        if MODAL.get() {
+            attend();
+        }
+        out
+    }
+}
+
+fn stamp() -> Option<SystemTime> {
+    std::fs::metadata(paths::config()).and_then(|m| m.modified()).ok()
+}
+
+pub(crate) fn settings() -> Settings {
+    let own = paths::read_config(&paths::config()).and_then(|t| Settings::parse(&t));
+    own.or_else(|_| Settings::parse(DEFAULT)).expect("la configuración de serie es válida")
+}
+
+/// Qué ha sido de la copia que ya estaba abierta.
+enum Other {
+    Answered,
+    /// Se estaba cerrando, y ahora le toca a esta.
+    Gone,
+    Stuck,
+}
+
+/// Le pide a la copia abierta, que es la que tiene `only`, que se ponga delante y haga `ask`.
+fn call(class: PCWSTR, ask: usize, only: HANDLE) -> Other {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        if matches!(unsafe { WaitForSingleObject(only, 50) }, WAIT_OBJECT_0 | WAIT_ABANDONED) {
+            return Other::Gone;
+        }
+        if let Ok(h) = unsafe { FindWindowW(class, None) } {
+            unsafe {
+                let _ = AllowSetForegroundWindow(win::pid(h));
+                let mut answer = 0;
+                let flags = SMTO_ABORTIFHUNG;
+                SendMessageTimeoutW(h, come(), WPARAM(ask), LPARAM(0), flags, 2000, Some(&mut answer));
+                if answer == 1 {
+                    return Other::Answered;
+                }
+            }
+        }
+    }
+    Other::Stuck
+}
+
+/// Dónde abrirla: donde estaba, si sigue siendo una pantalla, o en el centro de la que
+/// tiene el puntero.
+fn place(o: &Options, kept: Option<&Memory>) -> Option<(Rect, f32)> {
+    let screens = win::screens();
+    let inside = |r: Rect| screens.iter().find(|s| s.work.contains(r.center().0, r.center().1));
+    if let Some(m) = kept
+        && m.rect.w > 0
+        && m.rect.h > 0
+        && let Some(s) = inside(m.rect)
+    {
+        return Some((m.rect, s.scale));
+    }
+    let mut p = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut p) };
+    let s = screens.iter().find(|s| s.full.contains(p.x, p.y)).or(screens.iter().find(|s| s.primary))?;
+    let px = |v: f32, most: i32| ((v * s.scale).round() as i32).min(most - most / 10);
+    let (w, h) = (px(o.size.0, s.work.w), px(o.size.1, s.work.h));
+    let (x, y) = s.work.center();
+    Some((Rect::new(x - w / 2, y - h / 2, w, h), s.scale))
+}
+
+/// Abre la ventana y no vuelve hasta que se cierra. Solo hay una de cada clase: si ya
+/// estaba abierta, la trae delante; devuelve [`STUCK`] si no contesta.
+pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i32 {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let only = wide(&format!(r"Local\Tessera.{}", o.memory));
+        let Ok(only) = CreateMutexW(None, true, PCWSTR(only.as_ptr())) else { return 1 };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            match call(o.class, o.ask, only) {
+                Other::Answered => return 0,
+                Other::Stuck => return STUCK,
+                Other::Gone => {}
+            }
+        }
+        let _ = std::fs::create_dir_all(paths::state_dir());
+        for (class, style) in [(o.class, CS_DBLCLKS), (surface::CLASS, WNDCLASS_STYLES(0))] {
+            RegisterClassExW(&WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style,
+                lpfnWndProc: Some(wndproc),
+                hInstance: win::instance(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hIcon: LoadIconW(Some(win::instance()), PCWSTR(1 as _)).unwrap_or_default(),
+                lpszClassName: class,
+                ..Default::default()
+            });
+        }
+        let kept: Option<Memory> = paths::load(o.memory);
+        let (stamp, settings) = (stamp(), settings());
+        let Some((at, scale)) = place(&o, kept.as_ref()) else { return 1 };
+        let title = if settings.spanish { o.title.0 } else { o.title.1 };
+        set_min(&o, scale);
+        let opened = Renderer::new().and_then(|r| Ok((r, Surface::framed(o.class, title, at, scale)?)));
+        let (renderer, surface) = match opened {
+            Ok(o) => o,
+            Err(e) => {
+                log::line(&format!("no se pudo abrir la ventana: {}", e.message()));
+                return 1;
+            }
+        };
+        let hwnd = surface.hwnd;
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        let mut window = Window {
+            look: settings.look.clone(),
+            glazier: Glazier::new("vidrio-tareas.json"),
+            others: vec![],
+            dragged: None,
+            options: o,
+            surface,
+            renderer,
+            settings,
+            stamp,
+            scroll: Track::new(0.0),
+            drawn_at: 0.0,
+            focus: None,
+            menu: None,
+            held: None,
+            dragging: false,
+            half: None,
+            moved_at: None,
+            // Se dibuja antes de enseñarla: así no aparece vacía.
+            seen: true,
+            locked: false,
+            stale: true,
+            quit: false,
+            started: Instant::now(),
+            normal: at,
+            paints: 0,
+        };
+        window.theme();
+        let (own, zoomed) = kept.map_or((Value::Null, false), |m| (m.own, m.zoomed));
+        let mut program = make(Waker(hwnd.0 as isize), own);
+        program.on(Input::Seen(true), &mut window);
+        if window.options.ask != 0 {
+            program.on(Input::Asked(window.options.ask), &mut window);
+        }
+        window.draw(program.as_mut());
+        FRAME.with(|f| *f.borrow_mut() = Some(Frame { window, program }));
+        let _ = ShowWindow(hwnd, if zoomed { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+        // Si la abrió un atajo, nadie le ha cedido el primer plano.
+        win::to_front(hwnd);
+        pump();
+        let _ = WTSUnRegisterSessionNotification(hwnd);
+        let last = FRAME.with(|f| f.borrow_mut().take());
+        if let Some(mut f) = last {
+            f.window.remember(f.program.keep());
+            f.window.glazier.forget();
+            // Quien la vuelva a abrir ya no tiene que esperar a que termine este proceso.
+            let _ = ReleaseMutex(only);
+            // No queda nada por guardar. Recoger el vidrio pieza a pieza ha llegado a tardar
+            // más de segundo y medio sin tarjeta gráfica; Windows lo hace de una vez.
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
+        }
+    }
+    0
+}
+
+unsafe fn pump() {
+    let ask =
+        |f: &dyn Fn(&mut Window) -> bool| FRAME.with(|w| w.borrow_mut().as_mut().is_some_and(|w| f(&mut w.window)));
+    let mut clock: Option<animator::Clock> = None;
+    let mut boosted = false;
+    while !ask(&|w| w.quit) {
+        let moving = ask(&|w| w.moving());
+        if moving || boosted {
+            let clock = clock.get_or_insert_with(animator::Clock::new);
+            if moving != boosted {
+                clock.boost(moving);
+                boosted = moving;
+            }
+            if moving {
+                clock.tick();
+                ask(&|w| {
+                    w.step();
+                    true
+                });
+            }
+        }
+        MsgWaitForMultipleObjectsEx(None, if moving { 0 } else { INFINITE }, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        let mut m = MSG::default();
+        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        attend();
+    }
+}

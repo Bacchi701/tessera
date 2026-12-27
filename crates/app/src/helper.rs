@@ -24,6 +24,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
+use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -105,7 +107,8 @@ pub fn forget(h: isize) {
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(o, _)| *o != h);
 }
 
-fn dir() -> Option<PathBuf> {
+/// Donde van los que ningún programa corriente puede cambiar.
+pub(crate) fn dir() -> Option<PathBuf> {
     // La ruta la da Windows: las variables de entorno las puede cambiar cualquiera.
     let p = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) }.ok()?;
     let s = unsafe { p.to_string() }.ok();
@@ -123,65 +126,103 @@ pub fn outdated() -> bool {
 }
 
 /// Ofrece actualizar el instalado, si es de una versión anterior. Se pregunta una sola vez,
-/// al abrir la nueva; después queda en el menú de Tessera.
-pub fn offer() {
+/// al abrir la nueva; después queda en el menú de Tessera. Devuelve si preguntó.
+pub fn offer() -> bool {
     const ASKED: &str = "ayudante.json";
     let asked = || paths::load::<String>(ASKED).is_some_and(|f| f == FILE);
     // Si no se puede apuntar, tampoco se pregunta: se repetiría cada vez.
     if !outdated() || asked() || paths::save(ASKED, &FILE).is_err() {
-        return;
+        return false;
     }
     let text = w!(
         "El ayudante que coloca los programas de administrador es el de la versión anterior, que se queda abierto mientras los uses. El nuevo se cierra solo en cuanto termina.\n\n¿Quieres actualizarlo? Windows te pedirá confirmación. Si prefieres dejarlo para más tarde, está en el menú de Tessera."
     );
-    let how = MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND;
+    let how = MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST;
     if unsafe { MessageBoxW(None, text, w!("Tessera"), how) } == IDYES {
         elevate(INSTALL, HWND::default());
     }
+    true
 }
 
 pub fn start() -> Result<(), String> {
     programs::system_tool("schtasks.exe", &["/run", "/tn", TASK])
 }
 
-/// Pide a Windows ejecutar este mismo programa como administrador para una sola
-/// tarea y espera a que acabe. Quien decide es el usuario en la ventana de
-/// confirmación, que sale delante porque se pide desde `owner`. Devuelve si salió bien.
+/// Pide a Windows ejecutar este mismo programa como administrador para una sola tarea y
+/// espera a que acabe. Devuelve si salió bien.
 pub fn elevate(what: &str, owner: HWND) -> bool {
     let Ok(me) = std::env::current_exe() else { return false };
-    let (me, what) = (wide(&me.display().to_string()), wide(what));
+    match as_admin(&me.display().to_string(), what, owner) {
+        Ok(0) => true,
+        Ok(code) => {
+            log::line(&format!("ayudante de administrador: {}", std::io::Error::from_raw_os_error(code as i32)));
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// Ejecuta algo como administrador y espera a que acabe. Quien decide es el usuario en la
+/// ventana de confirmación, que sale delante porque se pide desde `owner`. Devuelve el código
+/// con que terminó, o el error de Windows si no llegó a abrirse.
+pub fn as_admin(file: &str, args: &str, owner: HWND) -> Result<u32, u32> {
+    let (file, args) = (wide(file), wide(args));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
         hwnd: owner,
         lpVerb: w!("runas"),
-        lpFile: PCWSTR(me.as_ptr()),
-        lpParameters: PCWSTR(what.as_ptr()),
-        nShow: SW_HIDE.0,
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
     unsafe {
-        if ShellExecuteExW(&mut info).is_err() || info.hProcess.is_invalid() {
-            return false;
+        ShellExecuteExW(&mut info).map_err(|e| WIN32_ERROR::from_error(&e).unwrap_or(ERROR_GEN_FAILURE).0)?;
+        if info.hProcess.is_invalid() {
+            return Err(ERROR_GEN_FAILURE.0);
         }
-        WaitForSingleObject(info.hProcess, 60_000);
+        let ended = WaitForSingleObject(info.hProcess, 60_000);
         let mut code = 1;
         let _ = GetExitCodeProcess(info.hProcess, &mut code);
         let _ = CloseHandle(info.hProcess);
-        if code != 0 {
-            log::line(&format!("ayudante de administrador: {}", std::io::Error::from_raw_os_error(code as i32)));
-        }
-        code == 0
+        if ended == WAIT_OBJECT_0 { Ok(code) } else { Err(ended.0) }
     }
 }
 
 // -------------------------------------------------- instalación, ya elevada
 
+/// Lo que contiene el ejecutable en marcha, para copiarlo donde solo escribe un administrador.
+///
+/// No vale leer su ruta: mientras Windows pide la confirmación, otro programa puede cambiarle el
+/// nombre y poner el suyo en ese sitio. Windows sí sabe cómo se llama ahora el que está en marcha.
+pub(crate) fn own_bytes() -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    let name = || {
+        let mut buf = [0u16; 1024];
+        let me = win::instance().0;
+        let n = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), me, &mut buf) } as usize;
+        // Uno que no cabe llega cortado, y podría ser el de otro archivo.
+        if n < buf.len() - 1 { String::from_utf16_lossy(&buf[..n]) } else { String::new() }
+    };
+    let now = name();
+    // Mientras esté abierto así, nadie puede cambiarle el nombre ni escribir en él.
+    let how = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).clone();
+    let mut file = how.open(format!(r"\\?\GLOBALROOT{now}"))?;
+    if now.is_empty() || name() != now {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mut body = vec![];
+    file.read_to_end(&mut body)?;
+    Ok(body)
+}
+
 pub fn install() -> std::io::Result<()> {
     let dir = dir().ok_or(std::io::ErrorKind::NotFound)?;
     std::fs::create_dir_all(&dir)?;
     let file = dir.join(FILE);
-    std::fs::copy(std::env::current_exe()?, &file)?;
+    std::fs::write(&file, own_bytes()?)?;
     let sid = win::user_sid()?;
     let path = file.display().to_string().replace('&', "&amp;").replace('<', "&lt;");
     let xml = format!(
@@ -380,5 +421,20 @@ mod tests {
         for r in [Rect::new(0, 0, 1920, 1080), Rect::new(-1928, -8, 976, 1048), Rect::new(5000, -300, 1, 32767)] {
             assert_eq!(unpack(pack(r)), r);
         }
+    }
+
+    #[test]
+    fn se_copia_el_que_esta_en_marcha() {
+        let me = std::env::current_exe().unwrap();
+        let body = std::fs::read(&me).unwrap();
+        assert!(own_bytes().unwrap() == body);
+        // Otro programa lo aparta y pone el suyo en su sitio.
+        let away = me.with_extension("apartado");
+        std::fs::rename(&me, &away).unwrap();
+        std::fs::write(&me, "otro").unwrap();
+        let got = own_bytes();
+        std::fs::remove_file(&me).unwrap();
+        std::fs::rename(&away, &me).unwrap();
+        assert!(got.unwrap() == body);
     }
 }

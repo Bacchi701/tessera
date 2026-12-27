@@ -8,7 +8,8 @@ use super::{App, NoGlass, T_MENU};
 use crate::programs::How;
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, Screen, id};
-use crate::{autostart, helper, input, paths, programs, tweaks};
+use crate::{autostart, helper, input, paths, programs, replace, tweaks};
+use tessera_core::bridge::State;
 use tessera_core::catalog::Group;
 use tessera_core::command::{Command, Panel, Power, WORKSPACES};
 use tessera_core::config::{Edge, GlassStyle, Settings};
@@ -60,6 +61,8 @@ pub(super) enum Act {
     Autostart(bool),
     /// Instala, actualiza o quita el ayudante de administrador.
     Helper(&'static str),
+    /// Pone o quita el reemplazo de las herramientas de Windows.
+    Tools(bool),
     /// Salir sin dejar nada en Windows.
     Leave,
 }
@@ -404,6 +407,10 @@ impl App {
         if !widgets.is_empty() {
             v.push(Item::more("", "Widgets", widgets));
         }
+        if programs::stand_in(&programs::task_manager()).is_some() {
+            let text = tr("Administrador de tareas de Tessera", "Tessera's Task Manager");
+            v.push(flag("", text, s.tools.task_manager, one("tools", "task_manager")));
+        }
         v.extend([
             Item::line(),
             open("", tr("Fondo de pantalla", "Wallpaper"), "ms-settings:personalization-background"),
@@ -438,6 +445,24 @@ impl App {
         if helper::outdated() {
             let text = tr("Actualizar el ayudante de administrador", "Update the administrator helper");
             v.push(Item::new("shield", text, Act::Helper(helper::INSTALL)));
+        }
+        let tools = replace::state();
+        let on = tools != State::Off;
+        let text = tr("Ocupar el lugar de las herramientas de Windows", "Take the place of Windows' own tools");
+        v.push(Item::switch("shield", text, on, Act::Tools(!on)));
+        match tools {
+            State::Old => {
+                let text = tr(
+                    "Actualizar el reemplazo de las herramientas de Windows",
+                    "Update the replacement of Windows' own tools",
+                );
+                v.push(Item::new("shield", text, Act::Tools(true)));
+            }
+            State::Broken => {
+                let text = tr("Dejar las herramientas de Windows como estaban", "Put Windows' own tools back");
+                v.push(Item::new("undo", text, Act::Tools(false)));
+            }
+            _ => {}
         }
         v.extend([
             Item::line(),
@@ -754,7 +779,7 @@ impl App {
         }
         match a {
             Act::Run(c) => self.run_command(&c),
-            Act::Open(how, target) => self.report(programs::open_as(how, &target)),
+            Act::Open(how, target) => self.report(self.open(how, &target)),
             Act::Press(keys) => input::press(keys),
             Act::Front(h) => self.activate(h),
             Act::Minimize(all) => all.into_iter().for_each(|h| self.show_window(h, SW_MINIMIZE)),
@@ -805,6 +830,7 @@ impl App {
             }
             Act::Autostart(on) => self.report(autostart::set(on)),
             Act::Helper(what) => self.change_helper(what),
+            Act::Tools(on) => self.change_tools(on),
             Act::Leave => (self.quit, self.traceless) = (true, true),
         }
     }

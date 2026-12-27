@@ -10,6 +10,7 @@ lo demás, en un archivo de texto que se aplica al guardar.
 | GlazeWM, komorebi | Mosaico automático, nueve escritorios, reglas, atajos y animaciones |
 | Rainmeter | Barra y widgets declarativos con datos del sistema o de tus programas |
 | Windhawk | Vidrio, bordes, esquinas, barra de tareas propia y ajustes de Windows |
+| Administrador de tareas | El suyo: procesos, rendimiento y programas de inicio. Si quieres, ocupa el lugar del de Windows, que sigue ahí y sale con Ctrl+Alt+Supr |
 
 ## Qué no hace
 
@@ -60,14 +61,17 @@ También basta con escribir: encuentra programas, páginas de Configuración, ha
 y, si no hay nada, busca en la web.
 
 1. Descarga el zip de [Releases](https://github.com/Bacchi701/tessera/releases), extráelo
-   en una carpeta fija y abre `tessera.exe`. Aparece un icono junto al reloj. El
-   ejecutable no está firmado, así que Windows puede pedir confirmación la primera vez.
+   en una carpeta fija y abre `tessera.exe`. Aparece un icono junto al reloj. Los tres
+   ejecutables tienen que quedar en la misma carpeta. No están firmados, así que Windows
+   puede pedir confirmación la primera vez.
 2. Para que arranque con Windows, marca «Iniciar con Windows» en el menú de ese icono.
 3. Lo que no está en los menús se cambia con «Editar la configuración», en el mismo sitio.
    Se aplica al guardar.
 4. Para actualizar, abre la versión nueva: cierra la que estaba y ocupa su lugar,
    también al arrancar con Windows. Si colocas programas de administrador y hay un ayudante
    nuevo, te ofrece cambiarlo; Windows pedirá confirmación.
+5. Tessera te pregunta una vez si su Administrador de tareas debe salir lo abras desde donde
+   lo abras. Se cambia en su menú, con «Ocupar el lugar de las herramientas de Windows».
 
 | Atajo | Acción |
 | --- | --- |
@@ -76,6 +80,7 @@ y, si no hay nada, busca en la web.
 | `Alt` + `Tab` | Cambiar de ventana, con vistas en vivo |
 | `Windows` + `A` | Centro de control |
 | `Windows` + `X` | Herramientas de Windows |
+| `Ctrl` + `Mayús` + `Esc` | Administrador de tareas de Tessera |
 | `Windows` + `1`…`9` | Abrir un programa de la barra; con `Mayús`, otra ventana suya |
 | `Windows` + flechas | Mover la ventana por el mosaico; hacia arriba, hasta que ocupa todo |
 | `Windows` + `Ctrl` + `←` `→` | Escritorio anterior o siguiente |
@@ -92,11 +97,12 @@ el tamaño con el ratón; las demás se van acomodando mientras tanto.
 
 En el menú de Tessera, «Salir y dejar Windows como estaba» muestra las ventanas ocultas,
 devuelve la barra de tareas y los ajustes de Windows a sus valores originales y quita el
-inicio automático, la tarea programada y, si lo activaste, el ayudante de administrador.
-Después solo queda borrar la carpeta. `tesserac restore` hace lo mismo desde una terminal,
-salvo quitar ese ayudante.
+inicio automático, la tarea programada y, si los activaste, el ayudante de administrador y el
+reemplazo de las herramientas de Windows. Después solo queda borrar la carpeta. `tesserac
+restore` hace lo mismo desde una terminal, salvo quitar esos dos, que piden permiso de
+administrador.
 
-Tessera es un único proceso. Si se cierra de forma inesperada, Windows lo nota y devuelve
+Tessera es un único proceso; el Administrador de tareas es otro, solo mientras esté abierto. Si se cierra de forma inesperada, Windows lo nota y devuelve
 las ventanas y la barra por sí solo: de eso se ocupa una tarea del Programador de tareas,
 sin horario ni permisos de administrador, que Tessera crea la primera vez que se abre.
 
@@ -111,7 +117,8 @@ sin horario ni permisos de administrador, que Tessera crea la primera vez que se
   [smooth](https://github.com/fursonek/smooth), en concreto de sus componentes con
   licencia MIT/Apache-2.0.
 - Recibir los iconos de notificación y separar las herramientas de Windows se aprendió de
-  [WinRust](https://github.com/HuhDept/WinRust) (MIT, © 2026 Lemxy).
+  [WinRust](https://github.com/HuhDept/WinRust) (MIT, © 2026 Lemxy). El Administrador de
+  tareas toma el suyo como referencia, sin copiar su código.
 
 ## Compilar
 
@@ -120,5 +127,5 @@ cargo build --release
 ```
 
 La lógica (`crates/core`) se prueba en cualquier sistema con
-`cargo test -p tessera-core`. Las pruebas de `crates/app` abren ventanas reales y
-necesitan una sesión de Windows.
+`cargo test -p tessera-core`. Las pruebas de `crates/app` y `crates/tareas` abren ventanas reales y
+necesitan una sesión de Windows y los ejecutables ya compilados.
