@@ -398,7 +398,14 @@ mod tests {
         assert_eq!(chord(0x6B, true, false, false), parse("ctrl+plus").unwrap());
         assert_eq!(chord(0x6D, true, false, false), parse("ctrl+minus").unwrap());
         assert_eq!(chord(0x69, true, false, false), parse("ctrl+9").unwrap());
-        assert_eq!(chord(0x69, false, false, false), Chord { mods: 0, vk: 0x69 });
+        for vk in [0x69, 0x6B, 0x6D] {
+            assert_eq!(chord(vk, false, false, false), Chord { mods: 0, vk: vk.into() });
+        }
+        // Las de cortar y pegar de toda la vida.
+        let act = |vk, ctrl, shift| all.iter().find(|k| k.0 == chord(vk, ctrl, shift, false)).map(|k| k.1.clone());
+        let (delete, insert) = (DELETE as u16, INSERT as u16);
+        assert_eq!([act(delete, false, true), act(insert, false, true)], [Some(Act::Cut), Some(Act::Paste)]);
+        assert_eq!(act(insert, true, false), Some(Act::Copy));
         assert_eq!(chord(0x53, true, true, true).mods, MOD_CTRL | MOD_SHIFT | MOD_ALT);
     }
 
@@ -462,6 +469,13 @@ mod tests {
         d.n.open(vec!["C:\\a.txt".into()]);
         d.step();
         assert!(!has(&d, Menu::Text, Act::Paste) && !has(&d, Menu::Edit, Act::Date));
+        assert!(!has(&d, Menu::Code, Act::Code(Code::default())) && !has(&d, Menu::Eol, Act::Eol(Eol::Lf)));
+        // En la barra de buscar, sí.
+        d.click(Act::Field(crate::seek::WHAT));
+        assert!(has(&d, Menu::Field, Act::Paste));
+        d.files.insert("C:\\a.txt".into(), ("uno".into(), 1));
+        d.serve();
+        assert!(has(&d, Menu::Code, Act::Code(Code::default())) && has(&d, Menu::Eol, Act::Eol(Eol::Lf)));
     }
 
     #[test]
@@ -501,6 +515,7 @@ mod tests {
         assert_eq!(on(&d.n.menu(Menu::Eol)), ["Mac (CR)"]);
         assert_eq!(code_name(code(Kind::Ansi(1251), false), true), "ANSI (1251)");
         assert_eq!(code_name(code(Kind::Utf8, true), false), "UTF-8 with BOM");
+        assert_eq!(code_name(code(Kind::Utf16Le, true), true), "UTF-16 LE");
         d.act(Act::ZoomTo(200));
         assert_eq!(on(&d.n.menu(Menu::Zoom)), ["200 %"]);
         d.act(Act::ZoomTo(40));
@@ -523,6 +538,17 @@ mod tests {
         assert!(find(&d.n.menu(Menu::Tab(ids[2])), &Act::CloseAfter(ids[2])).is_none(), "es la última");
         assert_eq!(on(&d.n.menu(Menu::Tabs)), ["2.txt"]);
         assert!(find(&d.n.menu(Menu::Tabs), &Act::Tab(ids[0])).is_some());
+        // Una sin archivo no tiene carpeta ni ruta, aunque no sea la que se ve.
+        d.act(Act::New);
+        let blank = d.n.docs.now().id;
+        for shown in [ids[2], blank] {
+            d.act(Act::Tab(shown));
+            for (id, has) in [(ids[0], true), (blank, false)] {
+                let menu = d.n.menu(Menu::Tab(id));
+                let all = [Act::Folder(Some(id)), Act::Path(Some(id))];
+                assert_eq!(all.map(|a| find(&menu, &a).is_some()), [has; 2]);
+            }
+        }
         d.act(Act::CloseOthers(ids[0]));
         assert!(find(&d.n.menu(Menu::Tab(ids[0])), &Act::CloseOthers(ids[0])).is_none(), "no hay más");
         // Una que ya no está no tiene menú.
@@ -534,5 +560,10 @@ mod tests {
         assert!(menu.len() < 25 && on(&menu).len() == 1);
         d.act(Act::Nth(0));
         assert_eq!(on(&d.n.menu(Menu::Tabs)), ["0.txt"]);
+        // Viendo la última salen las últimas, y no solo las que tiene delante.
+        d.key("ctrl+9");
+        let menu = d.n.menu(Menu::Tabs);
+        let tabs = menu.iter().filter(|i| matches!(i.does, Does::Switch(..))).collect::<Vec<_>>();
+        assert!(tabs.len() == TABS && matches!(tabs[TABS - 1].does, Does::Switch(true, _)));
     }
 }
