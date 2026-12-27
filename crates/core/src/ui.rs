@@ -209,6 +209,13 @@ pub enum Op {
         base: f32,
         color: Color,
     },
+    /// Una línea que puede ir a trozos, recortada a un hueco.
+    Line {
+        runs: Vec<Vec<(f32, f32)>>,
+        width: f32,
+        color: Color,
+        clip: RectF,
+    },
     /// Lo que sigue está en una lista que se desplaza, hasta que llega otra sin nada.
     Scroll(Option<Scroll>),
 }
@@ -249,6 +256,11 @@ impl Op {
             Op::Graph { points, base, .. } => {
                 let start = points.first().map_or(RectF::default(), |p| RectF::new(p.0, *base, 0.0, 0.0));
                 points.iter().fold(start, |r, p| r.union(&RectF::new(p.0, p.1, 0.0, 0.0))).inset(-2.0)
+            }
+            Op::Line { runs, width, clip, .. } => {
+                let points = runs.iter().flatten().map(|p| RectF::new(p.0, p.1, 0.0, 0.0));
+                let all = points.reduce(|a, b| a.union(&b)).map(|r| r.inset(-width / 2.0 - 1.0));
+                all.and_then(|r| r.common(clip)).unwrap_or_default()
             }
             Op::Scroll(s) => s.map_or(RectF::default(), |s| s.clip),
         }
@@ -872,7 +884,7 @@ mod tests {
             .iter()
             .map(|o| match o {
                 Op::Text { rect, .. } | Op::Rect { rect, .. } | Op::Ring { rect, .. } | Op::Image { rect, .. } => *rect,
-                Op::Edge { .. } | Op::Graph { .. } | Op::Scroll(_) => RectF::default(),
+                Op::Edge { .. } | Op::Graph { .. } | Op::Line { .. } | Op::Scroll(_) => RectF::default(),
             })
             .collect()
     }
@@ -1018,6 +1030,19 @@ mod tests {
         let many: Vec<Op> = (0..40).map(|i| r(i as f32 * 100.0, 1)).collect();
         assert!(changed(&many, &[]).len() <= 8);
         assert!(changed(&many, &[]).iter().any(|z| z.meets(&grown(3900.0))));
+    }
+
+    #[test]
+    fn una_linea_ocupa_lo_que_se_ve_de_ella() {
+        let line = |runs| {
+            let clip = RectF::new(10.0, 10.0, 100.0, 50.0);
+            Op::Line { runs, width: 2.0, color: Color::default(), clip }.bounds()
+        };
+        let two = vec![vec![(20.0, 30.0), (40.0, 35.0)], vec![(50.0, 20.0), (60.0, -500.0)]];
+        assert_eq!(line(two), RectF::new(18.0, 10.0, 44.0, 27.0), "con su grueso, y sin lo que se recorta");
+        for hidden in [vec![], vec![vec![(200.0, 30.0), (300.0, 30.0)]]] {
+            assert_eq!(line(hidden).area(), 0.0);
+        }
     }
 
     #[test]

@@ -370,6 +370,37 @@ impl Renderer {
                 t.FillGeometry(&path(true)?, &brush(&color.faded(0.2))?, None);
                 t.DrawGeometry(&path(false)?, &brush(color)?, 1.5, None);
             }
+            Op::Line { runs, width, color, clip } => {
+                let dot = |p: (f32, f32)| Vector2 { x: p.0, y: p.1 };
+                let g = self.d2d.CreatePathGeometry()?;
+                let s = g.Open()?;
+                // De una curva larga se traza solo lo que cae cerca de lo que se está pintando.
+                let near = zone.inset(-width - 1.0);
+                let seen = |pair: &[(f32, f32)]| {
+                    let ends = [pair[0], pair[1]].map(|p| RectF::new(p.0, p.1, 0.0, 0.0));
+                    let r = ends[0].union(&ends[1]);
+                    r.x <= near.right() && r.right() >= near.x && r.y <= near.bottom() && r.bottom() >= near.y
+                };
+                for run in runs {
+                    for part in run.windows(2).collect::<Vec<_>>().split(|pair| !seen(pair)) {
+                        let Some(first) = part.first() else { continue };
+                        s.BeginFigure(dot(first[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+                        part.iter().for_each(|pair| s.AddLine(dot(pair[1])));
+                        s.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
+                }
+                s.Close()?;
+                // Donde se dobla mucho, sin pico: llegaría más lejos que la curva.
+                let join = D2D1_STROKE_STYLE_PROPERTIES {
+                    lineJoin: D2D1_LINE_JOIN_MITER_OR_BEVEL,
+                    miterLimit: 2.0,
+                    ..Default::default()
+                };
+                let join = self.d2d.CreateStrokeStyle(&join, None)?;
+                t.PushAxisAlignedClip(&rectf(*clip), D2D1_ANTIALIAS_MODE_ALIASED);
+                t.DrawGeometry(&g, &brush(color)?, *width, &join);
+                t.PopAxisAlignedClip();
+            }
             Op::Scroll(_) => {}
         }
         Ok(())
@@ -1078,6 +1109,8 @@ mod tests {
         s.rect(RectF::new(32.3, 39.5, 14.0, 3.0), 1.5, light);
         let f = Font { family: "Segoe UI Variable Text".into(), size: 13.0, weight: 500 };
         s.text(RectF::new(80.0, 14.0, 200.0, 20.0), "sáb 26 dic, 04:19", &f, light, Align::Right);
+        let runs = vec![vec![(60.0, 40.0), (90.0, 6.0), (120.0, 44.0)], vec![(130.0, 20.0), (300.0, 24.5)]];
+        s.ops.push(Op::Line { runs, width: 2.0, color: light, clip: RectF::new(70.0, 8.0, 200.0, 36.0) });
         s
     }
 
@@ -1108,6 +1141,31 @@ mod tests {
                 assert!(wrong.is_empty(), "a {scale}, {stay}: {} puntos, {some:?}", wrong.len());
             }
         }
+    }
+
+    /// Va por donde se le dice, y ni une sus trozos, ni se sale de su hueco, ni deja un pico largo
+    /// donde se dobla mucho.
+    #[test]
+    fn una_linea_a_trozos() {
+        let r = Renderer::new().unwrap();
+        let color = Color { r: 200, g: 100, b: 50, a: 255 };
+        let runs = vec![
+            vec![(5.0, 10.0), (30.0, 10.0)],
+            vec![(50.0, 10.0), (95.0, 10.0)],
+            vec![(20.0, 60.0), (22.0, 30.0), (24.0, 60.0)],
+        ];
+        let line = Op::Line { runs, width: 2.0, color, clip: RectF::new(10.0, 0.0, 80.0, 70.0) };
+        let c = Canvas::new(Rect::new(0, 0, 100, 80)).unwrap();
+        unsafe { r.draw(&c, &[line], 1.0, &[Rect::new(0, 0, 100, 80)], false) }.unwrap();
+        let all = pixels(&c);
+        let at = |x: usize, y: usize| all[y * 100 + x];
+        for (x, y) in [(12, 9), (12, 10), (29, 9), (50, 10), (89, 9)] {
+            assert_eq!(at(x, y), [50, 100, 200, 255], "{x}, {y}");
+        }
+        for (x, y) in [(7, 9), (40, 9), (40, 10), (92, 9), (12, 7), (12, 12), (22, 26)] {
+            assert_eq!(at(x, y), [0; 4], "{x}, {y}");
+        }
+        assert!(at(21, 50)[3] > 0 && at(23, 50)[3] > 0 && at(21, 31)[3] > 0);
     }
 
     /// Un lienzo que solo cubre un trozo de la ventana tiene lo mismo que ese trozo del entero.

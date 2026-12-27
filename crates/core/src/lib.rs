@@ -23,6 +23,7 @@ pub mod edit;
 pub mod files;
 pub mod formula;
 pub mod geom;
+pub mod graph;
 pub mod keys;
 pub mod layout;
 pub mod lens;
