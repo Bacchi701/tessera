@@ -167,7 +167,7 @@ fn put_all(tools: &[&Own], dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     // Se escriben los bytes: una copia arrastraría la marca de «descargado de internet», y
     // Windows a veces se niega a abrir así lo que la lleva.
-    let body = std::fs::read(std::env::current_exe()?)?;
+    let body = helper::own_bytes()?;
     patiently(most, || {
         let mut f = std::fs::File::create(&file)?;
         f.write_all(&body)?;

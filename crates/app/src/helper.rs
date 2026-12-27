@@ -24,6 +24,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
+use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -190,11 +192,37 @@ pub fn as_admin(file: &str, args: &str, owner: HWND) -> Result<u32, u32> {
 
 // -------------------------------------------------- instalación, ya elevada
 
+/// Lo que contiene el ejecutable en marcha, para copiarlo donde solo escribe un administrador.
+///
+/// No vale leer su ruta: mientras Windows pide la confirmación, otro programa puede cambiarle el
+/// nombre y poner el suyo en ese sitio. Windows sí sabe cómo se llama ahora el que está en marcha.
+pub(crate) fn own_bytes() -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    let name = || {
+        let mut buf = [0u16; 1024];
+        let me = win::instance().0;
+        let n = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), me, &mut buf) } as usize;
+        // Uno que no cabe llega cortado, y podría ser el de otro archivo.
+        if n < buf.len() - 1 { String::from_utf16_lossy(&buf[..n]) } else { String::new() }
+    };
+    let now = name();
+    // Mientras esté abierto así, nadie puede cambiarle el nombre ni escribir en él.
+    let how = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).clone();
+    let mut file = how.open(format!(r"\\?\GLOBALROOT{now}"))?;
+    if now.is_empty() || name() != now {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mut body = vec![];
+    file.read_to_end(&mut body)?;
+    Ok(body)
+}
+
 pub fn install() -> std::io::Result<()> {
     let dir = dir().ok_or(std::io::ErrorKind::NotFound)?;
     std::fs::create_dir_all(&dir)?;
     let file = dir.join(FILE);
-    std::fs::copy(std::env::current_exe()?, &file)?;
+    std::fs::write(&file, own_bytes()?)?;
     let sid = win::user_sid()?;
     let path = file.display().to_string().replace('&', "&amp;").replace('<', "&lt;");
     let xml = format!(
@@ -393,5 +421,20 @@ mod tests {
         for r in [Rect::new(0, 0, 1920, 1080), Rect::new(-1928, -8, 976, 1048), Rect::new(5000, -300, 1, 32767)] {
             assert_eq!(unpack(pack(r)), r);
         }
+    }
+
+    #[test]
+    fn se_copia_el_que_esta_en_marcha() {
+        let me = std::env::current_exe().unwrap();
+        let body = std::fs::read(&me).unwrap();
+        assert!(own_bytes().unwrap() == body);
+        // Otro programa lo aparta y pone el suyo en su sitio.
+        let away = me.with_extension("apartado");
+        std::fs::rename(&me, &away).unwrap();
+        std::fs::write(&me, "otro").unwrap();
+        let got = own_bytes();
+        std::fs::remove_file(&me).unwrap();
+        std::fs::rename(&away, &me).unwrap();
+        assert!(got.unwrap() == body);
     }
 }
