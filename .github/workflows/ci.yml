@@ -24,6 +24,7 @@ jobs:
       tessera: ${{ steps.toca.outputs.tessera }}
       tareas: ${{ steps.toca.outputs.tareas }}
       fotos: ${{ steps.toca.outputs.fotos }}
+      disco: ${{ steps.toca.outputs.disco }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,8 +32,8 @@ jobs:
           fetch-depth: 0
       - run: cargo fmt --check
       - run: cargo test --locked -p tessera-core
-      # Los minutos de Windows son caros. Con el PR en borrador, cada empujón prueba solo lo
-      # que toca; al marcarlo como listo, y en cualquier duda, todo.
+      # Con el PR en borrador, cada empujón prueba solo lo que toca; al marcarlo como listo, y en
+      # cualquier duda, todo.
       - name: Qué hay que probar
         id: toca
         env:
@@ -40,23 +41,25 @@ jobs:
           ANTES: ${{ github.event.before }}
           AHORA: ${{ github.event.after }}
         run: |
-          tessera=si tareas=si fotos=si
+          tessera=si tareas=si fotos=si disco=si
           if [ "$BORRADOR" = true ] && cambios=$(git diff --name-only "$ANTES" "$AHORA"); then
             codigo=$(grep -vE '^(docs/|README\.md$|LICENCIAS\.txt$)' <<< "$cambios" || true)
             solo() { ! grep -qvE "^crates/($1)" <<< "$codigo"; }
-            if [ -z "$codigo" ]; then tessera=no tareas=no fotos=no
-            elif solo 'tareas/|core/src/(tasks|tasks_view|table|services|usage|startup)\.rs$'; then tessera=no fotos=no
-            elif solo 'fotos/|core/src/(photo|photo_view)\.rs$'; then tessera=no tareas=no
+            if [ -z "$codigo" ]; then tessera=no tareas=no fotos=no disco=no
+            elif solo 'tareas/|core/src/(tasks|tasks_view|table|services|usage|startup)\.rs$'; then
+              tessera=no fotos=no disco=no
+            elif solo 'fotos/|core/src/(photo|photo_view)\.rs$'; then tessera=no tareas=no disco=no
+            elif solo 'disco/|core/src/(disk|disk_view|treemap)\.rs$'; then tessera=no tareas=no fotos=no
             fi
           fi
-          printf 'tessera=%s\ntareas=%s\nfotos=%s\n' $tessera $tareas $fotos | tee -a "$GITHUB_OUTPUT"
+          printf '%s=%s\n' tessera $tessera tareas $tareas fotos $fotos disco $disco | tee -a "$GITHUB_OUTPUT"
 
   windows:
     name: Windows
     needs: nucleo
     if: contains(join(needs.nucleo.outputs.*, ' '), 'si')
     runs-on: windows-2025
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,6 +80,11 @@ jobs:
         run: cargo test --locked --release -p tessera-fotos --no-fail-fast -- --nocapture
         env:
           RUST_BACKTRACE: 1
+      - name: Pruebas del mapa del disco
+        if: ${{ !cancelled() && steps.compilar.outcome == 'success' && needs.nucleo.outputs.disco == 'si' }}
+        run: cargo test --locked --release -p tessera-disco --no-fail-fast -- --nocapture
+        env:
+          RUST_BACKTRACE: 1
       - name: Pruebas en el escritorio
         if: ${{ !cancelled() && steps.compilar.outcome == 'success' && needs.nucleo.outputs.tessera == 'si' }}
         run: cargo test --locked --release -p tessera --no-fail-fast -- --nocapture
@@ -93,4 +101,5 @@ jobs:
             target/release/tesserac.exe
             target/release/tessera-tareas.exe
             target/release/tessera-fotos.exe
+            target/release/tessera-disco.exe
           if-no-files-found: warn
