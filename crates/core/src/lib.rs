@@ -13,6 +13,7 @@ pub mod calc;
 pub mod calc_view;
 pub mod calculator;
 pub mod catalog;
+pub mod codec;
 pub mod command;
 pub mod config;
 pub mod cpu;

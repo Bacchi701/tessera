@@ -137,9 +137,9 @@ mod tests {
         assert_eq!(all(t, &find("la", true, false)), [13..15, 40..42]);
         assert_eq!(all(t, &find("la", false, true)), [0..2, 13..15, 40..42]);
         assert_eq!(all(t, &find("ñandú", false, false)).len(), 3);
-        assert_eq!(all(t, &find("ñandú", true, false)), [16..23]);
+        assert!(all(t, &find("ñandú", true, false)).iter().eq([&(16..23)]));
         assert_eq!(all(t, &find("ñandú", false, true)).len(), 2);
-        assert_eq!(all(t, &find(", la", true, true)), [38..42]);
+        assert!(all(t, &find(", la", true, true)).iter().eq([&(38..42)]));
         assert!(Finder::new(&find("", false, false)).is_none());
     }
 
