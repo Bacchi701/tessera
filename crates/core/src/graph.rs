@@ -6,6 +6,8 @@ use crate::formula::Formula;
 use crate::math::Angle;
 use crate::number::Num;
 use crate::ui::RectF;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// Las funciones que caben. Cada una tiene su color, y no hay más que se distingan bien.
 pub const MOST: usize = 8;
@@ -117,6 +119,8 @@ pub struct Graph {
     pub shown: Option<Spot>,
     /// La hora del último paso, mientras se mueve.
     last: Option<f64>,
+    /// Las curvas del último cuadro, y dónde se trazaron.
+    traces: RefCell<Option<(Map, Rc<[Traced]>)>>,
 }
 
 impl Default for View {
@@ -618,6 +622,7 @@ pub fn nearest(runs: &Runs, p: (f32, f32)) -> Option<Near> {
 }
 
 /// Una de las funciones que se dibujan, con por dónde pasa.
+#[derive(Debug)]
 pub struct Traced {
     pub curve: usize,
     pub formula: Formula,
@@ -671,6 +676,7 @@ impl Graph {
             pointer: None,
             shown: None,
             last: None,
+            traces: RefCell::default(),
         };
         g.tidy();
         g
@@ -879,14 +885,23 @@ impl Graph {
         self.map().spots(&f, &others)
     }
 
-    /// Las que se dibujan, por donde pasan ahora.
-    pub fn traced(&self) -> Vec<Traced> {
-        let map = self.map();
+    /// Las que se dibujan, por donde pasan ahora. Mientras no cambie nada son las del último cuadro.
+    pub fn traced(&self) -> Rc<[Traced]> {
+        let (map, drawn) = (self.map(), self.drawn());
+        let mut last = self.traces.borrow_mut();
+        if let Some((at, all)) = &*last
+            && *at == map
+            && all.iter().map(|t| (t.curve, &t.formula)).eq(drawn.iter().map(|(n, f)| (*n, f)))
+        {
+            return all.clone();
+        }
         let trace = |(curve, formula): (usize, Formula)| {
             let runs = map.trace(&mut formula.along());
             Traced { curve, formula, runs }
         };
-        self.drawn().into_iter().map(trace).collect()
+        let all: Rc<[Traced]> = drawn.into_iter().map(trace).collect();
+        *last = Some((map, all.clone()));
+        all
     }
 
     /// Lo que hay bajo el puntero.
@@ -1459,6 +1474,41 @@ mod tests {
         g.roll(-3);
         g.place(PLANE, 5);
         assert_eq!(g.first, 0);
+    }
+
+    /// Con el puntero encima se dibuja un cuadro tras otro, y las curvas son las mismas.
+    #[test]
+    fn solo_se_trazan_otra_vez_si_cambian() {
+        let mut g = graph();
+        for text in ["x^2", "sen(x)"] {
+            typed(&mut g, text);
+            g.act(Act::Next);
+        }
+        let mut last = g.traced();
+        assert_eq!(last.len(), 2);
+        g.pointer = Some((100.0, 100.0));
+        assert!(Rc::ptr_eq(&last, &g.traced()));
+        type Change = (&'static str, fn(&mut Graph));
+        let changes: [Change; 6] = [
+            ("arrastrar", |g| g.drag((3.0, 0.0))),
+            ("otro sitio", |g| g.place(RectF { w: 300.0, ..PLANE }, 3)),
+            ("grados", |g| g.set_angle(Angle::Degrees)),
+            ("esconder", |g| g.act(Act::Show(0))),
+            ("escribir", |g| typed(g, "x")),
+            ("quitar", |g| g.act(Act::Remove(1))),
+        ];
+        for (what, change) in changes {
+            change(&mut g);
+            let now = g.traced();
+            assert!(!Rc::ptr_eq(&last, &now), "{what}");
+            assert!(Rc::ptr_eq(&now, &g.traced()), "{what}");
+            let same = g.clone();
+            *same.traces.borrow_mut() = None;
+            let again = same.traced();
+            let all = |t: &[Traced]| t.iter().map(|t| (t.curve, t.runs.clone())).collect::<Vec<_>>();
+            assert_eq!(all(&now), all(&again), "{what}");
+            last = now;
+        }
     }
 
     #[test]
