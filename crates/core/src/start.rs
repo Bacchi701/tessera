@@ -313,7 +313,7 @@ fn list(s: &mut Scene, v: &Start, k: &Look, m: &dyn Measure) {
 fn picture(s: &mut Scene, item: &Item, rect: RectF, k: &Look) {
     match item.image {
         Some(image) => s.ops.push(Op::Image { rect, image, alpha: 1.0 }),
-        None => s.text(rect, glyph(item.glyph), &k.symbols(rect.h * 0.7), k.accent, Align::Center),
+        None => s.text(rect, glyph(item.glyph), &k.symbols(rect.h * 0.7), k.ink(), Align::Center),
     }
 }
 

@@ -220,7 +220,7 @@ pub fn draw(groups: &[Group], room: (f32, f32), k: &Look, m: &dyn Measure) -> ((
         let (x, mut y) = ((PAD + i as f32 * (COLUMN + GAP)) * z, PAD * z);
         for g in column {
             let title = RectF::new(x, y, COLUMN * z, (TITLE - 10.0) * z);
-            s.text(title, g.title, &k.font(12.0 * z, 600), k.accent, Align::Left);
+            s.text(title, g.title, &k.font(12.0 * z, 600), k.ink(), Align::Left);
             y += TITLE * z;
             for r in &g.rows {
                 let mut right = x + COLUMN * z;

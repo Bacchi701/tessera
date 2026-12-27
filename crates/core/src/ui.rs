@@ -39,6 +39,11 @@ impl Color {
         let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
         Color { r: f(self.r, to.r), g: f(self.g, to.g), b: f(self.b, to.b), a: f(self.a, to.a) }
     }
+    /// Para escribir con él sobre vidrio, donde lo de detrás puede ser cualquier cosa: a medio
+    /// camino del color del texto, que es el que más resalta.
+    pub fn on_glass(self, text: Color) -> Color {
+        Color { a: self.a, ..self.mix(text, 0.5) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -333,6 +338,8 @@ pub struct Scene {
     pub hits: Vec<Hit>,
     /// Fondos translúcidos y su radio: detrás de ellos va el vidrio.
     pub glass: Vec<(RectF, f32)>,
+    /// El color del texto, si se escribe sobre vidrio.
+    light: Option<Color>,
     /// La lista que se está escribiendo.
     within: Option<Scroll>,
     /// Cuál de las operaciones es la marca de por dónde va la lista.
@@ -417,6 +424,7 @@ impl Scene {
     /// donde sale, y por dentro deja un brillo en el grueso del vidrio.
     pub fn glass(&mut self, rect: RectF, radius: f32, tint: Color, text: Color) {
         self.glass.push((rect, radius));
+        self.light = Some(text);
         self.rect(rect, radius, tint);
         let (line, shine) = if tint.is_light() {
             // Un brillo blanco no se separa de un fondo claro: el contorno es una línea oscura.
@@ -427,6 +435,11 @@ impl Scene {
         };
         self.edge(rect, radius, 1.0, line);
         self.edge(rect.inset(1.0), (radius - 1.0).max(0.0), 1.5, shine);
+    }
+
+    /// Con qué escribir lo que lleva ese color en la configuración, para que se lea.
+    fn ink(&self, color: Color) -> Color {
+        self.light.map_or(color, |text| color.on_glass(text))
     }
 
     pub fn text(&mut self, rect: RectF, text: impl Into<String>, font: &Font, color: Color, align: Align) {
@@ -602,7 +615,7 @@ impl Node {
             Kind::Text { text, font, align } => {
                 let text = text.render(&d.snap);
                 if !text.is_empty() {
-                    out.ops.push(Op::Text { rect: inner, text, font: font.clone(), color: self.color, align: *align });
+                    out.text(inner, text, font, out.ink(self.color), *align);
                 }
             }
             Kind::Gauge { value, max, track } => {
@@ -670,7 +683,7 @@ impl Node {
                         let apart = (m.x + m.w / 2.0 - cell.x - cell.w / 2.0).abs();
                         1.0 - (apart / cell.w.max(1.0)).min(1.0)
                     });
-                    let color = self.color.mix(*accent, near).faded(ws.shown);
+                    let color = out.ink(self.color.mix(*accent, near)).faded(ws.shown);
                     out.text(cell, text, font, color, Align::Center);
                 }
             }
@@ -695,7 +708,7 @@ impl Node {
                     let w = (5.0 + 9.0 * app.active.max(app.call)) * app.open;
                     if w > 0.5 {
                         let mark = RectF::new(cell.x + (side - w) / 2.0, cell.y + side - 4.5, w, 3.0);
-                        let color = self.color.mix(*accent, app.active).mix(CALL, app.call);
+                        let color = out.ink(self.color).mix(*accent, app.active).mix(CALL, app.call);
                         out.rect(mark, 1.5, color.faded(app.shown * app.open));
                     }
                 }
@@ -933,9 +946,13 @@ mod tests {
         let islands = s.ops.iter().filter(|o| matches!(o, Op::Rect { radius: 12.0, .. })).count();
         assert_eq!(islands, 2, "una zona vacía no deja un hueco pintado");
         assert!(s.glass.is_empty());
-        island.glass = Some(Color::default());
+        let color =
+            |s: &Scene| s.ops.iter().find_map(|o| if let Op::Text { color, .. } = o { Some(*color) } else { None });
+        assert_eq!(color(&s), Some(Color::default()));
+        island.glass = Color::parse("#E0E0E0");
         let s = look(island);
         assert_eq!(s.glass.len(), 2, "cada isla con su vidrio");
+        assert_eq!(color(&s), Some(Color { a: 0, ..Color::parse("#707070").unwrap() }), "más cerca del texto");
     }
 
     #[test]

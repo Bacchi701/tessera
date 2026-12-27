@@ -114,8 +114,11 @@ impl Look {
     /// El mismo aspecto para ponerlo sobre vidrio, que se ve según lo que lo tape el fondo.
     pub fn over_glass(&self, cover: f32) -> Look {
         let background = Color { a: 255, ..self.background }.faded(cover);
-        // Lo tenue se perdería sobre algo claro.
-        Look { background, dim: self.dim.mix(self.text, 0.5), glass: true, ..self.clone() }
+        Look { background, dim: self.dim.on_glass(self.text), glass: true, ..self.clone() }
+    }
+    /// El acento, para escribir con él.
+    pub(crate) fn ink(&self) -> Color {
+        if self.glass { self.accent.on_glass(self.text) } else { self.accent }
     }
     pub(crate) fn frame(&self, w: f32, h: f32) -> Scene {
         let mut s = Scene::default();
@@ -168,7 +171,7 @@ pub fn controls(v: &Controls, k: &Look, m: &dyn Measure) -> ((f32, f32), Scene) 
         let b = RectF::new(SIDE + (i % 2) as f32 * (bw + gap), y + (i / 2) as f32 * 62.0, bw, 52.0);
         s.rect(b, 10.0, if on { k.accent.faded(0.28) } else { k.card });
         s.click(b, 10.0, command);
-        let color = if on { k.accent } else { k.text };
+        let color = if on { k.ink() } else { k.text };
         s.text(RectF::new(b.x + 8.0, b.y, 32.0, b.h), glyph(icon), &k.symbols(16.0), color, Align::Center);
         s.text(RectF::new(b.x + 44.0, b.y, b.w - 50.0, b.h), label, &k.font(12.5, 500), k.text, Align::Left);
     }

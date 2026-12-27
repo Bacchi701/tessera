@@ -18,7 +18,7 @@ use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 use tessera_core::config::GlassStyle;
 use tessera_core::geom::Rect;
-use tessera_core::lens::{SPANS, Span, spans};
+use tessera_core::lens::{SPANS, Span, room, spans};
 use tessera_core::ui::{Color, RectF};
 use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::Effects::*;
@@ -441,6 +441,11 @@ struct Lens {
     cells: Vec<Tile>,
     /// De dónde salen las celdas, dónde se juntan, y dónde las tiras.
     _held: [ContainerVisual; 3],
+    /// Lo que mide, y lo que ocupa el canto.
+    size: Vector2,
+    bevel: f32,
+    /// Hasta dónde dobla ahora por cada lado.
+    bend: Cell<Option<[[f32; 2]; 2]>>,
 }
 
 impl Lens {
@@ -465,16 +470,16 @@ impl Lens {
         brush.SetSourceParameter(h!("canto"), &sharp)?;
         let cut = Cut::new(c)?;
         cut.sprite.SetBrush(&brush)?;
-        Ok(Lens { cut, bent, rim, strips, near, black, cells, _held: [source, grid, edge] })
+        let (_held, size) = ([source, grid, edge], Vector2::default());
+        Ok(Lens { cut, bent, rim, strips, near, black, cells, _held, size, bevel: 0.0, bend: Cell::new(None) })
     }
 
-    fn shape(&self, r: RectF, radius: f32, scale: f32) -> Result<()> {
+    /// Le da forma. Falta decirle dónde está, con [`Lens::aim`].
+    fn shape(&mut self, r: RectF, radius: f32, scale: f32) -> Result<()> {
         let size = self.cut.shape(r, radius)?;
         let bevel = (BEVEL * scale).min(0.35 * size.x.min(size.y));
-        let (xs, ys) = (spans(size.x, bevel, BEND * scale), spans(size.y, bevel, BEND * scale));
-        for (i, cell) in self.cells.iter().enumerate() {
-            cell.shape(xs[i % SPANS], ys[i / SPANS])?;
-        }
+        (self.size, self.bevel) = (size, bevel);
+        self.bend.set(None);
         let (tall, wide) = (Vector2 { x: bevel, y: size.y }, Vector2 { x: size.x, y: bevel });
         let (right, bottom) = (size.x - bevel, size.y - bevel);
         let places = [(0.0, 0.0, tall), (right, 0.0, tall), (0.0, 0.0, wide), (0.0, bottom, wide)];
@@ -485,6 +490,21 @@ impl Lens {
         self.black.SetSize(size)?;
         self.rim.SetSourceSize(size)?;
         self.bent.SetSourceSize(size)
+    }
+
+    /// Dice qué tiene detrás: está en ese punto de esa pantalla, y dobla como mucho `most`.
+    fn aim(&self, (x, y): (f32, f32), screen: Rect, most: f32) -> Result<()> {
+        self.near.SetOffset(Vector3 { x: -x, y: -y, z: 0.0 })?;
+        let (wide, tall) = ((screen.x as f32, screen.right() as f32), (screen.y as f32, screen.bottom() as f32));
+        let bend = [room(x, self.size.x, wide, most), room(y, self.size.y, tall, most)];
+        if self.bend.replace(Some(bend)) == Some(bend) {
+            return Ok(());
+        }
+        let (xs, ys) = (spans(self.size.x, self.bevel, bend[0]), spans(self.size.y, self.bevel, bend[1]));
+        for (i, cell) in self.cells.iter().enumerate() {
+            cell.shape(xs[i % SPANS], ys[i / SPANS])?;
+        }
+        Ok(())
     }
 }
 
@@ -621,12 +641,13 @@ impl Pane {
 
     /// Dice a cada trozo qué parte de la pantalla tiene detrás.
     fn aim(&self) -> Result<()> {
-        let Some(at) = self.at.get() else { return Ok(()) };
+        let Some(at) = self.at.get().filter(|_| self.kit.is_some()) else { return Ok(()) };
+        let screen = win::screen_at(at).unwrap_or(at);
         for (p, body) in &self.pieces {
             if let Body::Liquid(lens) = body {
                 let r = inner(p);
-                let (x, y) = (at.x as f32 + r.x.floor(), at.y as f32 + r.y.floor());
-                lens.near.SetOffset(Vector3 { x: -x, y: -y, z: 0.0 })?;
+                let corner = (at.x as f32 + r.x.floor(), at.y as f32 + r.y.floor());
+                lens.aim(corner, screen, BEND * self.scale)?;
             }
         }
         Ok(())
