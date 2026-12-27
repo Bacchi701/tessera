@@ -867,7 +867,9 @@ impl App {
             }
             Act::Pin(key) => self.toggle_pin(&key),
             Act::SeeThrough => self.report(tweaks::set_transparent(true)),
-            Act::Copy(text) => clipboard::copy(self.main, &text),
+            Act::Copy(text) => {
+                clipboard::copy(self.main, &text);
+            }
             Act::Home(id, what) => self.tweak_home(&id, what),
             Act::Set(all) => self.configure(|text| {
                 all.iter().try_fold(text.to_string(), |text, (at, value)| edit::set(&text, *at, value))

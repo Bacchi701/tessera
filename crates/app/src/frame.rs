@@ -133,7 +133,8 @@ pub struct Mods {
 }
 
 impl Mods {
-    fn held() -> Self {
+    /// Las que están pulsadas en el aviso que se está atendiendo.
+    pub fn held() -> Self {
         let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
         Self { ctrl: down(VK_CONTROL), shift: down(VK_SHIFT), alt: down(VK_MENU) }
     }
@@ -1478,19 +1479,24 @@ fn call(class: PCWSTR, ask: usize, only: HANDLE) -> Other {
         if matches!(unsafe { WaitForSingleObject(only, 50) }, WAIT_OBJECT_0 | WAIT_ABANDONED) {
             return Other::Gone;
         }
-        if let Ok(h) = unsafe { FindWindowW(class, None) } {
-            unsafe {
-                let _ = AllowSetForegroundWindow(win::pid(h));
-                let mut answer = 0;
-                let flags = SMTO_ABORTIFHUNG;
-                SendMessageTimeoutW(h, come(), WPARAM(ask), LPARAM(0), flags, 2000, Some(&mut answer));
-                if answer == 1 {
-                    return Other::Answered;
-                }
-            }
+        if let Ok(h) = unsafe { FindWindowW(class, None) }
+            && summon(h, ask)
+        {
+            return Other::Answered;
         }
     }
     Other::Stuck
+}
+
+/// Le pide a una ventana abierta que se ponga delante y, si `ask` no es cero, que haga algo:
+/// [`Input::Asked`]. Devuelve si ha contestado.
+pub fn summon(h: HWND, ask: usize) -> bool {
+    let mut answer = 0;
+    unsafe {
+        let _ = AllowSetForegroundWindow(win::pid(h));
+        SendMessageTimeoutW(h, come(), WPARAM(ask), LPARAM(0), SMTO_ABORTIFHUNG, 2000, Some(&mut answer));
+    }
+    answer == 1
 }
 
 /// Distingue lo que pasa [`hand`] de lo que pueda mandar cualquier otro programa.

@@ -66,7 +66,7 @@ impl Job {
 /// Lo manda hacer y avisa cuando termina.
 pub fn start(job: Job, target: PathBuf, done: impl FnOnce(Done) + Send + 'static) {
     let body = move || {
-        let (code, out) = programs::errand(&[job.order().as_ref(), target.as_os_str()]);
+        let (code, out) = programs::errand(&[job.order().as_ref(), target.as_os_str()], &[]);
         let gone = code == Some(GONE);
         done(Done { job, target, ok: gone || code == Some(0), gone, chosen: unpack(&out) });
     };

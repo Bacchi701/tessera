@@ -2,7 +2,7 @@
 //! Siempre se lanzan directamente, sin `cmd` ni PowerShell de por medio.
 
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -113,16 +113,23 @@ pub fn open_as(how: How, target: &str) -> Result<(), String> {
 }
 
 /// Se llama a sí mismo para algo que Windows hace cargando decenas de bibliotecas: así se van con ese
-/// proceso, y lo que enseñe no para la ventana. Espera a que termine: con qué código, y lo que ha
-/// escrito.
-pub fn errand(args: &[&OsStr]) -> (Option<i32>, Vec<u8>) {
+/// proceso, y lo que enseñe no para la ventana. `input` es lo que no puede ir en la orden, que la ve
+/// cualquiera. Espera a que termine: con qué código, y lo que ha escrito.
+pub fn errand(args: &[&OsStr], input: &[u8]) -> (Option<i32>, Vec<u8>) {
     let run = || {
         let mut c = Command::new(std::env::current_exe()?);
         c.args(args).creation_flags(CREATE_NO_WINDOW);
-        let child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        c.stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() });
+        let mut child = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         // Quien recibió el clic es este, y así lo que salga puede ponerse delante.
         let _ = unsafe { AllowSetForegroundWindow(child.id()) };
-        child.wait_with_output()
+        // Desde otro hilo: el que no lo lea todo antes de contestar no se queda esperando, ni este a él.
+        std::thread::scope(|s| {
+            if let Some(mut to) = child.stdin.take() {
+                s.spawn(move || to.write_all(input));
+            }
+            child.wait_with_output()
+        })
     };
     match run() {
         Ok(o) => (o.status.code(), o.stdout),
@@ -481,6 +488,31 @@ mod tests {
         assert_eq!(verdict(Some(false), false, at(0)), Some(false));
         assert_eq!(verdict(None, true, at(1)), Some(true));
         assert_eq!([verdict(None, false, at(4)), verdict(None, false, at(5))], [None, Some(false)]);
+    }
+
+    /// Es el otro proceso de la prueba siguiente: dice cuánto le ha llegado y con qué acaba.
+    #[test]
+    #[ignore = "la llama otra prueba"]
+    fn quien_hace_un_encargo() {
+        let mut all = vec![];
+        std::io::stdin().read_to_end(&mut all).unwrap();
+        println!("[{} {:?}]", all.len(), all.last());
+    }
+
+    #[test]
+    fn a_quien_hace_un_encargo_le_llega_todo() {
+        let run = |input: &[u8]| {
+            let args = ["--ignored", "--exact", "--nocapture", "programs::tests::quien_hace_un_encargo"];
+            let (code, out) = errand(&args.map(OsStr::new), input);
+            assert_eq!(code, Some(0));
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let long = "ñandú\r\n".repeat(200_000);
+        let out = run(long.as_bytes());
+        assert!(out.contains(&format!("[{} Some(10)]", long.len())), "{out}");
+        assert!(run(&[]).contains("[0 None]"));
+        // El que acaba sin querer saber nada no deja esperando, por mucho que diga.
+        assert_eq!(errand(&[OsStr::new("--list")], long.as_bytes()).0, Some(0));
     }
 
     #[test]

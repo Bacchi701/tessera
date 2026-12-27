@@ -3,6 +3,7 @@
 use tessera_core::almanac::Order;
 use tessera_core::calc::Marks;
 use tessera_core::dates::Date;
+use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::Globalization::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::core::PCWSTR;
@@ -24,6 +25,23 @@ pub fn order() -> Order {
     Order::of(&ask(LOCALE_SSHORTDATE))
 }
 
+/// La hora y la fecha de ahora, como se escriben aquí: «10:32 27/12/2026».
+pub fn moment() -> String {
+    moment_of(&unsafe { GetLocalTime() })
+}
+
+fn moment_of(t: &SYSTEMTIME) -> String {
+    let (no, t) = (PCWSTR::null(), Some(t as *const _));
+    let (mut time, mut date) = ([0; 80], [0; 80]);
+    let long = unsafe {
+        let time = GetTimeFormatEx(no, TIME_NOSECONDS, t, no, Some(&mut time));
+        [time, GetDateFormatEx(no, DATE_SHORTDATE, t, no, Some(&mut date), no)]
+    };
+    let [time, date] =
+        [(time, long[0]), (date, long[1])].map(|(text, n)| String::from_utf16_lossy(&text[..(n - 1).max(0) as usize]));
+    format!("{time} {date}")
+}
+
 pub fn today() -> Date {
     let t = unsafe { GetLocalTime() };
     let date = Date::new(t.wYear.into(), t.wMonth.into(), t.wDay.into());
@@ -33,8 +51,22 @@ pub fn today() -> Date {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Foundation::SYSTEMTIME;
     use windows::core::w;
+
+    #[test]
+    fn la_hora_va_sin_segundos_y_luego_la_fecha() {
+        let t =
+            SYSTEMTIME { wYear: 2031, wMonth: 12, wDay: 25, wHour: 8, wMinute: 5, wSecond: 47, ..Default::default() };
+        let text = moment_of(&t);
+        println!("{text}");
+        let (time, date) = text.rsplit_once(' ').unwrap();
+        assert!(time.contains(":05") && time.contains('8') && !text.contains("47"), "{text}");
+        assert!(date.contains("25") && date.contains("31") && date.contains("12"), "{text}");
+        assert!(!text.contains('\0'));
+        // A medianoche también es una hora.
+        assert!(moment_of(&SYSTEMTIME { wHour: 0, wMinute: 0, ..t }).contains(":00"));
+        assert!(!moment().is_empty());
+    }
 
     /// Lo mismo que escribe Windows cuando se lo pide cualquier programa.
     #[test]

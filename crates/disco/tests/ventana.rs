@@ -322,7 +322,7 @@ fn borrar(m: &Mapa, dir: &Place, root: &str) {
     capture("d-menu");
     m.0.choose("Copiar la ruta");
     let zip = dir.at(r"copias\todo.zip");
-    until("la ruta", || clipboard::paste(HWND::default()) == zip.display().to_string());
+    until("la ruta", || clipboard::paste(HWND::default(), clipboard::LINE) == zip.display().to_string());
 
     // La pregunta sale en otro proceso y delante.
     let asks = || win::class(hwnd(front())) == "#32770";

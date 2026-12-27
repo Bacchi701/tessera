@@ -238,7 +238,7 @@ fn archivos() {
     capture("menu-archivo");
     assert!(t.item("Abrir su ubicación").is_some());
     t.choose("Copiar la ruta");
-    let copied = || clipboard::paste(hwnd(a));
+    let copied = || clipboard::paste(hwnd(a), clipboard::LINE);
     until("copiada", || copied() == dir.join("informe.txt").display().to_string());
     until("vuelve al inicio", || state()["menu"].is_null() && panel() == Some(front()));
 
