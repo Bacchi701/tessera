@@ -510,6 +510,14 @@ pub fn press(flags: MOUSE_EVENT_FLAGS) {
     unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
 }
 
+/// Le da a una ventana un aviso del ratón tal cual, sin mover el puntero. El sitio, en la pantalla.
+pub fn tell(h: isize, msg: u32, at: (i32, i32)) {
+    let mut p = POINT { x: at.0, y: at.1 };
+    let _ = unsafe { ScreenToClient(hwnd(h), &mut p) };
+    let at = LPARAM((p.y << 16 | p.x & 0xFFFF) as isize);
+    let _ = unsafe { PostMessageW(Some(hwnd(h)), msg, WPARAM(0), at) };
+}
+
 /// Lleva el puntero a un sitio poco a poco, como una mano.
 pub fn glide(to: (i32, i32)) {
     let mut p = POINT::default();

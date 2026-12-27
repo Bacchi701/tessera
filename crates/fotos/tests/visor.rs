@@ -15,6 +15,7 @@ use tessera_core::config::DEFAULT;
 use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP};
 
 const MIDDLES: [(f64, f64); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
 
@@ -226,6 +227,14 @@ fn mirar_de_cerca(t: &Visor) {
     let after = across(&t.at("1.jpg"));
     println!("arrastrada 120 desde {from}, se para en {after}");
     assert!(after < from - 125.0, "no sigue");
+    // Windows puede avisar de que se suelta sin haber avisado del último movimiento: cuenta igual.
+    let from = across(&t.view());
+    tell(t.0.hwnd, WM_LBUTTONDOWN, point);
+    wait(150);
+    tell(t.0.hwnd, WM_LBUTTONUP, (point.0 + 40, point.1));
+    wait(100);
+    let after = across(&t.at("1.jpg"));
+    assert!((after - from - 40.0).abs() <= 1.0, "iba a 40 de {from} y está en {after}");
 
     // Doble clic: entera, y otra vez, punto por punto.
     let twice = || {

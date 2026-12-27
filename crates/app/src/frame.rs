@@ -876,11 +876,7 @@ impl Window {
                     self.dragging = msg != WM_RBUTTONDOWN;
                     return self.drag(y);
                 }
-                self.surface.point(Some((x, y)), now);
                 self.surface.press(true, now);
-                if self.desk.is_some() {
-                    p.on(Input::Pointer(Some((x, y))), self);
-                }
                 p.on(Input::Press { on: on.clone(), right: msg == WM_RBUTTONDOWN }, self);
                 if msg == WM_LBUTTONDBLCLK {
                     p.on(Input::Double(on), self);
@@ -1253,7 +1249,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         // Cuando se atienda, Ctrl o Mayús pueden estar ya sueltas: se apunta cómo están ahora.
         let extra = if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) { Mods::held().pack() } else { lp.0 };
-        QUEUE.with(|q| q.borrow_mut().push_back((h.0 as isize, msg, wp.0, extra)));
+        QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            if win::presses(msg) {
+                q.push_back((h.0 as isize, WM_MOUSEMOVE, wp.0, lp.0));
+            }
+            q.push_back((h.0 as isize, msg, wp.0, extra));
+        });
         if MODAL.get() {
             attend();
         }
