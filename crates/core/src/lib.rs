@@ -7,6 +7,7 @@
 
 pub mod anim;
 pub mod bridge;
+pub mod calc;
 pub mod catalog;
 pub mod command;
 pub mod config;

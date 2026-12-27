@@ -65,6 +65,7 @@ impl Num {
     pub const ZERO: Num = Num { neg: false, mant: 0, exp: 0, exact: true };
     pub const ONE: Num = Num { mant: 1, ..Num::ZERO };
     pub const PI: Num = Num::constant(31415926535897932384626433832795028842, -37);
+    pub const E: Num = Num::constant(27182818284590452353602874713526624978, -37);
 
     pub fn int(n: i64) -> Num {
         Num::new(n < 0, n.unsigned_abs().into(), 0, true)
