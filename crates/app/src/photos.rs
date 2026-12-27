@@ -20,11 +20,11 @@ pub const CHOOSE: &str = "ms-settings:defaultapps?registeredAppUser=Tessera";
 /// Cómo se llama lo que abre el visor. No puede cambiar: es lo que apunta Windows al elegirlo.
 const KIND: &str = "Tessera.Foto";
 
-/// Los tipos de foto que Windows sabe leer, solo o con las extensiones de su Tienda.
-const TYPES: [&str; 36] = [
-    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "dib", "tif", "tiff", "webp", "heic", "heif", "hif", "avif",
-    "jxl", "jxr", "wdp", "ico", "dng", "arw", "cr2", "cr3", "crw", "erf", "kdc", "mrw", "nef", "nrw", "orf", "pef",
-    "raf", "rw2", "rwl", "sr2", "srw",
+/// Los tipos que se ofrecen: los que Windows sabe leer, solo o con las extensiones de su Tienda, y de
+/// verdad se usan. En su pantalla salen todos en fila, y cada uno se elige por separado.
+const TYPES: [&str; 22] = [
+    "jpg", "jpeg", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "heif", "avif", "jxl", "jxr", "dng",
+    "arw", "cr2", "cr3", "nef", "orf", "raf", "rw2",
 ];
 
 /// Lo que se escribe: clave, valor y texto. `base` es `Software` salvo en las pruebas.
