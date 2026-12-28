@@ -89,6 +89,10 @@ uno dormido, de menos de 1 MB.
     cualquier aviso, y por eso todo se junta antes de desenfocar: una imagen usada a varios
     tamaños se calcula entera para cada uno. Quieto lo de detrás, no trabaja nadie; lo
     comprueba `tests/vidrio.rs`.
+  - Los programas propios (`frame.rs`) solo le piden a Windows que avise de la ventana que pasa
+    delante y de la que se arrastra. De la que se abre por detrás o se cierra ella sola no se
+    enteran, y por eso miran de vez en cuando: al segundo de un cambio y, mientras todo siga
+    igual, a los dos y luego cada cuatro. Es casi lo único que gastan quietos.
   - Usa funciones de Windows sin documentar. Si faltan o fallan se usa el **esmerilado**, el
     desenfoque que Windows ofrece a los programas. Por si en alguna edición cerraran el
     programa, se apunta antes de usarlas (`vidrio.json`) y se borra al verlo puesto: con dos
@@ -246,7 +250,7 @@ Es un programa aparte, con la misma ventana (`frame.rs`) que el Administrador de
 - **Con cuál se abren tus fotos** (`openers.rs`) lo eliges tú en la Configuración de Windows, que no
   deja que un programa lo cambie. Tessera solo se apunta en esa lista, en tu cuenta y sin permisos
   de administrador, y se borra de ella con `photos = false` o al dejar Windows como estaba.
-- **Límites comprobados** (`crates/fotos/tests/consumo.rs`): 8 MB y 0,1 % de un núcleo con una foto
+- **Límites comprobados** (`crates/fotos/tests/consumo.rs`): 8 MB y 0,03 % de un núcleo con una foto
   de 24 megapíxeles a la vista, y lo mismo minimizado.
 
 ## Mapa del disco
@@ -273,7 +277,7 @@ Papelera lo que se le pida.
 - **Lo que no se ofrece borrar**: lo de Windows, los programas, las carpetas de cada usuario y lo
   marcado como del sistema. Tampoco nada antes de haberlo leído todo, ni lo que tenga un nombre
   acabado en punto o en espacio: Windows se lo quita, y borraría otra cosa.
-- **Límites comprobados** (`crates/disco/tests/consumo.rs`): 18 MB y 0,1 % de un núcleo con la
+- **Límites comprobados** (`crates/disco/tests/consumo.rs`): 18 MB y 0,03 % de un núcleo con la
   carpeta de Windows entera ya leída, y lo mismo minimizado.
 
 ## Calculadora
@@ -293,7 +297,7 @@ Windows, y las que se escriben en el inicio de Tessera las hace el mismo código
   hasta donde se ve. Lo que pide el ratón se hace una vez por cuadro, aunque avise más veces.
 - **Comparada con otros programas**: las cuentas y las funciones, con `decimal` y `mpmath`, y los
   conversores, con `pint`, todos de Python.
-- **Límites comprobados** (`crates/calculadora/tests/consumo.rs`): 6 MB y 0,05 % de un núcleo
+- **Límites comprobados** (`crates/calculadora/tests/consumo.rs`): 6 MB y 0,03 % de un núcleo
   quieta, también con una gráfica a la vista, y lo mismo minimizada.
 
 ## Bloc de notas
@@ -330,7 +334,7 @@ guardar como estaba; con uno de 40 MB tardaba casi tres segundos y ocupaba 97.
   `notepad.exe` no se toca: abre siempre el de Windows.
 - **Probado a golpes.** Las pruebas de `core` juegan miles de partidas de teclas, clics, archivos que
   cambian y cierres de repente, y comparan cada una con un modelo sencillo que no puede perder nada.
-- **Límites comprobados** (`crates/notas/tests/consumo.rs`): 6 MB y 0,05 % de un núcleo con un texto a
+- **Límites comprobados** (`crates/notas/tests/consumo.rs`): 6 MB y 0,03 % de un núcleo con un texto a
   la vista, y lo mismo minimizada. Con un archivo de 36 MB, 50.
 
 ## En el lugar de las herramientas de Windows
