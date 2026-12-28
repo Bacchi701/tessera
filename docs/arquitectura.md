@@ -165,9 +165,11 @@ puede necesitar décimas de segundo para decir su brillo.
 - **Sin esperas.** El panel sale en el acto, con lo que se sabía la última vez, y lo que falta llega
   después. Lo que pides se ve hecho antes de que Windows conteste. Si Windows no quiere hacerlo, el panel
   lo dice; si en cinco segundos no contesta, vuelve a verse como estaba.
-- **Lo que Windows avisa no se vuelve a preguntar**: el sonido, lo que suena, la red, el Wi-Fi y el
-  Bluetooth. Del modo de energía y de la luz nocturna no avisa, y se miran cada dos segundos, solo con el
-  panel abierto.
+- **Lo que Windows avisa no se vuelve a preguntar**: el sonido, la red, el Wi-Fi y el Bluetooth. Del modo
+  de energía y de la luz nocturna no avisa, y se miran cada dos segundos, solo con el panel abierto.
+- **Lo que suena** (`center/media.rs`) avisa, pero también se mira cada dos segundos. Si se reinicia el
+  servicio de Windows que lleva la cuenta, a quien le hubiera preguntado antes ya no le dice nada, y tampoco
+  le falla. Por eso se le pregunta cada vez desde el principio, que cuesta menos de dos milésimas de segundo.
 - **Las notificaciones** (`center/notices.rs`). Lo que cuesta es saber de qué programa es cada una, y por
   eso solo se leen las que no se conocían. Cuando llega una, Windows lo apunta en su registro, y esperar a
   que ese apunte cambie (`arrivals.rs`) no gasta nada. De las que se quitan en otro sitio no avisa: se

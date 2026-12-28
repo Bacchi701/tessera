@@ -759,13 +759,29 @@ pub fn right_click(x: i32, y: i32) {
     click_with([MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP], x, y);
 }
 
+/// El botón del ratón que va atrás, donde esté el puntero.
+pub fn click_back() {
+    for flags in [MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP] {
+        let mi = MOUSEINPUT { dwFlags: flags, mouseData: XBUTTON1 as u32, ..Default::default() };
+        let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
+        unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+        wait(40);
+    }
+}
+
 /// La rueda, hacia abajo. Con un respiro después, como la de verdad: si llegan varias muescas en el
-/// mismo instante Windows las junta en un aviso, y a veces se le pierde una.
+/// mismo instante Windows las junta en un aviso, y a veces se le pierde una. Y si la siguiente llega justo
+/// cuando el programa recoge la de antes, se la da dos veces: como el programa y esta espera despiertan con
+/// el mismo reloj, la siguiente sale un poco después de él.
 pub fn wheel(turns: f32) {
     let mi = MOUSEINPUT { dwFlags: MOUSEEVENTF_WHEEL, mouseData: (turns * -120.0) as i32 as u32, ..Default::default() };
     let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
     unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
     wait(15);
+    let woken = Instant::now();
+    while woken.elapsed().as_millis() < 4 {
+        std::hint::spin_loop();
+    }
 }
 
 /// Un atajo: mantiene las primeras y pulsa la última.

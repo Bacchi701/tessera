@@ -15,6 +15,8 @@ use tessera_app::win;
 use tessera_core::config::DEFAULT;
 use tessera_core::geom::Rect;
 use toasts::*;
+use windows::UI::Notifications::Management::UserNotificationListener;
+use windows::UI::Notifications::NotificationKinds;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -39,6 +41,9 @@ const BOTH: [&str; 9] = [
     "camsvc",
 ];
 const DWM: &str = "dwm.exe";
+/// Los avisos que se le ponen a cada uno de los dos programas: los de un rato, y los más que guarda Windows.
+const FEW: u32 = 3;
+const MOST: u32 = 20;
 
 type All = BTreeMap<u32, (f64, f64)>;
 
@@ -59,6 +64,10 @@ impl Look {
     /// De todos menos del que compone la pantalla.
     fn cpu(&self) -> f64 {
         self.work.iter().filter(|w| w.0 != DWM).map(|w| w.1).sum()
+    }
+
+    fn whole(&self) -> f64 {
+        self.work.values().sum()
     }
 }
 
@@ -148,7 +157,7 @@ fn cost(what: &str, key: VIRTUAL_KEY, names: &[&str], side: &dyn Fn() -> Option<
         open: least(&|l| l.open) - before,
         left: least(&|l| l.left) - before,
     };
-    println!("{what}, después: {l:.1?}; en total, {:.0} ms\n", l.cpu());
+    println!("{what}, después: {l:.1?}; {:.0} ms, y con el que compone la pantalla {:.0}\n", l.cpu(), l.whole());
     l
 }
 
@@ -162,35 +171,64 @@ fn animated(on: bool) -> bool {
     was.as_bool()
 }
 
+/// Deja a Windows con esos avisos de cada uno de los dos programas, y ninguno más: pueden quedar de otras
+/// pruebas.
+fn fill(each: u32) {
+    let own = UserNotificationListener::Current().unwrap();
+    let all = || own.GetNotificationsAsync(NotificationKinds::Toast).unwrap().join().unwrap();
+    // Quitarlos todos de una vez, Windows solo se lo deja a los programas de su tienda.
+    all().into_iter().for_each(|n| own.RemoveNotification(n.Id().unwrap()).unwrap());
+    until("sin avisos", || all().Size().unwrap() == 0);
+    for i in 0..each {
+        notify("MSEdge", &format!("<text>Aviso {i}</text><text>Lo que dice el aviso número {i}</text>"));
+        notify("Microsoft.Windows.Explorer", &format!("<text>Otro {i}</text><text>De otro programa</text>"));
+    }
+    until_ms(60_000, "todos los avisos", || all().Size().unwrap() == 2 * each);
+}
+
 #[test]
 fn gastan_menos_que_los_de_windows() {
     force_effects();
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let _allowed = Changed::text(ALLOWED, "Value", "Allow");
-    for i in 0..3 {
-        notify("MSEdge", &format!("<text>Aviso {i}</text><text>Lo que dice el aviso número {i}</text>"));
-        notify("Microsoft.Windows.Explorer", &format!("<text>Otro {i}</text><text>De otro programa</text>"));
+    // Los dos, con sus animaciones: en las máquinas de pruebas Windows las trae apagadas, y los suyos no se
+    // enteran de que se encienden hasta que arrancan otra vez.
+    let was = animated(true);
+    for host in ["ShellExperienceHost.exe", "ShellHost.exe"] {
+        let _ = Command::new("taskkill").args(["/F", "/IM", host]).output();
     }
     let _ = unsafe { SetCursorPos(2, 2) };
-    // Los dos, con sus animaciones: en las máquinas de pruebas Windows las trae apagadas.
-    let was = animated(true);
     let b = backdrop();
+    fill(FEW);
     wait(3000);
     let none = || None;
-    let theirs = [cost("Windows, control", VK_A, &THEIRS, &none), cost("Windows, avisos", VK_N, &THEIRS, &none)];
+    let control = cost("Windows, control", VK_A, &THEIRS, &none);
+    let few = cost("Windows, con pocos avisos", VK_N, &THEIRS, &none);
+    fill(MOST);
+    wait(3000);
+    let theirs = [control, few, cost("Windows, con todos los que guarda", VK_N, &THEIRS, &none)];
+
     let t = Tessera::start(&DEFAULT.replace("[tiling]\nenabled = true", "[tiling]\nenabled = false"));
     until_ms(40_000, "lista de programas", || t.ask("query state")["installed"].as_u64().unwrap() > 5);
-    wait(12_000);
     let _ = unsafe { SetCursorPos(2, 2) };
     let side = || t.ask("query state")["shows"]["side"].as_u64().map(|p| p as u32);
-    let ours = [cost("Tessera, control", VK_A, &OURS, &side), cost("Tessera, avisos", VK_N, &OURS, &side)];
+    // Lo que tarde en mirar si alguno es nuevo no es de abrirlos.
+    wait(12_000);
+    let most = cost("Tessera, con todos los que guarda", VK_N, &OURS, &side);
+    fill(FEW);
+    wait(12_000);
+    let few = cost("Tessera, con pocos avisos", VK_N, &OURS, &side);
+    let ours = [cost("Tessera, control", VK_A, &OURS, &side), few, most];
     drop(t);
     close(b);
     animated(was);
-    // La memoria de los de Windows no se compara: puede que ya los hubiera abierto otra prueba.
-    for (ours, theirs) in ours.iter().zip(&theirs) {
-        assert!(ours.cpu() < theirs.cpu(), "{ours:?}\n{theirs:?}");
+    for (i, (ours, theirs)) in ours.iter().zip(&theirs).enumerate() {
+        // Con todos, a los dos lo que más les cuesta es que Windows se los dé, y en eso empatan. Al dibujarlos,
+        // no.
+        let less = if i < 2 { ours.cpu() < theirs.cpu() } else { ours.whole() < theirs.whole() };
+        assert!(less, "{ours:?}\n{theirs:?}");
         assert!(ours.work[DWM] < 1.5 * theirs.work[DWM], "{ours:?}\n{theirs:?}");
+        // La memoria de los de Windows no se compara: puede que ya los hubiera abierto otra prueba.
         assert!(ours.open < 6.0 && ours.left < 1.0, "{ours:?}");
         assert!(ours.seen < 500.0 && ours.done < 1000.0, "{ours:?}");
     }

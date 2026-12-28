@@ -259,6 +259,13 @@ impl Player {
     }
 }
 
+/// Reinicia el servicio en el que Windows lleva la cuenta de lo que suena.
+fn recount() {
+    let ask = "Get-Service NPSMSvc_* | Restart-Service -Force -ErrorAction Stop";
+    let out = Command::new("powershell").args(["-NoProfile", "-Command", ask]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 impl Drop for Player {
     fn drop(&mut self) {
         self.post(WM_CLOSE);
@@ -356,6 +363,16 @@ fn centro() {
     c.rest("el centro de control con algo que suena");
     drop(player);
     c.until("se calla", |k| k.playing == Some(None));
+    // Si se reinicia el servicio que lleva la cuenta, a quien le hubiera preguntado antes no le vuelve a decir
+    // nada, y tampoco le falla.
+    recount();
+    let player = Player::start(picture(&t.dir));
+    c.until("suena otra vez", |k| song(k, "Una canción con eñe", true));
+    recount();
+    player.post(SONG);
+    c.until("la siguiente", |k| song(k, "Otra", true));
+    drop(player);
+    c.until("se calla otra vez", |k| k.playing == Some(None));
     c.finish();
 
     // -------------------------------------------------------------------- los avisos

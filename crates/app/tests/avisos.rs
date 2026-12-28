@@ -215,25 +215,13 @@ fn avisos_y_calendario() {
     chord(&[VK_LWIN, VK_N]);
     until("cerrado con lo mismo", || p.window().is_none());
 
-    // Si su proceso se muere, otro sigue; y si vuelve a pasar, los enseña Windows.
+    // Mientras Windows no contesta se enseñan los que había.
     p.says(Tell::Notices(without(&[])));
-    let kill = |pid: u32| _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status();
     t.ask("toggle notices");
     opens(&mut p, Some(vec![]));
-    until("otra vez todos", || p.reads("El primero") && p.reads("Alguien"));
-    let side = p.side().unwrap();
-    kill(side);
-    until("otro proceso", || p.side().is_some_and(|s| s != side));
-    opens(&mut p, without(&[]));
-    kill(p.side().unwrap());
-    until("se cierra", || p.window().is_none());
-    wait(2000);
-    capture("a-windows");
-    assert!(t.log().contains("se ha caído dos veces"), "{}", t.log());
-    tap(VK_ESCAPE);
-    wait(1000);
-
-    // Mientras Windows no contesta se enseñan los que había.
+    until("todos de nuevo", || p.reads("El primero") && p.reads("Alguien"));
+    t.ask("toggle notices");
+    until("cerrados los de nuevo", || p.window().is_none());
     p.hush();
     t.ask("toggle notices");
     opens(&mut p, without(&[]));
@@ -286,6 +274,27 @@ fn avisos_y_calendario() {
     close(b);
     p.asked();
     assert!(matches!(p.news[..], [a, b, c] if a < b && b == c), "desde cuándo son nuevos: {:?}", p.news);
+
+    // Si su proceso se muere, otro sigue; y si vuelve a pasar, los enseña Windows. Aquí ya no se espera a
+    // ninguno: después de cerrar su panel, Windows a veces no atiende el siguiente.
+    p.says(Tell::Notices(without(&[])));
+    t.ask("toggle notices");
+    opens(&mut p, without(&[9]));
+    until("todos por última vez", || p.reads("El primero") && p.reads("Alguien"));
+    let kill = |pid: u32| _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status();
+    let side = p.side().unwrap();
+    kill(side);
+    until("otro proceso", || p.side().is_some_and(|s| s != side));
+    opens(&mut p, without(&[]));
+    kill(p.side().unwrap());
+    until("se cierra", || p.window().is_none());
+    until("los de Windows", theirs);
+    wait(1000);
+    capture("a-windows");
+    assert!(t.log().contains("se ha caído dos veces"), "{}", t.log());
+    tap(VK_ESCAPE);
+    until("cerrados los de Windows", || !theirs());
+    forget_theirs();
 
     // Nada de lo que decían se ha quedado en ningún sitio.
     ["centro.json", "centro-pedido.txt"].iter().for_each(|f| std::fs::remove_file(t.dir.join(f)).unwrap());
