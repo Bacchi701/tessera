@@ -135,8 +135,81 @@ pub struct Shown {
     pub groups: Vec<Group>,
 }
 
-/// Extensiones que Windows no enseña nunca: son accesos directos.
-const NEVER: [&str; 8] = ["lnk", "url", "pif", "scf", "library-ms", "appref-ms", "search-ms", "searchconnector-ms"];
+/// Extensiones que Windows no enseña nunca. Casi todas son accesos directos.
+const NEVER: [&str; 10] = [
+    "lnk",
+    "url",
+    "website",
+    "pif",
+    "scf",
+    "library-ms",
+    "appref-ms",
+    "search-ms",
+    "searchconnector-ms",
+    "accountpicture-ms",
+];
+
+/// Las de los archivos que hacen algo al abrirlos.
+const RUNS: [&str; 22] = [
+    "exe",
+    "com",
+    "scr",
+    "pif",
+    "bat",
+    "cmd",
+    "ps1",
+    "msi",
+    "msp",
+    "js",
+    "jse",
+    "vbs",
+    "vbe",
+    "wsf",
+    "wsh",
+    "hta",
+    "cpl",
+    "msc",
+    "reg",
+    "jar",
+    "chm",
+    "application",
+];
+
+/// «factura.pdf.exe»: sin su extensión parece un PDF, y al abrirlo es un programa.
+fn is_disguised(name: &str, ext: &str) -> bool {
+    let front = name[..route::stem(name)].trim_end().rsplit_once('.');
+    let is_ext = |e: &str| e.len() <= 5 && e.starts_with(|c: char| c.is_ascii_alphabetic());
+    RUNS.contains(&ext) && front.is_some_and(|(_, e)| is_ext(e) && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// No se ve y hace que lo que viene detrás se escriba al revés: con uno, «facturafdp.exe» se lee
+/// «facturaexe.pdf».
+fn turns(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// De dónde saca Windows el otro nombre de una carpeta, según su `desktop.ini`: «Escritorio» para `Desktop`.
+/// Ese archivo lo puede escribir cualquiera, y solo vale lo que salga de los de Windows, que está en `windows`.
+pub fn other_name(ini: &str, windows: &str) -> Option<String> {
+    let mut lines = ini.lines().map(str::trim);
+    lines.find(|l| l.eq_ignore_ascii_case("[.ShellClassInfo]"))?;
+    let value = lines.take_while(|l| !l.starts_with('[')).find_map(|l| {
+        let (key, value) = l.split_once('=')?;
+        key.trim().eq_ignore_ascii_case("LocalizedResourceName").then(|| value.trim())
+    })?;
+    let (path, number) = value.strip_prefix('@')?.split_once(",-")?;
+    let path = ["%SystemRoot%", "%windir%", windows].iter().find_map(|root| after(path, root))?;
+    let file = after(path, r"\system32\")?;
+    let is_one = !file.is_empty() && !file.contains(['\\', '/', ':']);
+    let is_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    (is_one && is_number).then(|| format!(r"@{windows}\system32\{file},-{number}"))
+}
+
+/// Lo que hay detrás de un principio, sin mirar las mayúsculas.
+fn after<'a>(text: &'a str, start: &str) -> Option<&'a str> {
+    let (own, rest) = text.split_at_checked(start.len())?;
+    own.eq_ignore_ascii_case(start).then_some(rest)
+}
 
 impl Draft {
     /// `folder`, cómo se llama el tipo de las carpetas.
@@ -155,8 +228,9 @@ impl Draft {
                 l.kinds.len() as u32 - 1
             })
         };
-        if let Some(given) = r.given {
-            l.given.insert(l.items.len() as u32, given.into());
+        let title = r.given.unwrap_or(r.name);
+        if r.given.is_some() || title.contains(turns) {
+            l.given.insert(l.items.len() as u32, title.replace(turns, ""));
         }
         let (name, long) = (l.names.len() as u32, r.name.len() as u16);
         l.names.push_str(r.name);
@@ -240,7 +314,7 @@ impl Listing {
     /// No se le ve la extensión.
     pub fn hides(&self, i: u32, show: Show) -> bool {
         let kind = self.kind(i);
-        NEVER.contains(&kind.ext.as_str()) || kind.known && !show.exts
+        (NEVER.contains(&kind.ext.as_str()) || kind.known && !show.exts) && !is_disguised(self.title(i), &kind.ext)
     }
 
     /// El que se lee.
@@ -587,9 +661,66 @@ pub(crate) mod tests {
         // La de un acceso directo no se enseña nunca, y la que Windows no conoce, siempre.
         assert_eq!(labels(true), ["a.txt", "b.txt", "c.sys", "d.txt", "e.rara", "f", "Usuarios"]);
         assert_eq!(labels(false), ["a", "b", "c.sys", "d", "e.rara", "f", "Usuarios"]);
+        for ext in ["lnk", "url", "website", "pif", "scf", "library-ms", "appref-ms", "search-ms", "accountpicture-ms"]
+        {
+            let l = listing(&[file(&format!("a.{ext}"))]);
+            assert_eq!(l.label(0, Show { exts: true, ..ALL }), "a", "{ext}");
+        }
         // Se ordenan por lo que se lee.
         let l = listing(&[folder("Windows"), Raw { given: Some("Archivos de programa"), ..folder("Program Files") }]);
         assert_eq!(shown(&l, UP), ["Program Files", "Windows"]);
+    }
+
+    /// «factura.pdf.exe» sin su extensión parece un PDF, y al abrirlo es un programa.
+    #[test]
+    fn a_un_programa_disfrazado_se_le_ve_la_extension() {
+        let known = |all: &[Raw]| {
+            let mut d = Draft::new("");
+            all.iter().for_each(|r| d.add(*r));
+            d.finish(|ext| (ext.into(), true), key)
+        };
+        let label = |name: &str, exts| known(&[file(name)]).label(0, Show { exts, ..ALL }).to_string();
+        let all = [
+            "factura.pdf.exe",
+            "foto.JPG.scr",
+            "a.b.txt.js",
+            "x.docx.PIF",
+            "v.mp4 .exe",
+            "hoja.xls    .com",
+            ".pdf.exe",
+        ];
+        for name in all {
+            assert_eq!((label(name, false), label(name, true)), (name.into(), name.into()));
+            let l = known(&[file(name)]);
+            assert!(!l.hides(0, Show { exts: false, ..ALL }));
+        }
+        for (name, seen) in [
+            ("factura.exe", "factura"),
+            ("tessera-0.13.0.exe", "tessera-0.13.0"),
+            ("v1.2.exe", "v1.2"),
+            ("Actualizar el equipo. Ahora.exe", "Actualizar el equipo. Ahora"),
+            ("copia.seguridad.bat", "copia.seguridad"),
+            ("a..exe", "a."),
+            // Lo que no hace nada al abrirse puede llamarse como quiera.
+            ("notas.pdf.txt", "notas.pdf"),
+            ("factura.pdf.lnk", "factura.pdf"),
+        ] {
+            assert_eq!(label(name, false), seen, "{name}");
+        }
+    }
+
+    /// Hay signos que no se ven y hacen que lo que viene detrás se escriba al revés: con ellos, «facturafdp.exe»
+    /// se lee «facturaexe.pdf».
+    #[test]
+    fn los_nombres_se_leen_en_su_orden() {
+        let l = listing(&[file("factura\u{202E}fdp.exe"), file("\u{2067}a\u{2069}.txt"), file("עברית.txt")]);
+        let label = |name| l.label(l.find(name).unwrap(), ALL);
+        assert_eq!(label("factura\u{202E}fdp.exe"), "facturafdp.exe");
+        assert_eq!((label("\u{2067}a\u{2069}.txt"), label("עברית.txt")), ("a.txt", "עברית.txt"));
+        // El de verdad sigue siendo el suyo.
+        assert!(l.find("facturafdp.exe").is_none());
+        let l = listing(&[Raw { given: Some("Mis\u{202E}cosas"), ..folder("x") }]);
+        assert_eq!(l.label(0, ALL), "Miscosas");
     }
 
     #[test]
@@ -813,6 +944,49 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn el_otro_nombre_lo_dice_windows_y_nadie_mas() {
+        let of = |ini: &str| other_name(ini, r"C:\Windows");
+        let ini = |value: &str| format!("[.ShellClassInfo]\r\nLocalizedResourceName={value}\r\n");
+        let real = Some(r"@C:\Windows\system32\shell32.dll,-21769".to_string());
+        assert_eq!(of(&ini(r"@%SystemRoot%\system32\shell32.dll,-21769")), real);
+        // Como los escriben los demás programas: con otras cosas, sin cuidar las mayúsculas y con la ruta entera.
+        let long = "\n; Es de Windows\n[ViewState]\nLocalizedResourceName=@%SystemRoot%\\system32\\a.dll,-1\n\
+                    [.shellclassinfo]\nIconResource=x.ico,0\nLOCALIZEDRESOURCENAME = \
+                    @%windir%\\System32\\shell32.dll,-21769 \n[Otra]\n";
+        assert_eq!(of(long).map(|n| n.to_lowercase()), real.as_ref().map(|n| n.to_lowercase()));
+        assert_eq!(of(&ini(r"@c:\windows\system32\shell32.dll,-21769")), real);
+        // Un nombre puesto a mano engañaría: podría decir que es otra carpeta.
+        for value in [
+            "Documentos",
+            "",
+            "@",
+            r"%SystemRoot%\system32\shell32.dll,-21769",
+            r"@%SystemRoot%\system32\shell32.dll",
+            r"@%SystemRoot%\system32\shell32.dll,21769",
+            r"@%SystemRoot%\system32\shell32.dll,-",
+            r"@%SystemRoot%\system32\shell32.dll,-21769;v2",
+            r"@%SystemRoot%\system32\..\Temp\a.dll,-1",
+            r"@%SystemRoot%\system32\sub\a.dll,-1",
+            r"@%SystemRoot%\system32\sub/a.dll,-1",
+            r"@%SystemRoot%\system32\a.dll:b,-1",
+            r"@%SystemRoot%\Temp\a.dll,-1",
+            r"@%SystemRoot%\system32,-1",
+            r"@%SystemRoot%\system32\,-1",
+            r"@%SystemRoot%otra\system32\a.dll,-1",
+            r"@C:\Windows.old\system32\a.dll,-1",
+            r"@\\equipo\c\Windows\system32\a.dll,-1",
+            r"@D:\a.dll,-1",
+            "@{Un.Paquete?ms-resource://Un.Paquete/nombre}",
+        ] {
+            assert_eq!(of(&ini(value)), None, "{value}");
+        }
+        // Ni si no está donde toca.
+        assert_eq!(of(r"LocalizedResourceName=@%SystemRoot%\system32\shell32.dll,-21769"), None);
+        assert_eq!(of("[.ShellClassInfo]\nLocalizedResourceName"), None);
+        assert_eq!(of(""), None);
     }
 
     #[test]

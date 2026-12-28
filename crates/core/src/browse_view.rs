@@ -10,10 +10,11 @@ use crate::disk_view::amount;
 use crate::folder::{AWAY, By};
 use crate::notes_view::grouped;
 use crate::pad::Ink;
+use crate::panels::Look;
 use crate::roll::Roll;
 use crate::route;
 use crate::tab::{Place, Trouble, View};
-use crate::ui::{Align, Color, Op, RectF, Scene, Scroll, rows};
+use crate::ui::{Align, Color, Font, Op, RectF, Scene, Scroll, rows};
 
 /// Lo que mide la ventana, como mínimo y la primera vez.
 pub const MIN: (f32, f32) = (420.0, 300.0);
@@ -54,6 +55,11 @@ const EDIT: f32 = 160.0;
 /// Un aviso, y lo que se dice en medio de la lista.
 const NOTE: f32 = 460.0;
 const SAYS: f32 = 380.0;
+
+/// La letra de los campos, para [`Kit::field`].
+pub fn field_font(look: &Look) -> Font {
+    look.font(13.0, 400)
+}
 
 /// Dónde va cada cosa. Lo que no se ve no mide nada.
 #[derive(Clone, Copy, Debug, Default)]
@@ -252,6 +258,33 @@ pub(crate) fn reveal_spot(b: &mut Browse, at: usize, kit: &Kit) {
     }
 }
 
+/// Dónde está el cursor de escribir, si se ve.
+pub fn caret(b: &mut Browse, kit: &Kit) -> Option<RectF> {
+    let Focus::Field(field) = b.focus else { return None };
+    let p = b.fit(kit);
+    let r = line(b, field, &p, kit);
+    let c = b.pad_mut(field)?.caret(kit.field)?;
+    (r.w > 0.0).then(|| RectF::new(r.x + c.x, r.y + c.y, c.w, c.h))
+}
+
+/// Dónde está lo que atiende al teclado, para que su menú salga al lado. Si no se ve, la esquina de la lista.
+pub fn focused(b: &mut Browse, kit: &Kit) -> RectF {
+    let p = b.fit(kit);
+    let t = b.tab();
+    let within = |r: RectF, all: &RectF, roll: &Roll| {
+        RectF { x: all.x + r.x, y: all.y + r.y - roll.at(kit.now, kit.scale), ..r }.common(all)
+    };
+    let own = match b.focus {
+        Focus::Field(_) => caret(b, kit),
+        Focus::Side(at) => spots(&b.spots(), p.side.w).get(at).and_then(|r| within(*r, &p.side, &b.side_roll)),
+        Focus::List => {
+            let last = t.pick.focus().filter(|i| t.pick.has(*i));
+            last.or_else(|| t.pick.all().next()).and_then(|i| within(name_place(b, i, &p, kit), &p.list, &t.roll))
+        }
+    };
+    own.unwrap_or(RectF::new(p.list.x, p.list.y, 0.0, 0.0))
+}
+
 // -------------------------------------------------------------------------- lo que se dice
 
 /// Cuándo fue. Lo de hoy y lo de ayer, con palabras.
@@ -318,14 +351,15 @@ fn nothing(b: &Browse, kit: &Kit) -> Option<(String, Option<(&'static str, Act)>
 }
 
 /// Cuántos hay, cuántos están elegidos y lo que ocupan.
-fn counts(b: &Browse) -> String {
+fn counts(b: &Browse, now: f64) -> String {
     let t = b.tab();
-    if t.is_stale() || t.trouble.is_some() {
+    if t.is_blank(now) || t.trouble.is_some() {
         return String::new();
     }
+    let is_home = *t.source() == Place::Home;
     let number = |n: usize| grouped(n, b.here.group);
     let mut all = vec![];
-    if t.place != Place::Home {
+    if !is_home {
         let n = t.shown.all.len();
         all.push(format!(
             "{} {}",
@@ -345,7 +379,7 @@ fn counts(b: &Browse) -> String {
         ));
         let picked = t.pick.all().map(|i| t.shown.all[i]);
         // Lo que ocupa una carpeta no se sabe sin recorrerla.
-        if t.place != Place::Home && !picked.clone().any(|n| t.list.is_folder(n)) {
+        if !is_home && !picked.clone().any(|n| t.list.is_folder(n)) {
             all.push(amount(picked.map(|n| t.list.at(n).size).sum(), b.here.spanish));
         }
     }
@@ -368,8 +402,8 @@ pub fn draw(b: &mut Browse, kit: &Kit) -> (Scene, Vec<Act>) {
     side(&mut v, b, &p, kit);
     head(&mut v, b, &p, kit);
     way(&mut v, b, &p, kit);
-    tools(&mut v, b, &p);
-    status(&mut v, b, &p);
+    tools(&mut v, b, &p, kit.now);
+    status(&mut v, b, &p, kit.now);
     note(&mut v, b, &p);
     hints(&mut v, b, &p);
     (v.s, v.acts)
@@ -379,7 +413,7 @@ pub fn draw(b: &mut Browse, kit: &Kit) -> (Scene, Vec<Act>) {
 fn write(v: &mut Brush<Act>, b: &mut Browse, field: Field, p: &Parts, kit: &Kit) {
     let (k, r) = (kit.look, line(b, field, p, kit));
     let is_on = b.focus == Focus::Field(field);
-    let font = k.font(13.0, 400);
+    let font = field_font(k);
     let caret = (is_on && b.is_lit(kit.now)).then_some(k.text);
     // Lo elegido solo se enseña en el campo en el que se escribe.
     let picked = if is_on { k.accent.faded(0.38) } else { Color::default() };
@@ -642,8 +676,8 @@ fn head(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
 }
 
 /// Un botón con un símbolo. Si ahora no sirve, se ve apagado y no se puede pulsar.
-fn cap(v: &mut Brush<Act>, b: &Browse, r: RectF, name: &str, act: Act) {
-    if b.can(&act) {
+fn cap(v: &mut Brush<Act>, b: &Browse, now: f64, r: RectF, name: &str, act: Act) {
+    if b.seems(&act, now) {
         v.cap(r, Face::Symbol(name), act, false);
     } else {
         v.symbol(r, name, 12.0, v.look.dim.faded(0.4));
@@ -655,7 +689,7 @@ fn way(v: &mut Brush<Act>, b: &mut Browse, p: &Parts, kit: &Kit) {
     let k = kit.look;
     let caps = [("left", Act::Back), ("right", Act::Forth), ("above", Act::Up), ("refresh", Act::Again)];
     for (n, (name, act)) in (0..).zip(caps) {
-        cap(v, b, RectF::new(GAP + (CAP + 4.0) * n as f32, p.path.y, CAP, CAP), name, act);
+        cap(v, b, kit.now, RectF::new(GAP + (CAP + 4.0) * n as f32, p.path.y, CAP, CAP), name, act);
     }
     let is_on = b.focus == Focus::Field(Field::Address);
     v.field(p.path, is_on);
@@ -736,7 +770,7 @@ fn trail(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
 }
 
 /// Lo que se puede hacer.
-fn tools(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
+fn tools(v: &mut Brush<Act>, b: &Browse, p: &Parts, now: f64) {
     let k = v.look;
     let menus = [
         ("add", b.say("Nuevo", "New"), Menu::New, Act::Folder),
@@ -757,7 +791,7 @@ fn tools(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
     };
     for (n, ((name, text, menu, needs), wide)) in menus.into_iter().zip(texts).enumerate() {
         let r = RectF::new(x, y, bare + if says { wide } else { 0.0 }, CAP);
-        let color = if b.can(&needs) {
+        let color = if b.seems(&needs, now) {
             v.click(r, Act::Menu(menu));
             k.text
         } else {
@@ -772,7 +806,7 @@ fn tools(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
         if n == 0 {
             apart(v, &mut x);
             for (name, act) in caps.iter() {
-                cap(v, b, RectF::new(x, y, CAP, CAP), name, act.clone());
+                cap(v, b, now, RectF::new(x, y, CAP, CAP), name, act.clone());
                 x += CAP + 4.0;
             }
             apart(v, &mut x);
@@ -782,25 +816,31 @@ fn tools(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
     v.line(RectF::new(0.0, p.tools.bottom() - 1.0, p.tools.w, 1.0));
 }
 
-fn status(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
+fn status(v: &mut Brush<Act>, b: &Browse, p: &Parts, now: f64) {
     let (k, r) = (v.look, p.status);
     v.line(RectF { h: 1.0, ..r });
-    let is_folder = b.tab().place != Place::Home;
+    let is_folder = *b.tab().source() != Place::Home;
     let mut right = r.right() - GAP;
     if is_folder {
         let is_rows = b.tab().form.view == View::Rows;
         for (name, view, on) in [("layout", View::Icons(96), !is_rows), ("details", View::Rows, is_rows)] {
             right -= 28.0;
             let own = RectF::new(right, r.y + 3.0, 28.0, r.h - 5.0);
-            if on {
-                v.s.rect(own, ROUND, k.text.faded(0.1));
-            }
-            v.click(own, Act::View(view));
-            v.symbol(own, name, 11.0, if on { k.ink() } else { k.dim });
+            let act = Act::View(view);
+            let color = if !b.seems(&act, now) {
+                k.dim.faded(0.4)
+            } else {
+                if on {
+                    v.s.rect(own, ROUND, k.text.faded(0.1));
+                }
+                v.click(own, act);
+                if on { k.ink() } else { k.dim }
+            };
+            v.symbol(own, name, 11.0, color);
             right -= 2.0;
         }
     }
-    v.text(RectF::new(12.0, r.y + 1.0, right - 12.0 - GAP, r.h - 1.0), &counts(b), 12.0, k.dim, Align::Left);
+    v.text(RectF::new(12.0, r.y + 1.0, right - 12.0 - GAP, r.h - 1.0), &counts(b, now), 12.0, k.dim, Align::Left);
 }
 
 /// Una caja por encima de lo demás.
@@ -859,7 +899,7 @@ mod tests {
     use crate::command::Command;
     use crate::folder::HIDDEN;
     use crate::panels::tests::paints;
-    use crate::panels::{Look, SYMBOLS, symbol};
+    use crate::panels::{SYMBOLS, symbol};
     use crate::ui::{Flow, Hit};
 
     const ROOMS: [(f32, f32); 6] = [MIN, (519.0, 400.0), (520.0, 900.0), (760.0, 330.0), SIZE, (1920.0, 1040.0)];
@@ -1445,7 +1485,10 @@ mod tests {
         assert_eq!((bars(&mut d, k.accent), bars(&mut d, k.danger)), (vec![60.0], vec![95.0]));
         assert_eq!(boxes(&mut d, k.card).iter().filter(|r| list.contains(r.x + 1.0, r.y + 1.0)).count(), 5);
         d.b.here.spanish = false;
-        assert!(list_says(&mut d).iter().any(|l| l.starts_with("40.0 GB free of 100 GB")), "{:?}", list_says(&mut d));
+        d.act(Act::Again);
+        let says = list_says(&mut d);
+        assert_eq!([&says[0], &says[3], &says[6]], ["Pinned", "Drives", "Recent"]);
+        assert!(says[5].starts_with("40.0 GB free of 100 GB"), "{says:?}");
     }
 
     // ---------------------------------------------------------------- el panel de al lado
@@ -1764,9 +1807,48 @@ mod tests {
             let on: Vec<_> = all.filter(|w| w.color == k.ink()).map(|w| w.text).collect();
             assert_eq!(on, [name]);
         }
+        // Sin nada que ver, tampoco hay cómo verlo.
+        d.go(r"C:\Users\yo\ninguna");
+        let view = |d: &mut Desk| (acts(d, r), signs(d, r).len(), status(d));
+        assert_eq!(view(&mut d), (vec![], 2, String::new()));
+    }
+
+    /// De una carpeta a otra se tarda muy poco, pero ese poco se ve: mientras sigue a la vista la lista de antes, los
+    /// botones y la cuenta de abajo siguen como estaban, en vez de apagarse y volver a encenderse.
+    #[test]
+    fn de_una_carpeta_a_otra_nada_parpadea() {
+        let mut d = full();
+        d.b.set_copied(&[], true);
+        d.key("home");
+        let seen = |d: &mut Desk| {
+            let p = whole(d);
+            let (words, signs) = read(&d.draw().0);
+            let is_in = |at: &RectF| [p.tools, p.status].iter().any(|r| r.contains(at.x + 1.0, at.y + at.h / 2.0));
+            let all = words.into_iter().chain(signs).filter(|w| is_in(&w.at)).map(|w| (w.text, w.color));
+            (all.collect::<Vec<_>>(), boxes(d, d.look.text.faded(0.1)).into_iter().filter(is_in).collect::<Vec<_>>())
+        };
+        let before = seen(&mut d);
         d.slow = true;
         d.go(r"C:\Users\yo");
-        assert_eq!(status(&mut d), "");
+        assert_eq!(seen(&mut d), before);
+        d.wait(0.05);
+        assert_eq!(seen(&mut d), before);
+        // Aunque no hagan nada: aún no se sabe qué hay.
+        assert!(!d.b.can(&Act::Cut) && !d.b.can(&Act::Folder) && !d.b.can(&Act::View(View::Rows)));
+        d.arrive();
+        // Al inicio y a la vuelta, igual.
+        for to in ["", TREE] {
+            let before = seen(&mut d);
+            d.go(to);
+            assert_eq!(seen(&mut d), before, "{to}");
+            d.arrive();
+            assert_ne!(seen(&mut d), before, "{to}");
+        }
+        // Si tarda, ya no se ve lo de antes, y lo de los botones tampoco vale.
+        d.go(r"C:\Users\yo");
+        d.wait(0.1);
+        let (tools, status) = (whole(&d).tools, whole(&d).status);
+        assert_eq!((acts(&mut d, tools), lines(&mut d, status)), (vec![Act::Menu(Menu::More)], vec![]));
     }
 
     #[test]
@@ -1943,6 +2025,83 @@ mod tests {
             );
             d.key("esc");
         }
+    }
+
+    #[test]
+    fn donde_esta_el_cursor_de_escribir() {
+        let mut d = full();
+        let at = |d: &mut Desk| {
+            let kit = d.kit();
+            caret(&mut d.b, &kit).map(|r| (r.x, r.y, r.h))
+        };
+        assert_eq!(at(&mut d), None);
+        d.key("ctrl+f");
+        d.write("ab");
+        let r = whole(&d).seek;
+        assert_eq!(at(&mut d), Some((r.x + 16.0, r.y, r.h)));
+        d.key("ctrl+l");
+        d.write("C");
+        let r = whole(&d).address;
+        assert_eq!(at(&mut d), Some((r.x + 8.0, r.y, r.h)));
+        d.key("esc");
+        d.keys("end f2");
+        d.key("home");
+        let r = name_line(&d.b, &whole(&d), &d.kit()).unwrap();
+        assert_eq!(at(&mut d), Some((r.x, r.y, r.h)));
+        // En una ventana en la que no cabe el nombre, tampoco.
+        d.room.1 = HEAD + WAY + TOOLS + STATUS;
+        assert_eq!(at(&mut d), None);
+        d.key("esc");
+        d.key("tab");
+        assert_eq!((at(&mut d), matches!(d.b.focus, Focus::Side(_))), (None, true));
+    }
+
+    #[test]
+    fn donde_sale_el_menu_de_la_tecla() {
+        let mut d = full();
+        let at = |d: &mut Desk| {
+            let kit = d.kit();
+            focused(&mut d.b, &kit)
+        };
+        let list = whole(&d).list;
+        let corner = RectF::new(list.x, list.y, 0.0, 0.0);
+        d.act(Act::Unpick);
+        assert_eq!(at(&mut d), corner);
+        // Debajo del nombre del último al que se ha ido o, si ese ya no está elegido, del primero que lo esté.
+        let is_at = |d: &mut Desk, i: usize| {
+            let (own, r) = (at(d), d.find(&Act::Item(i)).unwrap());
+            assert!((own.x, own.y, own.h) == (r.x, r.y, r.h) && (40.0..r.w).contains(&own.w), "{i}: {own:?} {r:?}");
+        };
+        d.keys("home shift+down shift+down");
+        is_at(&mut d, 2);
+        d.key("ctrl+space");
+        is_at(&mut d, 0);
+        d.act(Act::View(View::Icons(64)));
+        d.keys("home right");
+        assert_eq!(at(&mut d), d.find(&Act::Item(1)).unwrap());
+        d.act(Act::View(View::Rows));
+        // Si no se ve, en la esquina; y si se ve a medias, lo que se vea.
+        (0..100).for_each(|i| _ = d.files.insert(format!(r"{TREE}\z{i}"), Thing::default()));
+        d.arrive();
+        d.key("end");
+        d.wait(1.0);
+        assert!(at(&mut d).y > list.y + 100.0);
+        d.b.wheel(1.0, 3.0, false, (list.x + 10.0, list.y + 10.0), &d.kit());
+        d.wait(1.0);
+        let r = at(&mut d);
+        assert!(r == corner || r.bottom() <= list.bottom(), "{r:?}");
+        d.b.wheel(100.0, 3.0, false, (list.x + 10.0, list.y + 10.0), &d.kit());
+        d.wait(1.0);
+        assert_eq!(at(&mut d), corner);
+        // En el panel, en el sitio en el que se está. En un campo, en el cursor.
+        d.key("tab");
+        let Focus::Side(n) = d.b.focus else { panic!("{:?}", d.b.focus) };
+        let own = d.b.spots()[n].act.clone();
+        assert_eq!(Some(at(&mut d)), d.find(&own));
+        d.key("ctrl+f");
+        d.write("z");
+        let r = whole(&d).seek;
+        assert_eq!((at(&mut d).x, at(&mut d).y), (r.x + 8.0, r.y));
     }
 
     #[test]

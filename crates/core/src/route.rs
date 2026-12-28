@@ -96,6 +96,20 @@ pub fn is_in(path: &str, folder: &str) -> bool {
     begins && (folder.ends_with('\\') || path.next().is_none_or(|c| c == '\\'))
 }
 
+/// Un nombre empieza por otro.
+pub fn begins(name: &str, start: &str) -> bool {
+    let mut name = upper(name);
+    upper(start).all(|c| name.next() == Some(c))
+}
+
+/// La misma, con el principio que Windows pide para las que pasan de 260 letras. Con él no le quita nada.
+pub fn long(path: &str) -> String {
+    match path.strip_prefix(r"\\") {
+        Some(rest) => format!(r"\\?\UNC\{rest}"),
+        None => format!(r"\\?\{path}"),
+    }
+}
+
 /// Lo que quiere decir lo que se ha escrito estando en `here`. `var` dice lo que vale una variable.
 pub fn typed(text: &str, here: Option<&str>, var: impl Fn(&str) -> Option<String>) -> Option<Typed> {
     // Ningún nombre lleva comillas: son de copiarla de una consola.
@@ -317,6 +331,21 @@ mod tests {
             (r"\\e\fg", r"\\e\f", false),
         ] {
             assert_eq!(is_in(path, folder), yes, "{path} en {folder}");
+        }
+    }
+
+    #[test]
+    fn lo_que_empieza_igual() {
+        assert!(begins("Ñandú", "ñan") && begins("a", "") && begins("a", "A") && begins("Straße", "STRAß"));
+        assert!(!begins("nandú", "ñ") && !begins("a", "ab") && !begins("", "a"));
+    }
+
+    #[test]
+    fn las_rutas_largas_llevan_su_principio() {
+        for (path, to) in
+            [(r"C:\", r"\\?\C:\"), (r"D:\Juegos", r"\\?\D:\Juegos"), (r"\\equipo\fotos\x", r"\\?\UNC\equipo\fotos\x")]
+        {
+            assert_eq!(long(path), to);
         }
     }
 

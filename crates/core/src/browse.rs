@@ -6,7 +6,7 @@ use crate::browse_hand::{Grip, Taps};
 use crate::browse_menu::{self, Act, Field, Menu};
 use crate::browse_prefs::{Known, Prefs, Usual, zoom};
 use crate::browse_view::{self, Parts};
-use crate::folder::{By, Clock, Item, Kind, Order, Show};
+use crate::folder::{By, Clock, Draft, Group, Item, Kind, Order, Raw, Show};
 use crate::keys::Chord;
 use crate::pad::Pad;
 use crate::page::{Move, Shape, Typist};
@@ -581,6 +581,24 @@ impl Browse {
         all
     }
 
+    /// Lo que hay en el inicio: las carpetas ancladas, las unidades y los archivos que se han usado hace poco, que
+    /// llevan como nombre su ruta. `folder` es cómo se llama el tipo de las carpetas.
+    pub fn home(&self, recent: &[Raw], folder: &str, named: impl Fn(&str) -> (String, bool)) -> Contents {
+        let mut d = Draft::new(folder);
+        let pins = self.prefs.pins(&self.here.pins);
+        let mut add = |name: &str, r| d.add(Raw { given: Some(name), ..r });
+        let at = |path| Raw { name: path, folder: true, ..Raw::default() };
+        pins.iter().for_each(|path| add(&self.called(&Place::Folder(path.clone())), at(path)));
+        self.drives.iter().for_each(|own| add(&own.name, at(&own.path)));
+        recent.iter().for_each(|r| add(route::name(r.name), *r));
+        let part = |es, en, from| Group { title: self.say(es, en).into(), from };
+        let mut parts = vec![part("Ancladas", "Pinned", 0), part("Unidades", "Drives", pins.len())];
+        if !recent.is_empty() {
+            parts.push(part("Recientes", "Recent", pins.len() + self.drives.len()));
+        }
+        Contents { list: d.as_is(named), parts, given: vec![] }
+    }
+
     /// Cuál de las carpetas de la persona es.
     pub(crate) fn known(&self, path: &str) -> Option<Known> {
         self.here.usual.iter().find(|u| route::is_same(&u.path, path)).map(|u| u.what)
@@ -787,17 +805,26 @@ impl Browse {
 
     /// Si ahora sirve de algo. Mientras se lee otra carpeta, lo que hay a la vista ya no se toca.
     pub fn can(&self, a: &Act) -> bool {
+        self.could(a, !self.tab().is_stale())
+    }
+
+    /// Si se enseña como algo que se puede hacer. Mientras sigue a la vista la carpeta de antes, como estaba: así los
+    /// botones no parpadean al ir de una a otra.
+    pub fn seems(&self, a: &Act, now: f64) -> bool {
+        self.could(a, !self.tab().is_blank(now))
+    }
+
+    fn could(&self, a: &Act, is_ready: bool) -> bool {
         use Act::*;
         let t = self.tab();
-        let is_ready = !t.is_stale();
-        let is_folder = t.place.path().is_some();
+        let is_folder = t.source().path().is_some();
         let inside = is_folder && is_ready && t.trouble.is_none();
         let many = if is_ready { t.pick.many() } else { 0 };
         let one = || t.pick.all().next().filter(|_| many == 1).map(|i| t.list.is_folder(t.shown.all[i]));
         match a {
             Back => t.can(false),
             Forth => t.can(true),
-            Up => is_folder,
+            Up => t.place.path().is_some(),
             Reopen => !self.closed.is_empty(),
             CloseOthers(_) => self.tabs.len() > 1,
             CloseAfter(id) => self.tabs.last().is_some_and(|t| t.id != *id),
@@ -1670,8 +1697,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::browse_prefs::tests::known;
     use crate::command::Command;
-    use crate::folder::tests::{clock, file, folder, key, named};
-    use crate::folder::{Draft, Group, HIDDEN, Raw};
+    use crate::folder::HIDDEN;
+    use crate::folder::tests::{clock, file, key, named};
     use crate::keys;
     use crate::menu::Does;
     use crate::notes_view::tests::inside;
@@ -1835,7 +1862,10 @@ pub(crate) mod tests {
         }
 
         fn list_of(&self, place: &Place) -> Result<Contents, Trouble> {
-            let Some(path) = place.path() else { return Ok(self.start()) };
+            let Some(path) = place.path() else {
+                let recent: Vec<Raw> = self.recent.iter().map(|path| file(path)).collect();
+                return Ok(self.b.home(&recent, "Carpeta de archivos", named));
+            };
             if let Some(why) = self.broken.iter().find(|b| route::is_same(b.0, path)) {
                 return Err(why.1.clone());
             }
@@ -1850,27 +1880,6 @@ pub(crate) mod tests {
                 }
             }
             Ok(d.finish(named, key).into())
-        }
-
-        /// Lo que hay en el inicio.
-        fn start(&self) -> Contents {
-            let mut d = Draft::new("Carpeta de archivos");
-            let pins = self.b.prefs.pins(&self.b.here.pins);
-            for path in pins {
-                let name = self.b.called(&at(path));
-                d.add(Raw { given: Some(&name), ..folder(path) });
-            }
-            for own in &self.b.drives {
-                d.add(Raw { given: Some(&own.name), ..folder(&own.path) });
-            }
-            for path in &self.recent {
-                d.add(Raw { given: Some(route::name(path)), ..file(path) });
-            }
-            let ends = [("Ancladas", 0), ("Unidades", pins.len()), ("Recientes", pins.len() + self.b.drives.len())];
-            let part = |(title, from): (&str, _)| Group { title: title.into(), from };
-            let mut parts = ends.map(part).to_vec();
-            parts.truncate(if self.recent.is_empty() { 2 } else { 3 });
-            Contents { list: d.as_is(named), parts, given: vec![] }
         }
 
         pub fn kit(&self) -> Kit<'static> {
