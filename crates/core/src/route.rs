@@ -1,0 +1,398 @@
+//! Las rutas de Windows como las ve una persona: sus trozos, la carpeta de encima, lo que se escribe a
+//! mano y qué nombres valen.
+//!
+//! Van sin barra al final, salvo la de una unidad («C:\»).
+
+/// Un trozo del camino: cómo se llama y a dónde lleva.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Crumb {
+    pub name: String,
+    pub path: String,
+}
+
+/// Lo que se ha escrito en la barra de direcciones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Typed {
+    /// Una ruta entera: de una carpeta o de un archivo, si es que está.
+    Path(String),
+    /// Algo que solo entiende Windows, como «shell:startup».
+    Windows(String),
+    /// Una consola en la carpeta en la que se está.
+    Console(&'static str),
+}
+
+/// Por qué no vale un nombre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wrong {
+    Empty,
+    /// Lleva una de estas: `\ / : * ? " < > |`.
+    Sign,
+    /// Windows se lo queda para sí, como «CON».
+    Taken,
+    Long,
+}
+
+/// Dónde acaba lo que no se puede quitar: «C:\» o «\\equipo\carpeta».
+fn root(path: &str) -> usize {
+    match path.strip_prefix(r"\\") {
+        // El equipo y la carpeta que comparte van juntos.
+        Some(rest) => rest.match_indices('\\').nth(1).map_or(path.len(), |(i, _)| i + 2),
+        None => path.len().min(3),
+    }
+}
+
+pub fn is_root(path: &str) -> bool {
+    root(path) == path.len()
+}
+
+/// De la unidad a la carpeta, las dos incluidas.
+pub fn crumbs(path: &str) -> Vec<Crumb> {
+    let start = root(path);
+    let bars = path[start..].match_indices('\\').map(|(i, _)| start + i);
+    let ends = bars.chain([path.len()]).filter(|end| *end > start);
+    let crumb = |end: usize| Crumb { name: name(&path[..end]).into(), path: path[..end].into() };
+    std::iter::once(start).chain(ends).map(crumb).collect()
+}
+
+pub fn parent(path: &str) -> Option<&str> {
+    let start = root(path);
+    (start < path.len()).then(|| &path[..path.rfind('\\').unwrap_or(0).max(start)])
+}
+
+/// Cómo se llama. De una unidad, «C:».
+pub fn name(path: &str) -> &str {
+    if is_root(path) { path.trim_end_matches('\\') } else { path.rsplit('\\').next().unwrap_or(path) }
+}
+
+pub fn join(folder: &str, name: &str) -> String {
+    let bar = if folder.ends_with('\\') { "" } else { "\\" };
+    format!("{folder}{bar}{name}")
+}
+
+/// Windows no distingue las mayúsculas, y mira las letras de una en una.
+fn upper(text: &str) -> impl Iterator<Item = char> {
+    text.chars().map(|c| {
+        let mut up = c.to_uppercase();
+        up.next().filter(|_| up.next().is_none()).unwrap_or(c)
+    })
+}
+
+pub fn is_same(a: &str, b: &str) -> bool {
+    upper(a).eq(upper(b))
+}
+
+/// Está dentro de esa carpeta, o es ella.
+pub fn is_in(path: &str, folder: &str) -> bool {
+    let mut path = upper(path);
+    let begins = upper(folder).all(|c| path.next() == Some(c));
+    begins && (folder.ends_with('\\') || path.next().is_none_or(|c| c == '\\'))
+}
+
+/// Lo que quiere decir lo que se ha escrito estando en `here`. `var` dice lo que vale una variable.
+pub fn typed(text: &str, here: Option<&str>, var: impl Fn(&str) -> Option<String>) -> Option<Typed> {
+    let text = text.trim().trim_matches('"').trim();
+    if text.is_empty() {
+        return None;
+    }
+    let small = text.to_ascii_lowercase();
+    let own = small.strip_suffix(".exe").unwrap_or(&small);
+    if let Some(name) = ["cmd", "powershell", "pwsh", "wt"].into_iter().find(|n| *n == own) {
+        return Some(Typed::Console(name));
+    }
+    if small.starts_with("shell:") || small.starts_with("::{") {
+        return Some(Typed::Windows(text.into()));
+    }
+    let whole = match small.strip_prefix("file:") {
+        Some(rest) => from_link(&text[text.len() - rest.len()..]),
+        None => expand(text, var).replace('/', "\\"),
+    };
+    let long = whole.strip_prefix(r"\\?\");
+    let whole = match long.map(|l| (l, l.get(..4))) {
+        Some((l, Some(unc))) if unc.eq_ignore_ascii_case(r"UNC\") => format!(r"\\{}", &l[4..]),
+        Some((l, _)) => l.into(),
+        None => whole,
+    };
+    // A partir de dónde se cuenta: lo que no se puede quitar, y las carpetas en las que se está.
+    let (start, inside, rest) = if let Some(net) = whole.strip_prefix(r"\\") {
+        let mut parts = net.split('\\').filter(|p| !p.is_empty());
+        let (Some(server), Some(share)) = (parts.next(), parts.next()) else {
+            return Some(Typed::Windows(text.into()));
+        };
+        (format!(r"\\{server}\{share}"), "", parts.collect::<Vec<_>>())
+    } else if let Some((drive, rest)) = drive(&whole) {
+        (format!(r"{drive}:\"), "", rest.split('\\').collect())
+    } else {
+        let (start, inside) = here?.split_at(root(here?));
+        (start.into(), if whole.starts_with('\\') { "" } else { inside }, whole.split('\\').collect())
+    };
+    let mut parts: Vec<&str> = vec![];
+    for part in inside.split('\\').chain(rest) {
+        match part {
+            "" | "." => {}
+            ".." => _ = parts.pop(),
+            part => parts.push(part),
+        }
+    }
+    Some(Typed::Path(parts.iter().fold(start, |path, part| join(&path, part))))
+}
+
+/// La letra de la unidad, en mayúscula, y lo que va detrás.
+fn drive(path: &str) -> Option<(char, &str)> {
+    let mut all = path.chars();
+    let letter = all.next().filter(char::is_ascii_alphabetic)?;
+    (all.next() == Some(':')).then(|| (letter.to_ascii_uppercase(), all.as_str()))
+}
+
+/// Pone lo que valen las variables, que van entre «%», y la carpeta de la persona, «~». Las que no existen
+/// se dejan como están.
+fn expand(text: &str, var: impl Fn(&str) -> Option<String>) -> String {
+    let home = text.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(['\\', '/']));
+    let (mut out, mut rest) = match home.and_then(|rest| Some((var("USERPROFILE")?, rest))) {
+        Some((home, rest)) => (home, rest),
+        None => (String::new(), text),
+    };
+    while let Some((before, after)) = rest.split_once('%') {
+        out.push_str(before);
+        match after.split_once('%').and_then(|(name, after)| Some((var(name)?, after))) {
+            Some((value, after)) => {
+                out.push_str(&value);
+                rest = after;
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out + rest
+}
+
+/// La ruta de una dirección «file:», sin eso delante.
+fn from_link(link: &str) -> String {
+    let bytes = link.as_bytes();
+    let (mut out, mut i) = (vec![], 0);
+    while let Some(b) = bytes.get(i) {
+        let two = bytes.get(i + 1..i + 3).filter(|_| *b == b'%').and_then(|two| std::str::from_utf8(two).ok());
+        let code = two.and_then(|two| u8::from_str_radix(two, 16).ok());
+        out.push(code.unwrap_or(*b));
+        i += if code.is_some() { 3 } else { 1 };
+    }
+    let path = String::from_utf8_lossy(&out).replace('/', "\\");
+    let bare = path.trim_start_matches('\\');
+    if drive(bare).is_some() { bare.into() } else { format!(r"\\{bare}") }
+}
+
+/// Dónde está el punto de la extensión. Para Windows no lo es si detrás hay un espacio.
+fn dot(name: &str) -> Option<usize> {
+    name.rfind('.').filter(|i| !name[*i..].contains(' '))
+}
+
+/// Lo que va detrás del último punto, en minúsculas.
+pub fn ext(name: &str) -> String {
+    dot(name).map_or(String::new(), |i| name[i + 1..].to_lowercase())
+}
+
+/// Hasta dónde llega un nombre sin su extensión. Si no queda nada, el nombre entero.
+pub fn stem(name: &str) -> usize {
+    dot(name).filter(|i| *i > 0 && i + 1 < name.len()).unwrap_or(name.len())
+}
+
+/// Como lo va a guardar Windows: sin espacios delante, ni espacios o puntos detrás.
+pub fn tidy(name: &str) -> &str {
+    name.trim_start().trim_end_matches([' ', '.'])
+}
+
+pub fn wrong(name: &str) -> Option<Wrong> {
+    let own = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
+    let port = |rest: &str| {
+        rest.chars().count() == 1 && rest.starts_with(['1', '2', '3', '4', '5', '6', '7', '8', '9', '¹', '²', '³'])
+    };
+    let taken = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&own.as_str())
+        || ["COM", "LPT"].iter().any(|p| own.strip_prefix(p).is_some_and(port));
+    if name.is_empty() {
+        Some(Wrong::Empty)
+    } else if name.contains(|c: char| c < ' ' || r#"\/:*?"<>|"#.contains(c)) {
+        Some(Wrong::Sign)
+    } else if taken {
+        Some(Wrong::Taken)
+    } else {
+        // Windows cuenta en trozos de 16 bits.
+        (name.encode_utf16().count() > 255).then_some(Wrong::Long)
+    }
+}
+
+/// Ese nombre u otro parecido que no esté cogido: «Nueva carpeta (2)».
+pub fn free(name: &str, folder: bool, is_taken: impl Fn(&str) -> bool) -> String {
+    let (own, ext) = name.split_at(if folder { name.len() } else { stem(name) });
+    let others = (2..).map(|n: u32| format!("{own} ({n}){ext}"));
+    std::iter::once(name.to_string()).chain(others).find(|n| !is_taken(n)).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn los_trozos_de_un_camino() {
+        let all = |path: &str| crumbs(path).into_iter().map(|c| (c.name, c.path)).collect::<Vec<_>>();
+        let own = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        assert_eq!(all(r"C:\"), own(&[("C:", r"C:\")]));
+        assert_eq!(
+            all(r"C:\Users\Ana María\Año 2026"),
+            own(&[
+                ("C:", r"C:\"),
+                ("Users", r"C:\Users"),
+                ("Ana María", r"C:\Users\Ana María"),
+                ("Año 2026", r"C:\Users\Ana María\Año 2026")
+            ])
+        );
+        let net = (r"\\equipo\fotos", r"\\equipo\fotos");
+        assert_eq!(all(r"\\equipo\fotos"), own(&[net]));
+        assert_eq!(all(r"\\equipo\fotos\2026"), own(&[net, ("2026", r"\\equipo\fotos\2026")]));
+    }
+
+    #[test]
+    fn la_de_encima_y_el_nombre() {
+        for (path, up, own) in [
+            (r"C:\", None, "C:"),
+            (r"C:\a", Some(r"C:\"), "a"),
+            (r"C:\a\b c", Some(r"C:\a"), "b c"),
+            (r"\\e\f", None, r"\\e\f"),
+            (r"\\e\f\g", Some(r"\\e\f"), "g"),
+        ] {
+            assert_eq!((parent(path), name(path)), (up, own), "{path}");
+            assert_eq!(is_root(path), up.is_none(), "{path}");
+            if let Some(up) = up {
+                assert_eq!(join(up, own), path);
+            }
+        }
+    }
+
+    #[test]
+    fn cual_esta_dentro_de_cual() {
+        assert!(is_same(r"C:\Año\UNO", r"c:\aÑO\uno") && !is_same(r"C:\a", r"C:\b"));
+        for (path, folder, yes) in [
+            (r"C:\a\b", r"c:\A", true),
+            (r"C:\a", r"C:\a", true),
+            (r"C:\ab", r"C:\a", false),
+            (r"C:\a", r"C:\a\b", false),
+            (r"C:\a", r"C:\", true),
+            (r"D:\a", r"C:\", false),
+            (r"\\e\f\g", r"\\E\F", true),
+            (r"\\e\fg", r"\\e\f", false),
+        ] {
+            assert_eq!(is_in(path, folder), yes, "{path} en {folder}");
+        }
+    }
+
+    #[test]
+    fn lo_que_se_escribe_en_la_barra() {
+        let var = |v: &str| match v.to_uppercase().as_str() {
+            "USERPROFILE" => Some(r"C:\Users\ana".into()),
+            "PUBLIC" => Some(r"C:\Users\Public\".into()),
+            _ => None,
+        };
+        let go = |text: &str| typed(text, Some(r"C:\a\b"), var);
+        let path = |p: &str| Some(Typed::Path(p.into()));
+        for (text, to) in [
+            (r"D:\x\y", r"D:\x\y"),
+            (r"d:\x\", r"D:\x"),
+            ("c:", r"C:\"),
+            ("D:/fotos//2026/", r"D:\fotos\2026"),
+            ("  \"C:\\con espacios\"  ", r"C:\con espacios"),
+            ("sub", r"C:\a\b\sub"),
+            (r".\sub", r"C:\a\b\sub"),
+            ("..", r"C:\a"),
+            (r"..\..\..\x", r"C:\x"),
+            (r"\x", r"C:\x"),
+            (r"D:\x\..\y\.\z", r"D:\y\z"),
+            ("~", r"C:\Users\ana"),
+            (r"~\Desktop", r"C:\Users\ana\Desktop"),
+            ("%userprofile%", r"C:\Users\ana"),
+            (r"%PUBLIC%\x", r"C:\Users\Public\x"),
+            (r"C:\100% real\50%", r"C:\100% real\50%"),
+            (r"C:\%nada%\x", r"C:\%nada%\x"),
+            ("file:///C:/Mis%20cosas/a%C3%B1o.txt", r"C:\Mis cosas\año.txt"),
+            ("file://equipo/fotos/x", r"\\equipo\fotos\x"),
+            (r"\\equipo\fotos\", r"\\equipo\fotos"),
+            (r"\\equipo\fotos\..\..\x", r"\\equipo\fotos\x"),
+            (r"\\?\C:\largo", r"C:\largo"),
+            (r"\\?\UNC\equipo\fotos", r"\\equipo\fotos"),
+            (r"\\wsl.localhost\Ubuntu\home", r"\\wsl.localhost\Ubuntu\home"),
+        ] {
+            assert_eq!(go(text), path(to), "{text}");
+        }
+        for text in
+            ["shell:startup", "SHELL:Downloads", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", r"\\equipo", r"\\equipo\"]
+        {
+            assert_eq!(go(text), Some(Typed::Windows(text.into())), "{text}");
+        }
+        for (text, what) in
+            [("cmd", "cmd"), ("CMD.exe", "cmd"), ("powershell", "powershell"), ("pwsh", "pwsh"), ("wt ", "wt")]
+        {
+            assert_eq!(go(text), Some(Typed::Console(what)), "{text}");
+        }
+        assert_eq!((go(""), go("  "), go("\"\"")), (None, None, None));
+        // Desde Inicio no hay carpeta: lo que no es una ruta entera no lleva a ningún sitio.
+        let home = |text: &str| typed(text, None, var);
+        assert_eq!((home("sub"), home(r"\x"), home("..")), (None, None, None));
+        assert_eq!(home(r"D:\x"), path(r"D:\x"));
+        assert_eq!(home("%userprofile%"), path(r"C:\Users\ana"));
+        assert_eq!(home("cmd"), Some(Typed::Console("cmd")));
+    }
+
+    #[test]
+    fn la_extension_y_lo_que_se_elige_al_cambiar_el_nombre() {
+        for (name, own, up_to) in [
+            ("nota.TXT", "txt", "nota"),
+            ("copia.tar.gz", "gz", "copia.tar"),
+            ("LEEME", "", "LEEME"),
+            (".gitignore", "gitignore", ".gitignore"),
+            ("raro.", "", "raro."),
+            ("Dr. No", "", "Dr. No"),
+            ("a.b c.txt", "txt", "a.b c"),
+            ("año.ÑU", "ñu", "año"),
+        ] {
+            assert_eq!((ext(name).as_str(), &name[..stem(name)]), (own, up_to), "{name}");
+        }
+    }
+
+    #[test]
+    fn los_nombres_que_no_valen() {
+        assert_eq!(tidy("  hola . . "), "hola");
+        assert_eq!(tidy("hola.txt"), "hola.txt");
+        for (name, why) in [
+            ("hola", None),
+            (".gitignore", None),
+            ("consola", None),
+            ("COM10", None),
+            ("com", None),
+            ("", Some(Wrong::Empty)),
+            ("a/b", Some(Wrong::Sign)),
+            ("¿qué?", Some(Wrong::Sign)),
+            ("a\tb", Some(Wrong::Sign)),
+            ("con", Some(Wrong::Taken)),
+            ("NUL.txt", Some(Wrong::Taken)),
+            ("nul .a.b", Some(Wrong::Taken)),
+            ("Com1", Some(Wrong::Taken)),
+            ("lpt9.x", Some(Wrong::Taken)),
+            ("COM¹", Some(Wrong::Taken)),
+        ] {
+            assert_eq!(wrong(name), why, "{name}");
+        }
+        // Windows cuenta en trozos de 16 bits, y una carita son dos.
+        assert_eq!((wrong(&"ñ".repeat(255)), wrong(&"ñ".repeat(256))), (None, Some(Wrong::Long)));
+        assert_eq!((wrong(&"😀".repeat(127)), wrong(&"😀".repeat(128))), (None, Some(Wrong::Long)));
+    }
+
+    #[test]
+    fn un_nombre_que_no_este_cogido() {
+        let taken = |all: &'static [&'static str]| move |n: &str| all.contains(&n);
+        assert_eq!(free("Nueva carpeta", true, taken(&[])), "Nueva carpeta");
+        assert_eq!(free("Nueva carpeta", true, taken(&["Nueva carpeta"])), "Nueva carpeta (2)");
+        assert_eq!(free("v1.0", true, taken(&["v1.0", "v1.0 (2)"])), "v1.0 (3)");
+        assert_eq!(free("texto.txt", false, taken(&["texto.txt"])), "texto (2).txt");
+        assert_eq!(free("LEEME", false, taken(&["LEEME"])), "LEEME (2)");
+        assert_eq!(free(".env", false, taken(&[".env"])), ".env (2)");
+    }
+}
