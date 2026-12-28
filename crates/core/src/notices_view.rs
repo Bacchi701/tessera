@@ -518,6 +518,8 @@ mod tests {
         let own = dials(&d.s);
         assert!(own.contains(&Dial::Note(Note::Allow)) && !own.contains(&Dial::Note(Note::DismissAll)));
         assert!(!says(&d.s, "No hay notificaciones nuevas") && says(&d.s, "Abrir la configuración"));
+        let all: Vec<String> = texts(&d.s).into_iter().map(|t| t.0).collect();
+        assert!(all.join(" ").contains("Se permite en Configuración, en Privacidad y seguridad."), "{all:?}");
         // En inglés, igual.
         let mut n = Notices::new(false, now());
         n.hear(Tell::Notices(None), 0.0);
@@ -571,6 +573,41 @@ mod tests {
         let d = desk(all);
         let hit = |id| d.s.hits.iter().find(|h| h.command == Command::Dial(open(id))).unwrap();
         assert!(hit(1).glows && !hit(6).glows);
+        // Pero tiene su tarjeta, como los demás, y con el teclado se puede marcar para quitarlo.
+        for id in [1, 6] {
+            let r = hit(id).rect;
+            assert!(d.s.ops.iter().any(|o| matches!(o, Op::Rect { rect, .. } if *rect == r)), "{id}");
+        }
+        let mut d = d;
+        d.c.hand.on = Some(open(6));
+        d.draw();
+        assert!(d.ring().is_some_and(|r| r.meets(&place(&d.s, open(6)))));
+    }
+
+    #[test]
+    fn al_cambiar_la_letra_se_vuelven_a_partir_los_textos() {
+        /// Una letra el doble de ancha que las demás.
+        struct Fat;
+        impl Measure for Fat {
+            fn text(&self, text: &str, f: &crate::ui::Font) -> (f32, f32) {
+                let (w, h) = Mono.text(text, f);
+                (if f.family == "Ancha" { 2.0 * w } else { w }, h)
+            }
+        }
+        let mut all = some();
+        all[6].body = "Un aviso que cabe en dos renglones, pero no con cualquier letra".into();
+        for told in [Some(all), None] {
+            let mut n = Notices::new(true, now());
+            n.hear(Tell::Notices(told), 0.0);
+            let mut lines = |family: &str| {
+                let look = crate::panels::Look { font: family.into(), ..paints() };
+                let k = Kit { look: &look, letters: &Fat, room: 900.0, scale: 1.0, now: 0.0, moves: false };
+                texts(&n.draw(&k).1).len()
+            };
+            let (thin, fat) = (lines("Fina"), lines("Ancha"));
+            assert!(fat > thin, "{thin} {fat}");
+            assert_eq!(lines("Fina"), thin);
+        }
     }
 
     #[test]
@@ -784,6 +821,32 @@ mod tests {
     }
 
     #[test]
+    fn lo_marcado_se_sigue_viendo_aunque_cambien_los_avisos() {
+        let mut long = notice(3, "Correo", 1800);
+        long.body = "Un texto muy largo. ".repeat(20);
+        let mut all = some();
+        all[2] = long;
+        // Al quitar uno se pasa al siguiente, que es más alto y no cabía entero.
+        let mut d = desk(all.clone());
+        (d.room, d.moves) = (690.0, true);
+        d.draw();
+        let whole = |d: &Desk<Notices>, on| d.seen(on).is_some_and(|r| r.h == place(&d.s, on).h);
+        assert!(whole(&d, open(2)) && !whole(&d, open(3)));
+        d.c.hand.on = Some(open(2));
+        d.key(Key::Delete);
+        play(&mut d, |_| {});
+        d.wait(1.0);
+        assert!(d.c.hand.on == Some(open(3)) && whole(&d, open(3)));
+        // Si lo quita Windows, lo mismo: y si uno cambia, se lee lo nuevo.
+        all.retain(|n| n.id != 3 && n.id != 2);
+        all[1].title = "Otra cosa".into();
+        d.c.hear(Tell::Notices(Some(all)), d.now);
+        d.draw();
+        assert_eq!(d.c.hand.on, Some(open(4)));
+        assert!(says(&d.s, "Otra cosa"));
+    }
+
+    #[test]
     fn avanzar_pagina_cambia_de_mes() {
         let mut d = desk(some());
         assert_eq!(d.key(Key::PageDown), []);
@@ -825,6 +888,21 @@ mod tests {
         d.wheel(0.5, today);
         d.draw();
         assert!(says(&d.s, "noviembre de 2026"));
+    }
+
+    #[test]
+    fn con_la_rueda_la_lista_deja_de_seguir_a_lo_marcado() {
+        let mut d = desk(many(60));
+        (d.room, d.moves) = (700.0, true);
+        d.draw();
+        d.c.hand.on = Some(open(1));
+        d.key(Key::Delete);
+        assert!(d.c.stirs());
+        d.wheel(-10.0, open(2));
+        play(&mut d, |_| {});
+        d.wait(1.0);
+        d.draw();
+        assert_eq!(d.c.hand.on.and_then(|on| d.seen(on)), None);
     }
 
     #[test]

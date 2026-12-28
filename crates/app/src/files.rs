@@ -1,24 +1,20 @@
 //! Los archivos del inicio. Windows ya tiene un índice de ellos: lo consulta un proceso aparte,
 //! que nace al escribir y termina al cerrarse el inicio, con todo lo que Windows carga para ello.
-//!
-//! Lo escrito le llega por su entrada y no por la línea de órdenes, que cualquier programa
-//! puede leer, y no se apunta en ningún sitio.
+//! Lo escrito no se apunta en ningún sitio.
 
+use crate::side::{self, Side};
 use crate::{log, paths};
 use serde::Deserialize;
-use std::io::{BufRead, BufReader, Write};
+use std::cell::Cell;
 use std::mem::offset_of;
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 use tessera_core::files::{self, Answer, Found, KEPT, Question, SHOWN};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Search::*;
-use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::AssocIsDangerous;
 use windows::core::{GUID, HSTRING, Interface, PWSTR, w};
 
@@ -28,106 +24,36 @@ pub const ORDER: &str = "--buscar";
 // ------------------------------------------------------------ quien pregunta
 
 /// El proceso que busca. Al soltarlo, termina.
-pub struct Search(Arc<Mutex<Talk>>);
-
-#[derive(Default)]
-struct Talk {
-    child: Option<Child>,
-    /// Lo que se preguntó mientras arrancaba.
-    early: Option<Question>,
+pub struct Search {
+    side: Side<Answer>,
     /// El número de lo último que se preguntó.
-    last: u32,
-    answer: Option<Answer>,
-    over: bool,
-}
-
-fn lock(t: &Mutex<Talk>) -> MutexGuard<'_, Talk> {
-    t.lock().unwrap_or_else(|e| e.into_inner())
+    last: Cell<u32>,
+    /// Ya se ha contestado que se cayó.
+    lost: Cell<bool>,
 }
 
 impl Search {
     /// Lo arranca sin esperar a que esté listo. `wake` se llama desde otro hilo cada vez que
     /// hay una respuesta.
     pub fn open(exe: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
-        let talk = Arc::new(Mutex::new(Talk::default()));
-        let mine = talk.clone();
-        let run = move || {
-            follow(&mine, exe, &wake);
-            // No arrancó, o se ha caído: lo último se queda sin archivos.
-            let mut t = lock(&mine);
-            if !t.over {
-                (t.over, t.answer) = (true, Some(Answer { n: t.last, ..Default::default() }));
-                drop(t);
-                wake();
-            }
-        };
-        let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(run);
-        Self(talk)
+        Self { side: Side::open(exe, ORDER, wake), last: Cell::default(), lost: Cell::default() }
     }
 
     pub fn ask(&self, q: Question) -> std::io::Result<()> {
-        let mut t = lock(&self.0);
-        if t.over {
-            return Err(std::io::ErrorKind::BrokenPipe.into());
-        }
-        t.last = q.n;
-        match &mut t.child {
-            Some(c) => send(c, &q),
-            None => {
-                t.early = Some(q);
-                Ok(())
-            }
-        }
+        self.last.set(q.n);
+        self.side.say(&q)
     }
 
-    /// La última respuesta que haya llegado, si no se había recogido.
+    /// La última respuesta que haya llegado, si no se había recogido. Si no arrancó, o se ha caído, lo
+    /// último se queda sin archivos.
     pub fn answer(&self) -> Option<Answer> {
-        lock(&self.0).answer.take()
+        let lost = self.side.over() && !self.lost.replace(true);
+        let last = lost.then(|| Answer { n: self.last.get(), ..Default::default() });
+        self.side.heard().pop().filter(|_| !lost).or(last)
     }
 
     pub fn pid(&self) -> Option<u32> {
-        lock(&self.0).child.as_ref().map(Child::id)
-    }
-}
-
-impl Drop for Search {
-    fn drop(&mut self) {
-        let mut t = lock(&self.0);
-        t.over = true;
-        if let Some(c) = &mut t.child {
-            let _ = c.kill();
-        }
-    }
-}
-
-fn send(c: &mut Child, q: &Question) -> std::io::Result<()> {
-    let mut line = serde_json::to_vec(q)?;
-    line.push(b'\n');
-    c.stdin.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?.write_all(&line)
-}
-
-/// Arranca el proceso y recoge lo que conteste hasta que termine.
-fn follow(talk: &Mutex<Talk>, exe: PathBuf, wake: &impl Fn()) {
-    let mut c = Command::new(exe);
-    c.arg(ORDER).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let Ok(mut child) = c.creation_flags(CREATE_NO_WINDOW.0).spawn() else { return };
-    let Some(output) = child.stdout.take() else { return };
-    {
-        let mut t = lock(talk);
-        if t.over {
-            let _ = child.kill();
-            return;
-        }
-        if let Some(q) = t.early.take() {
-            let _ = send(&mut child, &q);
-        }
-        t.child = Some(child);
-    }
-    for line in BufReader::new(output).lines().map_while(Result::ok) {
-        if let Ok(a) = serde_json::from_str(&line) {
-            lock(talk).answer = Some(a);
-            wake();
-        }
+        self.side.pid()
     }
 }
 
@@ -155,26 +81,19 @@ pub fn serve() {
             }
         }
     });
-    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-        if let (Ok(q), Ok(mut slot)) = (serde_json::from_str(&line), next.0.lock()) {
+    side::listen(|q| {
+        if let Ok(mut slot) = next.0.lock() {
             *slot = Some(q);
             next.1.notify_one();
         }
-    }
+    });
     // Se cerró el inicio, o ya no hay Tessera. Sin esperar a una consulta atascada.
-    let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    side::leave();
 }
 
 /// Contesta en el acto con lo que empieza por lo escrito. Si queda sitio en la lista y nadie
 /// pregunta otra cosa, busca después en todos los nombres y contesta otra vez.
 fn reply(index: &mut Index, q: Question, nobody_asks: impl FnOnce() -> bool) -> std::io::Result<()> {
-    let say = |a: &Answer| {
-        let mut line = serde_json::to_vec(a)?;
-        line.push(b'\n');
-        let mut out = std::io::stdout().lock();
-        out.write_all(&line)?;
-        out.flush()
-    };
     let script = std::env::var_os("TESSERA_STATE_DIR").and_then(|_| paths::load::<Script>("archivos.json"));
     let off = script.as_ref().map_or_else(turned_off, |s| s.off);
     let mut look = |sql: Option<String>, ready: fn(&Script) -> (u64, &Vec<Found>)| match (&script, sql) {
@@ -190,10 +109,10 @@ fn reply(index: &mut Index, q: Question, nobody_asks: impl FnOnce() -> bool) -> 
     let found = present(&q.text, look(files::by_words(&q.text, &skip), |s| (s.wait_ms, &s.found)));
     let rest = files::anywhere(&q.text, &skip).filter(|_| !off && found.len() < SHOWN);
     let first = Answer { n: q.n, off, more: rest.is_some(), found };
-    say(&first)?;
+    side::tell(&first)?;
     if rest.is_some() && (q.now || nobody_asks()) {
         let rest = present(&q.text, look(rest, |s| (s.rest_ms, &s.rest)));
-        say(&Answer { more: false, found: files::join(first.found, rest), ..first })?;
+        side::tell(&Answer { more: false, found: files::join(first.found, rest), ..first })?;
     }
     Ok(())
 }

@@ -428,7 +428,7 @@ impl Board for Notices {
         v
     }
 
-    fn key(&mut self, k: Key, now: f64, moves: bool) -> Vec<Do> {
+    fn key(&mut self, k: Key, now: f64, _moves: bool) -> Vec<Do> {
         let what = match (k, self.hand.on) {
             (Key::Escape, _) => return vec![Do::Close],
             (Key::More, Some(d)) => return vec![Do::Menu(d)],
@@ -441,15 +441,9 @@ impl Board for Notices {
             (_, on) => {
                 // Lo primero que se marca es un aviso, y no el botón que los borra todos.
                 let first = self.rows().into_iter().filter(|r| r.1).find_map(|r| r.0.card());
-                let place = match first.filter(|_| on.is_none() && !matches!(k, Key::Previous | Key::End)) {
-                    Some(id) => {
-                        self.hand.on = Some(Dial::Note(Note::Open(id)));
-                        self.hand.place()
-                    }
-                    None => self.hand.go(k),
-                };
-                if let Some((top, bottom)) = place {
-                    self.stage.list.reveal(top, bottom, now, moves);
+                match first.filter(|_| on.is_none() && !matches!(k, Key::Previous | Key::End)) {
+                    Some(id) => self.hand.on = Some(Dial::Note(Note::Open(id))),
+                    None => _ = self.hand.go(k),
                 }
                 self.stage.follow = true;
                 return vec![];
@@ -612,6 +606,14 @@ pub(crate) mod tests {
         assert!(!ids(&n).contains(&8));
         n.hear(Tell::Notices(Some(some())), 4.0 + PATIENCE + 0.1);
         assert!(ids(&n).contains(&8));
+        // De un programa que ya no tiene ninguno no queda nada.
+        n.hear(Tell::Notices(Some(some()[..6].to_vec())), 15.0);
+        n.sweep(|_| false);
+        assert!(!n.rows().iter().any(|r| r.0 == Row::Name(of("Chat"))));
+        assert_eq!(seen(&n), piles(&[("Correo", &[1, 2, 3]), ("Reloj", &[6])]));
+        n.hear(Tell::Notices(Some(some()[5..6].to_vec())), 15.0);
+        n.sweep(|_| false);
+        assert_eq!(seen(&n), piles(&[("Reloj", &[6])]));
         // Uno que cambia se ve cambiado.
         let mut all = some();
         all[5].title = "Otra cosa".into();
@@ -684,6 +686,8 @@ pub(crate) mod tests {
         assert_eq!(ago(stamp(&midnight) - 1200, &midnight, true), "20 min");
         // Una fecha imposible no rompe nada.
         assert_eq!(ago(i64::MIN, &t, true), "");
+        let first = Time { year: 1970, month: 1, day: 2, weekday: 5, hour: 1, minute: 2, second: 3 };
+        assert_eq!(stamp(&first), 86_400 + 3723);
     }
 
     #[test]

@@ -37,6 +37,7 @@ pub mod recovery;
 pub mod region;
 pub mod replace;
 pub mod sample;
+pub mod side;
 pub mod stage;
 pub mod steam;
 pub mod surface;

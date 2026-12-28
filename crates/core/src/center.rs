@@ -278,10 +278,23 @@ pub enum Who {
     Voice(String),
 }
 
+/// El panel que se ha abierto.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Watch {
+    /// Los avisos.
+    Notices,
+    /// El centro de control: el nombre de la pantalla de la que se quiere el brillo, si se quiere, y los
+    /// píxeles que mide la carátula.
+    Center { screen: Option<String>, cover: u32 },
+}
+
 /// Lo que se le pide al otro proceso.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Ask {
+    /// Lo primero: qué tiene que contar.
+    Watch(Watch),
     Energy(Energy),
     Wifi(bool),
     Bluetooth(bool),
@@ -302,6 +315,47 @@ pub enum Ask {
     Dismiss(Vec<u32>),
 }
 
+/// Lo que hace falta hacer de lo que se ha pedido mientras se hacía otra cosa. De una barra que se
+/// arrastra, solo hasta dónde ha llegado.
+pub fn latest(asks: Vec<Ask>) -> Vec<Ask> {
+    let mut all: Vec<Ask> = vec![];
+    for a in asks {
+        // Pasar dos canciones son dos, y cada aviso es uno.
+        if !matches!(a, Ask::Media(_) | Ask::Dismiss(_)) {
+            all.retain(|b| !alike(b, &a));
+        }
+        all.push(a);
+    }
+    all
+}
+
+/// La carátula de lo que suena, cuadrada: cuatro bytes por punto, como los quiere Windows, escritos en
+/// hexadecimal.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Cover {
+    pub side: u32,
+    dots: String,
+}
+
+impl Cover {
+    pub fn new(side: u32, dots: &[u8]) -> Self {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digits = dots.iter().flat_map(|b| [b >> 4, b & 15]);
+        Self { side, dots: digits.map(|d| HEX[d as usize] as char).collect() }
+    }
+
+    /// Ninguno si no están todos los puntos.
+    pub fn dots(&self) -> Option<Vec<u8>> {
+        let digit = |c: &u8| (*c as char).to_digit(16);
+        let byte = |[high, low]: &[u8; 2]| Some((digit(high)? << 4 | digit(low)?) as u8);
+        let long = u64::from(self.side).pow(2).checked_mul(8)?;
+        if long == 0 || self.dots.len() as u64 != long {
+            return None;
+        }
+        self.dots.as_bytes().as_chunks().0.iter().map(byte).collect()
+    }
+}
+
 /// Lo que cuenta.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -316,6 +370,8 @@ pub enum Tell {
     Light(Option<f32>),
     Sound(Sound),
     Playing(Option<Playing>),
+    /// Aparte, porque llega después y ocupa mucho más.
+    Cover(Option<Cover>),
     /// Los avisos que hay. Ninguno si Windows no deja leerlos.
     Notices(Option<Vec<Notice>>),
     /// Eso no se pudo hacer.
@@ -835,7 +891,7 @@ impl Board for Center {
                 self.known.sound = s;
             }
             Tell::Playing(p) => self.known.playing = p,
-            Tell::Notices(_) => return,
+            Tell::Notices(_) | Tell::Cover(_) => return,
             Tell::Failed(a) => {
                 self.wishes.retain(|(w, _)| !alike(w, &a));
                 self.failed = Some((a, now));
@@ -855,7 +911,7 @@ impl Board for Center {
             Ask::Hush(Who::Voice(key), on) => k.sound.voices.iter().any(|v| v.key == *key && v.level.muted != *on),
             // Lo que cuentan de una barra puede ser de por donde ha pasado: se espera un rato.
             Ask::Light(_) | Ask::Level(..) => true,
-            Ask::Project(_) | Ask::Media(_) | Ask::Dismiss(_) => false,
+            Ask::Watch(_) | Ask::Project(_) | Ask::Media(_) | Ask::Dismiss(_) => false,
         });
     }
 
@@ -1161,6 +1217,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn de_lo_que_se_pide_muchas_veces_vale_lo_ultimo() {
+        let voice = |key: &str, at| Ask::Level(Who::Voice(key.into()), at);
+        let asks = vec![
+            Ask::Light(10.0),
+            voice("a", 1.0),
+            Ask::Media(Media::Next),
+            Ask::Light(20.0),
+            Ask::Dismiss(vec![1]),
+            voice("b", 2.0),
+            voice("a", 3.0),
+            Ask::Wifi(false),
+            Ask::Hush(Who::Mic, true),
+            Ask::Media(Media::Next),
+            Ask::Dismiss(vec![2]),
+            Ask::Hush(Who::Mic, false),
+            Ask::Level(Who::Mic, 4.0),
+        ];
+        // Pasar dos canciones son dos, y cada aviso es uno.
+        let want = [
+            Ask::Media(Media::Next),
+            Ask::Light(20.0),
+            Ask::Dismiss(vec![1]),
+            voice("b", 2.0),
+            voice("a", 3.0),
+            Ask::Wifi(false),
+            Ask::Media(Media::Next),
+            Ask::Dismiss(vec![2]),
+            Ask::Hush(Who::Mic, false),
+            Ask::Level(Who::Mic, 4.0),
+        ];
+        assert_eq!(latest(asks), want);
+        assert_eq!(latest(vec![]), []);
+        // Ajustar el volumen quita el silencio: el orden entre los dos cuenta.
+        let both = [Ask::Level(Who::Mic, 4.0), Ask::Hush(Who::Mic, true)];
+        assert_eq!(latest(both.to_vec()), both);
+    }
+
+    #[test]
+    fn la_caratula_va_y_vuelve() {
+        let dots: Vec<u8> = (0..3 * 3 * 4).map(|i| (i * 7) as u8).collect();
+        let c = Cover::new(3, &dots);
+        assert_eq!(c.dots(), Some(dots.clone()));
+        assert_eq!(c.dots.len(), 72);
+        // Con menos puntos de los que dice, o con algo que no son puntos, no es una carátula.
+        for (side, text) in
+            [(3, &c.dots[..70]), (4, &c.dots[..]), (1, "0011223g"), (1, "+1223344"), (1, "ñandúes"), (0, "")]
+        {
+            assert_eq!(Cover { side, dots: text.into() }.dots(), None, "{side} {text}");
+        }
+        assert_eq!(Cover { side: u32::MAX, dots: String::new() }.dots(), None);
+    }
+
+    #[test]
     fn lo_que_este_equipo_no_tiene_no_sale() {
         let c = center();
         let tiles: Vec<Tile> = c.buttons(0.0).iter().map(|b| b.tile).collect();
@@ -1387,6 +1496,26 @@ pub(crate) mod tests {
 
     fn with_tiles(tiles: &[Tile]) -> Center {
         Center { tiles: tiles.into(), ..full() }
+    }
+
+    #[test]
+    fn mover_una_barra_no_alarga_lo_demas_que_se_espera() {
+        let mut c = loaded();
+        c.click(Dial::Tile(Tile::Wifi), 1.0);
+        c.press(Dial::Light, 0.1, 5.0);
+        c.release(5.5);
+        assert_eq!((c.wifi(0.9 + PATIENCE), c.wifi(1.1 + PATIENCE)), (Some(false), Some(true)));
+    }
+
+    #[test]
+    fn lo_que_no_es_del_boton_va_aparte_en_su_menu() {
+        let c = full();
+        for (tile, own) in [(Tile::Energy, 3), (Tile::Dark, 0)] {
+            let all = c.menu(Dial::Tile(tile), 0.0);
+            let lines: Vec<usize> = (0..all.len()).filter(|i| matches!(all[*i].does, menu::Does::Line)).collect();
+            assert_eq!(lines.last(), Some(&(all.len() - 2)), "{tile:?}: el de elegir los botones");
+            assert!(own == 0 || lines[0] == own, "{tile:?}: {lines:?}");
+        }
     }
 
     /// Lo que hay en un menú, sin los submenús: el texto y lo que hace, y si está puesto.
