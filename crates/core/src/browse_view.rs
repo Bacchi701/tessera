@@ -101,7 +101,8 @@ pub fn parts(b: &Browse, kit: &Kit) -> Parts {
     }
     let has_heads = t.form.view == View::Rows && *t.source() != Place::Home && t.trouble.is_none();
     let heads = if has_heads { HEADS.min(high) } else { 0.0 };
-    p.list = RectF::new(p.side.w + GAP, kit.snap(top + heads), w - p.side.w - GAP - BAR, high - heads);
+    let y = kit.snap(top + heads);
+    p.list = RectF::new(p.side.w + GAP, y, w - p.side.w - GAP - BAR, p.status.y - y);
     p.heads = RectF { y: top, h: heads, ..p.list };
     p.down = RectF::new(w - BAR, p.list.y, BAR, p.list.h);
     p
@@ -183,16 +184,20 @@ pub(crate) fn name_place(b: &Browse, i: usize, p: &Parts, kit: &Kit) -> RectF {
     RectF { w: c.name.x + wide + GAP - c.whole.x, ..c.whole }
 }
 
+/// Dónde se cambia un nombre, contando desde el principio de la lista.
+pub(crate) fn name_spot(b: &Browse, p: &Parts) -> Option<RectF> {
+    let c = cell(b, b.find(&b.naming.as_ref()?.name)?, columns(b, p)[0].1.w);
+    if b.tab().form.view == View::Rows {
+        return Some(c.name);
+    }
+    let wide = c.name.w.max(EDIT).min(p.list.w - 2.0 * GAP);
+    let x = (c.whole.x + (c.whole.w - wide) / 2.0).min(p.list.w - GAP - wide).max(GAP);
+    Some(RectF::new(x, c.name.y - 2.0, wide, LINE + 6.0))
+}
+
 /// El renglón en el que se cambia un nombre, si se ve.
 pub(crate) fn name_line(b: &Browse, p: &Parts, kit: &Kit) -> Option<RectF> {
-    let c = cell(b, b.find(&b.naming.as_ref()?.name)?, columns(b, p)[0].1.w);
-    let mut r = c.name;
-    if b.tab().form.view != View::Rows {
-        let wide = r.w.max(EDIT).min(p.list.w - 2.0 * GAP);
-        let x = (c.whole.x + (c.whole.w - wide) / 2.0).min(p.list.w - GAP - wide).max(GAP);
-        r = RectF::new(x, r.y - 2.0, wide, LINE + 6.0);
-    }
-    let by = b.tab().roll.at(kit.now, kit.scale);
+    let (r, by) = (name_spot(b, p)?, b.tab().roll.at(kit.now, kit.scale));
     let line = row(&RectF::new(p.list.x + r.x, p.list.y + r.y - by, r.w, r.h), (0.0, 0.0), kit);
     (line.y >= p.list.y && line.bottom() <= p.list.bottom()).then_some(line)
 }
@@ -741,8 +746,8 @@ fn tools(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
     let caps =
         [("cut", Act::Cut), ("copy", Act::Copy), ("paste", Act::Paste), ("rename", Act::Rename), ("delete", Act::Bin)];
     // Un símbolo, lo que dice y la flecha de que sale un menú.
-    let bare = 8.0 + 16.0 + 4.0 + 10.0 + 6.0;
-    let texts = menus.each_ref().map(|m| v.wide(m.1, 13.0) + 6.0);
+    let bare = 8.0 + 16.0 + 6.0 + 10.0 + 6.0;
+    let texts = menus.each_ref().map(|m| v.wide(m.1, 13.0) + 4.0);
     let rest = 2.0 * GAP + 3.0 * (bare + 4.0) + 6.0 * (CAP + 4.0) + 2.0 * APART;
     let says = rest + texts.iter().sum::<f32>() <= p.tools.w;
     let (mut x, y) = (GAP, p.tools.y + (TOOLS - CAP) / 2.0);
@@ -842,5 +847,997 @@ fn hints(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
         v.click(own, Act::Hint(i));
         v.symbol(RectF::new(own.x + 6.0, own.y, 16.0, own.h), "folder", 13.0, k.dim);
         v.text(RectF::new(own.x + 28.0, own.y, own.w - 34.0, own.h), route::name(path), 13.0, k.text, Align::Left);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browse::tests::{Desk, Thing, at};
+    use crate::browse::{Art, Picture};
+    use crate::browse_prefs::Prefs;
+    use crate::command::Command;
+    use crate::folder::HIDDEN;
+    use crate::panels::tests::paints;
+    use crate::panels::{Look, SYMBOLS, symbol};
+    use crate::ui::{Flow, Hit};
+
+    const ROOMS: [(f32, f32); 6] = [MIN, (519.0, 400.0), (520.0, 900.0), (760.0, 330.0), SIZE, (1920.0, 1040.0)];
+    const DAY: i64 = 864_000_000_000;
+    const TREE: &str = r"C:\Users\yo\Documents\Trabajo";
+
+    /// Una carpeta con un poco de todo. De cada cosa: cómo se llama, lo que mide, hace cuántos días que se
+    /// cambió y sus marcas.
+    fn full() -> Desk {
+        let mut d = Desk::new(TREE, "");
+        // Con un color distinto en cada cosa.
+        d.look = Box::leak(Box::new(Look { danger: Color { r: 250, g: 0, b: 0, a: 255 }, ..paints() }));
+        let today = d.kit().clock.today.number();
+        for (name, size, ago, bits) in [
+            ("Facturas/", 0, 1, 0),
+            ("Proyecto/", 0, 40, 0),
+            ("acta.docx", 48_213, 0, 0),
+            ("apuntes 2.pdf", 3_812_441, 1, AWAY),
+            ("apuntes 10.pdf", 5_812_441, 9, 0),
+            ("oculto.txt", 81, 300, HIDDEN),
+            ("un nombre larguísimo que no cabe en la columna del nombre de ninguna manera.mp3", 812, 0, 0),
+        ] {
+            let (own, is_folder) = name.strip_suffix('/').map_or((name, false), |n| (n, true));
+            let changed = (today - ago) * DAY + DAY / 3;
+            d.put(&format!(r"{TREE}\{own}"), Thing { is_folder, size, changed, bits, odd: false });
+        }
+        d.arrive();
+        d
+    }
+
+    fn whole(d: &Desk) -> Parts {
+        parts(&d.b, &d.kit())
+    }
+
+    /// Un texto que se ve, por dónde y de qué color. Lo que corta una lista, ya cortado.
+    #[derive(Clone, Debug)]
+    struct Word {
+        text: String,
+        at: RectF,
+        color: Color,
+        align: Align,
+    }
+
+    /// Por dónde se ve algo. Lo de una lista está contado desde su principio.
+    fn seen(within: &Option<Scroll>, r: &RectF) -> Option<RectF> {
+        within.map_or(Some(*r), |l| RectF { y: r.y - l.by, ..*r }.common(&l.clip))
+    }
+
+    /// Lo que se lee, y los símbolos por su nombre.
+    fn read(s: &Scene) -> (Vec<Word>, Vec<Word>) {
+        const SIGNS: [&str; 39] = [
+            "add", "above", "back", "close", "cloud", "copy", "cut", "delete", "desktop", "details", "disk", "down",
+            "download", "file", "folder", "forward", "home", "layout", "left", "more", "music", "network", "paste",
+            "photo", "refresh", "rename", "right", "search", "swap", "up", "video", "window", "check", "terminal",
+            "pin", "unpin", "undo", "redo", "info",
+        ];
+        let (mut words, mut signs, mut within) = (vec![], vec![], None::<Scroll>);
+        for o in &s.ops {
+            match o {
+                Op::Scroll(l) => within = *l,
+                Op::Text { rect, text, font, color, flow } if !text.is_empty() => {
+                    let Some(at) = seen(&within, rect) else { continue };
+                    // Lo que se escribe en un campo va en renglones.
+                    let align = if let Flow::Line(align) = *flow { align } else { Align::Left };
+                    if font.family == SYMBOLS {
+                        let name = SIGNS.iter().find(|n| symbol(n).map(String::from).as_ref() == Some(text));
+                        let text = name.unwrap_or_else(|| panic!("{rect:?}")).to_string();
+                        signs.push(Word { text, at, color: *color, align });
+                    } else {
+                        words.push(Word { text: text.clone(), at, color: *color, align });
+                    }
+                }
+                _ => {}
+            }
+        }
+        (words, signs)
+    }
+
+    fn words(d: &mut Desk) -> Vec<Word> {
+        read(&d.draw().0).0
+    }
+
+    /// Los símbolos que hay en un sitio.
+    fn signs(d: &mut Desk, r: RectF) -> Vec<String> {
+        let all = read(&d.draw().0).1;
+        all.into_iter().filter(|w| r.contains(w.at.x + w.at.w / 2.0, w.at.y + w.at.h / 2.0)).map(|w| w.text).collect()
+    }
+
+    fn word(d: &mut Desk, text: &str) -> Word {
+        let all = words(d);
+        let own = all.iter().find(|w| w.text == text);
+        own.unwrap_or_else(|| panic!("no se lee «{text}» en {:?}", texts(&all))).clone()
+    }
+
+    fn texts(all: &[Word]) -> Vec<&str> {
+        all.iter().map(|w| w.text.as_str()).collect()
+    }
+
+    /// Lo que se lee en un sitio, un renglón por altura.
+    fn lines(d: &mut Desk, r: RectF) -> Vec<String> {
+        let mut out: Vec<(f32, String)> = vec![];
+        for w in words(d).into_iter().filter(|w| r.contains(w.at.x + 1.0, w.at.y + w.at.h / 2.0)) {
+            let y = w.at.y + w.at.h / 2.0;
+            match out.iter_mut().find(|l| (l.0 - y).abs() < 1.0) {
+                Some(l) => l.1 += &format!(" | {}", w.text),
+                None => out.push((y, w.text)),
+            }
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out.into_iter().map(|l| l.1).collect()
+    }
+
+    fn list_says(d: &mut Desk) -> Vec<String> {
+        let p = whole(d);
+        lines(d, p.list)
+    }
+
+    /// Los recuadros de un color, por donde se ven.
+    fn boxes(d: &mut Desk, c: Color) -> Vec<RectF> {
+        let (s, mut within, mut out) = (d.draw().0, None::<Scroll>, vec![]);
+        for o in &s.ops {
+            match o {
+                Op::Scroll(l) => within = *l,
+                Op::Rect { rect, color, .. } if *color == c => out.extend(seen(&within, rect)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn edges(d: &mut Desk, c: Color) -> Vec<RectF> {
+        let edge = |o: &Op| match o {
+            Op::Edge { rect, light, .. } if light[0] == c => Some(*rect),
+            _ => None,
+        };
+        d.draw().0.ops.iter().filter_map(edge).collect()
+    }
+
+    /// Lo que se puede pulsar en un sitio, sin lo que esté debajo de otra cosa.
+    fn acts(d: &mut Desk, r: RectF) -> Vec<Act> {
+        let (s, acts) = d.draw();
+        let own = |(i, h): (usize, &Hit)| {
+            let at = h.seen()?;
+            let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0);
+            let Command::Pick(n) = h.command else { return None };
+            (r.contains(x, y) && s.at(x, y) == Some(i)).then(|| acts[n].clone())
+        };
+        s.hits.iter().enumerate().filter_map(own).collect()
+    }
+
+    // ---------------------------------------------------------------- que quepa
+
+    /// Con todo lo que puede haber a la vista, en todos los tamaños: nada se sale y ningún texto tapa a otro.
+    #[test]
+    fn todo_cabe() {
+        type Ready = fn(&mut Desk);
+        let all: [(&str, Ready); 17] = [
+            ("filas", |_| {}),
+            ("todas las columnas", |d| d.act(Act::Column(By::Made))),
+            ("grupos", |d| d.act(Act::Group(Some(By::Changed)))),
+            ("iconos pequeños", |d| d.act(Act::View(View::Icons(48)))),
+            ("iconos enormes", |d| d.act(Act::View(View::Icons(256)))),
+            ("sin panel", |d| d.act(Act::Side)),
+            ("panel ancho", |d| d.b.prefs.wide(480.0)),
+            ("un nombre", |d| d.keys("end f2")),
+            ("el nombre de un icono", |d| {
+                d.act(Act::View(View::Icons(48)));
+                d.keys("end f2");
+            }),
+            ("la dirección", |d| {
+                d.key("ctrl+l");
+                d.write(r"C:\Users\yo\D");
+            }),
+            ("buscar", |d| {
+                d.key("ctrl+f");
+                d.write("nada que se llame así de largo");
+            }),
+            ("un aviso", |d| {
+                let text = "Un aviso con mucho que contar, que no cabe en un renglón ni en dos de los que hay".into();
+                d.b.tell(text, Some(("Deshacer", Act::Undo)), d.now);
+            }),
+            ("muchas pestañas", |d| {
+                (0..12).for_each(|_| d.act(Act::New));
+                d.wait(1.0);
+            }),
+            ("el inicio", |d| {
+                d.recent = (0..9).map(|i| format!(r"{TREE}\un nombre larguísimo, el {i}.txt")).collect();
+                d.go("");
+            }),
+            ("no está", |d| d.go(r"C:\una\que no está")),
+            ("no se puede abrir", |d| {
+                d.broken.insert(TREE.into(), Trouble::Other("Lo que dice Windows, que puede ser largo.".into()));
+                d.act(Act::Again);
+            }),
+            ("abriendo", |d| {
+                d.slow = true;
+                d.go(r"C:\Users\yo");
+                d.wait(0.5);
+            }),
+        ];
+        for room in ROOMS {
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                for (name, ready) in &all {
+                    let mut d = full();
+                    (d.room, d.scale) = (room, scale);
+                    d.step();
+                    ready(&mut d);
+                    // Sale si la prueba falla.
+                    eprintln!("{name}, {room:?}, {scale}");
+                    let (s, _) = d.draw();
+                    // Lo que va por encima sí tapa.
+                    let is_over = ["un nombre", "el nombre de un icono", "la dirección", "un aviso"].contains(name);
+                    let (all, signs) = read(&s);
+                    for (i, a) in all.iter().enumerate().filter(|_| !is_over) {
+                        assert!(
+                            all[i + 1..].iter().all(|b| !a.at.inset(0.5).meets(&b.at.inset(0.5))),
+                            "{a:?}: {all:?}"
+                        );
+                        assert!(signs.iter().all(|b| !a.at.inset(0.5).meets(&b.at.inset(0.5))), "{a:?}: {signs:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cada_parte_en_su_sitio() {
+        let is_in = |a: &RectF, b: &RectF| {
+            a.x >= b.x && a.y >= b.y && a.right() <= b.right() && a.bottom() <= b.bottom() && a.w > 50.0
+        };
+        for room in ROOMS {
+            for (scale, wide) in [(1.0, 140.0), (1.25, 200.0), (1.5, 333.0), (2.0, 480.0)] {
+                let mut d = full();
+                (d.room, d.scale) = (room, scale);
+                d.b.prefs.wide(wide);
+                let p = whole(&d);
+                let all = [p.strip, p.path, p.find, p.tools, p.side, p.heads, p.list, p.down, p.status];
+                for (i, a) in all.iter().enumerate() {
+                    assert!(all[i + 1..].iter().all(|b| !a.meets(b)), "{i} en {room:?}: {p:?}");
+                }
+                assert!(is_in(&p.address, &p.path) && is_in(&p.seek, &p.find), "{room:?}: {p:?}");
+                assert_eq!(p.side.w > 0.0, room.0 >= WITH_SIDE, "{room:?}");
+                assert!(p.list.w >= LEAST - GAP - BAR && p.list.h > 60.0, "{room:?}: {p:?}");
+                assert!((p.side.w - wide.min(room.0 - LEAST)).abs() < 1.0 || p.side.w == 0.0, "{room:?}: {p:?}");
+                assert_eq!((p.status.bottom(), p.down.right(), p.find.right()), (room.1, room.0, room.0 - GAP));
+            }
+        }
+        // El inicio y los iconos no tienen columnas: la lista empieza más arriba.
+        let mut d = full();
+        assert_eq!((whole(&d).heads.h, whole(&d).list.y), (HEADS, 150.0));
+        d.act(Act::View(View::Icons(96)));
+        assert_eq!((whole(&d).heads.h, whole(&d).list.y), (0.0, 120.0));
+        d.go("");
+        assert_eq!(whole(&d).heads.h, 0.0);
+        // Ni la que no se puede ver.
+        d.go(r"C:\no está");
+        assert_eq!(whole(&d).heads.h, 0.0);
+    }
+
+    // ---------------------------------------------------------------- las columnas
+
+    #[test]
+    fn las_columnas_que_caben() {
+        let mut d = full();
+        let all = |d: &Desk| {
+            let all = columns(&d.b, &whole(d));
+            let list = whole(d).list;
+            assert_eq!((all[0].1.x, all.last().unwrap().1.right()), (list.x, list.right()));
+            assert!(all.windows(2).all(|c| c[0].1.right() == c[1].1.x), "{all:?}");
+            all.iter().map(|c| (c.0, c.1.w)).collect::<Vec<_>>()
+        };
+        let (name, changed, kind, size) = (By::Name, (By::Changed, 150.0), (By::Kind, 160.0), (By::Size, 90.0));
+        assert_eq!(all(&d), [(name, 380.0), changed, kind, size]);
+        // Si no caben, se quitan las últimas.
+        d.room.0 = 760.0;
+        assert_eq!(all(&d), [(name, 230.0), changed, kind]);
+        d.room.0 = 420.0;
+        assert_eq!(all(&d), [(name, 250.0), changed]);
+        d.room.0 = 1200.0;
+        d.act(Act::Column(By::Made));
+        assert_eq!(all(&d), [(name, 430.0), changed, kind, size, (By::Made, 150.0)]);
+        for by in COLUMNS {
+            d.b.prefs.columns.change(by, |c| c.on = false);
+        }
+        assert_eq!(all(&d), [(name, 980.0)]);
+    }
+
+    #[test]
+    fn los_titulos_de_las_columnas() {
+        let mut d = full();
+        let heads = whole(&d).heads;
+        assert_eq!(lines(&mut d, heads), ["Nombre | Modificado | Tipo | Tamaño"]);
+        // La flecha, al lado del que manda y hacia donde va.
+        let mark = |d: &mut Desk| {
+            let own = signs(d, heads);
+            let all = read(&d.draw().0).1;
+            let at = all.into_iter().find(|w| heads.contains(w.at.x, w.at.y + 1.0)).unwrap().at;
+            let near = words(d).into_iter().filter(|w| heads.contains(w.at.x, w.at.y + 1.0));
+            let beside = near.min_by(|a, b| {
+                let far = |w: &Word| (at.x - w.at.right()).abs();
+                far(a).total_cmp(&far(b))
+            });
+            (own, beside.unwrap().text)
+        };
+        assert_eq!(mark(&mut d), (vec!["up".into()], "Nombre".into()));
+        for (by, sign, text) in [
+            (By::Name, "down", "Nombre"),
+            (By::Changed, "down", "Modificado"),
+            (By::Size, "down", "Tamaño"),
+            (By::Size, "up", "Tamaño"),
+            (By::Kind, "up", "Tipo"),
+        ] {
+            d.click(Act::Sort(by));
+            assert_eq!(mark(&mut d), (vec![sign.into()], text.into()), "{by:?}");
+            d.wait(1.0);
+        }
+        let look = d.look;
+        assert_eq!((word(&mut d, "Tipo").color, word(&mut d, "Nombre").color), (look.text, look.dim));
+        // Entre dos hay un borde del que tirar, salvo a la izquierda de la primera.
+        let own = acts(&mut d, heads);
+        let (sort, edge) = (Act::Sort, Act::Edge);
+        #[rustfmt::skip]
+        let all = [
+            sort(By::Name), sort(By::Changed), sort(By::Kind), sort(By::Size),
+            edge(By::Changed), edge(By::Kind), edge(By::Size),
+        ];
+        assert_eq!(own, all);
+        let r = d.find(&Act::Edge(By::Kind)).unwrap();
+        assert_eq!(r.x + r.w / 2.0, columns(&d.b, &whole(&d))[2].1.x);
+    }
+
+    // ---------------------------------------------------------------- la lista
+
+    #[test]
+    fn lo_que_dice_cada_fila() {
+        let mut d = full();
+        d.act(Act::Hidden);
+        let own = [
+            "Facturas | Ayer, 8:00 | Carpeta de archivos",
+            "Proyecto | 18/11/2026 8:00 | Carpeta de archivos",
+            "acta.docx | Hoy, 8:00 | Archivo DOCX | 48 KB",
+            "apuntes 2.pdf | Ayer, 8:00 | Archivo PDF | 3,6 MB",
+            "apuntes 10.pdf | 19/12/2026 8:00 | Archivo PDF | 5,5 MB",
+            "oculto.txt | 3/3/2026 8:00 | Documento de texto | 1 KB",
+            "un nombre larguísimo que no cabe en la columna del nombre de ninguna manera.mp3 | Hoy, 8:00 | \
+             Archivo MP3 | 1 KB",
+        ];
+        assert_eq!(list_says(&mut d), own);
+        assert_eq!(word(&mut d, "48 KB").align, Align::Right);
+        // Cada cosa, debajo de su título.
+        let all = columns(&d.b, &whole(&d));
+        for (text, n) in [("acta.docx", 0), ("Hoy, 8:00", 1), ("Archivo DOCX", 2), ("48 KB", 3)] {
+            let (at, own) = (word(&mut d, text).at, all[n].1);
+            assert!(at.x >= own.x && at.right() <= own.right(), "{text}: {at:?} {own:?}");
+        }
+        // Sin extensiones, menos las de los tipos que no se conocen, y en otra lengua.
+        d.act(Act::Exts);
+        d.b.here.spanish = false;
+        let all = list_says(&mut d);
+        let own = [
+            "Facturas | Yesterday, 8:00 | Carpeta de archivos",
+            "acta.docx | Today, 8:00 | Archivo DOCX | 48 KB",
+            "oculto | 3/3/2026 8:00 | Documento de texto | 1 KB",
+        ];
+        assert_eq!([0, 2, 5].map(|i| all[i].as_str()), own);
+        // De lo que no se sabe la fecha no se dice nada.
+        d.put(&format!(r"{TREE}\0.txt"), Thing::default());
+        d.arrive();
+        assert_eq!(list_says(&mut d)[2], "0 | Documento de texto | 0 KB");
+    }
+
+    #[test]
+    fn lo_elegido_y_el_borde() {
+        let mut d = full();
+        let k = d.look;
+        let (lively, still, edge) = (k.accent.faded(0.28), k.text.faded(0.12), k.text.faded(0.4));
+        let at = |d: &mut Desk, i| d.find(&Act::Item(i)).unwrap();
+        d.key("home");
+        // De uno solo no hace falta borde.
+        let one = at(&mut d, 0);
+        assert_eq!((boxes(&mut d, lively), edges(&mut d, edge)), (vec![one], vec![]));
+        d.keys("shift+down");
+        let two = [one, at(&mut d, 1)];
+        assert_eq!((boxes(&mut d, lively), edges(&mut d, edge)), (two.to_vec(), vec![two[1]]));
+        d.keys("ctrl+down");
+        let third = at(&mut d, 2);
+        assert_eq!((boxes(&mut d, lively), edges(&mut d, edge)), (two.to_vec(), vec![third]));
+        // Con la ventana detrás o el teclado en otra parte, apagado y sin borde.
+        d.b.front = false;
+        assert_eq!((boxes(&mut d, lively), edges(&mut d, edge)), (vec![], vec![]));
+        assert_eq!(boxes(&mut d, still)[..2], two);
+        d.b.front = true;
+        d.key("ctrl+f");
+        assert_eq!((boxes(&mut d, lively), boxes(&mut d, still)[..2].to_vec()), (vec![], two.to_vec()));
+        d.key("tab");
+        assert_eq!(boxes(&mut d, lively), two);
+        // Mientras se cambia el nombre, sigue vivo.
+        d.keys("home f2");
+        assert_eq!(boxes(&mut d, lively).first(), Some(&one));
+    }
+
+    #[test]
+    fn lo_cortado_y_lo_oculto_se_ven_menos() {
+        let mut d = full();
+        d.act(Act::Hidden);
+        let k = d.look;
+        assert_eq!(word(&mut d, "acta.docx").color, k.text);
+        assert_eq!(word(&mut d, "oculto.txt").color, k.text.faded(0.5));
+        d.b.set_copied(&[format!(r"{TREE}\acta.docx")], true);
+        assert_eq!(
+            (word(&mut d, "acta.docx").color, word(&mut d, "48 KB").color),
+            (k.text.faded(0.5), k.dim.faded(0.5))
+        );
+        // Lo que solo se copia, no.
+        d.b.set_copied(&[], true);
+        assert_eq!(word(&mut d, "acta.docx").color, k.text);
+    }
+
+    #[test]
+    fn lo_que_esta_solo_en_la_nube() {
+        let mut d = full();
+        let clouds = |d: &mut Desk| {
+            let list = whole(d).list;
+            let all = read(&d.draw().0).1.into_iter();
+            all.filter(|w| w.text == "cloud" && list.contains(w.at.x + 1.0, w.at.y + 1.0))
+                .map(|w| w.at)
+                .collect::<Vec<_>>()
+        };
+        let r = d.find(&Act::Item(3)).unwrap();
+        let [own] = clouds(&mut d)[..] else { panic!() };
+        assert!(r.contains(own.x, own.y + own.h / 2.0));
+        // El nombre le deja su sitio.
+        assert!(word(&mut d, "apuntes 2.pdf").at.right() <= own.x);
+        assert!(word(&mut d, "acta.docx").at.right() > own.x);
+        d.act(Act::View(View::Icons(96)));
+        assert_eq!(clouds(&mut d).len(), 1);
+    }
+
+    #[test]
+    fn los_grupos_con_su_titulo() {
+        let mut d = full();
+        d.act(Act::Group(Some(By::Changed)));
+        let all = list_says(&mut d);
+        let heads: Vec<_> = all.iter().filter(|l| !l.contains('|')).map(String::as_str).collect();
+        assert_eq!(heads.first(), Some(&"Hoy"), "{all:?}");
+        assert_eq!(heads.len(), d.b.tab().shown.groups.len());
+        // Al bajar, el que ya no se ve no se pinta.
+        d.room.1 = 300.0;
+        d.key("end");
+        let all = list_says(&mut d);
+        assert!(!all.contains(&"Hoy".to_string()), "{all:?}");
+    }
+
+    #[test]
+    fn los_iconos() {
+        let mut d = full();
+        d.act(Act::View(View::Icons(96)));
+        // El nombre, en dos renglones como mucho.
+        let all = words(&mut d);
+        let list = whole(&d).list;
+        let long: Vec<_> = all.iter().filter(|w| list.contains(w.at.x, w.at.y) && w.text.contains("larg")).collect();
+        assert_eq!(long.len(), 1);
+        let r = d.find(&Act::Item(5)).unwrap();
+        let own: Vec<_> = all.iter().filter(|w| r.contains(w.at.x + 1.0, w.at.y + 1.0)).collect();
+        assert_eq!(own.len(), 2);
+        assert!(own[1].text.ends_with('…') && own.iter().all(|w| w.align == Align::Center), "{own:?}");
+        // Ni fechas ni tamaños.
+        assert!(!all.iter().any(|w| w.text.contains("KB") && list.contains(w.at.x, w.at.y)));
+        assert_eq!(signs(&mut d, r), ["file"]);
+        let r = d.find(&Act::Item(0)).unwrap();
+        assert_eq!(signs(&mut d, r), ["folder"]);
+    }
+
+    /// La imagen de cada cosa, si ya se tiene: en medio del hueco de su icono y con su forma.
+    #[test]
+    fn las_imagenes() {
+        /// De los archivos, apaisadas. En el número va por quién se ha preguntado.
+        struct Wide;
+        impl Art for Wide {
+            fn of(&self, p: &Piece) -> Option<Picture> {
+                let far = if p.folder == Some(TREE) { 0 } else { 1_000_000 };
+                let image = far + p.side as u64 * 1000 + p.name.len() as u64;
+                (!p.is_folder).then_some(Picture { image, wide: 1.0, high: 0.5 })
+            }
+        }
+        let images = |d: &mut Desk| {
+            let own =
+                |o: &Op| if let Op::Image { rect, image, alpha } = o { Some((*rect, *image, *alpha)) } else { None };
+            d.draw().0.ops.iter().filter_map(own).collect::<Vec<_>>()
+        };
+        let mut d = full();
+        d.art = &Wide;
+        d.b.set_copied(&[format!(r"{TREE}\acta.docx")], true);
+        let (list, all) = (whole(&d).list, images(&mut d));
+        let row = d.find(&Act::Item(2)).unwrap();
+        let own = RectF::new(row.x + GAP, row.y + (row.h - 9.0) / 2.0, SMALL, 9.0);
+        assert_eq!((all.len(), all[0]), (4, (own, 18_009, 0.5)));
+        assert_eq!((all[1].1, all[1].2), (18_013, 1.0));
+        // Las carpetas, con su símbolo.
+        assert_eq!(signs(&mut d, list), ["folder", "folder", "cloud"]);
+        d.act(Act::View(View::Icons(96)));
+        let (all, cell) = (images(&mut d), d.find(&Act::Item(2)).unwrap());
+        let own = RectF::new(cell.x + (cell.w - 96.0) / 2.0, cell.y + 6.0 + 24.0, 96.0, 48.0);
+        assert_eq!(all[0], (own, 96_009, 0.5));
+        // En el inicio se pregunta por su ruta entera.
+        d.recent = vec![format!(r"{TREE}\acta.docx")];
+        d.go("");
+        let long = TREE.len() as u64 + 10;
+        assert_eq!(images(&mut d).into_iter().map(|i| i.1).collect::<Vec<_>>(), [1_040_000 + long]);
+    }
+
+    /// Por muchos que haya, cuesta lo mismo.
+    #[test]
+    fn solo_se_dibuja_lo_que_se_ve() {
+        let mut d = full();
+        for i in 0..5000 {
+            d.files.insert(format!(r"{TREE}\b{i}"), Thing::default());
+        }
+        d.arrive();
+        for view in [View::Rows, View::Icons(48)] {
+            d.act(Act::View(view));
+            for key in ["home", "end", "pageup"] {
+                d.key(key);
+                d.wait(1.0);
+                let (s, acts) = d.draw();
+                let all = acts.iter().filter(|a| matches!(a, Act::Item(_))).count();
+                let r = whole(&d).list;
+                let own = d.b.tab().spread.place(0);
+                let fit = ((r.h / own.h).ceil() + 1.0) * (r.w / own.w).floor().max(1.0);
+                assert!(all > 8 && all as f32 <= fit, "{all} con {view:?}: caben {fit}");
+                assert!(s.ops.len() < 80 + 12 * all, "{} para {all}", s.ops.len());
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- el inicio
+
+    #[test]
+    fn las_tarjetas_del_inicio() {
+        let mut d = full();
+        d.recent = vec![format!(r"{TREE}\acta.docx")];
+        d.go("");
+        let own = [
+            "Ancladas",
+            "Descargas | Documentos",
+            r"C:\Users\yo | C:\Users\yo",
+            "Unidades",
+            "Windows (C:) | Datos (D:)",
+            "40,0 GB libres de 100 GB | 5,00 GB libres de 100 GB",
+            "Recientes",
+            "acta.docx",
+            TREE,
+        ];
+        assert_eq!(list_says(&mut d), own);
+        let list = whole(&d).list;
+        assert_eq!(signs(&mut d, list), ["folder", "folder", "disk", "disk", "file"]);
+        // La barra de cada unidad dice lo que lleva ocupado, y se pone roja al llenarse.
+        let k = d.look;
+        let long = boxes(&mut d, k.text.faded(0.16)).iter().find(|r| r.h == 4.0).unwrap().w;
+        let bars = |d: &mut Desk, c| {
+            let all = boxes(d, c).into_iter().filter(|r| r.h == 4.0);
+            all.map(|r| (100.0 * r.w / long).round()).collect::<Vec<_>>()
+        };
+        assert_eq!((bars(&mut d, k.accent), bars(&mut d, k.danger)), (vec![60.0], vec![95.0]));
+        assert_eq!(boxes(&mut d, k.card).iter().filter(|r| list.contains(r.x + 1.0, r.y + 1.0)).count(), 5);
+        d.b.here.spanish = false;
+        assert!(list_says(&mut d).iter().any(|l| l.starts_with("40.0 GB free of 100 GB")), "{:?}", list_says(&mut d));
+    }
+
+    // ---------------------------------------------------------------- el panel de al lado
+
+    #[test]
+    fn el_panel_y_donde_se_esta() {
+        let mut d = full();
+        let p = whole(&d);
+        let own = ["Inicio", "Descargas", "Documentos", "OneDrive", "Windows (C:)", "Datos (D:)", "Red", "Papelera"];
+        assert_eq!(lines(&mut d, p.side), own);
+        assert_eq!(signs(&mut d, p.side), ["home", "download", "file", "cloud", "disk", "disk", "network", "delete"]);
+        let k = d.look;
+        let here = |d: &mut Desk| {
+            let own: Vec<_> =
+                boxes(d, k.text.faded(0.1)).into_iter().filter(|r| p.side.contains(r.x + 1.0, r.y + 1.0)).collect();
+            let all = words(d).into_iter().filter(|w| own.iter().any(|r| r.contains(w.at.x + 1.0, w.at.y + 1.0)));
+            all.map(|w| w.text).collect::<Vec<_>>()
+        };
+        assert_eq!(here(&mut d), Vec::<String>::new());
+        for (path, name) in [(r"C:\Users\yo\Documents", "Documentos"), ("", "Inicio"), (r"d:\", "Datos (D:)")] {
+            d.go(path);
+            assert_eq!(here(&mut d), [name]);
+        }
+        // Las barras de las unidades.
+        let bars = |d: &mut Desk, c| boxes(d, c).into_iter().filter(|r| r.h == 3.0).count();
+        assert_eq!((bars(&mut d, k.accent), bars(&mut d, k.danger)), (1, 1));
+        // El borde, en el que está el teclado.
+        d.keys("tab end");
+        let last = d.find(&Act::Windows("shell:RecycleBinFolder".into())).unwrap();
+        assert_eq!(edges(&mut d, k.text.faded(0.4)), [last]);
+        d.b.front = false;
+        assert_eq!(edges(&mut d, k.text.faded(0.4)), []);
+    }
+
+    #[test]
+    fn un_panel_que_no_cabe_se_puede_bajar() {
+        let mut d = full();
+        assert_eq!(d.find(&Act::SideBar), None);
+        d.room.1 = 330.0;
+        d.step();
+        let mark = |d: &Desk| mark(&d.b.side_roll, &whole(d).side_down, &d.kit());
+        let (first, p) = (mark(&d), whole(&d));
+        assert_eq!((first.y, d.find(&Act::SideBar).is_some()), (p.side.y, true));
+        let own = p.side.h / side_long(&d.b);
+        assert!((first.h / p.side.h - own).abs() < 0.01, "{first:?} {own}");
+        d.keys("tab end");
+        d.wait(1.0);
+        assert!((mark(&d).bottom() - p.side.bottom()).abs() < 0.01, "{:?}", mark(&d));
+        assert!(lines(&mut d, p.side).contains(&"Papelera".to_string()));
+    }
+
+    // ---------------------------------------------------------------- arriba
+
+    #[test]
+    fn el_camino_hasta_aqui() {
+        let mut d = full();
+        let path = |d: &mut Desk| {
+            let r = whole(d).path;
+            (lines(d, r).join(" "), acts(d, r))
+        };
+        let to = |p: &str| Act::To(at(p));
+        let own = |d: &mut Desk| path(d).1.into_iter().filter(|a| *a != Act::Blank).collect::<Vec<_>>();
+        assert_eq!(path(&mut d).0, "Windows (C:) | Users | yo | Documentos | Trabajo");
+        // A todas se puede ir, menos a la que se ve.
+        let all = [to(""), to(r"C:\"), to(r"C:\Users"), to(r"C:\Users\yo"), to(r"C:\Users\yo\Documents")];
+        assert_eq!(own(&mut d), all);
+        // Lo que no cabe se quita por el principio, y está en un menú.
+        d.room.0 = 680.0;
+        assert_eq!(path(&mut d).0, "yo | Documentos | Trabajo");
+        assert_eq!(own(&mut d), [to(""), Act::Menu(Menu::Path), to(r"C:\Users\yo"), to(r"C:\Users\yo\Documents")]);
+        d.room.0 = 420.0;
+        assert_eq!((path(&mut d).0, own(&mut d)), ("Trabajo".into(), vec![to(""), Act::Menu(Menu::Path)]));
+        d.room.0 = 1000.0;
+        d.go("");
+        assert_eq!((path(&mut d).0, own(&mut d)), ("Inicio".into(), vec![]));
+        d.go(r"D:\");
+        assert_eq!((path(&mut d).0, own(&mut d)), ("Datos (D:)".into(), vec![to("")]));
+        // En cualquier otro sitio de él se empieza a escribir.
+        let r = whole(&d).path;
+        assert_eq!(d.on((r.right() - 20.0, r.y + 10.0)), Some(Act::Blank));
+        d.key("ctrl+l");
+        assert_eq!(path(&mut d).0, r"D:\");
+        assert_eq!(d.on((r.right() - 20.0, r.y + 10.0)), Some(Act::Field(Field::Address)));
+    }
+
+    #[test]
+    fn las_pestanas_arriba() {
+        let mut d = full();
+        d.act(Act::New);
+        d.wait(1.0);
+        let (strip, k) = (whole(&d).strip, d.look);
+        assert_eq!(lines(&mut d, strip), ["Trabajo | Inicio"]);
+        assert_eq!(signs(&mut d, strip), ["folder", "close", "home", "close", "add"]);
+        assert_eq!((word(&mut d, "Trabajo").color, k.dim), (k.dim, k.dim));
+        let (first, second) = (d.id(0), d.id(1));
+        let r = d.find(&Act::Tab(second)).unwrap();
+        let own = boxes(&mut d, k.text.faded(0.1)).into_iter().filter(|r| strip.contains(r.x, r.y));
+        assert_eq!(own.collect::<Vec<_>>(), [r]);
+        // El de una nueva va detrás de la última.
+        let add = d.find(&Act::New).unwrap();
+        assert!(add.x > r.right() && add.x < r.right() + 10.0);
+        // Cada «x» está en la suya.
+        for id in [first, second] {
+            let (own, close) = (d.find(&Act::Tab(id)).unwrap(), d.find(&Act::Close(Some(id))).unwrap());
+            assert!(own.contains(close.x, close.y) && own.contains(close.right() - 0.1, close.bottom() - 0.1));
+        }
+        assert_eq!(d.find(&Act::Menu(Menu::Tabs)), None);
+        // Con muchas, sale el botón de verlas todas, y la que se ve está a la vista.
+        (0..20).for_each(|_| d.act(Act::New));
+        d.wait(1.0);
+        let (last, all) = (d.id(21), d.find(&Act::Menu(Menu::Tabs)).unwrap());
+        let r = d.find(&Act::Tab(last)).unwrap();
+        let add = d.find(&Act::New).unwrap();
+        assert!(
+            r.right() <= strip.right() + 0.1 && add.x >= r.right() && all.x >= add.right(),
+            "{r:?} {add:?} {all:?}"
+        );
+    }
+
+    /// La que se lleva con el ratón pasa por encima de las demás.
+    #[test]
+    fn la_pestana_que_se_lleva() {
+        let mut d =
+            Desk::with(Prefs::default(), &[(r"C:\a", ""), (r"C:\b", ""), (r"C:\c", "")], &[r"C:\a", r"C:\b", r"C:\c"]);
+        d.wait(1.0);
+        let last = |d: &mut Desk| {
+            let strip = whole(d).strip;
+            let all: Vec<_> = words(d).into_iter().filter(|w| strip.contains(w.at.x, w.at.y + 1.0)).collect();
+            all.last().unwrap().text.clone()
+        };
+        assert_eq!(last(&mut d), "c");
+        let on = d.place(&Act::Tab(d.id(0)));
+        d.down((on.0 - 20.0, on.1), false, false);
+        d.to((on.0 + 10.0, on.1));
+        assert_eq!(last(&mut d), "a");
+        d.up();
+        assert_eq!(last(&mut d), "c");
+    }
+
+    #[test]
+    fn los_botones_que_ahora_no_sirven() {
+        let mut d = full();
+        let tools = |d: &mut Desk| {
+            let p = whole(d);
+            let way = RectF::new(0.0, p.path.y, p.path.x, p.path.h);
+            (acts(d, way), acts(d, p.tools))
+        };
+        let menus = [Act::Menu(Menu::New), Act::Menu(Menu::Sort), Act::Menu(Menu::View), Act::Menu(Menu::More)];
+        assert_eq!(tools(&mut d), (vec![Act::Up, Act::Again], menus.to_vec()));
+        d.key("home");
+        d.b.set_copied(&[], true);
+        d.go(r"C:\Users\yo\Documents");
+        d.keys("alt+left");
+        let [new, sort, view, more] = menus;
+        let all = vec![new, Act::Cut, Act::Copy, Act::Paste, Act::Rename, Act::Bin, sort, view, more.clone()];
+        assert_eq!(tools(&mut d), (vec![Act::Forth, Act::Up, Act::Again], all));
+        d.go("");
+        assert_eq!(tools(&mut d), (vec![Act::Back, Act::Again], vec![more]));
+        // Apagados se siguen viendo.
+        let p = whole(&d);
+        let own = signs(&mut d, p.tools);
+        #[rustfmt::skip]
+        let all = [
+            "add", "down", "cut", "copy", "paste", "rename", "delete", "swap", "down", "layout", "down", "more",
+        ];
+        assert_eq!(own, all);
+        assert_eq!(lines(&mut d, p.tools), ["Nuevo | Ordenar | Ver"]);
+        // Si no cabe lo que dicen, queda el dibujo.
+        d.room.0 = 420.0;
+        let p = whole(&d);
+        assert_eq!((lines(&mut d, p.tools), signs(&mut d, p.tools).len()), (vec![], all.len()));
+    }
+
+    #[test]
+    fn el_campo_de_buscar() {
+        let mut d = full();
+        let find = whole(&d).find;
+        assert_eq!((lines(&mut d, find), d.find(&Act::Unseek)), (vec!["Buscar aquí".into()], None));
+        d.key("ctrl+f");
+        d.write("ac");
+        assert_eq!(lines(&mut d, find), ["ac"]);
+        assert!(find.contains(d.find(&Act::Unseek).unwrap().x, find.y + 1.0));
+        d.click(Act::Unseek);
+        assert_eq!(lines(&mut d, find), ["Buscar aquí"]);
+    }
+
+    // ---------------------------------------------------------------- lo que se dice
+
+    #[test]
+    fn lo_que_hay_abajo() {
+        let mut d = full();
+        let status = |d: &mut Desk| {
+            let r = whole(d).status;
+            lines(d, r).join("")
+        };
+        assert_eq!(status(&mut d), "6 elementos");
+        d.key("home");
+        assert_eq!(status(&mut d), "6 elementos  ·  1 elegido", "lo que ocupa una carpeta no se sabe");
+        d.write("ac");
+        assert_eq!(status(&mut d), "6 elementos  ·  1 elegido  ·  48 KB");
+        d.key("shift+end");
+        assert_eq!(status(&mut d), "6 elementos  ·  4 elegidos  ·  9,2 MB");
+        d.key("ctrl+a");
+        assert_eq!(status(&mut d), "6 elementos  ·  6 elegidos");
+        d.key("ctrl+f");
+        d.write("acta");
+        assert_eq!(status(&mut d), "1 elemento  ·  1 elegido  ·  48 KB");
+        d.b.here.spanish = false;
+        assert_eq!(status(&mut d), "1 item  ·  1 selected  ·  48 KB");
+        d.b.here.spanish = true;
+        // En el inicio, solo lo elegido.
+        d.go("");
+        assert_eq!(status(&mut d), "");
+        d.key("home");
+        assert_eq!(status(&mut d), "1 elegido");
+        (0..1234).for_each(|i| _ = d.files.insert(format!(r"C:\Users\yo\Pictures\{i}"), Thing::default()));
+        d.go(r"C:\Users\yo\Pictures");
+        assert_eq!(status(&mut d), "1.234 elementos");
+        // Cómo se ve, con un clic.
+        let r = whole(&d).status;
+        assert_eq!(acts(&mut d, r), [Act::View(View::Icons(96)), Act::View(View::Rows)]);
+        d.slow = true;
+        d.go(r"C:\Users\yo");
+        assert_eq!(status(&mut d), "");
+    }
+
+    #[test]
+    fn lo_que_se_lee_cuando_no_hay_nada_que_ver() {
+        let mut d = full();
+        let says = |d: &mut Desk| {
+            let r = whole(d).list;
+            let all = acts(d, r).into_iter().filter(|a| *a != Act::List).collect::<Vec<_>>();
+            (lines(d, r).join(" "), all)
+        };
+        d.add(r"C:\vacía", "");
+        d.go(r"C:\vacía");
+        assert_eq!(says(&mut d), ("Esta carpeta está vacía.".into(), vec![]));
+        d.key("ctrl+f");
+        d.write("pan");
+        assert_eq!(says(&mut d), ("Nada se llama «pan». Ver todo".into(), vec![Act::Unseek]));
+        d.click(Act::Unseek);
+        assert_eq!(says(&mut d).0, "Esta carpeta está vacía.");
+        for (why, text, act) in [
+            (
+                Trouble::Missing,
+                "«vacía» no está. Puede que se haya movido o que falte su unidad. Volver a mirar",
+                Act::Again,
+            ),
+            (Trouble::Denied, "Windows no deja ver «vacía». Abrir con el de Windows", Act::Windows(r"C:\vacía".into())),
+            (
+                Trouble::Away,
+                "No se llega a «vacía». Puede que el equipo esté apagado o que no haya red. Volver a mirar",
+                Act::Again,
+            ),
+            (
+                Trouble::Other("Error de datos.\r\n".into()),
+                "No se puede abrir «vacía». Error de datos. Volver a mirar",
+                Act::Again,
+            ),
+        ] {
+            d.broken.insert(r"C:\vacía".into(), why.clone());
+            d.go(r"D:\");
+            d.go(r"C:\vacía");
+            assert_eq!(says(&mut d), (text.into(), vec![act]), "{why:?}");
+            d.go(r"D:\");
+        }
+    }
+
+    /// Lo que tarda poco no parpadea.
+    #[test]
+    fn mientras_se_abre_una_que_tarda() {
+        let mut d = full();
+        d.slow = true;
+        let before = list_says(&mut d);
+        d.go(r"C:\Users\yo");
+        assert_eq!(list_says(&mut d), before);
+        d.wait(0.2);
+        assert_eq!(list_says(&mut d), Vec::<String>::new());
+        d.wait(0.3);
+        assert_eq!(list_says(&mut d), ["Abriendo «yo»…"]);
+        d.arrive();
+        assert_eq!(list_says(&mut d).len(), 5);
+    }
+
+    #[test]
+    fn los_avisos() {
+        let mut d = full();
+        let over = |d: &mut Desk| {
+            let own = d.find(&Act::Hush);
+            own.map(|r| (r, lines(d, r)))
+        };
+        assert!(over(&mut d).is_none());
+        d.b.tell("Está en la Papelera".into(), Some(("Deshacer", Act::Undo)), d.now);
+        d.b.set_deeds([Some("x".into()), None]);
+        let (r, says) = over(&mut d).unwrap();
+        assert_eq!(says, ["Está en la Papelera | Deshacer"]);
+        let list = whole(&d).list;
+        assert!(list.contains(r.x, r.y) && list.contains(r.right(), r.bottom()));
+        assert!((r.x + r.w / 2.0 - list.x - list.w / 2.0).abs() < 1.0);
+        let cap = d.find(&Act::Undo).unwrap();
+        assert!(r.contains(cap.x, cap.y) && r.contains(cap.right(), cap.bottom()));
+        // El texto llega hasta el botón, y no más.
+        assert!(word(&mut d, "Está en la Papelera").at.right() <= cap.x);
+        d.click(Act::Undo);
+        assert!(over(&mut d).is_none());
+        // Tres renglones como mucho.
+        d.b.tell("palabra ".repeat(80), None, d.now);
+        let (r, says) = over(&mut d).unwrap();
+        assert_eq!((says.len(), r.h, says[2].ends_with('…')), (3, 76.0, true));
+        d.click(Act::Hush);
+        assert!(over(&mut d).is_none());
+    }
+
+    #[test]
+    fn las_pistas_de_la_direccion() {
+        let mut d = full();
+        (0..12).for_each(|i| d.add(r"C:\uno", &format!("d{i}/")));
+        d.key("ctrl+l");
+        d.write(r"C:\uno\d");
+        let p = whole(&d);
+        let all = RectF::new(p.path.x, p.path.bottom(), p.path.w, 400.0);
+        let hints = |d: &mut Desk| {
+            let own = acts(d, all).into_iter().filter(|a| matches!(a, Act::Hint(_)));
+            own.collect::<Vec<_>>()
+        };
+        assert_eq!(hints(&mut d), (0..HINTS).map(Act::Hint).collect::<Vec<_>>());
+        d.key("down");
+        let r = d.find(&Act::Hint(0)).unwrap();
+        let accent = d.look.accent.faded(0.28);
+        assert_eq!((boxes(&mut d, accent), word(&mut d, "d0").at.y), (vec![r], r.y));
+        // Tapan lo de debajo: ahí no se pulsa otra cosa.
+        assert_eq!(d.on((r.x + 100.0, r.y + 5.0)), Some(Act::Hint(0)));
+        d.key("esc");
+        assert_eq!(hints(&mut d), []);
+    }
+
+    // ---------------------------------------------------------------- cambiar un nombre
+
+    #[test]
+    fn el_campo_del_nombre() {
+        let mut d = full();
+        let line = |d: &Desk| name_line(&d.b, &whole(d), &d.kit());
+        assert_eq!(line(&d), None);
+        d.write("ac");
+        d.key("f2");
+        let (r, row) = (line(&d).unwrap(), d.find(&Act::Item(2)).unwrap());
+        assert!(r.y > row.y && r.bottom() < row.bottom() && r.x == row.x + AFTER_SMALL, "{r:?} {row:?}");
+        // Debajo no se lee el de antes.
+        d.write("nuevo");
+        let list = whole(&d).list;
+        assert_eq!(lines(&mut d, list)[2], "Hoy, 8:00 | Archivo DOCX | 48 KB | nuevo.docx");
+    }
+
+    /// Mientras se escribe un nombre, se ve lo que se escribe.
+    #[test]
+    fn el_campo_del_nombre_no_se_esconde() {
+        let is_seen = |d: &Desk| name_line(&d.b, &whole(d), &d.kit()).is_some();
+        // Al hacer la ventana más baja.
+        let mut d = full();
+        d.keys("end f2");
+        assert!(is_seen(&d));
+        d.room.1 = 300.0;
+        d.step();
+        assert!(is_seen(&d));
+        // Ni con unos iconos que no caben enteros.
+        d.key("esc");
+        d.act(Act::View(View::Icons(256)));
+        d.room = MIN;
+        d.step();
+        for key in ["home", "end"] {
+            d.keys(key);
+            d.key("f2");
+            assert!(is_seen(&d), "{key}");
+            d.key("esc");
+        }
+    }
+
+    #[test]
+    fn el_campo_del_nombre_de_un_icono() {
+        let mut d = full();
+        d.act(Act::View(View::Icons(48)));
+        let list = whole(&d).list;
+        for key in ["home", "end"] {
+            d.keys(key);
+            let i = d.b.tab().pick.focus().unwrap();
+            let own = d.find(&Act::Item(i)).unwrap();
+            d.key("f2");
+            let r = name_line(&d.b, &whole(&d), &d.kit()).unwrap();
+            assert!(r.w >= EDIT && r.x >= list.x && r.right() <= list.right(), "{key}: {r:?}");
+            assert!(
+                r.y > own.y + 48.0 && r.x < own.x + own.w / 2.0 && r.right() > own.x + own.w / 2.0,
+                "{r:?} {own:?}"
+            );
+            d.key("esc");
+        }
+    }
+
+    #[test]
+    fn la_marca_de_la_barra() {
+        let mut d = full();
+        let mark = |d: &Desk| mark(&d.b.tab().roll, &whole(d).down, &d.kit());
+        assert_eq!((mark(&d).area(), d.find(&Act::Bar)), (0.0, None), "cabe todo");
+        (0..5000).for_each(|i| _ = d.files.insert(format!(r"{TREE}\z{i}"), Thing::default()));
+        d.arrive();
+        let down = whole(&d).down;
+        // Por muchos que haya, se puede coger.
+        assert_eq!((mark(&d).h, mark(&d).y), (SHORT, down.y));
+        d.key("end");
+        d.wait(1.0);
+        // La lista corre por píxeles enteros.
+        assert!((mark(&d).bottom() - down.bottom()).abs() < 0.2, "{:?}", mark(&d));
+        assert_eq!(d.find(&Act::Bar), Some(down));
     }
 }

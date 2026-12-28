@@ -148,62 +148,68 @@ pub enum Menu {
     Field(Field),
 }
 
+/// Las teclas que se pueden decir con palabras.
+const PLAIN: [(&str, Act); 45] = [
+    ("ctrl+t", Act::New),
+    ("ctrl+n", Act::Window),
+    ("ctrl+w", Act::Close(None)),
+    ("ctrl+f4", Act::Close(None)),
+    ("ctrl+shift+w", Act::Quit),
+    ("ctrl+shift+t", Act::Reopen),
+    ("ctrl+tab", Act::Turn(true)),
+    ("ctrl+pagedown", Act::Turn(true)),
+    ("ctrl+shift+tab", Act::Turn(false)),
+    ("ctrl+pageup", Act::Turn(false)),
+    ("alt+left", Act::Back),
+    ("alt+right", Act::Forth),
+    ("alt+up", Act::Up),
+    ("alt+home", Act::To(Place::Home)),
+    ("f5", Act::Again),
+    ("ctrl+r", Act::Again),
+    ("ctrl+l", Act::Address),
+    ("alt+d", Act::Address),
+    ("f4", Act::Address),
+    // Las de buscar y elegirlo todo son otras en Windows en español: valen las dos.
+    ("ctrl+f", Act::Seek),
+    ("ctrl+b", Act::Seek),
+    ("f3", Act::Seek),
+    ("ctrl+enter", Act::OpenBeside),
+    ("ctrl+shift+n", Act::Folder),
+    ("ctrl+x", Act::Cut),
+    ("ctrl+c", Act::Copy),
+    ("ctrl+insert", Act::Copy),
+    ("ctrl+v", Act::Paste),
+    ("ctrl+shift+c", Act::CopyPaths),
+    ("f2", Act::Rename),
+    ("ctrl+d", Act::Bin),
+    ("ctrl+z", Act::Undo),
+    ("ctrl+y", Act::Redo),
+    ("ctrl+shift+z", Act::Redo),
+    ("alt+enter", Act::Properties(None)),
+    ("shift+f10", Act::More),
+    ("ctrl+a", Act::All),
+    ("ctrl+e", Act::All),
+    ("ctrl+plus", Act::Zoom(1)),
+    ("ctrl+shift+plus", Act::Zoom(1)),
+    ("ctrl+minus", Act::Zoom(-1)),
+    ("ctrl+shift+b", Act::Side),
+    ("ctrl+h", Act::Hidden),
+    ("f11", Act::Full),
+    ("f10", Act::Menu(Menu::More)),
+];
+
 /// Las teclas de todo. La primera de cada cosa es la que sale en los menús.
 pub fn keys() -> Vec<(Chord, Act)> {
-    let plain = [
-        ("ctrl+t", Act::New),
-        ("ctrl+n", Act::Window),
-        ("ctrl+w", Act::Close(None)),
-        ("ctrl+f4", Act::Close(None)),
-        ("ctrl+shift+w", Act::Quit),
-        ("ctrl+shift+t", Act::Reopen),
-        ("ctrl+tab", Act::Turn(true)),
-        ("ctrl+pagedown", Act::Turn(true)),
-        ("ctrl+shift+tab", Act::Turn(false)),
-        ("ctrl+pageup", Act::Turn(false)),
-        ("alt+left", Act::Back),
-        ("alt+right", Act::Forth),
-        ("alt+up", Act::Up),
-        ("alt+home", Act::To(Place::Home)),
-        ("f5", Act::Again),
-        ("ctrl+r", Act::Again),
-        ("ctrl+l", Act::Address),
-        ("alt+d", Act::Address),
-        ("f4", Act::Address),
-        ("ctrl+f", Act::Seek),
-        ("ctrl+e", Act::Seek),
-        ("f3", Act::Seek),
-        ("ctrl+enter", Act::OpenBeside),
-        ("ctrl+shift+n", Act::Folder),
-        ("ctrl+x", Act::Cut),
-        ("ctrl+c", Act::Copy),
-        ("ctrl+insert", Act::Copy),
-        ("ctrl+v", Act::Paste),
-        ("ctrl+shift+c", Act::CopyPaths),
-        ("f2", Act::Rename),
-        ("ctrl+d", Act::Bin),
-        ("ctrl+z", Act::Undo),
-        ("ctrl+y", Act::Redo),
-        ("ctrl+shift+z", Act::Redo),
-        ("alt+enter", Act::Properties(None)),
-        ("shift+f10", Act::More),
-        ("ctrl+a", Act::All),
-        ("ctrl+plus", Act::Zoom(1)),
-        ("ctrl+shift+plus", Act::Zoom(1)),
-        ("ctrl+minus", Act::Zoom(-1)),
-        ("ctrl+b", Act::Side),
-        ("ctrl+h", Act::Hidden),
-        ("f11", Act::Full),
-        ("f10", Act::Menu(Menu::More)),
-    ];
-    let mut all: Vec<_> = plain.into_iter().filter_map(|(k, a)| Some((parse(k).ok()?, a))).collect();
     let bare = |mods, vk| Chord { mods, vk };
-    all.extend([
+    let mut all = vec![
         (bare(0, ENTER), Act::Open),
+        (bare(MOD_SHIFT, ENTER), Act::OpenApart),
         (bare(0, DELETE), Act::Bin),
         (bare(MOD_SHIFT, DELETE), Act::Erase),
+    ];
+    all.extend(PLAIN.into_iter().filter_map(|(k, a)| Some((parse(k).ok()?, a))));
+    all.extend([
         (bare(MOD_SHIFT, INSERT), Act::Paste),
-        (bare(MOD_SHIFT, ENTER), Act::OpenApart),
         // Las que traen algunos teclados.
         (bare(0, 0xA6), Act::Back),
         (bare(0, 0xA7), Act::Forth),
@@ -524,5 +530,427 @@ impl Browse {
             Item::line(),
             item("", self.say("Seleccionar todo", "Select all"), Act::All, !w.text().is_empty()),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browse::tests::{Desk, Thing, at};
+    use crate::menu::tidy;
+
+    /// Un menú: lo apagado entre paréntesis, lo marcado con «✓» y lo que abre otro con «>». Detrás de cada
+    /// cosa, su tecla.
+    fn shows(all: Vec<Item<Act>>) -> String {
+        let line = |i: Item<Act>| {
+            let keys = if i.keys.is_empty() { String::new() } else { format!(" [{}]", i.keys) };
+            match &i.does {
+                Does::Line => "-".into(),
+                Does::Nothing => format!("({}){keys}", i.text),
+                Does::Switch(on, _) => format!("{} {}{keys}", if *on { "✓" } else { "·" }, i.text),
+                Does::More(_) => format!("{} >", i.text),
+                _ => format!("{}{keys}", i.text),
+            }
+        };
+        tidy(all).into_iter().map(line).collect::<Vec<_>>().join("; ")
+    }
+
+    fn menu(d: &Desk, m: Menu) -> String {
+        shows(d.b.menu(&m))
+    }
+
+    /// Los de un menú que se pueden pulsar, con lo que hacen, y los de los que salen de él.
+    fn acts(all: Vec<Item<Act>>) -> Vec<(String, Act)> {
+        let own = |i: Item<Act>| match i.does {
+            Does::Act(a) | Does::Switch(_, a) => vec![(i.text, a)],
+            Does::More(all) => acts(all),
+            _ => vec![],
+        };
+        all.into_iter().flat_map(own).collect()
+    }
+
+    /// Lo que abre un elemento de un menú.
+    fn inside(all: Vec<Item<Act>>, text: &str) -> String {
+        let own = |i: Item<Act>| if let Does::More(all) = i.does { Some(shows(all)) } else { None };
+        all.into_iter().find(|i| i.text == text).and_then(own).unwrap()
+    }
+
+    /// Hace lo que dice un elemento de un menú.
+    fn choose(d: &mut Desk, m: Menu, text: &str) {
+        let all = acts(d.b.menu(&m));
+        let own = all.into_iter().find(|a| a.0 == text).unwrap_or_else(|| panic!("no está «{text}»"));
+        d.act(own.1);
+    }
+
+    #[test]
+    fn las_teclas_se_entienden_y_no_se_repiten() {
+        assert!(PLAIN.iter().all(|k| parse(k.0).is_ok()));
+        let all = keys();
+        for (i, (k, a)) in all.iter().enumerate() {
+            assert!(all[..i].iter().all(|b| b.0 != *k), "{} está dos veces, para {a:?}", k.label(true));
+        }
+        let act = |c: Chord| all.iter().find(|k| k.0 == c).map(|k| k.1.clone());
+        // Las que en Windows son de cada lengua valen siempre.
+        for (key, then) in [("ctrl+a", Act::All), ("ctrl+e", Act::All), ("ctrl+f", Act::Seek), ("ctrl+b", Act::Seek)] {
+            assert_eq!(act(parse(key).unwrap()), Some(then), "{key}");
+        }
+        // Las del teclado numérico, solo con Ctrl.
+        assert_eq!(act(chord(0x6B, true, false, false)), Some(Act::Zoom(1)));
+        assert_eq!(act(chord(0x6D, true, false, false)), Some(Act::Zoom(-1)));
+        assert_eq!(act(chord(0x61, true, false, false)), Some(Act::Nth(0)));
+        assert_eq!(act(chord(0x69, true, false, false)), Some(Act::Nth(8)));
+        for vk in [0x60, 0x69, 0x6B, 0x6D] {
+            assert_eq!(chord(vk, false, false, false), Chord { mods: 0, vk: vk.into() });
+        }
+        assert_eq!(chord(0x53, true, true, true).mods, MOD_CTRL | MOD_SHIFT | MOD_ALT);
+        // Las de cómo se ve, en el orden de Windows.
+        let views = (0x31..0x39).map(|vk| act(chord(vk, true, true, false)));
+        assert!(views.eq(SIZES.map(|v| Some(Act::View(v)))));
+        assert_eq!(act(chord(0x39, true, true, false)), None);
+    }
+
+    #[test]
+    fn el_de_un_archivo() {
+        let mut d = Desk::new(r"C:\uno", "a.txt b.txt");
+        d.key("home");
+        let own = "Abrir [Intro]; Abrir con…; -; Cortar [Ctrl+X]; Copiar [Ctrl+C]; -; Copiar la ruta [Ctrl+Mayús+C]; \
+                   -; Cambiar el nombre [F2]; Borrar [Supr]; -; Propiedades [Alt+Intro]; Más opciones [Mayús+F10]";
+        assert_eq!(menu(&d, Menu::Items), own);
+        // De varios, sin lo que es de uno.
+        d.key("ctrl+a");
+        assert_eq!(menu(&d, Menu::Items), own.replace("Abrir con…; ", ""));
+        // Mientras se va a otra carpeta, nada de esto vale.
+        d.slow = true;
+        d.go(r"C:\Users\yo");
+        assert!(d.b.menu(&Menu::Items).iter().all(|i| !i.active()), "{}", menu(&d, Menu::Items));
+    }
+
+    #[test]
+    fn el_de_una_carpeta() {
+        let mut d = Desk::new(r"C:\uno", "dos/ tres/ a.txt");
+        d.key("home");
+        let open = "Abrir [Intro]; Abrir en otra pestaña [Ctrl+Intro]; Abrir en otra ventana [Mayús+Intro]; -; \
+                    Cortar [Ctrl+X]; Copiar [Ctrl+C]; ";
+        let end = "-; Cambiar el nombre [F2]; Borrar [Supr]; -; Propiedades [Alt+Intro]; Más opciones [Mayús+F10]";
+        let paths = "-; Copiar la ruta [Ctrl+Mayús+C]; ";
+        let own = "Poner en el panel; Abrir una consola en ella; Ver qué ocupa; ";
+        assert_eq!(menu(&d, Menu::Items), format!("{open}(Pegar dentro); {paths}{own}{end}"));
+        d.b.set_copied(&[], true);
+        assert_eq!(menu(&d, Menu::Items), format!("{open}Pegar dentro; {paths}{own}{end}"));
+        // Con lo que hace cada cosa.
+        let dos = || r"C:\uno\dos".to_string();
+        for (text, ask) in [
+            ("Pegar dentro", crate::browse::Ask::Paste(dos())),
+            ("Abrir una consola en ella", crate::browse::Ask::Console { kind: None, folder: dos() }),
+            ("Ver qué ocupa", crate::browse::Ask::Weigh(dos())),
+        ] {
+            choose(&mut d, Menu::Items, text);
+            assert_eq!(d.asks(), [ask], "{text}");
+        }
+        choose(&mut d, Menu::Items, "Poner en el panel");
+        let pinned = own.replace("Poner en", "Quitar d").replace("Quitar d el", "Quitar del");
+        assert_eq!(menu(&d, Menu::Items), format!("{open}Pegar dentro; {paths}{pinned}{end}"));
+        // Con varias, o con archivos de por medio, se abren las que haya.
+        d.key("ctrl+a");
+        assert_eq!(menu(&d, Menu::Items), format!("{open}{paths}{end}"));
+    }
+
+    /// Lo que se le pidiera se le haría a otra.
+    #[test]
+    fn el_de_una_carpeta_de_nombre_raro() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.put(r"C:\uno\rara.", Thing { odd: true, is_folder: true, ..Thing::default() });
+        d.arrive();
+        d.key("home");
+        assert_eq!(d.says(), "[rara.*] a");
+        let own = menu(&d, Menu::Items);
+        assert!(own.contains("(Poner en el panel); (Abrir una consola en ella); (Ver qué ocupa)"), "{own}");
+    }
+
+    #[test]
+    fn los_del_inicio() {
+        let mut d = Desk::home();
+        d.recent = vec![r"C:\uno\a.txt".into()];
+        d.act(Act::Again);
+        d.b.set_copied(&[], true);
+        let end = "-; (Cambiar el nombre) [F2]; (Borrar) [Supr]; -; Propiedades [Alt+Intro]; Más opciones [Mayús+F10]";
+        let folder = "Abrir [Intro]; Abrir en otra pestaña [Ctrl+Intro]; Abrir en otra ventana [Mayús+Intro]; ";
+        // Una anclada.
+        d.key("home");
+        let own = "Ver en su carpeta; -; (Cortar) [Ctrl+X]; Copiar [Ctrl+C]; Pegar dentro; -; \
+                   Copiar la ruta [Ctrl+Mayús+C]; Quitar del panel; Abrir una consola en ella; Ver qué ocupa; ";
+        assert_eq!(menu(&d, Menu::Items), format!("{folder}{own}{end}"));
+        // Una unidad no está en ninguna carpeta, ni se copia entera.
+        d.keys("right right");
+        assert_eq!(d.b.tab().picked(), [r"C:\"]);
+        let own = "-; (Cortar) [Ctrl+X]; (Copiar) [Ctrl+C]; Pegar dentro; -; Copiar la ruta [Ctrl+Mayús+C]; \
+                   Poner en el panel; Abrir una consola en ella; Ver qué ocupa; ";
+        assert_eq!(menu(&d, Menu::Items), format!("{folder}{own}{end}"));
+        // Un archivo de los últimos.
+        d.key("end");
+        let own = "Abrir [Intro]; Abrir con…; Ver en su carpeta; -; (Cortar) [Ctrl+X]; Copiar [Ctrl+C]; -; \
+                   Copiar la ruta [Ctrl+Mayús+C]; ";
+        assert_eq!(menu(&d, Menu::Items), format!("{own}{end}"));
+        d.add(r"C:\uno", "a.txt b.txt");
+        choose(&mut d, Menu::Items, "Ver en su carpeta");
+        assert_eq!((d.path(), d.says()), (r"C:\uno".into(), "[a.txt*] b.txt".into()));
+    }
+
+    #[test]
+    fn el_del_fondo_de_la_lista() {
+        let mut d = Desk::new(r"C:\uno", "a.txt");
+        let own = "Ver >; Ordenar >; Actualizar [F5]; -; Nuevo >; (Pegar) [Ctrl+V]; (Deshacer) [Ctrl+Z]; \
+                   (Rehacer) [Ctrl+Y]; -; Abrir una consola aquí; -; Propiedades [Alt+Intro]; Más opciones [Mayús+F10]";
+        assert_eq!(menu(&d, Menu::Folder), own);
+        assert_eq!(menu(&d, Menu::New), "Carpeta [Ctrl+Mayús+N]; Documento de texto");
+        assert_eq!(inside(d.b.menu(&Menu::Folder), "Nuevo"), menu(&d, Menu::New));
+        assert_eq!(inside(d.b.menu(&Menu::Folder), "Ver"), menu(&d, Menu::View));
+        assert_eq!(inside(d.b.menu(&Menu::Folder), "Ordenar"), menu(&d, Menu::Sort));
+        d.b.set_copied(&[], true);
+        d.b.set_deeds([Some("mover «a.txt»".into()), Some("borrar 3".into())]);
+        let then = own
+            .replace("(Pegar)", "Pegar")
+            .replace("(Deshacer)", "Deshacer: mover «a.txt»")
+            .replace("(Rehacer)", "Rehacer: borrar 3");
+        assert_eq!(menu(&d, Menu::Folder), then);
+        // En el inicio no se crea ni se pega nada.
+        d.go("");
+        let own = "Ver >; Ordenar >; Actualizar [F5]; -; (Nuevo); (Pegar) [Ctrl+V]; Deshacer: mover «a.txt» [Ctrl+Z]; \
+                   Rehacer: borrar 3 [Ctrl+Y]; -; (Abrir una consola aquí); -; (Propiedades) [Alt+Intro]; \
+                   (Más opciones) [Mayús+F10]";
+        assert_eq!(menu(&d, Menu::Folder), own);
+    }
+
+    #[test]
+    fn como_se_ve_y_como_se_ordena() {
+        let mut d = Desk::new(r"C:\uno", "a.txt");
+        let own = "✓ Detalles; · Iconos medianos; · Iconos grandes; · Iconos muy grandes; -; ✓ Panel de al lado; \
+                   · Archivos ocultos; ✓ Extensiones de los nombres; Columnas >; -; · Todas las carpetas así; \
+                   Pantalla completa [F11]";
+        assert_eq!(menu(&d, Menu::View), own);
+        // Los tamaños que no salen, con el que más se les parece.
+        let marked = |d: &Desk| {
+            let all = menu(d, Menu::View);
+            all.split("; ").take(4).position(|t| t.starts_with('✓')).unwrap()
+        };
+        for (side, then) in [(48, 1), (64, 1), (96, 2), (128, 2), (192, 3), (256, 3)] {
+            d.act(Act::View(View::Icons(side)));
+            assert_eq!(marked(&d), then, "{side}");
+        }
+        for (text, then) in [("Detalles", 0), ("Iconos medianos", 1), ("Iconos grandes", 2), ("Iconos muy grandes", 3)]
+        {
+            choose(&mut d, Menu::View, text);
+            assert_eq!(marked(&d), then, "{text}");
+        }
+        for text in ["Panel de al lado", "Archivos ocultos", "Extensiones de los nombres", "Todas las carpetas así"] {
+            let is_on = |d: &Desk| menu(d, Menu::View).contains(&format!("✓ {text}"));
+            let was = is_on(&d);
+            choose(&mut d, Menu::View, text);
+            assert_eq!(is_on(&d), !was, "{text}");
+            choose(&mut d, Menu::View, text);
+            assert_eq!(is_on(&d), was, "{text}");
+        }
+
+        let own = "✓ Nombre; · Modificado; · Tipo; · Tamaño; · Creado; -; ✓ De menos a más; · De más a menos; -; \
+                   Agrupar por >";
+        assert_eq!(menu(&d, Menu::Sort), own);
+        let groups = "✓ Nada; · Nombre; · Modificado; · Tipo; · Tamaño; · Creado";
+        assert_eq!(inside(d.b.menu(&Menu::Sort), "Agrupar por"), groups);
+        choose(&mut d, Menu::Sort, "Tamaño");
+        choose(&mut d, Menu::Sort, "De menos a más");
+        d.act(Act::Group(Some(By::Kind)));
+        assert!(menu(&d, Menu::Sort).starts_with("· Nombre; · Modificado; · Tipo; ✓ Tamaño; "));
+        assert!(menu(&d, Menu::Sort).contains("✓ De menos a más; · De más a menos"));
+        let groups = "· Nada; · Nombre; · Modificado; ✓ Tipo; · Tamaño; · Creado";
+        assert_eq!(inside(d.b.menu(&Menu::Sort), "Agrupar por"), groups);
+        choose(&mut d, Menu::Sort, "De más a menos");
+        assert!(menu(&d, Menu::Sort).contains("· De menos a más; ✓ De más a menos"));
+
+        assert_eq!(menu(&d, Menu::Columns), "✓ Modificado; ✓ Tipo; ✓ Tamaño; · Creado");
+        assert_eq!(inside(d.b.menu(&Menu::View), "Columnas"), menu(&d, Menu::Columns));
+        choose(&mut d, Menu::Columns, "Creado");
+        choose(&mut d, Menu::Columns, "Tipo");
+        assert_eq!(menu(&d, Menu::Columns), "✓ Modificado; · Tipo; ✓ Tamaño; ✓ Creado");
+        // El inicio es como es, y lo que no es suyo sí se puede cambiar.
+        d.go("");
+        let is_off = |m: Menu| d.b.menu(&m).iter().all(|i| !i.active() || matches!(i.does, Does::Line));
+        assert!(is_off(Menu::Sort) && is_off(Menu::Columns), "{}", menu(&d, Menu::Sort));
+        let own = "(Detalles); (Iconos medianos); (Iconos grandes); (Iconos muy grandes); -; ✓ Panel de al lado; \
+                   · Archivos ocultos; ✓ Extensiones de los nombres; Columnas >; -; (Todas las carpetas así); \
+                   Pantalla completa [F11]";
+        assert_eq!(menu(&d, Menu::View), own);
+    }
+
+    #[test]
+    fn el_de_lo_demas() {
+        let mut d = Desk::new(r"C:\Users\yo\Downloads", "a.txt");
+        let own = "(Deshacer) [Ctrl+Z]; (Rehacer) [Ctrl+Y]; -; Seleccionar todo [Ctrl+A]; No seleccionar nada; \
+                   Invertir la selección; -; Quitar del panel; Copiar su ruta; Abrir una consola en ella; \
+                   Ver qué ocupa; Abrir con el Explorador de Windows; Propiedades; -; Otra ventana [Ctrl+N]; \
+                   (Recuperar la última pestaña cerrada) [Ctrl+Mayús+T]";
+        assert_eq!(menu(&d, Menu::More), own);
+        d.keys("ctrl+t ctrl+w");
+        d.go("");
+        let own = "(Deshacer) [Ctrl+Z]; (Rehacer) [Ctrl+Y]; -; Seleccionar todo [Ctrl+A]; No seleccionar nada; \
+                   Invertir la selección; -; Otra ventana [Ctrl+N]; \
+                   Recuperar la última pestaña cerrada [Ctrl+Mayús+T]";
+        assert_eq!(menu(&d, Menu::More), own);
+    }
+
+    #[test]
+    fn los_de_ir_a_otro_sitio() {
+        let mut d = Desk::new(r"C:\uno\dos\tres", "");
+        assert_eq!(menu(&d, Menu::Path), "dos; uno; Windows (C:); Inicio");
+        choose(&mut d, Menu::Path, "Windows (C:)");
+        assert_eq!(menu(&d, Menu::Path), "Inicio");
+        choose(&mut d, Menu::Path, "Inicio");
+        assert_eq!((menu(&d, Menu::Path), menu(&d, Menu::Past(true))), ("".into(), "".into()));
+        assert_eq!(menu(&d, Menu::Past(false)), "Windows (C:); tres");
+        choose(&mut d, Menu::Past(false), "tres");
+        assert_eq!((d.path(), menu(&d, Menu::Past(true))), (r"C:\uno\dos\tres".into(), "Windows (C:); Inicio".into()));
+        choose(&mut d, Menu::Past(true), "Inicio");
+        assert_eq!((d.path(), menu(&d, Menu::Past(false))), ("inicio".into(), "Windows (C:); tres".into()));
+        // Como mucho, los últimos veinte.
+        for i in 0..30 {
+            d.add(&format!(r"C:\uno\{i}"), "");
+            d.go(&format!(r"C:\uno\{i}"));
+        }
+        let past = menu(&d, Menu::Past(false));
+        assert_eq!((past.split("; ").next(), past.split("; ").count()), (Some("28"), MANY));
+    }
+
+    #[test]
+    fn el_de_un_sitio() {
+        let d = Desk::home();
+        let open = "Abrir; Abrir en otra pestaña; Abrir en otra ventana";
+        let more = "Copiar su ruta; Abrir una consola en ella; Ver qué ocupa; Abrir con el Explorador de Windows; \
+                    Propiedades";
+        let place = |path| menu(&d, Menu::Place(at(path)));
+        assert_eq!(place(r"C:\Users\yo\Documents"), format!("{open}; -; Quitar del panel; {more}"));
+        assert_eq!(place(r"D:\"), format!("{open}; -; Poner en el panel; {more}"));
+        assert_eq!(place(""), "Abrir [Alt+Inicio]; Abrir en otra pestaña; Abrir en otra ventana");
+        let acts = acts(d.b.menu(&Menu::Place(at(r"D:\"))));
+        let path = || r"D:\".to_string();
+        let own = [
+            Act::To(at(r"D:\")),
+            Act::Beside(at(r"D:\")),
+            Act::Apart(at(r"D:\")),
+            Act::Pin(path(), true),
+            Act::Paths(vec![path()]),
+            Act::Console(Some(path())),
+            Act::Weigh(Some(path())),
+            Act::Windows(path()),
+            Act::Properties(Some(path())),
+        ];
+        assert!(acts.iter().map(|a| &a.1).eq(&own), "{acts:?}");
+    }
+
+    #[test]
+    fn los_de_las_pestanas() {
+        let mut d = Desk::new(r"C:\uno", "");
+        let id = d.id(0);
+        let own = "Nueva pestaña [Ctrl+T]; Duplicar; -; Cerrar; (Cerrar las demás); (Cerrar las de la derecha); -; \
+                   (Recuperar la última cerrada) [Ctrl+Mayús+T]";
+        assert_eq!(menu(&d, Menu::Tab(id)), own);
+        choose(&mut d, Menu::Tab(id), "Duplicar");
+        d.keys("ctrl+t ctrl+w");
+        let own = "Nueva pestaña [Ctrl+T]; Duplicar; -; Cerrar; Cerrar las demás; Cerrar las de la derecha; -; \
+                   Recuperar la última cerrada [Ctrl+Mayús+T]";
+        assert_eq!(menu(&d, Menu::Tab(id)), own);
+        assert!(menu(&d, Menu::Tab(d.id(1))).contains("(Cerrar las de la derecha)"));
+        assert_eq!(menu(&d, Menu::Tabs), "· uno; ✓ uno; -; Nueva pestaña [Ctrl+T]");
+        let all = acts(d.b.menu(&Menu::Tabs));
+        assert_eq!([&all[0].1, &all[1].1], [&Act::Tab(d.id(0)), &Act::Tab(d.id(1))]);
+        // Con muchas, las de alrededor de la que se ve.
+        for i in 0..38 {
+            d.add(&format!(r"C:\uno\{i}"), "");
+            d.act(Act::New);
+            d.go(&format!(r"C:\uno\{i}"));
+        }
+        let some = |d: &Desk| {
+            let all = acts(d.b.menu(&Menu::Tabs));
+            (all[0].0.clone(), all[all.len() - 2].0.clone(), all.len() - 1)
+        };
+        assert_eq!(some(&d), ("18".into(), "37".into(), MANY));
+        d.act(Act::Nth(0));
+        assert_eq!(some(&d), ("uno".into(), "17".into(), MANY));
+        d.act(Act::Tab(d.id(20)));
+        assert_eq!((d.names().contains("[18]"), some(&d)), (true, ("8".into(), "27".into(), MANY)));
+    }
+
+    #[test]
+    fn el_de_un_campo() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        assert_eq!(menu(&d, Menu::Field(Field::Address)), "");
+        d.key("ctrl+f");
+        let own = "(Deshacer) [Ctrl+Z]; (Rehacer) [Ctrl+Y]; -; (Cortar) [Ctrl+X]; (Copiar) [Ctrl+C]; Pegar [Ctrl+V]; \
+                   -; (Seleccionar todo) [Ctrl+A]";
+        assert_eq!(menu(&d, Menu::Field(Field::Seek)), own);
+        d.write("uno");
+        d.keys("ctrl+z ctrl+y ctrl+a");
+        let on = "Deshacer [Ctrl+Z]; (Rehacer) [Ctrl+Y]; -; Cortar [Ctrl+X]; Copiar [Ctrl+C]; Pegar [Ctrl+V]; \
+                  -; Seleccionar todo [Ctrl+A]";
+        assert_eq!(menu(&d, Menu::Field(Field::Seek)), on);
+        d.key("ctrl+z");
+        assert_eq!(menu(&d, Menu::Field(Field::Seek)), own.replace("(Rehacer)", "Rehacer"));
+    }
+
+    /// Todos los menús que hay, con todo lo que se pueda encendido.
+    fn every(spanish: bool) -> Vec<(Menu, Vec<Item<Act>>)> {
+        let mut d = Desk::new(r"C:\uno", "dos/ a.txt");
+        d.b.here.spanish = spanish;
+        d.act(Act::Twin(d.id(0)));
+        d.keys("ctrl+t ctrl+w");
+        d.b.set_copied(&[], true);
+        d.b.set_deeds([Some("x".into()), Some("x".into())]);
+        d.key("ctrl+f");
+        d.write("d");
+        d.keys("tab home");
+        let place = Menu::Place(at(r"C:\uno"));
+        let field = Menu::Field(Field::Seek);
+        let all = [Menu::New, Menu::Sort, Menu::View, Menu::More, Menu::Tab(d.id(0)), place, Menu::Items];
+        let rest = [Menu::Folder, Menu::Columns, field, Menu::Tabs, Menu::Past(false), Menu::Path];
+        all.into_iter().chain(rest).map(|m| (m.clone(), tidy(d.b.menu(&m)))).collect()
+    }
+
+    #[test]
+    fn cada_cosa_tiene_su_dibujo_y_esta_en_las_dos_lenguas() {
+        fn same(a: &[Item<Act>], b: &[Item<Act>]) {
+            assert_eq!(a.len(), b.len());
+            for (a, b) in a.iter().zip(b) {
+                assert!(a.icon.is_empty() || crate::panels::symbol(a.icon).is_some(), "{}", a.icon);
+                assert_eq!((a.icon, a.active()), (b.icon, b.active()), "{}", a.text);
+                // Los nombres de las carpetas son los que son.
+                let is_name = matches!(a.does, Does::Act(Act::To(_) | Act::Past(..)) | Does::Switch(_, Act::Tab(_)));
+                assert!(is_name || a.does == Does::Line || a.text != b.text, "«{}» no se ha traducido", a.text);
+                if let (Does::More(a), Does::More(b)) = (&a.does, &b.does) {
+                    same(a, b);
+                }
+            }
+        }
+        for ((m, a), (_, b)) in every(true).into_iter().zip(every(false)) {
+            assert!(m == Menu::Past(false) || a.len() > 1, "{m:?}");
+            same(&a, &b);
+        }
+        for by in ORDERS {
+            assert_ne!(by_name(by, true), by_name(by, false));
+        }
+    }
+
+    #[test]
+    fn todo_se_puede_hacer_desde_un_menu() {
+        let all: Vec<Act> = every(true).into_iter().flat_map(|m| acts(m.1)).map(|a| a.1).collect();
+        // Lo que tiene tecla, salvo moverse, que son botones.
+        let moves = |a: &Act| {
+            use Act::*;
+            matches!(a, Turn(_) | Nth(_) | Back | Forth | Up | Address | Seek | Zoom(_) | Menu(_) | Quit | Close(None))
+        };
+        for (k, a) in keys() {
+            let is_there = all.contains(&a) || matches!(a, Act::Erase | Act::To(_) | Act::View(_)) || moves(&a);
+            assert!(is_there, "{} no está en ningún menú", k.label(true));
+        }
+        for by in ORDERS {
+            assert!(all.contains(&Act::Sort(by)) && all.contains(&Act::Group(Some(by))));
+        }
     }
 }

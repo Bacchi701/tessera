@@ -734,12 +734,8 @@ impl Browse {
             }
             return;
         }
-        if let Some(n) = &self.naming {
-            match self.find(&n.name) {
-                // Puede haber cambiado de sitio.
-                Some(i) => self.tab_mut().reveal(i, kit.now, false),
-                None => (self.naming, self.focus) = (None, Focus::List),
-            }
+        if self.naming.as_ref().is_some_and(|n| self.find(&n.name).is_none()) {
+            (self.naming, self.focus) = (None, Focus::List);
         }
         if let Some(name) = self.born.take() {
             if self.find(&name).is_some_and(|i| self.tab().pick.has(i)) {
@@ -793,7 +789,9 @@ impl Browse {
             Redo => self.deeds[1].is_some(),
             Properties(None) => many > 0 || inside,
             OpenWith => one() == Some(false),
-            More | Console(None) | Weigh(None) => inside,
+            // En el inicio cada cosa es de un sitio: el de Windows sale para una sola.
+            More => inside || many == 1,
+            Console(None) | Weigh(None) => inside,
             All | Unpick | Invert => is_ready,
             View(_) | Zoom(_) | Sort(_) | Rising(_) | Group(_) | Same => inside,
             Column(_) => is_folder,
@@ -923,7 +921,11 @@ impl Browse {
             }
             Act::More => {
                 let paths = if self.tab().pick.many() > 0 { self.usable(kit.now) } else { Some(vec![]) };
-                self.asks.extend(folder().zip(paths).map(|(folder, paths)| Ask::More { folder, paths }));
+                let own = |p: &String| route::parent(p).unwrap_or(p).to_string();
+                self.asks.extend(paths.and_then(|paths| {
+                    let folder = folder().or_else(|| paths.first().map(own))?;
+                    Some(Ask::More { folder, paths })
+                }));
             }
             Act::Console(path) => {
                 self.asks.extend(path.or_else(folder).map(|folder| Ask::Console { kind: None, folder }));
@@ -1089,6 +1091,10 @@ impl Browse {
         let p = browse_view::parts(self, kit);
         self.tab_mut().fit((p.list.w, p.list.h), kit.now);
         self.side_roll.fit(browse_view::side_long(self), p.side.h);
+        if let Some(r) = browse_view::name_spot(self, &p) {
+            // Aunque cambie de sitio, se ve lo que se escribe.
+            self.tab_mut().roll.reveal(r.y, r.bottom(), kit.now, false);
+        }
         if p.side.w == 0.0
             && let Focus::Side(_) = self.focus
         {
@@ -1701,6 +1707,7 @@ pub(crate) mod tests {
         pub scale: f32,
         pub moves: bool,
         pub look: &'static Look,
+        pub art: &'static dyn Art,
         /// Lo que hay en los discos, por su ruta, y lo que no se deja leer.
         pub files: BTreeMap<String, Thing>,
         pub broken: BTreeMap<String, Trouble>,
@@ -1735,6 +1742,7 @@ pub(crate) mod tests {
                 scale: 1.0,
                 moves: false,
                 look: Box::leak(Box::new(look())),
+                art: &Bare,
                 files: BTreeMap::new(),
                 broken: BTreeMap::new(),
                 recent: vec![],
@@ -1825,8 +1833,8 @@ pub(crate) mod tests {
         }
 
         pub fn kit(&self) -> Kit<'static> {
-            let Self { look, room, scale, now, moves, .. } = *self;
-            let (field, measure, art, date) = (&Eights, &Mono, &Bare, &date);
+            let Self { look, art, room, scale, now, moves, .. } = *self;
+            let (field, measure, date) = (&Eights, &Mono, &date);
             Kit { field, measure, look, art, clock: clock(), date, scale, room, now, moves }
         }
 
@@ -2738,7 +2746,7 @@ pub(crate) mod tests {
     #[test]
     fn buscar_en_la_carpeta() {
         let mut d = Desk::new(r"C:\uno", "pan/ canto.txt cosa.txt manta");
-        for key in ["ctrl+f", "ctrl+e", "f3"] {
+        for key in ["ctrl+f", "ctrl+b", "f3"] {
             d.key(key);
             assert_eq!(d.b.focus, Focus::Field(Field::Seek), "{key}");
             d.key("esc");
@@ -3281,12 +3289,12 @@ pub(crate) mod tests {
         assert_eq!(d.asks(), [Ask::Window(at(r"C:\Users\yo\Documents"))]);
         d.key("esc");
         // Escondido no se puede ir a él.
-        d.keys("tab ctrl+b");
+        d.keys("tab ctrl+shift+b");
         assert_eq!((spot(&d), d.asks()), ("-".into(), vec![Ask::Prefs]));
         d.key("tab");
         assert_eq!(spot(&d), "-");
         // Ni si no cabe.
-        d.key("ctrl+b");
+        d.key("ctrl+shift+b");
         d.key("tab");
         d.room.0 = 500.0;
         d.step();
@@ -3371,6 +3379,23 @@ pub(crate) mod tests {
     }
 
     // ---------------------------------------------------------------- pedirle cosas a Windows
+
+    #[test]
+    fn el_menu_de_windows_en_el_inicio() {
+        let mut d = Desk::home();
+        d.recent = vec![r"C:\uno\a.txt".into()];
+        d.act(Act::Again);
+        d.key("shift+f10");
+        assert_eq!(d.asks(), [], "el inicio no es una carpeta");
+        // En el de una unidad están «Expulsar» y «Formatear».
+        d.keys("home right right shift+f10");
+        assert_eq!(d.asks(), [Ask::More { folder: r"C:\".into(), paths: all(&[r"C:\"]) }]);
+        d.keys("end shift+f10");
+        assert_eq!(d.asks(), [Ask::More { folder: r"C:\uno".into(), paths: all(&[r"C:\uno\a.txt"]) }]);
+        // De varias a la vez, no: cada una es de un sitio.
+        d.keys("ctrl+a shift+f10");
+        assert_eq!(d.asks(), []);
+    }
 
     #[test]
     fn con_los_archivos_elegidos() {

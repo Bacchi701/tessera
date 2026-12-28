@@ -692,9 +692,11 @@ pub(crate) mod tests {
                     assert!(l.is_none_or(|l| ok(&l.clip)), "{l:?} en {room:?}");
                     within = *l;
                 }
-                Op::Rect { rect, .. } | Op::Edge { rect, .. } | Op::Text { rect, .. } | Op::Wave { rect, .. } => {
-                    assert!(within.is_some() || ok(rect), "{o:?} en {room:?}")
-                }
+                Op::Rect { rect, .. }
+                | Op::Edge { rect, .. }
+                | Op::Text { rect, .. }
+                | Op::Image { rect, .. }
+                | Op::Wave { rect, .. } => assert!(within.is_some() || ok(rect), "{o:?} en {room:?}"),
                 _ => panic!("{o:?}"),
             }
         }
