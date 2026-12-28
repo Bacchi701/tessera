@@ -372,7 +372,7 @@ pub fn draw(n: &mut Notes, kit: &Kit) -> (Scene, Vec<Act>) {
     if n.doc().is_ready() {
         let caret = lit.filter(|_| n.seek.focus.is_none());
         let found = n.seek.finder().map(|f| (f, k.accent.faded(0.22)));
-        let ink = Ink { font: &page, text: k.text, picked, caret, found };
+        let ink = Ink { font: &page, text: k.text, picked, caret, found, wrong: None };
         n.docs.now().pad.draw(&mut v.s, (p.sheet.x, p.sheet.y), &ink, kit.page);
     } else if n.is_slow(kit.now) {
         let name = short(&n.doc().name());
@@ -392,7 +392,7 @@ pub fn draw(n: &mut Notes, kit: &Kit) -> (Scene, Vec<Act>) {
             let caret = lit.filter(|_| n.seek.focus == Some(*i));
             // Lo elegido solo se enseña en el campo en el que se escribe.
             let picked = if n.seek.focus == Some(*i) { picked } else { Color::default() };
-            let ink = Ink { font: &field, text: k.text, picked, caret, found: None };
+            let ink = Ink { font: &field, text: k.text, picked, caret, found: None, wrong: None };
             n.seek.fields[*i].draw(&mut v.s, (p.fields[*i].x, p.fields[*i].y), &ink, kit.field);
         }
     }

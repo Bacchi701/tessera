@@ -53,6 +53,7 @@ pub mod seek;
 pub mod services;
 pub mod sheet;
 pub mod shelf;
+pub mod spell;
 pub mod start;
 pub mod startup;
 pub mod strip;

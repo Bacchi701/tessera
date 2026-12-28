@@ -6,9 +6,11 @@
 use crate::anim::Track;
 use crate::find::Finder;
 use crate::page::{Move, Page, Shape, Spot, Typist, View};
+use crate::spell::Spell;
 use crate::text::{Eol, Text, is_over};
 use crate::ui::{Color, Flow, Font, Op, RectF, Scene, Scroll};
 use crate::writer::Writer;
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// Cómo se pinta.
@@ -21,6 +23,8 @@ pub struct Ink<'a> {
     pub caret: Option<Color>,
     /// Lo que se está buscando, y el fondo de cada sitio en el que está.
     pub found: Option<(&'a Finder, Color)>,
+    /// Lo que se sabe de cómo están escritas las palabras, y con qué color se subrayan.
+    pub wrong: Option<(&'a Spell, Color)>,
 }
 
 /// De qué en qué se elige con el ratón.
@@ -479,6 +483,12 @@ impl Pad {
         Some(RectF::new(x, y as f32 / scale, CARET, row as f32 / scale))
     }
 
+    /// Lo que dice cada trozo de los que se ven.
+    pub fn pieces(&mut self, t: &dyn Typist) -> Vec<Cow<'_, str>> {
+        let seen = self.view(t).seen();
+        seen.into_iter().map(|s| self.writer.text().read(s.piece.at)).collect()
+    }
+
     /// Pinta lo que se ve con la esquina en ese sitio.
     pub fn draw(&mut self, on: &mut Scene, at: (f32, f32), ink: &Ink, t: &dyn Typist) {
         let Shape { wide, letter, high, row, scale, wrap, .. } = self.shape;
@@ -524,6 +534,20 @@ impl Pad {
                 flow: Flow::Rows(wrap.then_some(wide)),
             });
         }
+        if let Some((spell, color)) = ink.wrong {
+            let high = ((ink.font.size / 5.0).max(3.0) * scale).round() / scale;
+            // La que se está escribiendo aún puede acabar bien.
+            let going = self.writer.is_typing().then(|| self.writer.head());
+            for s in &seen {
+                let start = s.piece.at.start;
+                let mut marks = spell.marks(&text.read(s.piece.at.clone()));
+                marks.retain(|m| !going.is_some_and(|at| (start + m.at.start..=start + m.at.end).contains(&at)));
+                for (n, x, w) in marks.into_iter().flat_map(|m| s.laid.boxes(m.at)) {
+                    let row = place(x, s.y + n as i32 * row, w, 1);
+                    on.ops.push(Op::Wave { rect: RectF::new(row.x, row.bottom() - high, w, high), color });
+                }
+            }
+        }
         if let Some((r, color)) = caret.zip(ink.caret) {
             on.rect(RectF::new(at.0 + r.x, at.1 + r.y + by as f32 / scale, r.w, r.h), 0.0, color);
         }
@@ -536,6 +560,7 @@ mod tests {
     use super::*;
     use crate::find::Find;
     use crate::page::tests::Tens;
+    use crate::spell::tests::check;
     use crate::text::tests::Dice;
 
     const T: &Tens = &Tens;
@@ -985,7 +1010,8 @@ mod tests {
     fn lo_que_se_pinta() {
         let font = Font::new("Consolas", 14.0, 400);
         let color = |r| Color { r, g: 0, b: 0, a: 255 };
-        let ink = Ink { font: &font, text: color(1), picked: color(2), caret: Some(color(3)), found: None };
+        let (text, picked, caret) = (color(1), color(2), Some(color(3)));
+        let ink = Ink { font: &font, text, picked, caret, found: None, wrong: None };
         let mut p = pad("uno\r\n\r\ndos y medio que no cabe\r\nfin");
         let draw = |p: &mut Pad, ink: &Ink| {
             let mut s = Scene::default();
@@ -1030,9 +1056,55 @@ mod tests {
     }
 
     #[test]
+    fn lo_mal_escrito_se_subraya() {
+        let red = Color { r: 9, g: 0, b: 0, a: 255 };
+        let mut spell = Spell::default();
+        let mut now = 0.0;
+        // Lo subrayado, después de que Windows haya mirado lo que se ve.
+        let mut waves = |p: &mut Pad, size| {
+            now += 1.0;
+            spell.see(&p.pieces(T), now);
+            let all = spell.ask(now + 0.5);
+            spell.answer(all.into_iter().map(|t| (t.clone(), check(&t))).collect());
+            let (font, c) = (Font::new("", size, 400), Color::default());
+            let ink = Ink { font: &font, text: c, picked: c, caret: Some(c), found: None, wrong: Some((&spell, red)) };
+            let mut s = Scene::default();
+            p.draw(&mut s, (30.0, 40.0), &ink, T);
+            let own = |o: &Op| if let Op::Wave { rect, color } = o { Some((*rect, *color)) } else { None };
+            let all: Vec<_> = s.ops.iter().filter_map(own).collect();
+            assert!(all.iter().all(|w| w.1 == red));
+            // El cursor va encima.
+            assert!(matches!(s.ops[s.ops.len() - 2..], [Op::Rect { .. }, Op::Scroll(None)]), "{:?}", s.ops);
+            all.into_iter().map(|w| w.0).collect::<Vec<_>>()
+        };
+        let under = |x: f32, y: f32, w| RectF::new(30.0 + x, 40.0 + y - 3.0, w, 3.0);
+        let mut p = pad("bien malx\r\n\r\nuna palabra muymalx y la la");
+        assert_eq!(p.pieces(T), ["bien malx", "", "una palabra muymalx y la la"]);
+        let all = [under(50.0, 20.0, 40.0), under(120.0, 60.0, 70.0), under(50.0, 80.0, 20.0)];
+        assert_eq!(waves(&mut p, 14.0), all);
+        // Una palabra que se está escribiendo aún puede acabar bien.
+        p.go(Bottom, false, T);
+        p.write(" pex", T);
+        assert_eq!(waves(&mut p, 14.0), all);
+        p.write(" ", T);
+        assert_eq!(waves(&mut p, 14.0), [&all[..], &[under(80.0, 80.0, 30.0)]].concat());
+        p.erase(Left, T);
+        assert_eq!(waves(&mut p, 14.0), all);
+        // Con solo pasar por ella, no.
+        p.go(Left, false, T);
+        p.go(Right, false, T);
+        assert_eq!(waves(&mut p, 14.0).len(), 4);
+        // Con letras más grandes se nota lo mismo, y siempre en píxeles enteros.
+        p.fit(Shape { scale: 1.5, ..shape() });
+        let r = waves(&mut p, 29.0)[0];
+        assert_eq!((r.h * 1.5, r.bottom()), (9.0, 40.0 + 20.0 / 1.5));
+    }
+
+    #[test]
     fn el_cursor_se_sigue_viendo_aunque_quepa_menos() {
         let font = Font::new("", 1.0, 1);
-        let ink = |caret| Ink { font: &font, text: Color::default(), picked: Color::default(), caret, found: None };
+        let c = Color::default();
+        let ink = |caret| Ink { font: &font, text: c, picked: c, caret, found: None, wrong: None };
         let mut p = pad(&"línea\r\n".repeat(100));
         go(&mut p, &[Rows(9)]);
         p.draw(&mut Scene::default(), (0.0, 0.0), &ink(None), T);
@@ -1114,7 +1186,7 @@ mod tests {
                 p.draw(
                     &mut Scene::default(),
                     (0.0, 0.0),
-                    &Ink { font: &font, text: c, picked: c, caret: Some(c), found: None },
+                    &Ink { font: &font, text: c, picked: c, caret: Some(c), found: None, wrong: None },
                     T,
                 );
             }

@@ -181,6 +181,7 @@ impl Brush<'_, '_> {
                 let text = Written { rect: *rect, text, font, color: *color, flow: *flow, scale, by, clip };
                 from.letters(&text, &mut |s, x, y| self.on.stain(s, (x, y), &inks, clip));
             }
+            Op::Wave { rect, color } => self.wave(rect, ink(*color)),
             Op::Scroll(_) => {}
         }
     }
@@ -355,6 +356,24 @@ impl Brush<'_, '_> {
             }
         }
         self.line(&[points.to_vec()], 1.5, ink(color), all);
+    }
+
+    /// Un tercio de lo alto es el grueso, y cada vuelta mide dos veces lo alto.
+    fn wave(&mut self, rect: &RectF, ink: Dot) {
+        let s = self.shape(rect, 0.0);
+        let Some(all) = s.span().overlap(&self.clip).filter(|_| ink[3] > 0) else { return };
+        let high = s.y1 - s.y0;
+        let (middle, thick) = ((s.y0 + s.y1) / 2.0, (high / 3.0).max(1.0));
+        let (far, pace) = ((high - thick) / 2.0, std::f32::consts::PI / high);
+        for x in all.x..all.right() {
+            let (sin, cos) = ((x as f32 + 0.5 - s.x0) * pace).sin_cos();
+            // En una cuesta, una columna corta la línea al sesgo.
+            let (at, half) = (middle - far * cos, thick / 2.0 * (far * pace * sin).hypot(1.0));
+            let wide = lap(x, s.x0, s.x1);
+            for y in all.y..all.bottom() {
+                put(&mut self.on.row(y, x, x + 1)[0], ink, part(lap(y, at - half, at + half) * wide));
+            }
+        }
     }
 
     /// Cada punto toma lo que tape el tramo que le quede más cerca: así no se marca dónde acaba
@@ -910,6 +929,35 @@ mod tests {
     }
 
     #[test]
+    fn una_onda_sube_y_baja_por_toda_su_caja() {
+        for (scale, h) in [(1.0, 3), (2.0, 3), (1.0, 5)] {
+            let (wide, high, thick) = (12.0 * h as f32, h as f32 * scale, (h as f32 * scale / 3.0).max(1.0));
+            let size = (((wide + 6.0) * scale) as i32, ((h as f32 + 4.0) * scale) as i32);
+            let op = Op::Wave { rect: RectF::new(3.0, 2.0, wide, h as f32), color: WHITE };
+            let got = painted(&[op], size, scale);
+            // Lo que hay en cada columna, y a qué altura de su caja.
+            let column = |x: i32| {
+                let own = (0..size.1).map(|y| (y as f32 + 0.5 - 2.0 * scale, got[(y * size.0 + x) as usize][3]));
+                let own: Vec<_> = own.map(|(y, a)| (y, a as f32 / 255.0)).collect();
+                assert!(own.iter().all(|(y, a)| (0.0..high).contains(y) || *a == 0.0), "se sale en {x}: {own:?}");
+                let all = own.iter().map(|o| o.1).sum::<f32>();
+                (all, own.iter().map(|(y, a)| y * a).sum::<f32>() / all)
+            };
+            let (from, to) = ((3.0 * scale) as i32, ((3.0 + wide) * scale) as i32);
+            assert_eq!((column(from - 1).0, column(to).0), (0.0, 0.0));
+            let columns: Vec<_> = (from..to).map(column).collect();
+            // Igual de gruesa en todas partes: en las cuestas, una columna corta más.
+            assert!(columns.iter().all(|(all, _)| (0.9 * thick..1.6 * thick).contains(all)), "{columns:?}");
+            let far = |pick: fn(f32, f32) -> f32| columns.iter().map(|c| c.1).reduce(pick).unwrap();
+            let (top, bottom) = (far(f32::min), far(f32::max));
+            assert!(top < 0.6 * thick + 0.1 && bottom > high - 0.6 * thick - 0.1, "{scale}, {h}: de {top} a {bottom}");
+            // Una vuelta entera cada dos veces su altura.
+            let turn = 2 * high as usize;
+            assert!(columns.windows(turn + 1).all(|w| (w[0].1 - w[turn].1).abs() < 0.02), "{columns:?}");
+        }
+    }
+
+    #[test]
     fn una_grafica_se_rellena_hasta_su_base() {
         let op = Op::Graph { points: vec![(2.0, 4.0), (10.0, 12.0), (18.0, 4.0)], base: 16.0, color: WHITE };
         let got = one(op, (20, 18));
@@ -1027,10 +1075,10 @@ mod tests {
             (s % 10_000) as f32 / 10_000.0 * to
         };
         let mut ops = vec![];
-        for i in 0..24 {
+        for i in 0..27 {
             let r = RectF::new(up(70.0) - 5.0, up(50.0) - 5.0, up(40.0), up(30.0));
             let color = Color { r: up(255.0) as u8, g: up(255.0) as u8, b: up(255.0) as u8, a: 40 + up(215.0) as u8 };
-            ops.push(match i % 8 {
+            ops.push(match i % 9 {
                 0 => Op::Rect { rect: r, radius: 0.0, color },
                 1 | 2 => Op::Rect { rect: r, radius: up(12.0), color },
                 3 => Op::Edge {
@@ -1045,14 +1093,15 @@ mod tests {
                     let points = (0..9).map(|k| (r.x + k as f32 * 4.3, r.y + up(20.0))).collect();
                     Op::Graph { points, base: r.y + 22.0, color }
                 }
+                7 => Op::Wave { rect: RectF { h: 1.0 + up(9.0), ..r }, color },
                 _ => {
                     let runs = vec![(0..7).map(|_| (up(80.0), up(60.0))).collect()];
                     Op::Line { runs, width: 1.0 + up(2.0), color, clip: r }
                 }
             });
-            if i % 8 == 7 {
+            if i % 9 == 8 {
                 let clip = RectF::new(up(20.0), up(20.0), 30.0 + up(20.0), 20.0 + up(20.0));
-                ops.push(Op::Scroll((i == 7).then_some(Scroll { clip, by: up(20.0), long: 99.0 })));
+                ops.push(Op::Scroll((i == 8).then_some(Scroll { clip, by: up(20.0), long: 99.0 })));
             }
         }
         ops
@@ -1126,6 +1175,8 @@ mod tests {
                         color: HALF,
                         clip: RectF::new(0.0, 0.0, 9.0, 9.0),
                     },
+                    Op::Wave { rect: r, color: HALF },
+                    Op::Wave { rect: RectF { x: 1.0, y: 1.0, w: a, h: b }, color: HALF },
                     Op::Scroll(Some(Scroll { clip: r, by: a, long: b })),
                     Op::Rect { rect: r, radius: a, color: HALF },
                     Op::Scroll(None),

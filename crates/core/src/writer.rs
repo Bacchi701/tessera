@@ -90,6 +90,11 @@ impl Writer {
         self.open = false;
     }
 
+    /// Si se está escribiendo: desde la última letra no se ha hecho otra cosa.
+    pub fn is_typing(&self) -> bool {
+        self.open
+    }
+
     /// Lo mismo, con los saltos de línea de este texto.
     fn fit(&self, new: &str) -> String {
         let plain = new.replace("\r\n", "\n").replace('\r', "\n");

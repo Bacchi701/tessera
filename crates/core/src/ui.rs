@@ -232,6 +232,11 @@ pub enum Op {
         color: Color,
         clip: RectF,
     },
+    /// Una línea que sube y baja, de lado a lado de su caja.
+    Wave {
+        rect: RectF,
+        color: Color,
+    },
     /// Lo que sigue está en una lista que se desplaza, hasta que llega otra sin nada.
     Scroll(Option<Scroll>),
 }
@@ -264,9 +269,11 @@ impl Op {
     /// Lo que puede llegar a pintar, con el suavizado de los bordes incluido.
     pub fn bounds(&self) -> RectF {
         match self {
-            Op::Rect { rect, .. } | Op::Edge { rect, .. } | Op::Ring { rect, .. } | Op::Image { rect, .. } => {
-                rect.inset(-1.0)
-            }
+            Op::Rect { rect, .. }
+            | Op::Edge { rect, .. }
+            | Op::Ring { rect, .. }
+            | Op::Image { rect, .. }
+            | Op::Wave { rect, .. } => rect.inset(-1.0),
             // Algunas letras se salen un poco de su caja.
             Op::Text { rect, .. } => rect.inset(-4.0),
             Op::Graph { points, base, .. } => {
@@ -901,7 +908,9 @@ mod tests {
             .iter()
             .map(|o| match o {
                 Op::Text { rect, .. } | Op::Rect { rect, .. } | Op::Ring { rect, .. } | Op::Image { rect, .. } => *rect,
-                Op::Edge { .. } | Op::Graph { .. } | Op::Line { .. } | Op::Scroll(_) => RectF::default(),
+                Op::Edge { .. } | Op::Graph { .. } | Op::Line { .. } | Op::Wave { .. } | Op::Scroll(_) => {
+                    RectF::default()
+                }
             })
             .collect()
     }
