@@ -23,7 +23,7 @@ mod window;
 
 #[cfg(windows)]
 fn main() {
-    use tessera_app::{frame, log, programs, win};
+    use tessera_app::{copies, frame, log, programs, win};
     use tessera_core::notes_view::{MIN, SIZE};
 
     win::system_libraries_only();
@@ -43,8 +43,8 @@ fn main() {
     }
     // Un archivo puede venir de cualquiera.
     win::nothing_of_others();
-    let fresh = args.first().is_some_and(|a| a == window::NEW);
-    let files = window::files_of(&args[usize::from(fresh)..]);
+    let fresh = args.first().is_some_and(|a| a == copies::NEW);
+    let files = copies::files_of(&args[usize::from(fresh)..]);
     // Mientras fuera la carpeta de trabajo, Windows no dejaría borrarla ni sacar el USB en el que está.
     let _ = std::env::set_current_dir(win::windows_dir());
     let Some(desk) = window::Desk::new(files, fresh) else { return };

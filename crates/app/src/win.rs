@@ -45,6 +45,36 @@ pub fn to_rect(r: Rect) -> RECT {
     RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }
 }
 
+/// Una señal de Windows, que se apaga sola al verla: a diferencia de las de Rust, se puede esperar junto con
+/// un reloj o con lo que avise Windows.
+pub struct Signal(pub HANDLE);
+
+// SAFETY: los manejadores de Windows son del proceso, no de un hilo.
+unsafe impl Send for Signal {}
+unsafe impl Sync for Signal {}
+
+impl Default for Signal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Signal {
+    pub fn new() -> Self {
+        Self(unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default())
+    }
+
+    pub fn raise(&self) {
+        let _ = unsafe { SetEvent(self.0) };
+    }
+}
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
 /// Carpeta de Windows, preguntada al sistema y no a las variables de entorno.
 pub fn windows_dir() -> std::path::PathBuf {
     let mut buf = [0u16; 260];

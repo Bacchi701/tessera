@@ -319,6 +319,19 @@ fn menus(n: &Aparte) {
     capture("n-ver");
     tap(VK_ESCAPE);
     n.when("sin menú", |v| v["menu"].is_null());
+    // El puntero que ya estaba donde sale no elige nada hasta que se mueve.
+    let picked = |v: &Value| v["menu"].as_array().and_then(|m| m.iter().position(|i| i["picked"] == true));
+    let spot = rect(&v["menu"][5]["rect"]).center();
+    glide(spot);
+    wait(200);
+    chord(&[VK_MENU, VK_A]);
+    n.when("«Archivo»", |v| v["menu"].is_array());
+    wait(300);
+    assert_eq!(picked(&n.view()), Some(0));
+    glide((spot.0 + 3, spot.1));
+    n.when("el de debajo", |v| picked(v) == Some(5));
+    tap(VK_ESCAPE);
+    n.when("sin menú", |v| v["menu"].is_null());
     // Con el ratón, al pasar por el de al lado se abre ese.
     n.press("Menu(File)");
     n.when("«Archivo»", |v| items(v).first() == Some(&"Nueva pestaña"));

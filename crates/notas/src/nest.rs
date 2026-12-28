@@ -13,40 +13,25 @@ use std::io;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
-use tessera_app::{log, paths};
+use tessera_app::copies::{self, Door};
+use tessera_app::log;
 use tessera_core::codec::{self, Code};
 use tessera_core::docs::{Keep, Session, Tab};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::*;
-use windows::core::{HSTRING, Owned};
+use windows::core::HSTRING;
 
-/// Lo que se espera a quien tenga la puerta, en milisegundos. Abrir una ventana tarda mucho menos.
-const PATIENCE: u32 = 10_000;
 /// Las ventanas que puede haber. Cada una coge el primer número libre.
 const MOST: u32 = 1000;
 
 /// Un nombre que comparten todas las copias del programa que usen esa carpeta.
 fn shared(dir: &Path, name: &str) -> HSTRING {
-    let mark = paths::fingerprint(&dir.to_string_lossy().to_lowercase());
-    format!(r"Local\Tessera.notas.{mark:x}.{name}").into()
+    copies::shared("notas", dir, name)
 }
 
 /// La puerta: quien la tiene decide a solas qué ventana se abre y qué recoge de las que ya no están.
-pub struct Door(Owned<HANDLE>);
-
-impl Door {
-    /// Espera a que nadie la tenga. Si pasa demasiado, nada.
-    pub fn take(dir: &Path) -> Option<Self> {
-        let door = unsafe { Owned::new(CreateMutexW(None, false, &shared(dir, "puerta")).ok()?) };
-        let got = unsafe { WaitForSingleObject(*door, PATIENCE) };
-        matches!(got, WAIT_OBJECT_0 | WAIT_ABANDONED).then_some(Self(door))
-    }
-}
-
-impl Drop for Door {
-    fn drop(&mut self) {
-        let _ = unsafe { ReleaseMutex(*self.0) };
-    }
+pub fn door(dir: &Path) -> Option<Door> {
+    Door::take("notas", dir)
 }
 
 /// El número de una ventana. Es de alguien mientras exista, y Windows lo quita si el programa se cae.
@@ -225,7 +210,7 @@ mod tests {
     }
 
     fn adopt(n: &mut Nest, d: &Dir) -> Vec<Session> {
-        n.adopt(&Door::take(&d.0).unwrap())
+        n.adopt(&door(&d.0).unwrap())
     }
 
     /// Los archivos tienen la hora de cuando se escriben, y hace falta que no sea la misma.
@@ -400,18 +385,18 @@ mod tests {
     #[test]
     fn por_la_puerta_pasa_uno_cada_vez() {
         let d = Dir::new("puerta");
-        let door = Door::take(&d.0).unwrap();
+        let own = door(&d.0).unwrap();
         let dir = d.0.clone();
-        let next = std::thread::spawn(move || drop(Door::take(&dir).unwrap()));
+        let next = std::thread::spawn(move || drop(door(&dir).unwrap()));
         std::thread::sleep(Duration::from_millis(100));
         assert!(!next.is_finished());
         // La de otra carpeta es otra.
-        drop(Door::take(&d.0.join("otra")).unwrap());
-        drop(door);
+        drop(door(&d.0.join("otra")).unwrap());
+        drop(own);
         next.join().unwrap();
         // Quien la tenía se ha caído.
         let dir = d.0.clone();
-        std::thread::spawn(move || std::mem::forget(Door::take(&dir).unwrap())).join().unwrap();
-        assert!(Door::take(&d.0).is_some());
+        std::thread::spawn(move || std::mem::forget(door(&dir).unwrap())).join().unwrap();
+        assert!(door(&d.0).is_some());
     }
 }

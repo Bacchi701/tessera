@@ -12,6 +12,7 @@ use tessera_core::bridge;
 use tessera_core::catalog::{Group, is_steam_game};
 use tessera_core::config::{Program, Tools};
 use tessera_core::files::discreet;
+use tessera_core::route;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE, SetStdHandle};
@@ -68,6 +69,9 @@ fn system(name: &str, args: &[&str]) -> Command {
     c
 }
 
+/// Detrás de esta orden van unos archivos, para [`open_files`].
+pub const FILES: &str = "--abrir-archivos";
+
 /// Cómo se abre algo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How {
@@ -100,15 +104,21 @@ pub fn open(target: &str) -> Result<(), String> {
 /// programas, y puede tardar medio segundo. Aquí se quedarían en la memoria y pararían
 /// el dibujo.
 pub fn open_as(how: How, target: &str) -> Result<(), String> {
-    let run = || {
-        let mut c = Command::new(std::env::current_exe()?);
-        c.args([how.order(), target]).creation_flags(CREATE_NO_WINDOW);
-        if let Some(home) = std::env::var_os("USERPROFILE") {
-            c.current_dir(home);
-        }
-        c.spawn()
-    };
-    let child = run().map_err(|e| format!("no se pudo abrir {}: {e}", discreet(target)))?;
+    itself([how.order(), target]).map_err(|e| format!("no se pudo abrir {}: {e}", discreet(target)))
+}
+
+/// Lo mismo con unos archivos, como un doble clic en el explorador de Windows: [`open_files`].
+pub fn open_all(files: &[String]) -> std::io::Result<()> {
+    itself(std::iter::once(FILES).chain(files.iter().map(String::as_str)))
+}
+
+fn itself<'a>(args: impl IntoIterator<Item = &'a str>) -> std::io::Result<()> {
+    let mut c = Command::new(std::env::current_exe()?);
+    c.args(args).creation_flags(CREATE_NO_WINDOW);
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        c.current_dir(home);
+    }
+    let child = c.spawn()?;
     // Quien recibió el clic es Tessera, y así lo que se abra puede ponerse delante.
     let _ = unsafe { AllowSetForegroundWindow(child.id()) };
     Ok(())
@@ -401,29 +411,64 @@ pub fn open_windows(path: &str) -> Result<(), String> {
 
 /// Trabajo de ese proceso. Si algo falla, Windows enseña por qué.
 pub fn open_here(how: How, target: &str) -> windows::core::Result<()> {
-    let file = win::wide(target);
-    unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
-        let owner = owner()?;
-        if how == How::Folder {
-            let item = ILCreateFromPathW(PCWSTR(file.as_ptr()));
-            let shown = SHOpenFolderAndSelectItems(item, None, 0);
-            ILFree(Some(item));
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.ok()?;
+    let owner = owner()?;
+    let verb = match how {
+        How::Folder => {
+            let file = win::wide(target);
+            let shown = unsafe {
+                let item = ILCreateFromPathW(PCWSTR(file.as_ptr()));
+                let shown = SHOpenFolderAndSelectItems(item, None, 0);
+                ILFree(Some(item));
+                shown
+            };
             hand_over(owner, 0);
             return shown;
         }
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
-            hwnd: owner,
-            lpVerb: if how == How::Admin { w!("runas") } else { w!("open") },
-            lpFile: PCWSTR(file.as_ptr()),
-            nShow: SW_SHOWNORMAL.0,
-            ..Default::default()
-        };
+        How::Admin => w!("runas"),
+        How::Normal => w!("open"),
+    };
+    hand_over(owner, execute(owner, verb, target, None)?);
+    Ok(())
+}
+
+/// Abre unos archivos, cada uno con su programa y desde su carpeta. Trabajo de ese proceso. Si alguno falla,
+/// Windows enseña por qué y se sigue con los demás.
+pub fn open_files(files: &[String]) -> windows::core::Result<()> {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.ok()?;
+    let owner = owner()?;
+    let mut last = 0;
+    for file in files {
+        // Un acceso directo dice él mismo desde qué carpeta.
+        let from = route::parent(file).filter(|_| route::ext(route::name(file)) != "lnk");
+        match execute(owner, PCWSTR::null(), file, from) {
+            Ok(program) => last = program,
+            // La persona ha dicho que no.
+            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => {}
+            Err(e) => log::line(&format!("no se pudo abrir un archivo: {}", e.message())),
+        }
+    }
+    hand_over(owner, last);
+    Ok(())
+}
+
+/// Abre algo con ese verbo o, si no se dice ninguno, con el que tenga. Devuelve el proceso que ha empezado, si
+/// ha empezado alguno.
+fn execute(owner: HWND, verb: PCWSTR, target: &str, from: Option<&str>) -> windows::core::Result<u32> {
+    let (file, from) = (win::wide(target), from.map(win::wide));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+        hwnd: owner,
+        lpVerb: verb,
+        lpFile: PCWSTR(file.as_ptr()),
+        lpDirectory: from.as_ref().map_or(PCWSTR::null(), |f| PCWSTR(f.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe {
         ShellExecuteExW(&mut info)?;
-        hand_over(owner, GetProcessId(info.hProcess));
-        Ok(())
+        Ok(GetProcessId(info.hProcess))
     }
 }
 

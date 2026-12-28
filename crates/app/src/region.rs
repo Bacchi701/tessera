@@ -3,10 +3,12 @@
 use tessera_core::almanac::Order;
 use tessera_core::calc::Marks;
 use tessera_core::dates::Date;
-use windows::Win32::Foundation::SYSTEMTIME;
+use tessera_core::template::Time;
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Globalization::*;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_MULTI_SZ, RegGetValueW};
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::core::{PCWSTR, w};
 
 fn ask(what: u32) -> String {
@@ -29,6 +31,40 @@ pub fn is_metric() -> bool {
 /// En qué orden van el día, el mes y el año.
 pub fn order() -> Order {
     Order::of(&ask(LOCALE_SSHORTDATE))
+}
+
+/// Con qué día empieza la semana. El domingo es el 0.
+pub fn first_day() -> u32 {
+    // Windows empieza a contar en el lunes.
+    ask(LOCALE_IFIRSTDAYOFWEEK).parse::<u32>().map_or(1, |n| (n + 1) % 7)
+}
+
+fn here(at: i64) -> Option<SYSTEMTIME> {
+    let at = FILETIME { dwLowDateTime: at as u32, dwHighDateTime: (at >> 32) as u32 };
+    let (mut there, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        FileTimeToSystemTime(&at, &mut there).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &there, &mut here).ok()?;
+    }
+    Some(here)
+}
+
+/// La hora de aquí de un momento contado como en los archivos: en trozos de cien nanosegundos desde 1601.
+pub fn local(at: i64) -> Option<Time> {
+    here(at).map(|t| Time {
+        year: t.wYear,
+        month: t.wMonth,
+        day: t.wDay,
+        weekday: t.wDayOfWeek,
+        hour: t.wHour,
+        minute: t.wMinute,
+        second: t.wSecond,
+    })
+}
+
+/// La hora y la fecha de un momento así, como se escriben aquí.
+pub fn at(at: i64) -> Option<[String; 2]> {
+    here(at).map(|t| written(&t))
 }
 
 /// La hora y la fecha de ahora, como se escriben aquí: «10:32 27/12/2026».
@@ -88,6 +124,45 @@ mod tests {
         // A medianoche también es una hora.
         assert!(written(&SYSTEMTIME { wHour: 0, wMinute: 0, ..t })[0].contains(":00"));
         assert!(moment().contains(' '));
+    }
+
+    /// Lo que dice PowerShell de unos momentos, uno por línea.
+    fn said(script: &str) -> Vec<String> {
+        let out = std::process::Command::new("powershell").args(["-NoProfile", "-Command", script]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().map(|l| l.trim().to_string()).collect()
+    }
+
+    #[test]
+    fn la_hora_de_los_archivos_es_la_de_aqui() {
+        // Uno en verano y otro en invierno: el cambio de hora cuenta el de su día, no el de hoy.
+        let all = [134_113_104_000_000_000, 133_955_748_610_000_000, 1];
+        let list = all.map(|t: i64| t.to_string()).join(",");
+        let theirs = said(&format!(
+            "[DateTimeOffset]::Now.Offset | Out-Null; {list} | % {{ [DateTime]::FromFileTime($_).ToString('yyyy M d H m s') }}"
+        ));
+        let ours = all.map(|t| {
+            let t = local(t).unwrap();
+            format!("{} {} {} {} {} {}", t.year, t.month, t.day, t.hour, t.minute, t.second)
+        });
+        println!("{theirs:?}");
+        assert_eq!(theirs, ours);
+        let [time, date] = at(all[0]).unwrap();
+        println!("{time}, {date}");
+        let t = local(all[0]).unwrap();
+        assert!(time.contains(&format!(":{:02}", t.minute)) && date.contains(&t.day.to_string()), "{time}, {date}");
+        // Un número que no es ningún momento no rompe nada.
+        for bad in [-1, i64::MIN, i64::MAX] {
+            assert!(local(bad).is_none() && at(bad).is_none(), "{bad}");
+        }
+        let start = std::time::Instant::now();
+        let sum: u64 = (0..10_000).map(|i| u64::from(local(all[0] - i * 36_000_000_000).unwrap().day)).sum();
+        println!("diez mil horas: {:?} ({sum})", start.elapsed());
+    }
+
+    #[test]
+    fn el_primer_dia_de_la_semana() {
+        let day = "[int](Get-Culture).DateTimeFormat.FirstDayOfWeek";
+        assert_eq!(said(day), [first_day().to_string()]);
     }
 
     #[test]

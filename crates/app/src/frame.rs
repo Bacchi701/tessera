@@ -97,9 +97,9 @@ pub struct Options {
     /// Sigue el puntero y tiene algo que se mueve por su cuenta: le llegan [`Input::Pointer`],
     /// [`Input::Release`] y [`Input::Wheel`], y se llama a [`Program::step`].
     pub live: bool,
-    /// Puede haber varias abiertas.
+    /// Puede haber varias abiertas, y unas pueden pasarles archivos a otras: [`Input::Dropped`].
     pub many: bool,
-    /// Se le pueden soltar archivos encima, y pasárselos otra copia: [`Input::Dropped`].
+    /// Se le pueden soltar archivos encima: también [`Input::Dropped`].
     pub drops: bool,
 }
 
@@ -110,6 +110,8 @@ pub enum Pointer {
     Arrow,
     /// El de escribir.
     Text,
+    /// El de ensanchar algo hacia los lados.
+    Sides,
     Hidden,
 }
 
@@ -119,6 +121,7 @@ impl Pointer {
         let shape = match self {
             Pointer::Arrow => load(IDC_ARROW),
             Pointer::Text => load(IDC_IBEAM),
+            Pointer::Sides => load(IDC_SIZEWE),
             Pointer::Hidden => None,
         };
         unsafe { SetCursor(shape) };
@@ -190,8 +193,10 @@ pub enum Input {
     },
     /// El botón del medio, pulsado y soltado sobre lo mismo.
     Middle(Command),
-    /// Con [`Options::drops`], unos archivos para abrir.
+    /// Con [`Options::drops`] o [`Options::many`], unos archivos para abrir.
     Dropped(Vec<PathBuf>),
+    /// Se ha puesto o se ha quitado un disco.
+    Drives,
 }
 
 pub trait Program {
@@ -202,6 +207,11 @@ pub trait Program {
     /// ventana, después de atender lo que pase y en cada cuadro mientras algo se mueva; si pide
     /// otro dibujo, sale con ese mismo cuadro. Devuelve si lo suyo sigue moviéndose.
     fn step(&mut self, _w: &mut Window, _now: f64) -> bool {
+        false
+    }
+    /// Con Mayús+F10 sale el menú, como con la tecla que hay para eso, salvo que el programa la use para otra
+    /// cosa.
+    fn has_own_f10(&self) -> bool {
         false
     }
     /// Se pide cerrarla: con la «x», con el teclado o desde la barra de tareas.
@@ -291,8 +301,9 @@ pub struct Window {
     unseen: bool,
     /// El menú abierto y sus submenús.
     menu: Vec<Level>,
-    /// Sobre cuál de ellos está el ratón.
+    /// Sobre cuál de ellos está el ratón, y en qué sitio de la pantalla.
     over: usize,
+    pointer: (i32, i32),
     /// El menú del que se acaba de elegir algo, mientras se atiende.
     chosen: Vec<Level>,
     /// Botón pulsado: lo que había debajo. Hasta soltarlo no se cambia el dibujo, para que
@@ -374,6 +385,7 @@ impl Window {
         self.close_menu();
         let screens = win::screens();
         let Some(screen) = screens.iter().find(|s| s.full.contains(at.0, at.1)).or(screens.first()) else { return };
+        self.pointer = win::pointer();
         self.open_level(items, 0, screen, place);
     }
 
@@ -919,7 +931,7 @@ impl Window {
             return self.on_other(wp as u32, win::hwnd(lp));
         }
         if let Some(level) = self.menu.iter().position(|l| l.surface.hwnd.0 as isize == h) {
-            return self.on_menu(level, msg, lp, p);
+            return self.on_menu(level, msg, wp, lp, p);
         }
         if self.surface.hwnd.0 as isize != h {
             return;
@@ -968,6 +980,9 @@ impl Window {
             WM_TIMER if wp == T_BOARD => self.raise_board(),
             WM_TIMER if wp == T_MENU => self.menu_waited(),
             WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE => self.glaze(),
+            WM_DEVICECHANGE if matches!(wp as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {
+                p.on(Input::Drives, self)
+            }
             WM_DWMCOMPOSITIONCHANGED => {
                 self.glazier.fell();
                 self.glaze();
@@ -1086,7 +1101,7 @@ impl Window {
                 if !self.menu.is_empty() {
                     return self.menu_key(key, p);
                 }
-                if key == VK_APPS || (key == VK_F10 && mods.shift) {
+                if key == VK_APPS || (key == VK_F10 && mods.shift && !p.has_own_f10()) {
                     let by = self.list().map_or(0.0, |s| s.by);
                     let at = self.focus.unwrap_or_default();
                     let r = self.surface.on_screen(RectF { y: at.y - by, ..at });
@@ -1131,6 +1146,7 @@ impl Window {
                         let on = if let Does::Switch(on, _) = i.does { Some(on) } else { None };
                         items.push(serde_json::json!({
                             "text": i.text, "level": level, "active": i.active(), "on": on,
+                            "picked": l.selected == Some(n),
                             "rect": l.surface.place_of(&Command::Pick(n)),
                         }));
                     }
@@ -1187,7 +1203,13 @@ impl Window {
         }
     }
 
-    fn on_menu(&mut self, level: usize, msg: u32, lp: isize, p: &mut dyn Program) {
+    fn on_menu(&mut self, level: usize, msg: u32, wp: usize, lp: isize, p: &mut dyn Program) {
+        // Windows también dice que el puntero se mueve cuando está quieto y es el menú el que le sale debajo.
+        // Así no elige nada.
+        let to = (wp as i16 as i32, (wp >> 16) as i16 as i32);
+        if msg == WM_MOUSEMOVE && std::mem::replace(&mut self.pointer, to) == to {
+            return;
+        }
         let l = &self.menu[level];
         let on = match l.surface.hit(lp as i16 as i32, (lp >> 16) as i16 as i32).map(|h| &h.command) {
             Some(Command::Pick(n)) => Some(*n),
@@ -1322,7 +1344,7 @@ thread_local! {
     static MIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static BACK: Cell<u32> = const { Cell::new(0) };
     static POINTER: Cell<Pointer> = const { Cell::new(Pointer::Arrow) };
-    /// Lo de [`Options::drops`], y los archivos que ha pasado otra copia, hasta que les toque.
+    /// Si se le pueden pasar archivos, y los que ha pasado otra copia, hasta que les toque.
     static DROPS: Cell<bool> = const { Cell::new(false) };
     static HANDED: RefCell<Vec<PathBuf>> = const { RefCell::new(vec![]) };
 }
@@ -1508,10 +1530,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         let msg = plain(msg);
         QUEUE.with(|q| {
             let mut q = q.borrow_mut();
+            // Un movimiento lleva dónde estaba el puntero en la pantalla: al atenderlo puede estar ya en otro
+            // sitio.
+            let at = GetMessagePos() as usize;
             if win::presses(msg) {
-                q.push_back((h.0 as isize, WM_MOUSEMOVE, wp.0, lp.0));
+                q.push_back((h.0 as isize, WM_MOUSEMOVE, at, lp.0));
             }
-            q.push_back((h.0 as isize, msg, wp.0, extra));
+            q.push_back((h.0 as isize, msg, if msg == WM_MOUSEMOVE { at } else { wp.0 }, extra));
         });
         if MODAL.get() {
             attend();
@@ -1690,7 +1715,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         if let Some(d) = &desk {
             surface.host(d.board.clone(), FRONT_LAYER);
         }
-        DROPS.set(o.drops);
+        DROPS.set(o.drops || o.many);
         DragAcceptFiles(hwnd, o.drops);
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let mut window = Window {
@@ -1713,6 +1738,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             unseen: false,
             menu: vec![],
             over: 0,
+            pointer: (0, 0),
             chosen: vec![],
             held: None,
             dragging: false,
