@@ -14,9 +14,13 @@ use tessera_app::clipboard;
 use tessera_app::win::{self, hwnd, id};
 use tessera_core::config::DEFAULT;
 use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Globalization::{ISpellChecker2, ISpellCheckerFactory, SpellCheckerFactory};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, w};
+use windows::core::{BOOL, HSTRING, Interface, PWSTR, w};
 
 /// La pestaña que se ve.
 fn tab(v: &Value) -> &Value {
@@ -177,13 +181,7 @@ fn corregir(n: &Aparte) {
     n.choose("Añadir al diccionario");
     wrong("ninguna", json!([]));
     // Es el de Windows, y vale para todos los programas.
-    let own = PathBuf::from(std::env::var("APPDATA").unwrap()).join(r"Microsoft\Spelling");
-    let has = |dir: std::fs::DirEntry| {
-        let all = std::fs::read(dir.path().join("default.dic")).unwrap_or_default();
-        let all: Vec<u16> = all.as_chunks().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
-        String::from_utf16_lossy(&all).contains("tesserxq")
-    };
-    until("en el diccionario", || std::fs::read_dir(&own).is_ok_and(|d| d.flatten().any(has)));
+    until("en el diccionario", || is_learnt("tesserxq"));
 
     chord(&[VK_CONTROL, VK_END]);
     write(" qwxerty ");
@@ -197,6 +195,38 @@ fn corregir(n: &Aparte) {
     chord(&[VK_CONTROL, VK_A]);
     tap(VK_DELETE);
     says(n, "");
+    // Lo que se añade se queda para siempre: la prueba tiene que poder repetirse en la misma máquina.
+    forget("tesserxq");
+    until("fuera del diccionario", || !is_learnt("tesserxq"));
+}
+
+/// Si se ha añadido una palabra al diccionario de Windows.
+fn is_learnt(word: &str) -> bool {
+    let own = PathBuf::from(std::env::var("APPDATA").unwrap()).join(r"Microsoft\Spelling");
+    let has = |dir: std::fs::DirEntry| {
+        let all = std::fs::read(dir.path().join("default.dic")).unwrap_or_default();
+        let all: Vec<u16> = all.as_chunks().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+        String::from_utf16_lossy(&all).contains(word)
+    };
+    std::fs::read_dir(own).is_ok_and(|d| d.flatten().any(has))
+}
+
+/// La quita en todas las lenguas: la carpeta en la que está no se llama como ninguna.
+fn forget(word: &str) {
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let all: ISpellCheckerFactory =
+        unsafe { CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
+    let langs = unsafe { all.SupportedLanguages() }.unwrap();
+    loop {
+        let mut lang = [PWSTR::null()];
+        let _ = unsafe { langs.Next(&mut lang, None) };
+        if lang[0].is_null() {
+            return;
+        }
+        let checker = unsafe { all.CreateSpellChecker(lang[0]) }.unwrap();
+        let _ = unsafe { checker.cast::<ISpellChecker2>().unwrap().Remove(&HSTRING::from(word)) };
+        unsafe { CoTaskMemFree(Some(lang[0].0.cast())) };
+    }
 }
 
 /// Teclado, ratón y portapapeles.
@@ -263,10 +293,11 @@ fn escribir(n: &Aparte) {
 
     // La rueda con Ctrl acerca.
     key(VK_CONTROL, true);
-    wheel(-1.0);
-    wheel(-1.0);
+    for zoom in [110, 120] {
+        wheel(-1.0);
+        n.when("más grande", |v| v["zoom"] == zoom);
+    }
     key(VK_CONTROL, false);
-    n.when("más grande", |v| v["zoom"] == 120);
     chord(&[VK_CONTROL, VK_0]);
     n.when("como estaba", |v| v["zoom"] == 100);
 }

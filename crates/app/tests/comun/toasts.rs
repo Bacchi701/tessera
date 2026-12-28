@@ -1,12 +1,14 @@
 //! Avisos de Windows de verdad, para las pruebas que los necesitan.
 #![allow(dead_code)]
 
+use std::process::Command;
 use tessera_app::win;
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::*;
-use windows::core::HSTRING;
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, IsWindowVisible};
+use windows::core::{HSTRING, w};
 
 /// Un valor del registro que se cambia mientras dura la prueba.
 pub struct Changed(HSTRING, HSTRING, Option<Vec<u16>>);
@@ -54,4 +56,22 @@ pub fn notify(app: &str, inside: &str) {
     let toast = ToastNotification::CreateToastNotification(&xml).unwrap();
     let to = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app)).unwrap();
     to.Show(&toast).unwrap();
+}
+
+/// Quien enseña los avisos en Windows.
+const SHELL: &str = "ShellExperienceHost.exe";
+
+/// Si se ve el panel de avisos de Windows.
+pub fn theirs() -> bool {
+    let next = |last| unsafe { FindWindowExW(None, last, w!("Windows.UI.Core.CoreWindow"), None) }.ok();
+    std::iter::successors(next(None), |h| next(Some(*h))).any(|h| {
+        let shown = unsafe { IsWindowVisible(h) }.as_bool() && !win::is_cloaked(h);
+        shown && win::path_of(win::pid(h)).ends_with(SHELL)
+    })
+}
+
+/// Deja a Windows como si su panel no se hubiera abierto. Después de abrirlo y cerrarlo, a veces no atiende el
+/// aviso siguiente hasta que se vuelve a abrir, y las pruebas que esperen uno se quedarían esperando.
+pub fn forget_theirs() {
+    let _ = Command::new("taskkill").args(["/F", "/IM", SHELL]).output();
 }
