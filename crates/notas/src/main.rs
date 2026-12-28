@@ -15,6 +15,8 @@ mod nest;
 #[cfg(windows)]
 mod pages;
 #[cfg(windows)]
+mod print;
+#[cfg(windows)]
 mod window;
 
 #[cfg(windows)]

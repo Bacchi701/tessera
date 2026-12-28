@@ -4,10 +4,12 @@
 use crate::dialogs::{self, Answer, Face};
 use crate::disk::Disk;
 use crate::nest::{Door, Nest};
+use crate::print::Job;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tessera_app::frame::{self, Input, Mods, Pointer, Program, Waker, Window};
@@ -21,13 +23,15 @@ use tessera_core::notes::{Ask, Here, Kit, Notes, Prefs};
 use tessera_core::notes_menu::{Act, Menu};
 use tessera_core::notes_view;
 use tessera_core::panels::Look;
-use tessera_core::ui::Scene;
+use tessera_core::text::Text;
+use tessera_core::ui::{RectF, Scene};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Globalization::GetACP;
+use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetDoubleClickTime, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PCWSTR, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 pub const CLASS: PCWSTR = w!("TesseraNotas");
 /// Con esta orden se abre otra ventana, sin nada de lo que haya en las demás.
@@ -40,6 +44,8 @@ const PREFS: &str = "notas-ajustes.json";
 /// que pasan hasta volver a intentarlo.
 const PAUSE: f64 = 0.5;
 const AGAIN: f64 = 10.0;
+/// Lo más larga que puede ser una ruta en Windows.
+const LONGEST: usize = 0x8000;
 /// Lo más que se espera a lo que se va a ver antes de enseñar la ventana.
 const FIRST: Duration = Duration::from_millis(100);
 /// Lo que se usa cuando Windows se apaga, que a los cinco segundos deja de esperar.
@@ -54,6 +60,15 @@ struct Moment {
     scale: f32,
     now: f64,
     moves: bool,
+}
+
+/// Algo que se pregunta con una ventana de Windows.
+struct Errand {
+    ask: dialogs::Ask,
+    /// El documento al que se le da nombre.
+    id: u64,
+    /// Lo que se imprime.
+    text: Text,
 }
 
 pub struct Desk {
@@ -86,11 +101,13 @@ pub struct Desk {
     /// se nota que se está abriendo algo.
     going: bool,
     lit: (bool, bool),
+    /// Dónde está el cursor, en puntos.
+    caret: Option<RectF>,
     /// Cuándo hay que guardar los ajustes, y cuándo se guardaron los que se están usando.
     save_at: Option<f64>,
     saved: Option<SystemTime>,
-    /// Lo que se pregunta con las ventanas de Windows, y de qué documento es. La primera es la que se ve.
-    errands: VecDeque<(dialogs::Ask, u64)>,
+    /// Lo que se pregunta con las ventanas de Windows. La primera es la que se ve.
+    errands: VecDeque<Errand>,
     /// Hasta cuándo se espera a que salga.
     coming: f64,
     answers: (Sender<Option<Answer>>, Receiver<Option<Answer>>),
@@ -108,7 +125,23 @@ fn names(files: Vec<PathBuf>) -> Vec<String> {
 
 /// Los archivos de una orden, con su ruta entera.
 pub fn files_of(args: &[impl AsRef<OsStr>]) -> Vec<PathBuf> {
-    args.iter().filter_map(|a| std::path::absolute(a.as_ref()).ok()).collect()
+    args.iter().filter_map(|a| std::path::absolute(a.as_ref()).ok()).map(long).collect()
+}
+
+/// Con los nombres de verdad y no con los cortos de Windows, como «ARCHIV~1.TXT», que por ellos el mismo
+/// archivo parecería otro. Así llega la carpeta temporal de quien tiene un nombre largo.
+fn long(path: PathBuf) -> PathBuf {
+    if !path.to_string_lossy().contains('~') {
+        return path;
+    }
+    let ask = |path: &Path| {
+        let (from, mut to) = (HSTRING::from(path), vec![0; LONGEST]);
+        let n = unsafe { GetLongPathNameW(&from, Some(&mut to)) } as usize;
+        (0 < n && n < to.len()).then(|| PathBuf::from(OsString::from_wide(&to[..n])))
+    };
+    // El que aún no está no tiene otro nombre, pero su carpeta sí.
+    let in_folder = || Some(ask(path.parent()?)?.join(path.file_name()?));
+    ask(&path).or_else(in_folder).unwrap_or(path)
 }
 
 /// La carpeta en la que está.
@@ -154,6 +187,12 @@ fn with<T>(
 /// Un sitio de la ventana, en puntos.
 fn points(at: (i32, i32), w: &Window) -> (f32, f32) {
     (at.0 as f32 / w.scale(), at.1 as f32 / w.scale())
+}
+
+/// Al revés, y en la pantalla.
+fn pixels(r: RectF, w: &Window) -> Rect {
+    let ((x, y), px) = (w.origin(), |v: f32| (v * w.scale()).round() as i32);
+    Rect::new(x + px(r.x), y + px(r.y), px(r.w), px(r.h))
 }
 
 /// Windows quita de en medio el puntero mientras se escribe, salvo que se le diga que no.
@@ -213,6 +252,7 @@ impl Desk {
             is_new: true,
             going: false,
             lit: (false, false),
+            caret: None,
             save_at: None,
             saved: saved(),
             errands: VecDeque::new(),
@@ -251,7 +291,8 @@ impl Desk {
                 let (dir, code) = (folder(&d.path), d.code);
                 // Se propone entero, para que se vea cómo se va a llamar.
                 let name = if d.path.is_some() || name.is_empty() { name } else { name + ".txt" };
-                self.ask_windows(dialogs::Ask::Save { name, dir, code, ansi: self.n.here.ansi }, id, w);
+                let ask = dialogs::Ask::Save { name, dir, code, ansi: self.n.here.ansi };
+                self.ask_windows(Errand { ask, id, text: Text::default() }, w);
             }
             let asks = std::mem::take(&mut self.n.asks);
             if asks.is_empty() {
@@ -285,28 +326,41 @@ impl Desk {
             }
             Ask::Prefs => self.save_at = self.save_at.or(Some(w.now() + PAUSE)),
             Ask::Keep => self.disk.keep(&mut self.n),
-            Ask::Open => self.ask_windows(dialogs::Ask::Open { dir: folder(&self.n.doc().path) }, 0, w),
-            Ask::Font => {
-                let p = &self.n.prefs;
-                let face = Face { family: p.family.clone(), size: p.size, weight: p.weight, italic: p.italic };
-                self.ask_windows(dialogs::Ask::Font(face), 0, w);
+            Ask::Open => self.ask_of(dialogs::Ask::Open { dir: folder(&self.n.doc().path) }, w),
+            Ask::Font => self.ask_of(dialogs::Ask::Font(self.face()), w),
+            Ask::Setup => self.ask_of(dialogs::Ask::Paper(self.n.prefs.paper.clone()), w),
+            Ask::Print => {
+                let (d, paper) = (self.n.doc(), self.n.prefs.paper.clone());
+                let picked = Some(d.pad.writer.picked()).filter(|r| !r.is_empty());
+                let (name, text) = (d.name(), d.pad.writer.text().clone());
+                let ask = dialogs::Ask::Print(Job { name, face: self.face(), paper, picked });
+                self.ask_windows(Errand { ask, id: 0, text }, w);
             }
-            Ask::Print | Ask::Setup => {}
         }
     }
 
+    fn face(&self) -> Face {
+        let p = &self.n.prefs;
+        Face { family: p.family.clone(), size: p.size, weight: p.weight, italic: p.italic }
+    }
+
+    /// Pregunta algo que no es de ningún documento.
+    fn ask_of(&mut self, ask: dialogs::Ask, w: &Window) {
+        self.ask_windows(Errand { ask, id: 0, text: Text::default() }, w);
+    }
+
     /// Pregunta algo con una ventana de Windows, cuando no haya otra.
-    fn ask_windows(&mut self, ask: dialogs::Ask, id: u64, w: &Window) {
-        self.errands.push_back((ask, id));
+    fn ask_windows(&mut self, e: Errand, w: &Window) {
+        self.errands.push_back(e);
         if self.errands.len() == 1 {
             self.next_errand(w);
         }
     }
 
     fn next_errand(&mut self, w: &Window) {
-        let (Some((ask, _)), Some(waker)) = (self.errands.front(), self.waker) else { return };
+        let (Some(e), Some(waker)) = (self.errands.front_mut(), self.waker) else { return };
         let to = self.answers.0.clone();
-        dialogs::start(ask, w.hwnd(), move |a| {
+        dialogs::start(&e.ask, std::mem::take(&mut e.text), w.hwnd(), move |a| {
             let _ = to.send(a);
             waker.wake();
         });
@@ -318,7 +372,7 @@ impl Desk {
         while let Ok(answer) = self.answers.1.try_recv() {
             // La que preguntaba la dejó sin poder usarse y, si se ha caído, así sigue.
             let _ = unsafe { EnableWindow(w.hwnd(), true) };
-            let Some((ask, id)) = self.errands.pop_front() else { return };
+            let Some(Errand { ask, id, .. }) = self.errands.pop_front() else { return };
             match (ask, answer) {
                 (dialogs::Ask::Save { .. }, Some(Answer::Save(path, code))) => {
                     self.n.docs.named(id, Some((path, code)))
@@ -327,6 +381,10 @@ impl Desk {
                 (_, Some(Answer::Open(paths))) => self.n.open(paths),
                 (_, Some(Answer::Font(Face { family, size, weight, italic }))) => {
                     self.n.adjust(Prefs { family, size, weight, italic, ..self.n.prefs.clone() });
+                    self.save_at = Some(w.now());
+                }
+                (_, Some(Answer::Paper(paper))) => {
+                    self.n.adjust(Prefs { paper, ..self.n.prefs.clone() });
                     self.save_at = Some(w.now());
                 }
                 _ => {}
@@ -361,9 +419,7 @@ impl Desk {
         }
         let m = if self.n.seek.focus.is_some() { Menu::Field } else { Menu::Text };
         let sheet = self.acts.iter().position(|a| *a == Act::Sheet).and_then(|n| w.place_of(&Command::Pick(n)));
-        let (x, y) = w.origin();
-        let px = |v: f32| (v * w.scale()).round() as i32;
-        let caret = self.with(w, |n, kit| n.caret(kit)).map(|r| Rect::new(x + px(r.x), y + px(r.y), px(r.w), px(r.h)));
+        let caret = self.with(w, |n, kit| n.caret(kit)).map(|r| pixels(r, w));
         let Some(r) = caret.or(sheet.map(|s| Rect::new(s.x, s.y, 0, 0))) else { return };
         let items = self.items_of(m);
         w.menu_by(items, r, false);
@@ -619,8 +675,8 @@ impl Program for Desk {
         }
         if std::mem::take(&mut self.is_new) {
             w.set_title(&self.n.title());
-            let caret = self.with(w, |n, kit| n.caret(kit));
-            w.caret(caret);
+            self.caret = self.with(w, |n, kit| n.caret(kit));
+            w.caret(self.caret);
             w.refresh();
         }
         if self.save_at.is_some_and(|t| now >= t) || self.disk.is_over() {
@@ -679,8 +735,40 @@ impl Program for Desk {
             "tool": n.seek.tool.map(|t| format!("{t:?}")),
             "question": n.asked().map(|(q, i)| json!({"doubt": format!("{:?}", q.doubt), "mark": i})),
             "zoom": n.prefs.zoom, "wrap": n.prefs.wrap, "recent": n.prefs.recent, "front": n.front,
+            "paper": n.prefs.paper,
+            "caret": self.caret.map(|r| pixels(r, w)), "menu_of": self.open.map(|m| format!("{m:?}")),
             "errands": self.errands.len(), "closing": self.disk.is_closing(), "going": self.going,
             "buttons": self.acts.iter().enumerate().map(button).collect::<Vec<_>>(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    /// Por el nombre corto que le da Windows se llega al mismo archivo, y no ha de salir dos veces.
+    #[test]
+    fn con_el_nombre_corto_es_el_mismo_archivo() {
+        let dir = std::env::temp_dir().join(format!("notas con un nombre largo {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = std::fs::canonicalize(&dir).unwrap();
+        let real = PathBuf::from(real.to_string_lossy().trim_start_matches(r"\\?\"));
+        let own = real.join("Un archivo cualquiera.txt");
+        std::fs::write(&own, "hola").unwrap();
+        let mut short = [0; 500];
+        let n = unsafe { GetShortPathNameW(&HSTRING::from(own.as_path()), Some(&mut short)) } as usize;
+        let short = PathBuf::from(OsString::from_wide(&short[..n]));
+        println!("{} es {}", short.display(), own.display());
+        // El que aún no está se quedaría en la misma carpeta. Y hay nombres que llevan ese signo.
+        let (new, odd) = (short.with_file_name("nuevo~1.txt"), real.join("copia.txt~"));
+        std::fs::write(&odd, "").unwrap();
+        let got = files_of(&[&short, &own, &new, &odd]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, [own.clone(), own, real.join("nuevo~1.txt"), odd]);
+        // Lo que no hay se deja como está.
+        let none = PathBuf::from(r"C:\no~1\esta~2.txt");
+        assert_eq!(files_of(&[&none]), [none]);
     }
 }

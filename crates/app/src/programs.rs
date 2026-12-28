@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tessera_core::bridge;
@@ -14,6 +14,7 @@ use tessera_core::config::{Program, Tools};
 use tessera_core::files::discreet;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE, SetStdHandle};
 use windows::Win32::System::Threading::{GetProcessId, OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -117,12 +118,7 @@ pub fn open_as(how: How, target: &str) -> Result<(), String> {
 /// cualquiera. Espera a que termine: con qué código, y lo que ha escrito.
 pub fn errand(args: &[&OsStr], input: &[u8]) -> (Option<i32>, Vec<u8>) {
     let run = || {
-        let mut c = Command::new(std::env::current_exe()?);
-        c.args(args).creation_flags(CREATE_NO_WINDOW);
-        c.stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() });
-        let mut child = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-        // Quien recibió el clic es este, y así lo que salga puede ponerse delante.
-        let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+        let mut child = begin(args, if input.is_empty() { Stdio::null() } else { Stdio::piped() })?;
         // Desde otro hilo: el que no lo lea todo antes de contestar no se queda esperando, ni este a él.
         std::thread::scope(|s| {
             if let Some(mut to) = child.stdin.take() {
@@ -138,6 +134,45 @@ pub fn errand(args: &[&OsStr], input: &[u8]) -> (Option<i32>, Vec<u8>) {
             (None, vec![])
         }
     }
+}
+
+/// Lo mismo, pero solo hasta que contesta: lo que le quede por hacer lo acaba él solo. `tell` le dice lo que
+/// no puede ir en la orden.
+pub fn question(args: &[&OsStr], tell: impl FnOnce(&mut ChildStdin) -> std::io::Result<()> + Send) -> Vec<u8> {
+    let run = || {
+        let mut child = begin(args, Stdio::piped())?;
+        let (to, from, mut said) = (child.stdin.take(), child.stdout.take(), vec![]);
+        std::thread::scope(|s| {
+            s.spawn(move || to.map(|mut to| tell(&mut to)));
+            from.map_or(Ok(0), |mut from| from.read_to_end(&mut said))
+        })?;
+        Ok::<_, std::io::Error>(said)
+    };
+    run().unwrap_or_else(|e| {
+        log::line(&format!("encargo: {e}"));
+        vec![]
+    })
+}
+
+/// Quien hace un encargo ya ha contestado, y quien se lo pidió deja de esperar.
+pub fn answered() {
+    let _ = std::io::stdout().flush();
+    // SAFETY: por ahí ya no va a decir nada más: se cierra lo que se quita.
+    unsafe {
+        if let Ok(own) = GetStdHandle(STD_OUTPUT_HANDLE) {
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, HANDLE::default());
+            let _ = CloseHandle(own);
+        }
+    }
+}
+
+fn begin(args: &[&OsStr], input: Stdio) -> std::io::Result<Child> {
+    let mut c = Command::new(std::env::current_exe()?);
+    let c = c.args(args).creation_flags(CREATE_NO_WINDOW);
+    let child = c.stdin(input).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    // Quien recibió el clic es este, y así lo que salga puede ponerse delante.
+    let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+    Ok(child)
 }
 
 /// Un programa de Tessera que ocupa el lugar de uno de Windows.
@@ -513,6 +548,30 @@ mod tests {
         assert!(run(&[]).contains("[0 None]"));
         // El que acaba sin querer saber nada no deja esperando, por mucho que diga.
         assert_eq!(errand(&[OsStr::new("--list")], long.as_bytes()).0, Some(0));
+    }
+
+    /// No es una prueba: contesta con lo que le digan y luego sigue con lo suyo un buen rato.
+    #[test]
+    #[ignore]
+    fn quien_contesta_y_sigue() {
+        let mut all = vec![];
+        std::io::stdin().read_to_end(&mut all).unwrap();
+        println!("[{} {:?}]", all.len(), all.last());
+        answered();
+        std::thread::sleep(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_quien_pregunta_le_basta_la_respuesta() {
+        let start = Instant::now();
+        let args = ["--ignored", "--exact", "--nocapture", "programs::tests::quien_contesta_y_sigue"];
+        let long = "ñandú\r\n".repeat(200_000);
+        let out = question(&args.map(OsStr::new), |to| to.write_all(long.as_bytes()));
+        assert!(String::from_utf8_lossy(&out).contains(&format!("[{} Some(10)]", long.len())));
+        assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+        // Tampoco se queda esperando a quien no escucha.
+        let deaf = question(&[OsStr::new("--list")], |to| to.write_all(long.as_bytes()));
+        assert!(!deaf.is_empty());
     }
 
     #[test]

@@ -1,23 +1,30 @@
-//! Lo que se pregunta con las ventanas de Windows: qué archivos se abren, dónde se guarda y con qué letra
-//! se escribe. Cada pregunta la hace otro proceso que termina con ella, porque cargan decenas de
-//! bibliotecas, y mientras tanto la ventana sigue viva.
+//! Lo que se pregunta con las ventanas de Windows: qué archivos se abren, dónde se guarda, con qué letra se
+//! escribe, cómo son las hojas y con qué impresora. Cada pregunta la hace otro proceso que termina con ella,
+//! porque cargan decenas de bibliotecas, y mientras tanto la ventana sigue viva.
 //!
 //! Lo que se le dice y lo que contesta no va en la orden, que la ve cualquiera.
 
+use crate::print::{self, Job};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
-use tessera_app::{frame, log, programs};
+use std::io::{BufRead, Read, Write};
+use tessera_app::{frame, log, programs, win};
 use tessera_core::codec::Code;
 use tessera_core::notes_menu::{code_name, codes};
+use tessera_core::paper::Paper;
+use tessera_core::text::Text;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Gdi::LOGFONTW;
+use windows::Win32::System::ApplicationInstallationAndServicing::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::WindowsProgramming::{
+    ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID, ACTCTX_FLAG_RESOURCE_NAME_VALID,
+};
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
-use windows::core::{BOOL, Error, HSTRING, Interface, PCWSTR, Result, w};
+use windows::core::{BOOL, Error, HSTRING, Interface, PCSTR, PCWSTR, Result, s, w};
 
 /// Con esta orden pregunta, delante de la ventana que se diga detrás.
 pub const ORDER: &str = "--preguntar";
@@ -50,6 +57,10 @@ pub enum Ask {
         ansi: u16,
     },
     Font(Face),
+    /// Cómo son las hojas.
+    Paper(Paper),
+    /// Con qué impresora, y se imprime. Detrás va el texto.
+    Print(Job),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,14 +68,22 @@ pub enum Answer {
     Open(Vec<String>),
     Save(String, Code),
     Font(Face),
+    Paper(Paper),
+    /// Ya se está imprimiendo. Lo acaba quien ha preguntado, aunque se cierre el bloc de notas.
+    Printing,
 }
 
 /// Lo pregunta delante de una ventana, que mientras tanto no se puede usar, y avisa cuando se contesta. Sin
 /// respuesta, es que no se ha querido dar.
-pub fn start(ask: &Ask, over: HWND, done: impl FnOnce(Option<Answer>) + Send + 'static) {
+pub fn start(ask: &Ask, text: Text, over: HWND, done: impl FnOnce(Option<Answer>) + Send + 'static) {
     let (over, ask) = ((over.0 as usize).to_string(), serde_json::to_vec(ask).unwrap_or_default());
     let body = move || {
-        let (_, out) = programs::errand(&[ORDER.as_ref(), over.as_ref()], &ask);
+        let tell = move |to: &mut std::process::ChildStdin| {
+            to.write_all(&ask)?;
+            to.write_all(b"\n")?;
+            text.pieces(0..text.len()).try_for_each(|t| to.write_all(t.as_bytes()))
+        };
+        let out = programs::question(&[ORDER.as_ref(), over.as_ref()], tell);
         done(serde_json::from_slice(&out).ok());
     };
     let _ = std::thread::Builder::new().name("pregunta".into()).spawn(body);
@@ -73,32 +92,70 @@ pub fn start(ask: &Ask, over: HWND, done: impl FnOnce(Option<Answer>) + Send + '
 /// El trabajo de ese proceso.
 pub fn run(over: &str) {
     let over = HWND(over.parse::<usize>().unwrap_or_default() as _);
-    let mut said = vec![];
-    let _ = std::io::stdin().read_to_end(&mut said);
-    let Ok(ask) = serde_json::from_slice(&said) else { return };
+    let (mut said, mut text) = (vec![], String::new());
+    let mut from = std::io::stdin().lock();
+    let heard = from.read_until(b'\n', &mut said).and_then(|_| from.read_to_string(&mut text));
+    let (Ok(_), Ok(ask)) = (heard, serde_json::from_slice(&said)) else { return };
+    modern();
     let ready = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.ok();
-    let answer = ready.and_then(|_| match ask {
-        Ask::Open { dir } => open(over, dir.as_deref()).map(Answer::Open),
+    let done = ready.and_then(|_| match ask {
+        Ask::Open { dir } => open(over, dir.as_deref()).map(|paths| answer(&Answer::Open(paths))),
         Ask::Save { name, dir, code, ansi } => {
-            save(over, &name, dir.as_deref(), code, ansi).map(|(path, code)| Answer::Save(path, code))
+            save(over, &name, dir.as_deref(), code, ansi).map(|(path, code)| answer(&Answer::Save(path, code)))
         }
-        Ask::Font(face) => font(over, &face).map(Answer::Font),
+        Ask::Font(face) => font(over, &face).map(|f| answer(&Answer::Font(f))),
+        Ask::Paper(paper) => print::setup(over, &paper).map(|p| answer(&Answer::Paper(p))),
+        Ask::Print(job) => print::print(over, &job, text, || answer(&Answer::Printing)),
     });
-    match answer {
-        Ok(a) => {
-            let _ = std::io::stdout().write_all(&serde_json::to_vec(&a).unwrap_or_default());
-        }
+    match done {
         // Cerrarla sin contestar no es un fallo.
-        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => {}
-        Err(e) => log::line(&format!("bloc de notas: no se pudo preguntar: {}", e.message())),
+        Err(e) if e.code() != ERROR_CANCELLED.to_hresult() => {
+            log::line(&format!("bloc de notas: no se pudo preguntar: {}", e.message()));
+        }
+        _ => {}
     }
 }
 
-fn say(es: &'static str, en: &'static str) -> HSTRING {
+fn answer(a: &Answer) {
+    let _ = std::io::stdout().write_all(&serde_json::to_vec(a).unwrap_or_default());
+    programs::answered();
+}
+
+/// Con los botones y los campos de ahora: si no se pide, en las ventanas de antes salen los de Windows 95. Lo
+/// pide solo quien pregunta, con el permiso que lleva dentro una biblioteca de Windows.
+fn modern() {
+    let dir = win::windows_dir().join("System32");
+    let (dir, source) = (HSTRING::from(dir.as_path()), HSTRING::from(dir.join("shell32.dll").as_path()));
+    let ask = ACTCTXW {
+        cbSize: size_of::<ACTCTXW>() as u32,
+        dwFlags: ACTCTX_FLAG_RESOURCE_NAME_VALID | ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID,
+        lpSource: PCWSTR(source.as_ptr()),
+        lpAssemblyDirectory: PCWSTR(dir.as_ptr()),
+        lpResourceName: PCWSTR(124 as _),
+        ..Default::default()
+    };
+    unsafe {
+        if let Ok(new) = CreateActCtxW(&ask) {
+            let _ = ActivateActCtx(Some(new), &mut 0);
+        }
+    }
+}
+
+/// Las ventanas de antes están en una biblioteca que solo le hace falta a quien pregunta. Con ella en la lista
+/// del programa la cargaría siempre el bloc de notas.
+///
+/// # Safety
+/// `T` debe ser un puntero a función con la firma exacta de la que se llama así.
+pub unsafe fn old<T: Copy>(name: PCSTR) -> Result<T> {
+    unsafe { win::optional(w!("comdlg32.dll"), name) }.ok_or_else(|| E_NOTIMPL.into())
+}
+
+pub fn say(es: &'static str, en: &'static str) -> HSTRING {
     if frame::settings().spanish { es } else { en }.into()
 }
 
-/// Las dos clases de archivos que se pueden ver, y cuál de ellas primero. Empieza en una carpeta, si está.
+/// Las dos clases de archivos que se pueden ver, y cuál de ellas primero. Empieza en una carpeta, si está, o
+/// en la última en la que se estuvo.
 fn prepare(ask: &IFileDialog, texts: (HSTRING, &str), is_text: bool, dir: Option<&str>) -> Result<()> {
     let all = say("Todos los archivos", "All files");
     let spec = HSTRING::from(texts.1);
@@ -109,6 +166,10 @@ fn prepare(ask: &IFileDialog, texts: (HSTRING, &str), is_text: bool, dir: Option
     unsafe {
         ask.SetFileTypes(&kinds)?;
         ask.SetFileTypeIndex(if is_text { 1 } else { 2 })?;
+        // Para la primera vez. Si no, enseñaría la carpeta de trabajo, que es la de Windows.
+        if let Ok(own) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_Documents, KF_FLAG_DEFAULT, None) {
+            let _ = ask.SetDefaultFolder(&own);
+        }
         if let Some(Ok(at)) = dir.map(|d| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(d), None)) {
             let _ = ask.SetFolder(&at);
         }
@@ -166,10 +227,12 @@ fn save(over: HWND, name: &str, dir: Option<&str>, code: Code, ansi: u16) -> Res
 }
 
 /// Las de antes de estas no dicen nada si se cierran sin contestar.
-fn refused() -> Error {
-    match unsafe { CommDlgExtendedError() }.0 {
-        0 => ERROR_CANCELLED.to_hresult().into(),
-        n => Error::new(E_FAIL, format!("CommDlgExtendedError {n:#x}")),
+pub fn refused() -> Error {
+    let why = unsafe { old::<unsafe extern "system" fn() -> COMMON_DLG_ERRORS>(s!("CommDlgExtendedError")) };
+    match why.map(|why| unsafe { why() }.0) {
+        Ok(0) => ERROR_CANCELLED.to_hresult().into(),
+        Ok(n) => Error::new(E_FAIL, format!("CommDlgExtendedError {n:#x}")),
+        Err(e) => e,
     }
 }
 
@@ -191,7 +254,8 @@ fn font(over: HWND, now: &Face) -> Result<Face> {
             Flags: CF_INITTOLOGFONTSTRUCT | CF_FORCEFONTEXIST | CF_TTONLY | CF_NOVERTFONTS | CF_NOSCRIPTSEL,
             ..Default::default()
         };
-        if !ChooseFontW(&mut ask).as_bool() {
+        let show: unsafe extern "system" fn(*mut CHOOSEFONTW) -> BOOL = old(s!("ChooseFontW"))?;
+        if !show(&mut ask).as_bool() {
             return Err(refused());
         }
         let own = gdi.CreateFontFromLOGFONT(&face)?;

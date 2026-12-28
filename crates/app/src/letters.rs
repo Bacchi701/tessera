@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::ManuallyDrop;
+use std::ops::Range;
 use std::rc::Rc;
 use tessera_core::geom::Rect;
 use tessera_core::page::{Letter, Paragraph, Typist};
@@ -89,6 +90,25 @@ pub struct Setter<'a> {
     pub letter: f32,
 }
 
+/// Quien recibe unas letras: de qué tipo y a qué tamaño son y, de cada una, cuál es y dónde va su origen.
+type Put<'a> = &'a mut dyn FnMut(&IDWriteFontFace, f32, &[(u16, i32, i32)]);
+
+impl Setter<'_> {
+    /// Da las letras de unos renglones a quien no las pinta con manchas, como una impresora. Todo en píxeles,
+    /// desde la esquina del texto.
+    pub fn spell(&self, text: &str, wide: Option<f32>, rows: Range<usize>, put: Put) {
+        let px = |v: f32| (v * self.scale).round() as i32;
+        for run in self.letters.block(text, self.font, wide, self.scale).runs.iter() {
+            let y = px(run.y);
+            // Las letras se apoyan dentro de su renglón, nunca en su orilla de arriba.
+            if rows.contains(&((y - 1).max(0) as usize / self.row.max(1) as usize)) {
+                let all: Vec<_> = run.glyphs.iter().map(|(glyph, x, up)| (*glyph, px(*x), y - px(*up))).collect();
+                put(&run.face, run.size * self.scale, &all);
+            }
+        }
+    }
+}
+
 impl Typist for Setter<'_> {
     fn lay(&self, text: &str, wide: Option<f32>) -> Rc<Paragraph> {
         self.letters.block(text, self.font, wide, self.scale).laid
@@ -129,9 +149,18 @@ struct Run {
 
 impl Letters {
     pub fn new() -> Result<Self> {
+        Self::with(|dwrite| unsafe { Self::fonts(dwrite) }.ok())
+    }
+
+    /// Con el catálogo de Windows. Es lo que hace falta para darle las letras a otro, que las busca en él.
+    pub fn whole() -> Result<Self> {
+        Self::with(|_| None)
+    }
+
+    fn with(fonts: impl FnOnce(&IDWriteFactory3) -> Option<IDWriteFontCollection>) -> Result<Self> {
         unsafe {
             let dwrite: IDWriteFactory3 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let fonts = Self::fonts(&dwrite).ok();
+            let fonts = fonts(&dwrite);
             let params = dwrite.CreateRenderingParams()?;
             let gray: IDWriteRenderingParams1 = params.cast()?;
             let tone = Tone { gamma: gray.GetGamma(), contrast: gray.GetGrayscaleEnhancedContrast() };
@@ -921,6 +950,33 @@ mod tests {
     }
 
     /// De un texto largo se dan solo las letras que se van a ver, y quedan igual.
+    /// En el papel va cada letra donde dice su renglón, y solo las de los renglones que se piden.
+    #[test]
+    fn deletrea_los_renglones_que_se_piden() {
+        let (l, font) = (Letters::whole().unwrap(), font("Consolas", 14.0, 400));
+        let (text, scale) = ("uno dos tres cuatro\tcinco", 6.25);
+        let s = l.setter(&font, scale);
+        let wide = Some(s.letter * 9.5);
+        let laid = s.lay(text, wide);
+        assert!(laid.rows() > 2, "{laid:?}");
+        for rows in [0..1, 1..3, 0..laid.rows(), 1..1] {
+            let mut out = vec![];
+            s.spell(text, wide, rows.clone(), &mut |_, size, glyphs| {
+                assert_eq!(size, 14.0 * scale);
+                out.extend_from_slice(glyphs);
+            });
+            let signs = |r: usize| laid.row(r).filter(|at| text.as_bytes()[*at] != b'\t').map(move |at| (r, at));
+            let want: Vec<_> = rows.flat_map(signs).collect();
+            out.retain(|g| g.0 != 0);
+            assert_eq!(out.len(), want.len(), "{out:?}");
+            for ((_, x, y), (r, at)) in out.iter().zip(&want) {
+                let near = laid.place(*at, false).1 * scale;
+                assert!((*x as f32 - near).abs() <= 1.0, "{at}: {x} y {near}");
+                assert_eq!(*y / s.row, *r as i32, "{at}");
+            }
+        }
+    }
+
     #[test]
     fn se_dan_solo_las_que_se_ven() {
         let l = Letters::new().unwrap();

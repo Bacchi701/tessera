@@ -487,6 +487,7 @@ impl Notes {
             }
             Act::SaveAs => self.docs.save_as(at),
             Act::SaveAll => self.docs.save_all(),
+            Act::Print if !self.docs.now().is_ready() => {}
             Act::Print => self.asks.push(Ask::Print),
             Act::Setup => self.asks.push(Ask::Setup),
             Act::Folder(id) => self.asks.extend(self.path(id).map(Ask::Folder)),
@@ -1489,6 +1490,21 @@ pub(crate) mod tests {
         assert_eq!(d.asks(), [Ask::Copy(path("la compra pan")), Ask::Folder(path("otra"))]);
         d.act(Act::CloseOthers(ids[0]));
         assert_eq!(d.names(), ["la compra pan.txt"]);
+    }
+
+    #[test]
+    fn no_se_imprime_lo_que_aun_se_esta_abriendo() {
+        let mut d = Desk::new();
+        d.act(Act::Print);
+        assert_eq!(d.asks(), [Ask::Print]);
+        d.n.open(vec!["C:\\a.txt".into()]);
+        d.step();
+        d.asks();
+        d.act(Act::Print);
+        assert_eq!(d.asks(), []);
+        // Las hojas son las mismas para todos.
+        d.act(Act::Setup);
+        assert_eq!(d.asks(), [Ask::Setup]);
     }
 
     #[test]

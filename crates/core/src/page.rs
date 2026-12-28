@@ -164,7 +164,7 @@ pub struct Piece {
 
 impl Piece {
     /// El trozo en el que está un sitio. El final de una línea es del último.
-    fn over(t: &Text, at: usize) -> Self {
+    pub(crate) fn over(t: &Text, at: usize) -> Self {
         Self::of(t, t.start(at)..t.end(at), at)
     }
 
@@ -193,7 +193,7 @@ impl Piece {
         Self { at: own, line }
     }
 
-    fn below(&self, t: &Text) -> Option<Self> {
+    pub(crate) fn below(&self, t: &Text) -> Option<Self> {
         if !self.is_last() {
             return Some(Self::of(t, self.line.clone(), self.at.end));
         }

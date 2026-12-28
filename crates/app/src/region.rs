@@ -20,6 +20,11 @@ pub fn marks() -> Marks {
     Marks { point, group: ask(LOCALE_STHOUSAND).chars().next().filter(|c| *c != point) }
 }
 
+/// Si se mide en milímetros, y no en pulgadas.
+pub fn is_metric() -> bool {
+    ask(LOCALE_IMEASURE) != "1"
+}
+
 /// En qué orden van el día, el mes y el año.
 pub fn order() -> Order {
     Order::of(&ask(LOCALE_SSHORTDATE))
@@ -27,19 +32,22 @@ pub fn order() -> Order {
 
 /// La hora y la fecha de ahora, como se escriben aquí: «10:32 27/12/2026».
 pub fn moment() -> String {
-    moment_of(&unsafe { GetLocalTime() })
+    now().join(" ")
 }
 
-fn moment_of(t: &SYSTEMTIME) -> String {
+/// Lo mismo, cada una por su lado.
+pub fn now() -> [String; 2] {
+    written(&unsafe { GetLocalTime() })
+}
+
+fn written(t: &SYSTEMTIME) -> [String; 2] {
     let (no, t) = (PCWSTR::null(), Some(t as *const _));
     let (mut time, mut date) = ([0; 80], [0; 80]);
     let long = unsafe {
         let time = GetTimeFormatEx(no, TIME_NOSECONDS, t, no, Some(&mut time));
         [time, GetDateFormatEx(no, DATE_SHORTDATE, t, no, Some(&mut date), no)]
     };
-    let [time, date] =
-        [(time, long[0]), (date, long[1])].map(|(text, n)| String::from_utf16_lossy(&text[..(n - 1).max(0) as usize]));
-    format!("{time} {date}")
+    [(time, long[0]), (date, long[1])].map(|(text, n)| String::from_utf16_lossy(&text[..(n - 1).max(0) as usize]))
 }
 
 pub fn today() -> Date {
@@ -57,15 +65,14 @@ mod tests {
     fn la_hora_va_sin_segundos_y_luego_la_fecha() {
         let t =
             SYSTEMTIME { wYear: 2031, wMonth: 12, wDay: 25, wHour: 8, wMinute: 5, wSecond: 47, ..Default::default() };
-        let text = moment_of(&t);
-        println!("{text}");
-        let (time, date) = text.rsplit_once(' ').unwrap();
-        assert!(time.contains(":05") && time.contains('8') && !text.contains("47"), "{text}");
-        assert!(date.contains("25") && date.contains("31") && date.contains("12"), "{text}");
-        assert!(!text.contains('\0'));
+        let [time, date] = written(&t);
+        println!("{time}, {date}");
+        assert!(time.contains(":05") && time.contains('8') && !time.contains("47"), "{time}");
+        assert!(date.contains("25") && date.contains("31") && date.contains("12"), "{date}");
+        assert!(!time.contains('\0') && !date.contains('\0'));
         // A medianoche también es una hora.
-        assert!(moment_of(&SYSTEMTIME { wHour: 0, wMinute: 0, ..t }).contains(":00"));
-        assert!(!moment().is_empty());
+        assert!(written(&SYSTEMTIME { wHour: 0, wMinute: 0, ..t })[0].contains(":00"));
+        assert!(moment().contains(' '));
     }
 
     /// Lo mismo que escribe Windows cuando se lo pide cualquier programa.
