@@ -7,7 +7,7 @@ mod comun;
 
 use comun::*;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::time::Instant;
 use tessera_app::ipc::request;
 use tessera_app::win::{self, id};
@@ -30,10 +30,22 @@ fn task_name() -> String {
     format!("Tessera-{}", win::user_sid().unwrap())
 }
 
+/// Un proceso que no se queda preguntando algo si la prueba falla.
+struct Held(Child);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Lo abre como al pulsar su icono: ese proceso pide a la tarea que lo abra, y termina.
 fn start(exe: &Path) {
     let began = Instant::now();
-    assert!(Command::new(exe).status().unwrap().success());
+    let mut p = Held(Command::new(exe).spawn().unwrap());
+    until("se abre sin preguntar nada", || p.0.try_wait().unwrap().is_some());
+    assert!(p.0.wait().unwrap().success());
     println!("abierto en {:?}", began.elapsed());
     until("en marcha", || request("query state").is_ok());
 }
@@ -109,13 +121,18 @@ fn un_solo_proceso_que_windows_vigila() {
     println!("{all:?} {}", request("query stats").unwrap()["data"]);
     assert_eq!(all.len(), 1, "{all:?}");
     assert!(all[0].1.ends_with("--tarea"), "{all:?}");
-    // La siguiente vez pregunta por las fotos: nunca dos cosas seguidas.
-    let mut again = Command::new(exe).spawn().unwrap();
-    until("la de las fotos", || question().is_some());
-    wait(500);
-    capture("t-fotos");
-    answer(IDNO);
-    assert!(again.wait().unwrap().success());
+    // Las dos siguientes pregunta por las fotos y por los textos: nunca dos cosas seguidas.
+    for what in ["fotos", "textos"] {
+        let mut again = Held(Command::new(exe).spawn().unwrap());
+        until(what, || question().is_some());
+        wait(500);
+        capture(&format!("t-{what}"));
+        let text = text_of(unsafe { GetDlgItem(question().map(win::hwnd), 0xFFFF) }.unwrap());
+        let about = if what == "fotos" { "«Fotos de Tessera»" } else { "«Bloc de notas de Tessera»" };
+        assert!(text.contains(about), "{text}");
+        answer(IDNO);
+        assert!(again.0.wait().unwrap().success());
+    }
     // Y ya no hay más: volver a abrirlo no hace nada.
     start(exe);
     assert_eq!(processes(), all);

@@ -13,7 +13,7 @@ use std::time::Instant;
 use tessera_app::clipboard;
 use tessera_app::win::{self, hwnd, id};
 use tessera_core::config::DEFAULT;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, w};
@@ -61,14 +61,6 @@ fn answer(n: &Aparte, path: &Path) {
     tap(VK_RETURN);
     n.when("contestada", |v| v["errands"] == 0);
     until("otra vez delante", || front() == n.hwnd);
-}
-
-/// Lo que pone en algo de una ventana de Windows.
-fn text_of(h: HWND) -> String {
-    let mut text = [0u16; 500];
-    let to = LPARAM(text.as_mut_ptr() as isize);
-    let n = unsafe { SendMessageW(h, WM_GETTEXT, Some(WPARAM(text.len())), Some(to)) };
-    String::from_utf16_lossy(&text[..n.0 as usize])
 }
 
 /// Qué carpeta se ve en una de abrir o de guardar.

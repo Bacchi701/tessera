@@ -513,6 +513,14 @@ pub fn backdrop() -> isize {
     h
 }
 
+/// Lo que pone en algo de una ventana de Windows.
+pub fn text_of(h: HWND) -> String {
+    let mut text = [0u16; 500];
+    let to = LPARAM(text.as_mut_ptr() as isize);
+    let n = unsafe { SendMessageW(h, WM_GETTEXT, Some(WPARAM(text.len())), Some(to)) };
+    String::from_utf16_lossy(&text[..n.0 as usize])
+}
+
 pub fn close(h: isize) {
     let _ = unsafe { PostMessageW(Some(hwnd(h)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
 }
