@@ -5,6 +5,7 @@ use crate::docs::{Answer, Doc};
 use crate::keys::{Chord, MOD_ALT, MOD_CTRL, MOD_SHIFT, parse};
 use crate::menu::Item;
 use crate::notes::{Notes, folder_of, name_of};
+use crate::notes_view::MENUS;
 use crate::seek::Tool;
 use crate::text::Eol;
 
@@ -102,6 +103,15 @@ pub enum Menu {
     Field,
 }
 
+impl Menu {
+    /// El de al lado en la fila de arriba. Los que no están en ella no tienen.
+    pub fn beside(self, right: bool) -> Option<Menu> {
+        let all = MENUS.map(|m| m.0);
+        let i = all.iter().position(|m| *m == self)?;
+        Some(all[(i + if right { 1 } else { all.len() - 1 }) % all.len()])
+    }
+}
+
 /// Las teclas de todo. La primera de cada cosa es la que sale en los menús.
 pub fn keys() -> Vec<(Chord, Act)> {
     let plain = [
@@ -182,6 +192,22 @@ pub fn code_name(c: Code, spanish: bool) -> String {
         }
     };
     format!("{name}{more}")
+}
+
+/// Las que se ofrecen para guardar: las de siempre y la que ya tenga.
+pub fn codes(ansi: u16, own: Code) -> Vec<Code> {
+    let usual = [
+        (Kind::Utf8, false),
+        (Kind::Utf8, true),
+        (Kind::Utf16Le, true),
+        (Kind::Utf16Be, true),
+        (Kind::Ansi(ansi), false),
+    ];
+    let mut all = usual.map(|(kind, mark)| Code { kind, mark }).to_vec();
+    if !all.contains(&own) {
+        all.push(own);
+    }
+    all
 }
 
 /// El de una manera de acabar las líneas.
@@ -353,13 +379,6 @@ impl Notes {
     /// Con qué se guarda y, si no hay cambios que perder, como qué se vuelve a leer.
     fn codes(&self) -> Vec<Item<Act>> {
         let d = self.doc();
-        let own = Kind::Ansi(self.here.ansi);
-        let known =
-            [(Kind::Utf8, false), (Kind::Utf8, true), (Kind::Utf16Le, true), (Kind::Utf16Be, true), (own, false)];
-        let mut known = known.map(|(kind, mark)| Code { kind, mark }).to_vec();
-        if !known.contains(&d.code) {
-            known.push(d.code);
-        }
         let spanish = self.here.spanish;
         let save = |c| Item::switch("", code_name(c, spanish), c == d.code, Act::Code(c)).only_if(d.is_ready());
         let read = |kind| {
@@ -367,8 +386,8 @@ impl Notes {
             Item::new("", code_name(Code { kind, mark }, spanish), Act::ReadAs(kind))
         };
         let mut all = vec![Item::title(self.say("Guardar en", "Save in"))];
-        all.extend(known.into_iter().map(save));
-        let reads = [Kind::Utf8, Kind::Utf16Le, Kind::Utf16Be, own].map(read).to_vec();
+        all.extend(codes(self.here.ansi, d.code).into_iter().map(save));
+        let reads = [Kind::Utf8, Kind::Utf16Le, Kind::Utf16Be, Kind::Ansi(self.here.ansi)].map(read).to_vec();
         let text = self.say("Volver a leerlo como", "Read again as");
         all.extend([Item::line(), Item::more("", text, reads).only_if(d.path.is_some() && d.is_clean())]);
         all
@@ -453,6 +472,18 @@ mod tests {
         assert_eq!(find(&all, &Act::Seek(false)).unwrap().keys, "Mayús+F3");
         assert!(all.iter().all(|i| !i.text.is_empty() || i.does == Does::Line));
         assert!(all.iter().all(|i| i.icon.is_empty() || crate::panels::symbol(i.icon).is_some()));
+    }
+
+    #[test]
+    fn de_un_menu_se_pasa_al_de_al_lado() {
+        let top = [Menu::File, Menu::Edit, Menu::View];
+        for (i, m) in top.into_iter().enumerate() {
+            let next = top[(i + 1) % 3];
+            assert_eq!((m.beside(true), next.beside(false)), (Some(next), Some(m)));
+        }
+        for m in [Menu::Tabs, Menu::Tab(1), Menu::Zoom, Menu::Eol, Menu::Code, Menu::Text, Menu::Field] {
+            assert_eq!((m.beside(true), m.beside(false)), (None, None));
+        }
     }
 
     #[test]

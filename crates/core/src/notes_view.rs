@@ -63,7 +63,7 @@ pub struct Parts {
 }
 
 /// Los menús de arriba.
-const MENUS: [(Menu, &str, &str); 3] =
+pub(crate) const MENUS: [(Menu, &str, &str); 3] =
     [(Menu::File, "Archivo", "File"), (Menu::Edit, "Edición", "Edit"), (Menu::View, "Ver", "View")];
 
 /// Quita un trozo de arriba, o de abajo, y lo devuelve.

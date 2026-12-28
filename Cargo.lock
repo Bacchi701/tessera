@@ -187,6 +187,7 @@ dependencies = [
 name = "tessera-notas"
 version = "0.11.1"
 dependencies = [
+ "serde",
  "serde_json",
  "tessera",
  "tessera-core",

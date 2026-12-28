@@ -159,6 +159,9 @@ pub enum Input {
     Menu((i32, i32)),
     /// Elemento elegido del menú abierto con [`Window::menu`].
     Chosen(usize),
+    /// Con un menú abierto, las flechas que no sirven en él: hacia la derecha, verdadero. Es para pasar al
+    /// de al lado.
+    Beside(bool),
     Key(VIRTUAL_KEY, Mods),
     Text(String),
     /// Empieza o deja de verse.
@@ -342,14 +345,28 @@ impl Window {
 
     /// Abre un menú. Lo elegido llega como [`Input::Chosen`].
     pub fn menu(&mut self, items: Vec<Item<usize>>, at: (i32, i32)) {
-        self.close_menu();
-        let screens = win::screens();
-        let Some(screen) = screens.iter().find(|s| s.full.contains(at.0, at.1)).or(screens.first()) else { return };
-        self.open_level(items, 0, screen, |w, h, area| {
+        self.open_menu(items, at, |w, h, area| {
             let x = if at.0 + w > area.right() { at.0 - w } else { at.0 };
             let y = if at.1 + h > area.bottom() { at.1 - h } else { at.1 };
             (x, y)
         });
+    }
+
+    /// Lo mismo, pegado a un botón y sin taparlo: debajo o, si no cabe o se prefiere con `up`, encima.
+    pub fn menu_by(&mut self, items: Vec<Item<usize>>, r: Rect, up: bool) {
+        self.open_menu(items, r.center(), |_, h, area| {
+            let (above, below) = (r.y - h, r.bottom());
+            let is_up = above >= area.y && (up || below + h > area.bottom());
+            (r.x, if is_up { above } else { below })
+        });
+    }
+
+    /// `place` dice dónde ponerlo, como en [`Window::open_level`], en la pantalla en la que está `at`.
+    fn open_menu(&mut self, items: Vec<Item<usize>>, at: (i32, i32), place: impl FnOnce(i32, i32, Rect) -> (i32, i32)) {
+        self.close_menu();
+        let screens = win::screens();
+        let Some(screen) = screens.iter().find(|s| s.full.contains(at.0, at.1)).or(screens.first()) else { return };
+        self.open_level(items, 0, screen, place);
     }
 
     /// Al atender [`Input::Chosen`]: el menú no se cierra, y enseña cómo queda ahora.
@@ -1061,9 +1078,11 @@ impl Window {
                     let by = self.list().map_or(0.0, |s| s.by);
                     let at = self.focus.unwrap_or_default();
                     let r = self.surface.on_screen(RectF { y: at.y - by, ..at });
-                    return p.on(Input::Menu(r.center()), self);
+                    p.on(Input::Menu(r.center()), self);
+                } else {
+                    p.on(Input::Key(key, mods), self);
                 }
-                p.on(Input::Key(key, mods), self);
+                self.mark_first();
             }
             WM_CHAR => {
                 let c = wp as u16;
@@ -1118,14 +1137,15 @@ impl Window {
         }
     }
 
-    /// Se pone delante, aunque estuviera minimizada.
-    fn to_front(&self) {
+    /// Se pone delante, aunque estuviera minimizada. Si está preguntando algo en otra ventana, se pone esa:
+    /// es la que hay que contestar.
+    pub fn to_front(&self) {
         unsafe {
             if IsIconic(self.surface.hwnd).as_bool() {
                 let _ = ShowWindow(self.surface.hwnd, SW_RESTORE);
             }
+            win::to_front(GetLastActivePopup(self.surface.hwnd));
         }
-        win::to_front(self.surface.hwnd);
     }
 
     /// Se suelta el botón, y el programa se entera si sigue el puntero.
@@ -1230,6 +1250,23 @@ impl Window {
         }
     }
 
+    /// En un menú recién abierto con el teclado se marca el primero, y así se ve por dónde se va.
+    fn mark_first(&mut self) {
+        if let Some(l) = self.menu.first() {
+            self.select(0, menu::step(&l.items, None, 1));
+        }
+    }
+
+    /// Las flechas que no sirven en el menú abierto: el programa puede abrir otro en su lugar.
+    fn beside(&mut self, right: bool, p: &mut dyn Program) {
+        let first = |w: &Self| w.menu.first().map(|l| l.surface.hwnd);
+        let was = first(self);
+        p.on(Input::Beside(right), self);
+        if first(self) != was {
+            self.mark_first();
+        }
+    }
+
     fn menu_key(&mut self, key: VIRTUAL_KEY, p: &mut dyn Program) {
         let level = self.menu_level();
         let l = &self.menu[level];
@@ -1240,12 +1277,15 @@ impl Window {
             VK_END => menu::step(&l.items, None, -1),
             VK_RETURN | VK_RIGHT => {
                 let has_more = |n: &usize| matches!(l.items[*n].does, Does::More(_));
-                if let Some(n) = l.selected.filter(|n| key == VK_RETURN || has_more(n)) {
-                    self.choose(level, n, true, p);
+                match l.selected.filter(|n| key == VK_RETURN || has_more(n)) {
+                    Some(n) => self.choose(level, n, true, p),
+                    None if key == VK_RIGHT => self.beside(true, p),
+                    None => {}
                 }
                 return;
             }
             VK_LEFT | VK_ESCAPE if level > 0 => return self.menu.truncate(level),
+            VK_LEFT => return self.beside(false, p),
             VK_ESCAPE | VK_APPS => return self.close_menu(),
             _ => return,
         };
@@ -1431,6 +1471,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             // Alt con una tecla lo atiende el programa: que Windows no pite. Con el espacio saca el menú
             // de la ventana.
             WM_SYSCHAR if wp.0 as u16 != VK_SPACE.0 => {}
+            // Alt solo, o F10. No hay más menú que ese, y Windows se quedaría esperando una letra suya.
+            WM_SYSCOMMAND if wp.0 as u32 & 0xFFF0 == SC_KEYMENU && lp.0 == 0 => return out,
             WM_DROPFILES => {}
             WM_ENTERSIZEMOVE => MODAL.set(true),
             WM_EXITSIZEMOVE => MODAL.set(false),
