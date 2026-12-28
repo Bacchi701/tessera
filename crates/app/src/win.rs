@@ -23,6 +23,16 @@ pub fn id(h: HWND) -> isize {
     h.0 as isize
 }
 
+/// Un texto que ha dado Windows, y que hay que devolverle.
+pub fn taken(p: PWSTR) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let s = unsafe { p.to_string() }.unwrap_or_default();
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _)) };
+    s
+}
+
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -185,8 +195,13 @@ pub fn pid(h: HWND) -> u32 {
 
 /// Ruta completa del ejecutable de una ventana.
 pub fn exe_path(h: HWND) -> String {
+    path_of(pid(h))
+}
+
+/// Ruta completa del ejecutable de un proceso.
+pub fn path_of(pid: u32) -> String {
     unsafe {
-        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid(h)) else { return String::new() };
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
@@ -229,8 +244,14 @@ pub fn app_id(h: HWND) -> String {
             return String::from_utf16_lossy(&buf[..n]);
         }
     }
+    store_id(pid(h))
+}
+
+/// Con qué identificador está un proceso en la lista de instalados, si viene en un paquete.
+pub fn store_id(pid: u32) -> String {
+    let mut buf = [0u16; 512];
     unsafe {
-        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid(h)) else { return String::new() };
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
         let mut n = buf.len() as u32;
         let r = windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId(
             p,

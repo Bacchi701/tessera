@@ -21,7 +21,9 @@ use windows::core::w;
 
 #[test]
 fn archivos() {
-    let t = Tessera::start(DEFAULT);
+    // Con los textos en las manos de Windows: la primera vez que se abre uno habiendo otro programa para
+    // ellos, pregunta con cuál.
+    let t = Tessera::start(&format!("{DEFAULT}\n[tools]\nnotepad = false\n"));
     let state = || t.ask("query state");
     until("lista de programas", || state()["installed"].as_u64().unwrap() > 5);
 

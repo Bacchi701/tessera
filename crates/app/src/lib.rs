@@ -15,6 +15,7 @@ pub mod autostart;
 pub mod behind;
 pub mod board;
 pub mod bridge;
+pub mod center;
 pub mod clipboard;
 pub mod files;
 pub mod frame;

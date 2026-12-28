@@ -236,7 +236,7 @@ pub struct Device {
 /// Un programa que suena o puede sonar.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Voice {
-    /// Lo que lo distingue de los demás.
+    /// Lo que lo distingue de los demás. Vacío, los sonidos del sistema.
     pub key: String,
     pub name: String,
     /// De dónde sale su icono.
@@ -329,6 +329,9 @@ pub fn latest(asks: Vec<Ask>) -> Vec<Ask> {
     all
 }
 
+/// Lo que mide la carátula en el panel, y lo redondas que lleva las esquinas.
+pub const COVER: (f32, f32) = (48.0, 6.0);
+
 /// La carátula de lo que suena, cuadrada: cuatro bytes por punto, como los quiere Windows, escritos en
 /// hexadecimal.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -337,10 +340,28 @@ pub struct Cover {
     dots: String,
 }
 
+/// Los programas por orden, para que no cambien de sitio, y los sonidos del sistema al final.
+pub fn in_order(voices: &mut [Voice]) {
+    voices.sort_by_cached_key(|v| (v.key.is_empty(), v.name.to_lowercase(), v.key.clone()));
+}
+
 impl Cover {
+    /// Con las esquinas redondas.
     pub fn new(side: u32, dots: &[u8]) -> Self {
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        let digits = dots.iter().flat_map(|b| [b >> 4, b & 15]);
+        let round = side as f32 * COVER.1 / COVER.0;
+        // Lo que se ve de un punto, según lo que le falta hasta el borde más cercano de cada lado.
+        let seen = |i: usize| {
+            let far = |at: u32| round - 0.5 - at.min(side - 1 - at) as f32;
+            let (x, y) = (far(i as u32 % side), far(i as u32 / side));
+            if x > 0.0 && y > 0.0 { (round + 0.5 - x.hypot(y)).clamp(0.0, 1.0) } else { 1.0 }
+        };
+        let all = dots.as_chunks::<4>().0.iter().take((side as usize).pow(2)).enumerate();
+        let digits = all.flat_map(|(i, dot)| {
+            let seen = seen(i);
+            dot.map(|c| (c as f32 * seen).round() as u8)
+        });
+        let digits = digits.flat_map(|b| [b >> 4, b & 15]);
         Self { side, dots: digits.map(|d| HEX[d as usize] as char).collect() }
     }
 
@@ -886,7 +907,10 @@ impl Board for Center {
             Tell::Energy(e) => self.known.energy = e,
             Tell::Night(on) => self.known.night = on,
             Tell::Light(at) => self.known.light = at,
-            Tell::Sound(s) => {
+            Tell::Sound(mut s) => {
+                // Los del sistema no son de ningún programa.
+                let name = self.say("Sonidos del sistema", "System sounds");
+                s.voices.iter_mut().filter(|v| v.key.is_empty()).for_each(|v| v.name.clone_from(&name));
                 self.hand.on = self.hand.on.and_then(|d| follow(d, &self.known.sound, &s));
                 self.known.sound = s;
             }
@@ -1258,8 +1282,21 @@ pub(crate) mod tests {
     fn la_caratula_va_y_vuelve() {
         let dots: Vec<u8> = (0..3 * 3 * 4).map(|i| (i * 7) as u8).collect();
         let c = Cover::new(3, &dots);
-        assert_eq!(c.dots(), Some(dots.clone()));
+        let back = c.dots().unwrap();
+        assert_eq!((back.len(), &back[16..20]), (36, &dots[16..20]), "la de en medio no cambia");
         assert_eq!(c.dots.len(), 72);
+        // Con las esquinas redondas, como el hueco en el que va, y lo demás igual.
+        let big = Cover::new(96, &[200; 96 * 96 * 4]).dots().unwrap();
+        let at = |x: usize, y: usize| big[(y * 96 + x) * 4..][..4].to_vec();
+        for (x, y) in [(0, 0), (95, 0), (0, 95), (95, 95)] {
+            assert_eq!(at(x, y), [0; 4], "{x},{y}");
+        }
+        for (x, y) in [(12, 0), (83, 0), (0, 12), (95, 83), (4, 4), (48, 48)] {
+            assert_eq!(at(x, y), [200; 4], "{x},{y}");
+        }
+        let edge = at(5, 1);
+        assert!(edge[0] > 0 && edge[0] < 200 && edge.iter().all(|c| *c == edge[0]), "{edge:?}");
+        assert!((0..96).all(|i| at(i, 3) == at(95 - i, 3) && at(i, 3) == at(3, i) && at(i, 3) == at(i, 92)));
         // Con menos puntos de los que dice, o con algo que no son puntos, no es una carátula.
         for (side, text) in
             [(3, &c.dots[..70]), (4, &c.dots[..]), (1, "0011223g"), (1, "+1223344"), (1, "ñandúes"), (0, "")]
@@ -1567,6 +1604,21 @@ pub(crate) mod tests {
         let mut c = full();
         c.choose(&Do::Ask(Ask::Energy(Energy::Saver)), 0.0);
         assert_eq!(energy(&c)[2], ("Eficiencia".into(), true));
+    }
+
+    #[test]
+    fn los_programas_que_suenan_van_por_su_nombre() {
+        let named = |key: &str, name: &str| Voice { key: key.into(), name: name.into(), ..Default::default() };
+        let mut all = vec![named("", ""), named("c", "beta"), named("b", "Alfa"), named("a", "beta"), named("d", "Ñu")];
+        in_order(&mut all);
+        assert_eq!(all.iter().map(|v| v.key.as_str()).collect::<Vec<_>>(), ["b", "a", "c", "d", ""]);
+        // Los del sistema no tienen programa, y se dice de quién son.
+        for (spanish, name) in [(true, "Sonidos del sistema"), (false, "System sounds")] {
+            let mut c = Center::new(spanish, vec![]);
+            c.hear(Tell::Sound(Sound { voices: all.clone(), ..Default::default() }), 0.0);
+            let names: Vec<&str> = c.known.sound.voices.iter().map(|v| v.name.as_str()).collect();
+            assert_eq!(names, ["Alfa", "beta", "beta", "Ñu", name]);
+        }
     }
 
     fn device(id: &str, chosen: bool) -> Device {

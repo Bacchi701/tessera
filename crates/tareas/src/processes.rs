@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tessera_app::frame::Waker;
 use tessera_app::index::{Index, Pictures};
+use tessera_app::programs::{description, plain};
 use tessera_app::surface::Pixels;
 use tessera_app::win::{self, hwnd, wide};
 use tessera_app::{icons, programs, recovery};
@@ -490,42 +491,6 @@ impl Names {
             let alive: std::collections::HashSet<Id> = r.all.iter().map(|p| p.id).collect();
             self.known.retain(|id, _| alive.contains(id));
         }
-    }
-}
-
-/// El nombre de un ejecutable sin su carpeta.
-pub fn plain(path: &str) -> String {
-    let file = path.rsplit('\\').next().unwrap_or(path);
-    file.strip_suffix(".exe").unwrap_or(file).into()
-}
-
-/// La descripción que lleva dentro un ejecutable.
-pub fn description(path: &str) -> Option<String> {
-    let file = wide(path);
-    let file = PCWSTR(file.as_ptr());
-    unsafe {
-        let size = GetFileVersionInfoSizeW(file, None);
-        if size == 0 || size > 1 << 20 {
-            return None;
-        }
-        let mut data = vec![0u64; (size as usize).div_ceil(8)];
-        GetFileVersionInfoW(file, None, size, data.as_mut_ptr() as _).ok()?;
-        let ask = |what: &str| {
-            let (mut at, mut len) = (std::ptr::null_mut(), 0u32);
-            let what = wide(what);
-            let ok = VerQueryValueW(data.as_ptr() as _, PCWSTR(what.as_ptr()), &mut at, &mut len);
-            (ok.as_bool() && !at.is_null() && len > 0).then_some((at, len as usize))
-        };
-        let (at, len) = ask(r"\VarFileInfo\Translation")?;
-        if len < 4 {
-            return None;
-        }
-        let [language, page] = std::ptr::read_unaligned(at as *const [u16; 2]);
-        let (at, len) = ask(&format!(r"\StringFileInfo\{language:04x}{page:04x}\FileDescription"))?;
-        let units = std::slice::from_raw_parts(at as *const u16, len);
-        let text = String::from_utf16_lossy(units.split(|c| *c == 0).next()?);
-        let text = text.trim();
-        (!text.is_empty()).then(|| text.to_string())
     }
 }
 

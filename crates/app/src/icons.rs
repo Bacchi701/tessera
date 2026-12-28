@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR, Result};
 
 /// Icono del ejecutable o, si no tiene, el que declara la ventana.
 pub fn of_window(h: HWND, path: &str, side: u32) -> Option<Pixels> {
@@ -146,18 +146,37 @@ pub fn from_bitmap(bmp: HBITMAP, side: u32) -> Option<Pixels> {
 /// falta COM en el hilo.
 pub fn of_picture(path: &Path, side: u32) -> Option<Pixels> {
     let name = wide(&path.display().to_string());
+    squared(side, |wic| unsafe {
+        wic.CreateDecoderFromFilename(PCWSTR(name.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)
+    })
+}
+
+/// Lo mismo con una que da otro programa.
+pub fn of_stream(from: &IStream, side: u32) -> Option<Pixels> {
+    squared(side, |wic| unsafe { wic.CreateDecoderFromStream(from, std::ptr::null(), WICDecodeMetadataCacheOnDemand) })
+}
+
+/// De las que no son cuadradas, el centro.
+fn squared(side: u32, open: impl Fn(&IWICImagingFactory) -> Result<IWICBitmapDecoder>) -> Option<Pixels> {
     let read = || unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let name = PCWSTR(name.as_ptr());
-        let file = wic.CreateDecoderFromFilename(name, None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let mut picture: IWICBitmapSource = open(&wic)?.GetFrame(0)?.cast()?;
+        let (mut w, mut h) = (0, 0);
+        picture.GetSize(&mut w, &mut h)?;
+        if w != h {
+            let (cut, least) = (wic.CreateBitmapClipper()?, w.min(h));
+            let [x, y] = [w, h].map(|long| ((long - least) / 2) as i32);
+            cut.Initialize(&picture, &WICRect { X: x, Y: y, Width: least as i32, Height: least as i32 })?;
+            picture = cut.cast()?;
+        }
         let sized = wic.CreateBitmapScaler()?;
-        sized.Initialize(&file.GetFrame(0)?, side, side, WICBitmapInterpolationModeHighQualityCubic)?;
+        sized.Initialize(&picture, side, side, WICBitmapInterpolationModeHighQualityCubic)?;
         let out = wic.CreateFormatConverter()?;
         let (format, colors) = (&GUID_WICPixelFormat32bppPBGRA, WICBitmapPaletteTypeCustom);
         out.Initialize(&sized, format, WICBitmapDitherTypeNone, None, 0.0, colors)?;
         let mut data = vec![0u8; (side * side * 4) as usize];
         out.CopyPixels(std::ptr::null(), side * 4, &mut data)?;
-        windows::core::Result::Ok(data)
+        Result::Ok(data)
     };
     read().ok().map(|data| Pixels { side, data })
 }

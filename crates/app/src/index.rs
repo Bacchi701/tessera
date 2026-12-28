@@ -20,7 +20,7 @@ use windows::Win32::Foundation::{PROPERTYKEY, SIZE};
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::*;
-use windows::core::{Interface, PCWSTR, PWSTR};
+use windows::core::{Interface, PCWSTR};
 
 const VERSION: u32 = 3;
 const NAME: &str = "programas.json";
@@ -164,23 +164,23 @@ pub fn refresh(side: u32, force: bool, done: impl FnOnce(bool) + Send + 'static)
     std::thread::Builder::new().name("programas".into()).stack_size(128 * 1024).spawn(body).map(drop)
 }
 
-fn take(p: PWSTR) -> String {
-    let s = unsafe { p.to_string() }.unwrap_or_default();
-    unsafe { CoTaskMemFree(Some(p.0 as _)) };
-    s
-}
-
 fn prop(item: &IShellItem2, key: &PROPERTYKEY) -> String {
-    unsafe { item.GetString(key) }.map(take).unwrap_or_default()
+    unsafe { item.GetString(key) }.map(win::taken).unwrap_or_default()
 }
 
 fn text(item: &IShellItem2, kind: SIGDN) -> String {
-    unsafe { item.GetDisplayName(kind) }.map(take).unwrap_or_default()
+    unsafe { item.GetDisplayName(kind) }.map(win::taken).unwrap_or_default()
 }
 
 fn parse(path: &Path) -> Option<IShellItem2> {
     let name = wide(&path.display().to_string());
     unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }.ok()
+}
+
+/// Cómo se llama un programa de la lista de instalados, por su identificador. Hace falta COM en el hilo.
+pub fn named(id: &str) -> Option<String> {
+    let item = parse(Path::new(&format!("{}{id}", programs::LISTED)))?;
+    Some(text(&item, SIGDN_NORMALDISPLAY)).filter(|n| !n.is_empty())
 }
 
 /// En qué carpeta del menú Inicio está cada acceso directo, por el nombre con el que

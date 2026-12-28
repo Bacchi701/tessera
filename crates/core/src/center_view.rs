@@ -1,7 +1,7 @@
 //! Cómo se ve el centro de control: la página principal y la de sonido.
 
 use crate::anim::{Track, steps};
-use crate::center::{Ask, Button, Center, Device, Dial, Level, Page, Playing, Tile, image_of};
+use crate::center::{Ask, Button, COVER, Center, Device, Dial, Level, Page, Playing, Tile, image_of};
 use crate::command::{Command, Media};
 use crate::panels::{Kit, Pen};
 use crate::roll::Roll;
@@ -278,11 +278,11 @@ impl Center {
     fn song(&self, p: &mut Pen, r: RectF) {
         let (l, on) = (p.k.look, &self.stage.played);
         p.s.rect(r, 10.0, l.card);
-        let cover = RectF::new(r.x + 12.0, r.y + 12.0, 48.0, 48.0);
+        let cover = RectF::new(r.x + 12.0, r.y + 12.0, COVER.0, COVER.0);
         match self.cover {
             Some(image) => p.s.ops.push(Op::Image { rect: cover, image, alpha: 1.0 }),
             None => {
-                p.s.rect(cover, 6.0, l.text.faded(0.08));
+                p.s.rect(cover, COVER.1, l.text.faded(0.08));
                 p.icon(cover, "music", 20.0, l.dim);
             }
         }

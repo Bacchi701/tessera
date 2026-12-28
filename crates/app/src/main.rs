@@ -2,7 +2,7 @@
 
 #[cfg(windows)]
 fn main() {
-    use tessera_app::{app, bridge, files, guard, helper, index, log, music, openers, programs, replace, win};
+    use tessera_app::{app, bridge, center, files, guard, helper, index, log, music, openers, programs, replace, win};
     win::system_libraries_only();
     // La primera, y sin exigir que lo que sigue sea texto válido: lo escribe cualquiera.
     let mut order = std::env::args_os().skip(1);
@@ -22,6 +22,7 @@ fn main() {
         }
         ["--musica"] => music::print(),
         [files::ORDER] => files::serve(),
+        [center::ORDER] => center::serve(),
         [how, target] if let Some(how) = programs::How::parse(how) => {
             if let Err(e) = programs::open_here(how, target) {
                 log::line(&format!("no se pudo abrir {}: {}", tessera_core::files::discreet(target), e.message()));

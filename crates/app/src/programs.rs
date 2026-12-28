@@ -1,7 +1,7 @@
 //! Programas externos: comandos de atajos y datos definidos en `[[source]]`.
 //! Siempre se lanzan directamente, sin `cmd` ni PowerShell de por medio.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, c_void};
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -18,9 +18,10 @@ use windows::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE, SetStdHan
 use windows::Win32::System::Threading::{GetProcessId, OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, s, w};
 
-use crate::{log, openers, replace, win};
+use crate::win::{self, wide};
+use crate::{log, openers, replace};
 
 /// Clase de la ventana desde la que se abren los programas: Tessera no la toma por uno.
 pub const OWNER: &str = "TesseraAbrir";
@@ -499,6 +500,49 @@ pub fn address(id: &str) -> String {
         Some(path) => path.display().to_string(),
         None if is_steam_game(id) => id.into(),
         None => format!("{LISTED}{id}"),
+    }
+}
+
+/// El nombre de un ejecutable sin su carpeta.
+pub fn plain(path: &str) -> String {
+    let file = path.rsplit('\\').next().unwrap_or(path);
+    file.strip_suffix(".exe").unwrap_or(file).into()
+}
+
+/// La descripción que lleva dentro un ejecutable. Lo que la lee no se carga hasta que hace falta.
+pub fn description(path: &str) -> Option<String> {
+    type Size = unsafe extern "system" fn(PCWSTR, *mut u32) -> u32;
+    type Read = unsafe extern "system" fn(PCWSTR, u32, u32, *mut c_void) -> BOOL;
+    type Ask = unsafe extern "system" fn(*const c_void, PCWSTR, *mut *mut c_void, *mut u32) -> BOOL;
+    let file = wide(path);
+    let file = PCWSTR(file.as_ptr());
+    let from = w!("version.dll");
+    unsafe {
+        let measure: Size = win::optional(from, s!("GetFileVersionInfoSizeW"))?;
+        let read: Read = win::optional(from, s!("GetFileVersionInfoW"))?;
+        let value: Ask = win::optional(from, s!("VerQueryValueW"))?;
+        let size = measure(file, std::ptr::null_mut());
+        if size == 0 || size > 1 << 20 {
+            return None;
+        }
+        let mut data = vec![0u64; (size as usize).div_ceil(8)];
+        read(file, 0, size, data.as_mut_ptr() as _).ok().ok()?;
+        let ask = |what: &str| {
+            let (mut at, mut len) = (std::ptr::null_mut(), 0u32);
+            let what = wide(what);
+            let ok = value(data.as_ptr() as _, PCWSTR(what.as_ptr()), &mut at, &mut len);
+            (ok.as_bool() && !at.is_null() && len > 0).then_some((at, len as usize))
+        };
+        let (at, len) = ask(r"\VarFileInfo\Translation")?;
+        if len < 4 {
+            return None;
+        }
+        let [language, page] = std::ptr::read_unaligned(at as *const [u16; 2]);
+        let (at, len) = ask(&format!(r"\StringFileInfo\{language:04x}{page:04x}\FileDescription"))?;
+        let units = std::slice::from_raw_parts(at as *const u16, len);
+        let text = String::from_utf16_lossy(units.split(|c| *c == 0).next()?);
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_string())
     }
 }
 
