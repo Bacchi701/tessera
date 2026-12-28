@@ -2,6 +2,7 @@
 //! [`crate::browse_hand`]. Lo que solo sabe hacer Windows se le encarga a quien lo usa, en
 //! [`Browse::asks`].
 
+use crate::album::{Disk, What};
 use crate::browse_hand::{Grip, Taps};
 use crate::browse_menu::{self, Act, Field, Menu};
 use crate::browse_prefs::{Known, Prefs, Usual, zoom};
@@ -41,19 +42,22 @@ pub struct Piece<'a> {
     /// La carpeta en la que está. Si no se dice, su nombre es la ruta entera.
     pub folder: Option<&'a str>,
     pub name: &'a str,
-    pub is_folder: bool,
+    /// La que le toca si no tiene una suya.
+    pub what: What,
     pub item: &'a Item,
     pub kind: &'a Kind,
     /// Lo que mide de lado el hueco, en puntos.
     pub side: f32,
 }
 
-/// Una imagen, y lo que ocupa del hueco a lo ancho y a lo alto, de 0 a 1.
+/// Una imagen, que llena el hueco.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Picture {
     pub image: u64,
-    pub wide: f32,
-    pub high: f32,
+    /// Lo que ocupa a lo ancho y a lo alto, de 0 a 1, si es una foto. Los iconos llevan su forma.
+    pub photo: Option<(f32, f32)>,
+    /// La que va encima: la flecha de los accesos directos.
+    pub over: Option<u64>,
 }
 
 /// Quien tiene las imágenes. Las que le falten las pide, y al llegar hay que volver a dibujar.
@@ -115,6 +119,7 @@ pub struct Drive {
     pub path: String,
     /// «Windows (C:)».
     pub name: String,
+    pub disk: Disk,
     pub used: u64,
     pub total: u64,
 }
@@ -1820,6 +1825,7 @@ pub(crate) mod tests {
             let drive = |path: &str, name: &str, used: u64| Drive {
                 path: path.into(),
                 name: name.into(),
+                disk: if path.starts_with('C') { Disk::Windows } else { Disk::Fixed },
                 used: used << 30,
                 total: 100 << 30,
             };
@@ -3792,7 +3798,7 @@ pub(crate) mod tests {
     #[test]
     fn una_unidad_que_no_mide_nada() {
         let mut d = Desk::home();
-        let drive = |total| Drive { path: r"E:\".into(), name: "E".into(), used: 0, total };
+        let drive = |total| Drive { path: r"E:\".into(), name: "E".into(), disk: Disk::Disc, used: 0, total };
         d.b.set_drives(vec![drive(0), drive(1)]);
         let used: Vec<_> = d.b.spots().iter().filter(|s| s.name == "E").map(|s| s.used).collect();
         assert_eq!(used, [None, Some(0.0)]);
@@ -4455,7 +4461,10 @@ pub(crate) mod tests {
                     let mut all = self.d.b.drives.clone();
                     match all.iter().position(|d| d.path == r"E:\") {
                         Some(i) => _ = all.remove(i),
-                        None => all.push(Drive { path: r"E:\".into(), name: "USB (E:)".into(), used: 1, total: 2 }),
+                        None => {
+                            let (path, name) = (r"E:\".into(), "USB (E:)".into());
+                            all.push(Drive { path, name, disk: Disk::Removable, used: 1, total: 2 });
+                        }
                     }
                     self.d.b.set_drives(all);
                     self.d.serve();

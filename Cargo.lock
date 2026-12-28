@@ -180,6 +180,7 @@ dependencies = [
  "tessera",
  "tessera-core",
  "windows",
+ "windows-core",
  "winresource",
 ]
 

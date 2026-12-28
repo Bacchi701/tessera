@@ -1,6 +1,7 @@
 //! Cómo se ve el explorador de archivos y qué se puede pulsar en él, en puntos. Lo que hace cada cosa está
 //! en [`crate::browse`].
 
+use crate::album::What;
 use crate::browse::{Browse, Focus, HINTS, Kit, Piece, Spot};
 use crate::browse_menu::{Act, Field, Menu, by_name};
 use crate::browse_prefs::{COLUMNS, Known};
@@ -486,12 +487,11 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
     }
     // Lo cortado y lo oculto, más apagados.
     let faint = if b.is_cut(i) || t.list.is_hidden(n) { 0.5 } else { 1.0 };
-    let own = Piece { folder: t.source().path(), name: t.name(i), is_folder, item, kind, side: c.icon.w };
+    let what = if is_folder { What::Folder } else { What::Kind };
+    let own = Piece { folder: t.source().path(), name: t.name(i), what, item, kind, side: c.icon.w };
     match kit.art.of(&own) {
         Some(a) => {
-            let (w, h) = (c.icon.w * a.wide, c.icon.h * a.high);
-            let rect = RectF::new(c.icon.x + (c.icon.w - w) / 2.0, c.icon.y + (c.icon.h - h) / 2.0, w, h);
-            v.s.ops.push(Op::Image { rect, image: a.image, alpha: faint });
+            v.s.ops.push(Op::Image { rect: c.icon, image: a.image, alpha: faint });
         }
         None => {
             let name = if route::is_root(t.name(i)) && is_home {
@@ -1401,7 +1401,7 @@ mod tests {
             fn of(&self, p: &Piece) -> Option<Picture> {
                 let far = if p.folder == Some(TREE) { 0 } else { 1_000_000 };
                 let image = far + p.side as u64 * 1000 + p.name.len() as u64;
-                (!p.is_folder).then_some(Picture { image, wide: 1.0, high: 0.5 })
+                (p.what == What::Kind).then_some(Picture { image, photo: None, over: None })
             }
         }
         let images = |d: &mut Desk| {

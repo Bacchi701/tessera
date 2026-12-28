@@ -17,7 +17,7 @@ const SIDE: (f32, f32) = (140.0, 480.0);
 const OWN: usize = 300;
 
 /// Una carpeta de las que hace Windows para cada persona.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Known {
     Desktop,
     Documents,

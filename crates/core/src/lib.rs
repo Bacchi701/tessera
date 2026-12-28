@@ -5,6 +5,7 @@
 //! solo traduce estas decisiones a llamadas de Win32.
 #![forbid(unsafe_code)]
 
+pub mod album;
 pub mod almanac;
 pub mod anim;
 pub mod bits;
