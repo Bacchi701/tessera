@@ -258,12 +258,11 @@ impl Listing {
         };
         let value = |i: u32| {
             let item = self.at(i);
-            // Como números sin signo, y en el mismo orden.
-            let date = |at: i64| at.cast_unsigned() ^ 1 << 63;
             let value = match order.by {
                 By::Name => i.into(),
-                By::Changed => date(item.changed),
-                By::Made => date(item.made),
+                // Windows no cuenta nada de antes de 1601: nunca son negativos.
+                By::Changed => item.changed.cast_unsigned(),
+                By::Made => item.made.cast_unsigned(),
                 By::Kind => self.kinds[item.kind as usize].rank.into(),
                 By::Size if item.kind == 0 => 0,
                 By::Size => item.size,
@@ -580,7 +579,7 @@ pub(crate) mod tests {
         let at = |name, size| Raw { name, size, ..Raw::default() };
         let l = listing(&[
             folder("Hojas"),
-            at("7 cosas", 0),
+            at("07 cosas", 0),
             at("álbum.txt", 16 << 10),
             at("Hola.txt", (16 << 10) + 1),
             at("ñandú.jpg", 1 << 20),
@@ -593,7 +592,7 @@ pub(crate) mod tests {
             all.iter().map(|(t, v)| (t.to_string(), v.to_vec())).collect::<Vec<(String, Vec<&str>)>>()
         };
         let name = own(&[
-            ("0 - 9", &["7 cosas"]),
+            ("0 - 9", &["07 cosas"]),
             ("A - H", &["Hojas", "álbum.txt", "Hola.txt"]),
             ("I - P", &["Íñigo", "ñandú.jpg"]),
             ("Q - Z", &["q.txt"]),
@@ -611,7 +610,7 @@ pub(crate) mod tests {
         assert_eq!(
             by(By::Name, true, By::Kind),
             own(&[
-                ("Archivo", &["7 cosas", "_x", "Íñigo"]),
+                ("Archivo", &["07 cosas", "_x", "Íñigo"]),
                 ("Archivo JPG", &["ñandú.jpg"]),
                 ("Carpeta de archivos", &["Hojas"]),
                 ("Documento de texto", &["Hola.txt", "q.txt", "álbum.txt"]),
@@ -621,7 +620,7 @@ pub(crate) mod tests {
             by(By::Name, false, By::Size),
             own(&[
                 ("Sin tamaño", &["Hojas"]),
-                ("Vacío", &["7 cosas"]),
+                ("Vacío", &["07 cosas"]),
                 ("Muy pequeño (hasta 16 KB)", &["álbum.txt"]),
                 ("Pequeño (hasta 1 MB)", &["ñandú.jpg", "Hola.txt"]),
                 ("Grande (hasta 1 GB)", &["q.txt"]),
@@ -701,6 +700,7 @@ pub(crate) mod tests {
             ("*a*b*c", "aabbcc", true),
             ("*a*b*c", "aabbc.", false),
             ("*", "", true),
+            ("*a", "a", true),
             ("?", "", false),
             ("2026 *.txt", "Informe 2026.txt", true),
             ("2026 *.txt", "Informe 2025.txt", false),

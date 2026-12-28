@@ -89,9 +89,7 @@ impl Spread {
         let group = self.groups.partition_point(|(_, top)| *top <= y).checked_sub(1)?;
         let (first, top) = self.groups[group];
         let (column, row) = (x / self.cell.0, (y - top - self.head) / self.cell.1);
-        if column < 0.0 || column >= self.across as f32 || row < 0.0 {
-            return None;
-        }
+        // Fuera de la lista sale la que quede más cerca, que ya no está en ese punto.
         let i = first + row as usize * self.across + column as usize;
         (i < self.end(group) && self.place(i).contains(x, y)).then_some(i)
     }
@@ -168,6 +166,7 @@ impl Spread {
 }
 
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)] // Un tramo solo, no los números que tiene.
 mod tests {
     use super::*;
     use crate::text::tests::Dice;
@@ -181,7 +180,7 @@ mod tests {
         let s = Spread::rows(5, (300.0, 30.0), &[], 40.0);
         assert_eq!((s.long(), s.heads().count()), (150.0, 0), "sin grupos no hay títulos");
         assert_eq!((s.place(0), s.place(2)), (r(0.0, 0.0, 300.0, 30.0), r(0.0, 60.0, 300.0, 30.0)));
-        assert_eq!((s.at(10.0, 0.0), s.at(299.0, 59.0), s.at(5.0, 60.0)), (Some(0), Some(1), Some(2)));
+        assert_eq!((s.at(0.0, 0.0), s.at(299.0, 59.0), s.at(5.0, 60.0)), (Some(0), Some(1), Some(2)));
         assert_eq!((s.at(5.0, 150.0), s.at(-1.0, 5.0), s.at(300.0, 5.0), s.at(5.0, -1.0)), (None, None, None, None));
         assert_eq!((s.between(45.0, 60.0), s.between(0.0, 30.0), s.between(140.0, 500.0)), (1..4, 0..1, 4..5));
         assert_eq!(s.touching(r(20.0, 45.0, 10.0, 60.0)), [1..4]);
@@ -225,6 +224,7 @@ mod tests {
         assert_eq!((s.step(2, Step::Right), s.step(3, Step::Left), s.step(7, Step::Right)), (3, 2, 7));
         assert_eq!((s.step(5, Step::Down), s.step(7, Step::Down), s.step(1, Step::Up)), (7, 7, 1));
         assert_eq!((s.step(1, Step::PageDown(240.0)), s.step(7, Step::PageUp(360.0))), (4, 1));
+        assert_eq!((s.step(1, Step::PageDown(359.0)), s.step(7, Step::PageUp(359.0))), (4, 4), "tres no caben");
 
         // Por estrecha que sea la ventana, cabe una.
         let s = Spread::grid(3, 50.0, (100.0, 120.0), 10.0, &[], 40.0);

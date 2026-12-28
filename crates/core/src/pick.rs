@@ -145,6 +145,7 @@ impl Letters {
 }
 
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)] // Un tramo solo, no los números que tiene.
 mod tests {
     use super::*;
     use crate::text::tests::Dice;

@@ -90,7 +90,9 @@ pub fn is_in(path: &str, folder: &str) -> bool {
 
 /// Lo que quiere decir lo que se ha escrito estando en `here`. `var` dice lo que vale una variable.
 pub fn typed(text: &str, here: Option<&str>, var: impl Fn(&str) -> Option<String>) -> Option<Typed> {
-    let text = text.trim().trim_matches('"').trim();
+    // Ningún nombre lleva comillas: son de copiarla de una consola.
+    let text = text.replace('"', "");
+    let text = text.trim();
     if text.is_empty() {
         return None;
     }
@@ -115,7 +117,9 @@ pub fn typed(text: &str, here: Option<&str>, var: impl Fn(&str) -> Option<String
     // A partir de dónde se cuenta: lo que no se puede quitar, y las carpetas en las que se está.
     let (start, inside, rest) = if let Some(net) = whole.strip_prefix(r"\\") {
         let mut parts = net.split('\\').filter(|p| !p.is_empty());
-        let (Some(server), Some(share)) = (parts.next(), parts.next()) else {
+        let mut own = || parts.next().map(bare).filter(|p| !p.is_empty() && *p != "?");
+        // Un equipo entero, o lo que lleva «.» o «?» en su lugar, no son carpetas: que diga Windows qué son.
+        let (Some(server), Some(share)) = (own(), own()) else {
             return Some(Typed::Windows(text.into()));
         };
         (format!(r"\\{server}\{share}"), "", parts.collect::<Vec<_>>())
@@ -128,9 +132,8 @@ pub fn typed(text: &str, here: Option<&str>, var: impl Fn(&str) -> Option<String
     let mut parts: Vec<&str> = vec![];
     for part in inside.split('\\').chain(rest) {
         match part {
-            "" | "." => {}
             ".." => _ = parts.pop(),
-            part => parts.push(part),
+            part => parts.extend(Some(bare(part)).filter(|p| !p.is_empty())),
         }
     }
     Some(Typed::Path(parts.iter().fold(start, |path, part| join(&path, part))))
@@ -197,9 +200,14 @@ pub fn stem(name: &str) -> usize {
     dot(name).filter(|i| *i > 0 && i + 1 < name.len()).unwrap_or(name.len())
 }
 
-/// Como lo va a guardar Windows: sin espacios delante, ni espacios o puntos detrás.
+/// Para Windows los espacios y los puntos de detrás no son del nombre.
+fn bare(name: &str) -> &str {
+    name.trim_end_matches([' ', '.'])
+}
+
+/// Como lo va a guardar Windows. Los espacios de delante sí los guarda, pero nadie los quiere.
 pub fn tidy(name: &str) -> &str {
-    name.trim_start().trim_end_matches([' ', '.'])
+    bare(name).trim_start()
 }
 
 pub fn wrong(name: &str) -> Option<Wrong> {
@@ -231,6 +239,7 @@ pub fn free(name: &str, folder: bool, is_taken: impl Fn(&str) -> bool) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::tests::Dice;
 
     #[test]
     fn los_trozos_de_un_camino() {
@@ -300,12 +309,14 @@ mod tests {
             ("c:", r"C:\"),
             ("D:/fotos//2026/", r"D:\fotos\2026"),
             ("  \"C:\\con espacios\"  ", r"C:\con espacios"),
+            ("C:\\\"con espacios\"\\x", r"C:\con espacios\x"),
             ("sub", r"C:\a\b\sub"),
             (r".\sub", r"C:\a\b\sub"),
             ("..", r"C:\a"),
             (r"..\..\..\x", r"C:\x"),
             (r"\x", r"C:\x"),
             (r"D:\x\..\y\.\z", r"D:\y\z"),
+            (r"D:\x. \ y...\", r"D:\x\ y"),
             ("~", r"C:\Users\ana"),
             (r"~\Desktop", r"C:\Users\ana\Desktop"),
             ("%userprofile%", r"C:\Users\ana"),
@@ -322,9 +333,15 @@ mod tests {
         ] {
             assert_eq!(go(text), path(to), "{text}");
         }
-        for text in
-            ["shell:startup", "SHELL:Downloads", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", r"\\equipo", r"\\equipo\"]
-        {
+        for text in [
+            "shell:startup",
+            "SHELL:Downloads",
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+            r"\\equipo",
+            r"\\equipo\",
+            r"\\equipo\..",
+            r"\\.\pipe\x",
+        ] {
             assert_eq!(go(text), Some(Typed::Windows(text.into())), "{text}");
         }
         for (text, what) in
@@ -341,11 +358,37 @@ mod tests {
         assert_eq!(home("cmd"), Some(Typed::Console("cmd")));
     }
 
+    /// Se escriba lo que se escriba, lo que sale es una ruta entera, sin vueltas y con todos sus trozos.
+    #[test]
+    fn al_azar() {
+        let signs = [
+            "\\", "\\", "\\", "/", ":", ".", "..", " ", "%", "~", "\"", "a", "C:", r"C:\", "ñ", "😀", "?", "*", "1",
+            "%A%", "%41", "file:", "\\\\",
+        ];
+        for seed in 0..20_000 {
+            let mut dice = Dice::new(seed);
+            let text: String = (0..dice.below(9)).map(|_| signs[dice.below(signs.len())]).collect();
+            let var = |v: &str| (v == "A").then(|| r"D:\uno\".to_string());
+            let here = [None, Some(r"C:\"), Some(r"C:\x\y"), Some(r"\\e\f\g")][dice.below(4)];
+            let Some(Typed::Path(path)) = typed(&text, here, var) else { continue };
+            let all = crumbs(&path);
+            assert_eq!(all.last().map(|c| c.path.as_str()), Some(path.as_str()), "{text}");
+            assert_eq!(typed(&path, here, |_| None), Some(Typed::Path(path.clone())), "{text}");
+            assert_eq!((all.len() == 1, parent(&path).is_none()), (is_root(&path), is_root(&path)), "{text}");
+            for (up, down) in all.iter().zip(all.iter().skip(1)) {
+                assert_eq!(parent(&down.path), Some(up.path.as_str()), "{text}");
+                assert_eq!((join(&up.path, &down.name), name(&down.path)), (down.path.clone(), down.name.as_str()));
+                assert!(is_in(&down.path, &up.path) && !is_in(&up.path, &down.path), "{text}");
+            }
+        }
+    }
+
     #[test]
     fn la_extension_y_lo_que_se_elige_al_cambiar_el_nombre() {
         for (name, own, up_to) in [
             ("nota.TXT", "txt", "nota"),
             ("copia.tar.gz", "gz", "copia.tar"),
+            ("a.c", "c", "a"),
             ("LEEME", "", "LEEME"),
             (".gitignore", "gitignore", ".gitignore"),
             ("raro.", "", "raro."),
@@ -379,6 +422,9 @@ mod tests {
             ("COM¹", Some(Wrong::Taken)),
         ] {
             assert_eq!(wrong(name), why, "{name}");
+        }
+        for n in "123456789¹²³".chars() {
+            assert_eq!([wrong(&format!("com{n}")), wrong(&format!("LPT{n}.txt"))], [Some(Wrong::Taken); 2], "{n}");
         }
         // Windows cuenta en trozos de 16 bits, y una carita son dos.
         assert_eq!((wrong(&"ñ".repeat(255)), wrong(&"ñ".repeat(256))), (None, Some(Wrong::Long)));
