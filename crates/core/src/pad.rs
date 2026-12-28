@@ -743,6 +743,10 @@ mod tests {
         assert!(!p.step(0.0, T) && p.caret(T).is_none(), "la rueda no mueve el cursor");
         p.write("x", T);
         assert_eq!(p.caret(T).unwrap().y, 0.0, "pero escribir vuelve a él");
+        p.wheel(500.0, 0.0, 0.0);
+        p.step(1.0, T);
+        p.put_in(0..1, "y", T);
+        assert_eq!(p.caret(T).unwrap().y, 0.0, "y cambiar una palabra, también");
     }
 
     #[test]

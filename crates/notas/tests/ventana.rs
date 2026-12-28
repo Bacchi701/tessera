@@ -193,6 +193,7 @@ fn corregir(n: &Aparte) {
     };
     until("en el diccionario", || std::fs::read_dir(&own).is_ok_and(|d| d.flatten().any(has)));
 
+    chord(&[VK_CONTROL, VK_END]);
     write(" qwxerty ");
     wrong("otra", json!(["qwxerty"]));
     for (is_on, all) in [(false, json!([])), (true, json!(["qwxerty"]))] {

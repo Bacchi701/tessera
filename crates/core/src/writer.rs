@@ -399,6 +399,20 @@ mod tests {
     }
 
     #[test]
+    fn cambiar_una_parte_no_elegida() {
+        let mut w = writer("uno dos tres\r\n");
+        w.pick(5..6);
+        w.put_in(4..7, "x\ny");
+        assert_eq!((all(&w).as_str(), w.picked()), ("uno x\r\ny tres\r\n", 8..8));
+        // Es un paso, y lo que se teclee después es otro.
+        typed(&mut w, "z");
+        w.undo();
+        assert_eq!((all(&w).as_str(), w.picked()), ("uno x\r\ny tres\r\n", 8..8));
+        w.undo();
+        assert_eq!((all(&w).as_str(), w.picked()), ("uno dos tres\r\n", 5..6));
+    }
+
+    #[test]
     fn lo_pegado_lleva_los_saltos_del_documento() {
         let mut w = Writer::new(Text::new("x\ny".into()), Eol::Crlf);
         assert_eq!(w.eol(), Eol::Lf);

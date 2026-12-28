@@ -1040,7 +1040,7 @@ impl Notes {
     fn check(&mut self, kit: &Kit) {
         let is_on = self.is_spelled();
         let d = self.docs.now();
-        let all = if is_on && d.is_ready() { d.pad.pieces(kit.page) } else { vec![] };
+        let all = if is_on { d.pad.pieces(kit.page) } else { vec![] };
         self.spell.see(&all, kit.now);
         let all = self.spell.ask(kit.now);
         self.asks.extend((!all.is_empty()).then_some(Ask::Check(all)));
@@ -2764,6 +2764,8 @@ pub(crate) mod tests {
         d.open("b.rs", "pex");
         d.wait(1.0);
         assert!(!d.n.is_spelled() && d.check().is_empty() && d.waves().is_empty());
+        let has = |d: &Desk, on| d.n.menu(Menu::View).iter().any(|i| i.does == Does::Switch(on, Act::Spell));
+        assert!(has(&d, false) && !has(&d, true));
         d.asks();
         // Ahí se enciende solo para él, y no se recuerda.
         d.act(Act::Spell);
@@ -2816,6 +2818,9 @@ pub(crate) mod tests {
         let menu = d.n.menu(Menu::Text);
         assert_eq!(labels(&menu), ["mal", "mala", "-", "Añadir al diccionario", "Omitir", "-"]);
         assert_eq!(menu[0].does, Does::Act(Act::Fix("mal".into())));
+        // Si se apunta a otro sitio, ya no son para ese menú.
+        assert_eq!(labels(&right(&mut d, 1.5, 0.0)), [""; 0]);
+        right(&mut d, 5.5, 0.0);
         d.act(Act::Fix("mal".into()));
         // El cursor queda detrás, y se deshace de una vez.
         assert_eq!((d.text().as_str(), d.head(), d.picked().as_str()), ("una mal y ", 7, ""));
@@ -2836,16 +2841,26 @@ pub(crate) mod tests {
     #[test]
     fn con_la_tecla_del_menu_tambien() {
         let mut d = speller("a.txt", "una malx");
+        // Con el ratón hay que tocar la palabra, aunque el cursor quede pegado a ella.
+        assert_eq!(labels(&right(&mut d, 12.5, 0.0)), [""; 0]);
+        assert_eq!(d.head(), 8);
+        d.keys("home");
         assert_eq!(d.n.aim_here(&d.kit()), Some(Menu::Text));
         assert!(!d.n.is_thinking());
         d.keys("ctrl+end");
         assert_eq!(d.n.aim_here(&d.kit()), Some(Menu::Text));
         assert_eq!(d.asks(), [Ask::Suggest("malx".into())]);
         d.n.suggested("malx", vec!["mal".into()]);
+        // Lo de antes no vale para otro sitio.
+        d.keys("home");
+        d.n.aim_here(&d.kit());
+        assert_eq!(labels(&d.n.menu(Menu::Text)), [""; 0]);
+        d.keys("end");
+        d.n.aim_here(&d.kit());
         d.act(Act::Fix("mal".into()));
         assert_eq!(d.text(), "una mal");
-        // Con una pregunta delante, nada.
-        d.act(Act::Close(None));
+        // Con una pregunta delante, nada, aunque acabe de salir.
+        d.n.docs.quit(false);
         assert_eq!(d.n.aim_here(&d.kit()), None);
     }
 
@@ -2863,6 +2878,15 @@ pub(crate) mod tests {
         right(&mut d, 7.5, 0.0);
         d.act(Act::Skip);
         assert_eq!((d.waves(), d.asks()), (vec![], vec![]));
+        // Lo que se mira hacia atrás no empieza a media letra.
+        let long = "ñ".repeat(GAP * 3 / 4);
+        for before in ["", "a"] {
+            let mut d = speller("a.txt", &format!("{before} la la {long}{before} la la"));
+            d.keys("ctrl+end");
+            d.n.aim_here(&d.kit());
+            d.act(Act::Fix(String::new()));
+            assert_eq!(d.text(), format!("{before} la la {long}{before} la"));
+        }
     }
 
     #[test]

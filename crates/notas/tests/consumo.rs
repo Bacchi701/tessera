@@ -1,5 +1,6 @@
 //! Lo que gasta el bloc de notas quieto, escribiendo, recorriendo un texto, con un archivo grande y minimizado,
-//! y lo que tarda en abrirse. Si está el de Windows 11, los dos. Con `--release`.
+//! y lo que tarda en abrirse. Si está el de Windows 11, los dos, con lo mismo: el mismo texto, en ventanas
+//! iguales y con el corrector de cada uno encendido, como vienen. Con `--release`.
 #![cfg(all(windows, not(debug_assertions)))]
 
 #[path = "../../app/tests/comun/mod.rs"]
@@ -11,6 +12,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use tessera_app::win::{self, hwnd, wide};
 use tessera_core::config::DEFAULT;
+use tessera_core::geom::Rect;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -54,27 +56,28 @@ fn launch(exe: &Path, file: &Path) -> (HWND, Instant) {
     (their_window(name).unwrap(), start)
 }
 
-/// Lo que pasa desde entonces hasta que dejan de trabajar.
-fn settle(pids: &[u32], start: Instant) -> Duration {
-    let spent = || pids.iter().map(|p| cpu_ms(*p)).sum::<f64>();
-    let (mut busy, mut was) = (start.elapsed(), spent());
-    while start.elapsed() < busy + Duration::from_millis(1500) {
-        wait(50);
-        let now = spent();
-        if now - was > 1.0 {
-            busy = start.elapsed();
-        }
-        was = now;
-    }
-    busy
+/// Si se ven letras en medio de la hoja.
+fn has_text(h: HWND) -> bool {
+    let r = win::window_rect(h).unwrap();
+    contrast(Rect::new(r.x + r.w / 20, r.y + r.h / 4, r.w / 2, r.h / 3)) > 100
 }
 
-/// Seis renglones, como a mano.
+/// Lo que pasa desde entonces hasta que se ven letras, o hasta que dejan de verse.
+fn until_text(h: HWND, start: Instant, is_on: bool) -> Duration {
+    while has_text(h) != is_on {
+        assert!(start.elapsed() < Duration::from_secs(120), "no llega");
+    }
+    start.elapsed()
+}
+
+/// Seis renglones, cuatro veces más deprisa de lo que escribe nadie.
 fn prose() {
     for _ in 0..6 {
-        write("Una frase cualquiera, con sus eñes.");
+        for c in "A plain sentence with one mistke in it.".chars() {
+            write(&c.to_string());
+            wait(25);
+        }
         tap(VK_RETURN);
-        wait(200);
     }
 }
 
@@ -88,7 +91,7 @@ fn scroll(h: HWND) {
     }
 }
 
-/// Lleva la barra de desplazarse, o lo que haya elegido, de un lado a otro: aquí, elegir con el ratón.
+/// Elige texto con el ratón, de un lado a otro sin parar.
 fn pick(h: HWND) {
     let r = win::window_rect(h).unwrap();
     for _ in 0..6 {
@@ -102,6 +105,7 @@ fn pick(h: HWND) {
 
 /// Lo que gasta cada uno haciendo lo mismo.
 struct Costs {
+    fresh: Cost,
     still: Cost,
     typing: Cost,
     scrolling: Cost,
@@ -113,37 +117,43 @@ fn measure(who: &str, h: HWND, pids: &[u32]) -> Costs {
     let quiet = |secs: u64| move || wait(secs * 1000);
     let _ = unsafe { SetCursorPos(2, 2) };
     win::to_front(h);
+    unsafe { MoveWindow(h, 60, 20, 900, 660, true) }.unwrap();
     wait(3000);
+    let fresh = cost(pids, quiet(20));
+    println!("{who}, recién abierto: {fresh}");
+    wait(15_000);
     let still = cost(pids, quiet(20));
     println!("{who}, quieto: {still}");
     let typing = cost(pids, prose);
     println!("{who}, escribiendo sin parar: {typing}");
+    capture(&format!("consumo-{}", who.replace(' ', "-")));
     let scrolling = cost(pids, || scroll(h));
     println!("{who}, recorriendo un texto: {scrolling}");
     let picking = cost(pids, || pick(h));
     println!("{who}, eligiendo texto: {picking}");
-    capture(&format!("consumo-{}", who.replace(' ', "-")));
     let _ = unsafe { SetCursorPos(2, 2) };
     let _ = unsafe { ShowWindow(h, SW_MINIMIZE) };
-    wait(3000);
+    wait(35_000);
     let hidden = cost(pids, quiet(10));
     println!("{who}, minimizado: {hidden}");
     let _ = unsafe { ShowWindow(h, SW_RESTORE) };
     wait(1000);
-    Costs { still, typing, scrolling, picking, hidden }
+    Costs { fresh, still, typing, scrolling, picking, hidden }
 }
 
-/// Abre un archivo grande y va al final. Cuánto tardan las dos cosas y cuánta memoria queda ocupada.
-fn weigh(who: &str, h: HWND, pids: &[u32], start: Instant) -> (Duration, Duration, f64) {
-    let opened = settle(pids, start);
+/// Con un archivo grande recién abierto, cuánto tarda en verse y en ir al final, que está en blanco. Y lo
+/// que gasta un rato después.
+fn weigh(who: &str, h: HWND, start: Instant, pids: impl Fn() -> Vec<u32>) -> (Duration, Duration, Cost) {
+    let opened = until_text(h, start, true);
     win::to_front(h);
-    wait(500);
+    wait(3000);
     let start = Instant::now();
     chord(&[VK_CONTROL, VK_END]);
-    let ended = settle(pids, start);
-    let ram = pids.iter().map(|p| memory(*p)).sum();
-    println!("{who}, archivo grande: abierto en {opened:?}, al final en {ended:?}, {ram:.1} MB");
-    (opened, ended, ram)
+    let ended = until_text(h, start, false);
+    wait(10_000);
+    let after = cost(&pids(), || wait(5000));
+    println!("{who}, archivo grande: a la vista en {opened:?}, al final en {ended:?}; luego, {after}");
+    (opened, ended, after)
 }
 
 #[test]
@@ -152,8 +162,9 @@ fn cumple_las_metas() {
     let dir = std::env::temp_dir().join(format!("notas-consumo-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let put = |name: &str, lines: usize| -> PathBuf {
-        let line = "Una línea cualquiera de un archivo de texto, con eñes y números: 0123456789.\r\n";
-        std::fs::write(dir.join(name), line.repeat(lines)).unwrap();
+        let line = |n| format!("Line {n} of a plain text file, with a few words and one mistke in it.\r\n");
+        let text = (0..lines).map(line).collect::<String>() + &"\r\n".repeat(100);
+        std::fs::write(dir.join(name), text).unwrap();
         dir.join(name)
     };
     let (text, big) = (put("texto.txt", 2000), put("grande.txt", 500_000));
@@ -162,18 +173,16 @@ fn cumple_las_metas() {
     for _ in 0..4 {
         let start = Instant::now();
         let n = Aparte::notas(DEFAULT, Some(&text));
-        until("el archivo", || win::title(hwnd(n.hwnd)).contains("texto"));
-        best = best.min(start.elapsed().as_millis());
+        best = best.min(until_text(hwnd(n.hwnd), start, true).as_millis());
         drop(n);
     }
-    println!("desde abrir hasta verlo: {best} ms");
+    println!("el de Tessera, desde abrir hasta ver el texto: {best} ms");
     let n = Aparte::notas(DEFAULT, Some(&text));
     let ours = measure("el de Tessera", hwnd(n.hwnd), &[n.child.id()]);
     drop(n);
     let start = Instant::now();
     let n = Aparte::notas(DEFAULT, Some(&big));
-    until("el archivo", || win::title(hwnd(n.hwnd)).contains("grande"));
-    let heavy = weigh("el de Tessera", hwnd(n.hwnd), &[n.child.id()], start);
+    let heavy = weigh("el de Tessera", hwnd(n.hwnd), start, || vec![n.child.id()]);
     drop(n);
 
     // El que se abre así es el de la Tienda, que es el que trae Windows 11.
@@ -181,30 +190,31 @@ fn cumple_las_metas() {
     if !powershell("Get-AppxPackage Microsoft.WindowsNotepad").is_empty() {
         let mut fastest = u128::MAX;
         for _ in 0..4 {
-            let (_, start) = launch(&alias, &text);
-            fastest = fastest.min(start.elapsed().as_millis());
+            let (h, start) = launch(&alias, &text);
+            println!("el de Windows, desde abrir hasta ver su ventana: {} ms", start.elapsed().as_millis());
+            fastest = fastest.min(until_text(h, start, true).as_millis());
             wait(2000);
         }
-        println!("el de Windows, desde abrir hasta ver su ventana: {fastest} ms");
+        println!("el de Windows, desde abrir hasta ver el texto: {fastest} ms");
         let (h, _) = launch(&alias, &text);
         wait(5000);
         let pids = theirs();
         println!("el de Windows tiene {} procesos", pids.len());
         let his = measure("el de Windows", h, &pids);
         let (h, start) = launch(&alias, &big);
-        let load = weigh("el de Windows", h, &theirs(), start);
+        let load = weigh("el de Windows", h, start, theirs);
         capture("consumo-grande-windows");
         away();
         // Solo tiene sentido ofrecerlo en su lugar si gasta menos.
-        assert!(ours.still.ram < his.still.ram && ours.hidden.ram < his.hidden.ram);
+        assert!(ours.fresh.ram < his.fresh.ram && ours.still.ram < his.still.ram && ours.hidden.ram < his.hidden.ram);
         assert!(ours.typing.own < his.typing.own && ours.typing.ram < his.typing.ram);
         assert!(ours.scrolling.own < his.scrolling.own && ours.picking.own < his.picking.own);
-        assert!(heavy.0 < load.0 && heavy.2 < load.2);
+        assert!(heavy.0 < load.0 && heavy.1 < load.1 && heavy.2.ram < load.2.ram);
         assert!(best < fastest, "{best} ms frente a {fastest} ms");
     }
     std::fs::remove_dir_all(&dir).unwrap();
-    for c in [&ours.still, &ours.hidden] {
-        assert!(c.own <= 0.05 && c.ram <= 6.0, "{c:?}");
+    for (c, most) in [(&ours.still, 6.0), (&ours.hidden, 6.0), (&heavy.2, 50.0)] {
+        assert!(c.own <= 0.05 && c.ram <= most, "{c:?}");
     }
     assert!(best < 1000, "{best} ms");
 }
