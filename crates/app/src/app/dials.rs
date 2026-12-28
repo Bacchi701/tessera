@@ -103,7 +103,7 @@ impl Dials {
                     r.add_image(h.finish(), p);
                     h.finish()
                 });
-                r.keep_images(|image| c.cover == Some(image) || c.images.contains(&image));
+                r.keep_images(|image| c.cover == Some(image) || c.images.contains_key(&image));
                 on
             }
             (Kind::Center(c), Tell::Sound(sound)) => {
@@ -148,12 +148,16 @@ impl Dials {
             Some(id) => index.by_id(id),
             None => index.owner("", &path),
         };
-        let picture = at.and_then(|i| index.icon(i));
-        if picture.is_none() && c.stirs() {
+        let known = at.and_then(|i| index.icon(i));
+        if known.is_none() && c.stirs() {
             return false;
         }
-        r.add_image(image_of(&path), picture.unwrap_or_else(|| icons::or_blank(0, &path, side)));
-        c.images.insert(image_of(&path))
+        let picture = known.or_else(|| icons::of_file(&path, side));
+        c.images.insert(image_of(&path), picture.is_some());
+        if let Some(p) = picture {
+            r.add_image(image_of(&path), p);
+        }
+        true
     }
 
     /// Lo que enseña, para `tesserac`. Lo que dice, que es de quien lo usa, solo en las pruebas.

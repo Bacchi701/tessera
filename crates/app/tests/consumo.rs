@@ -45,8 +45,8 @@ fn cumple_las_metas() {
     // Lo que cargan los paneles se va con ellos.
     let own = |v: &serde_json::Value| n(v, "private_working_set_mb");
     let mut most = 0f64;
-    for i in 0..9 {
-        let panel = ["toggle launcher", "toggle controls", "toggle tray"][i % 3];
+    for i in 0..12 {
+        let panel = ["toggle launcher", "toggle controls", "toggle notices", "toggle tray"][i % 4];
         t.ask(panel);
         std::thread::sleep(Duration::from_millis(900));
         most = most.max(own(&t.ask("query stats")));

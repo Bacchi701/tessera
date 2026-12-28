@@ -78,8 +78,8 @@ fn deja_ver_lo_de_detras() {
     let full = win::screens()[0].full;
     place(full.right() - 260);
     paint(below, 0xF4F4F4, false);
-    let status = t.button("Panel(Controls)").unwrap();
-    let date = Rect::new(status.x + status.w / 4, status.y + 6, status.w * 2 / 5, status.h - 12);
+    let clock = t.button("Panel(Notices)").unwrap();
+    let date = Rect::new(clock.x + 4, clock.y + 6, clock.w * 3 / 5, clock.h - 12);
     until("claro hasta el canto", || pixel(date.x, full.bottom() - 12) & 255 > 90);
     let seen = contrast(date);
     println!("la fecha resalta {seen} sobre fondo claro");
@@ -131,6 +131,13 @@ fn deja_ver_lo_de_detras() {
         t.ask("toggle controls");
         until("sin panel", || panel().is_none());
         until("el teclado vuelve del panel", || front() == a);
+        t.ask("toggle notices");
+        until("avisos", || panel().is_some());
+        wait(900);
+        capture(&format!("v-avisos-{name}"));
+        t.ask("toggle notices");
+        until("sin avisos", || panel().is_none());
+        until("el teclado vuelve de los avisos", || front() == a);
         right_click(at.0, at.1);
         until("menú", || t.item("Personalizar").is_some());
         wait(500);

@@ -4,6 +4,8 @@
 #![cfg(windows)]
 
 mod comun;
+#[path = "comun/toasts.rs"]
+mod toasts;
 
 use comun::*;
 use std::path::{Path, PathBuf};
@@ -15,15 +17,13 @@ use tessera_app::{center, region, win};
 use tessera_core::center::*;
 use tessera_core::command::Media;
 use tessera_core::notices::Notice;
-use windows::Data::Xml::Dom::XmlDocument;
+use toasts::*;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::*;
 use windows::Storage::StorageFile;
 use windows::Storage::Streams::RandomAccessStreamReference;
-use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, WIN32_ERROR};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::Win32::System::Registry::*;
 use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{GUID, HSTRING, Ref, Result, factory, s, w};
@@ -265,60 +265,8 @@ impl Drop for Player {
 
 // -------------------------------------------------------------------- los avisos
 
-/// Un valor del registro que se cambia mientras dura la prueba.
-struct Changed(HSTRING, HSTRING, Option<Vec<u16>>);
-
-impl Changed {
-    fn text(key: &str, name: &str, to: &str) -> Self {
-        let (key, name) = (HSTRING::from(key), HSTRING::from(name));
-        let (mut old, mut n) = ([0u16; 64], 128u32);
-        let read = unsafe {
-            let to = Some(old.as_mut_ptr().cast());
-            RegGetValueW(HKEY_CURRENT_USER, &key, &name, RRF_RT_REG_SZ, None, to, Some(&mut n))
-        };
-        let old = (read == ERROR_SUCCESS).then(|| old[..n as usize / 2].to_vec());
-        let made = Self(key, name, old);
-        made.put(&win::wide(to));
-        made
-    }
-
-    fn put(&self, to: &[u16]) {
-        let (from, n) = (Some(to.as_ptr().cast()), size_of_val(to) as u32);
-        let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &self.0, &self.1, REG_SZ.0, from, n) };
-        assert_eq!(r, ERROR_SUCCESS);
-    }
-}
-
-impl Drop for Changed {
-    fn drop(&mut self) {
-        match &self.2 {
-            Some(old) => self.put(old),
-            None => _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &self.0) },
-        }
-    }
-}
-
-const ALLOWED: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\userNotificationListener";
 const MAIL: &str = "Tessera.Prueba.Correo";
 const CHAT: &str = "Tessera.Prueba.Chat";
-
-fn notify(app: &str, inside: &str) {
-    let xml = XmlDocument::new().unwrap();
-    let whole = format!("<toast><visual><binding template='ToastGeneric'>{inside}</binding></visual></toast>");
-    xml.LoadXml(&HSTRING::from(whole)).unwrap();
-    let toast = ToastNotification::CreateToastNotification(&xml).unwrap();
-    let to = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app)).unwrap();
-    to.Show(&toast).unwrap();
-}
-
-/// Lo que haya escrito Tessera en su carpeta, en cualquiera de las dos formas de guardar un texto.
-fn written(dir: &Path, text: &str) -> Option<PathBuf> {
-    let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let has = |all: &[u8], what: &[u8]| all.windows(what.len()).any(|w| w == what);
-    let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.is_file());
-    files.into_iter().find(|p| std::fs::read(p).is_ok_and(|all| has(&all, text.as_bytes()) || has(&all, &wide)))
-}
 
 #[test]
 fn centro() {

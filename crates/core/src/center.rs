@@ -15,7 +15,7 @@ use crate::reach::{Hand, Key};
 use crate::roll::Roll;
 use crate::ui::Scene;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Un botón. En la configuración se escribe con su nombre en inglés.
@@ -521,8 +521,9 @@ pub struct Center {
     track: (f32, f32),
     /// La carátula de lo que suena, si se tiene ya.
     pub cover: Option<u64>,
-    /// Los programas de los que ya se tiene el icono, por [`image_of`] su [`Voice::path`].
-    pub images: BTreeSet<u64>,
+    /// Los programas de los que ya se ha buscado el icono, por [`image_of`] su [`Voice::path`], y si lo
+    /// tienen.
+    pub images: BTreeMap<u64, bool>,
     /// Lo que tiene marcado el teclado.
     pub hand: Hand,
     pub(crate) stage: Stage,
@@ -586,7 +587,7 @@ impl Center {
             pulled: None,
             track: (0.0, 1.0),
             cover: None,
-            images: BTreeSet::new(),
+            images: BTreeMap::new(),
             hand: Hand::default(),
             stage: Stage::default(),
         }
@@ -647,7 +648,7 @@ impl Center {
     /// De dónde sale el icono que falta, si se ve uno de un programa que aún no lo tiene.
     pub fn lacks(&self) -> Option<&str> {
         let mut all = self.known.sound.voices.iter().map(|v| v.path.as_str());
-        all.find(|p| self.page == Page::Sound && !p.is_empty() && !self.images.contains(&image_of(p)))
+        all.find(|p| self.page == Page::Sound && !p.is_empty() && !self.images.contains_key(&image_of(p)))
     }
 
     /// Las salidas de sonido y los micrófonos, con el elegido.
@@ -1829,10 +1830,10 @@ pub(crate) mod tests {
         assert_eq!(c.lacks(), None, "aún no se ve su página");
         c.click(Dial::Mixer, 0.0);
         assert_eq!(c.lacks(), Some(r"C:\Dos.exe"), "el primero no tiene de dónde sacarlo");
-        c.images.insert(image_of(r"c:\dos.exe"));
+        c.images.insert(image_of(r"c:\dos.exe"), true);
         assert_eq!(c.lacks(), Some(r"C:\Tres.exe"));
-        c.images.insert(image_of(r"c:\tres.exe"));
-        assert_eq!(c.lacks(), None);
+        c.images.insert(image_of(r"c:\tres.exe"), false);
+        assert_eq!(c.lacks(), None, "si no tiene no se busca más");
     }
 
     #[test]

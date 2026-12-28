@@ -57,7 +57,7 @@ fn se_esconde_y_vuelve() {
     // Con la barra y el menú a la vista, el vidrio se quita y se pone sin taparlos.
     let glass = || t.ask("query stats")["glass"] == true;
     let legible = |more: Option<Rect>| {
-        let parts = ["Panel(Launcher)", "App(0)", "Panel(Controls)"].map(|b| t.button(b).unwrap());
+        let parts = ["Panel(Launcher)", "App(0)", "Panel(Notices)"].map(|b| t.button(b).unwrap());
         let seen: Vec<u32> = parts.into_iter().chain(more).map(contrast).collect();
         println!("vidrio {}, resaltan {seen:?}", glass());
         seen.iter().all(|c| *c > 60)

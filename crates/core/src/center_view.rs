@@ -396,12 +396,14 @@ impl Center {
                 let level = self.level(Dial::Voice(*i), now).unwrap_or(v.level);
                 let b = RectF::new(r.x, r.y + 8.0, 40.0, 40.0);
                 p.dial(b, 8.0, Dial::Hush(*i));
-                let image = image_of(&v.path);
-                if v.path.is_empty() {
-                    p.icon(b, "desktop", 18.0, if level.muted { l.text.faded(0.35) } else { l.text });
-                } else if self.images.contains(&image) {
-                    let alpha = if level.muted { 0.35 } else { 1.0 };
-                    p.s.ops.push(Op::Image { rect: b.inset((b.w - ICON) / 2.0), image, alpha });
+                let (image, alpha) = (image_of(&v.path), if level.muted { 0.35 } else { 1.0 });
+                match self.images.get(&image) {
+                    _ if v.path.is_empty() => p.icon(b, "desktop", 18.0, l.text.faded(alpha)),
+                    Some(true) => {
+                        p.s.ops.push(Op::Image { rect: b.inset((b.w - ICON) / 2.0), image, alpha });
+                    }
+                    Some(false) => p.icon(b, "window", 18.0, l.text.faded(alpha)),
+                    None => {}
                 }
                 let name = RectF::new(r.x + 52.0, r.y + 6.0, r.w - 56.0, 18.0);
                 p.text(name, v.name.clone(), (12.0, 500), l.text, Align::Left);
@@ -522,11 +524,20 @@ pub(crate) mod tests {
             d.s.ops.iter().filter_map(is).filter(|i| Some(i.0) != d.c.cover).collect::<Vec<_>>()
         };
         assert_eq!(icons(&d), []);
-        d.c.images.insert(image_of(r"c:\dos.exe"));
+        // Mientras se busca no hay nada: poner otra cosa se vería un instante.
+        let window = |d: &Desk<Center>, i| {
+            let b = place(&d.s, Dial::Hush(i));
+            let is = |o: &Op| matches!(o, Op::Text { rect, text, .. } if *text == glyph("window") && within(rect, &b));
+            d.s.ops.iter().any(is)
+        };
+        assert!(!window(&d, 0) && !window(&d, 1));
+        d.c.images.extend([(image_of(r"c:\dos.exe"), true), (image_of(r"c:\uno.exe"), false)]);
         d.draw();
+        assert!(window(&d, 0) && !window(&d, 1), "el que no tiene, con uno cualquiera");
         let one = icons(&d);
         assert_eq!((one.len(), one[0].0), (1, image_of(r"C:\Dos.exe")));
-        assert!(within(&one[0].1, &place(&d.s, Dial::Hush(1))));
+        let (at, b) = (one[0].1, place(&d.s, Dial::Hush(1)));
+        assert_eq!((at.w, at.h, at.inset(-8.0)), (24.0, 24.0, b), "en el centro del suyo");
     }
 
     #[test]

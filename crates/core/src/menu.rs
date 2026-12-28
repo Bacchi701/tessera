@@ -387,7 +387,7 @@ mod tests {
         // Sin salirse por los lados.
         assert_eq!((of(900, 100, 300).0.x, of(-50, 100, 300).0.x), (810, 10));
         // Donde no cabe ni encima ni debajo, tapando el botón.
-        assert_eq!(of(100, 400, 700).0, Rect::new(100, 120, 200, 700));
+        assert_eq!(of(100, 400, 700), (Rect::new(100, 120, 200, 700), false));
         assert_eq!(of(100, 400, 900).0.y, 20, "lo primero, que se vea dónde empieza");
     }
 }
