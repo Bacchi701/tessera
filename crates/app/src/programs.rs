@@ -513,37 +513,39 @@ pub fn plain(path: &str) -> String {
 pub fn description(path: &str) -> Option<String> {
     type Size = unsafe extern "system" fn(PCWSTR, *mut u32) -> u32;
     type Read = unsafe extern "system" fn(PCWSTR, u32, u32, *mut c_void) -> BOOL;
-    type Ask = unsafe extern "system" fn(*const c_void, PCWSTR, *mut *mut c_void, *mut u32) -> BOOL;
     let file = wide(path);
     let file = PCWSTR(file.as_ptr());
-    let from = w!("version.dll");
     unsafe {
-        let measure: Size = win::optional(from, s!("GetFileVersionInfoSizeW"))?;
-        let read: Read = win::optional(from, s!("GetFileVersionInfoW"))?;
-        let value: Ask = win::optional(from, s!("VerQueryValueW"))?;
+        let measure: Size = win::optional(w!("version.dll"), s!("GetFileVersionInfoSizeW"))?;
+        let read: Read = win::optional(w!("version.dll"), s!("GetFileVersionInfoW"))?;
         let size = measure(file, std::ptr::null_mut());
         if size == 0 || size > 1 << 20 {
             return None;
         }
         let mut data = vec![0u64; (size as usize).div_ceil(8)];
         read(file, 0, size, data.as_mut_ptr() as _).ok().ok()?;
-        let ask = |what: &str| {
-            let (mut at, mut len) = (std::ptr::null_mut(), 0u32);
-            let what = wide(what);
-            let ok = value(data.as_ptr() as _, PCWSTR(what.as_ptr()), &mut at, &mut len);
-            (ok.as_bool() && !at.is_null() && len > 0).then_some((at, len as usize))
-        };
-        let (at, len) = ask(r"\VarFileInfo\Translation")?;
-        if len < 4 {
-            return None;
-        }
-        let [language, page] = std::ptr::read_unaligned(at as *const [u16; 2]);
-        let (at, len) = ask(&format!(r"\StringFileInfo\{language:04x}{page:04x}\FileDescription"))?;
-        let units = std::slice::from_raw_parts(at as *const u16, len);
-        let text = String::from_utf16_lossy(units.split(|c| *c == 0).next()?);
-        let text = text.trim();
-        (!text.is_empty()).then(|| text.to_string())
+        described(&data)
     }
+}
+
+/// El tamaño de cada cosa lo dice el propio ejecutable: no se lee nada de fuera de `data`.
+fn described(data: &[u64]) -> Option<String> {
+    type Ask = unsafe extern "system" fn(*const c_void, PCWSTR, *mut *mut c_void, *mut u32) -> BOOL;
+    let value: Ask = unsafe { win::optional(w!("version.dll"), s!("VerQueryValueW")) }?;
+    let all: &[u16] = unsafe { data.align_to() }.1;
+    let ask = |what: &str| {
+        let (mut at, mut len) = (std::ptr::null_mut(), 0u32);
+        let what = wide(what);
+        let ok = unsafe { value(data.as_ptr() as _, PCWSTR(what.as_ptr()), &mut at, &mut len) };
+        let from = (at as usize).checked_sub(data.as_ptr() as usize).filter(|_| ok.as_bool())?;
+        let there = all.get(from / 2..)?;
+        Some(&there[..there.len().min(len as usize)])
+    };
+    let [language, page] = *ask(r"\VarFileInfo\Translation")?.first_chunk()?;
+    let text = ask(&format!(r"\StringFileInfo\{language:04x}{page:04x}\FileDescription"))?;
+    let text = String::from_utf16_lossy(text.split(|c| *c == 0).next()?);
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// Ejecuta en segundo plano y entrega la primera línea de la salida. `running`
@@ -590,6 +592,41 @@ mod tests {
         assert_eq!(verdict(Some(false), false, at(0)), Some(false));
         assert_eq!(verdict(None, true, at(1)), Some(true));
         assert_eq!([verdict(None, false, at(4)), verdict(None, false, at(5))], [None, Some(false)]);
+    }
+
+    /// Un trozo de lo que lleva un ejecutable de su versión, con el tamaño que dice tener lo suyo y si son letras.
+    fn block(name: &str, size: u16, letters: bool, own: &[u16], inside: &[Vec<u16>]) -> Vec<u16> {
+        let mut all = vec![0, size, letters.into()];
+        all.extend(name.encode_utf16().chain([0]));
+        for part in [own].into_iter().chain(inside.iter().map(Vec::as_slice)) {
+            all.resize(all.len().next_multiple_of(2), 0);
+            all.extend(part);
+        }
+        all[0] = all.len() as u16 * 2;
+        all
+    }
+
+    #[test]
+    fn la_descripcion_de_un_programa() {
+        let of = |size: u16| {
+            let text: Vec<u16> = "El de música".encode_utf16().collect();
+            let group = |name, inside| block(name, 0, true, &[], &[inside]);
+            let texts = group("StringFileInfo", group("0c0a04b0", block("FileDescription", size, true, &text, &[])));
+            let languages = group("VarFileInfo", block("Translation", 4, false, &[0xc0a, 0x4b0], &[]));
+            let mut all = block("VS_VERSION_INFO", 0, false, &[], &[languages, texts]);
+            // Acaba con el texto. Detrás, en la memoria, hay otra cosa.
+            let end = all.len();
+            all.extend("Lo de otro, que no es suyo".encode_utf16().chain([0; 4]));
+            let (words, _) = all.as_chunks::<4>();
+            let words: Vec<u64> = words.iter().map(|w| unsafe { std::mem::transmute(*w) }).collect();
+            assert_eq!(end % 4, 0);
+            described(&words[..end / 4])
+        };
+        assert_eq!(of(12).as_deref(), Some("El de música"));
+        assert_eq!(of(2).as_deref(), Some("El"));
+        assert_eq!(of(0), None);
+        // El tamaño lo dice el propio ejecutable, y Windows da por bueno hasta el doble de lo que hay.
+        assert_eq!(of(24).as_deref(), Some("El de música"));
     }
 
     /// Es el otro proceso de la prueba siguiente: dice cuánto le ha llegado y con qué acaba.
