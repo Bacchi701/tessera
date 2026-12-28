@@ -336,7 +336,7 @@ impl Browse {
             Act::Item(i) => {
                 let t = self.tab();
                 let is_folder = !t.is_stale() && t.shown.all.get(*i).is_some_and(|n| t.list.is_folder(*n));
-                if let Some(path) = t.path(*i).filter(|_| is_folder)
+                if let Some(path) = self.path(*i).filter(|_| is_folder)
                     && !self.refuses(*i, kit.now)
                 {
                     self.act(Act::Beside(Place::Folder(path)), kit);
@@ -673,6 +673,28 @@ mod tests {
         d.to((on.0 - 9.0, on.1 + 30.0));
         d.up();
         assert_eq!(d.b.tab().pick.many(), 0);
+    }
+
+    /// Con el recuadro a medias, si se hace otra cosa se queda como iba: la lista ya puede ser otra.
+    #[test]
+    fn el_recuadro_se_suelta_al_hacer_otra_cosa() {
+        let others: [fn(&mut Desk); 4] = [
+            |d| _ = d.key("ctrl+f"),
+            |d| d.act(Act::Sort(By::Size)),
+            |d| d.act(Act::View(View::Icons(48))),
+            |d| d.b.adjust(Prefs::default(), &d.kit()),
+        ];
+        for (n, other) in others.into_iter().enumerate() {
+            let mut d = Desk::new(r"C:\uno", "a b c d e");
+            let r = d.find(&Act::Item(4)).unwrap();
+            press(&mut d, (r.x + 200.0, r.bottom() + 20.0));
+            d.to((r.x + 180.0, r.y - 1.0));
+            assert_eq!(d.says(), "a b c [d] [e*]");
+            other(&mut d);
+            d.to((r.x + 180.0, r.y - 100.0));
+            assert_eq!((d.b.tab().pick.many(), &d.b.grip), (2, &Grip::None), "{n}");
+            d.up();
+        }
     }
 
     #[test]

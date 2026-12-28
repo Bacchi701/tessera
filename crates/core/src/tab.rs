@@ -373,7 +373,9 @@ impl Tab {
     }
 
     fn fail(&mut self, why: Trouble) -> Next {
-        let falls = self.coming.as_ref().map_or(self.trouble.is_none() && why == Trouble::Missing, |c| c.falls);
+        // La que se veía ya no está, o en su sitio hay ahora un archivo.
+        let is_gone = self.trouble.is_none() && matches!(why, Trouble::Missing | Trouble::File);
+        let falls = self.coming.as_ref().map_or(is_gone, |c| c.falls);
         if let Some(up) = self.place.up().filter(|_| falls) {
             return Next::Fall(up);
         }
@@ -842,6 +844,9 @@ pub(crate) mod tests {
             assert_eq!(t.read(Err(why.clone()), &sight(), 0.0), Next::Nothing);
             assert_eq!((says(&t).as_str(), &t.trouble), ("", &Some(why)));
         }
+        // Que en su sitio haya ahora un archivo sí lo es.
+        let mut t = open(r"C:\uno\dos", "a");
+        assert_eq!(t.read(Err(Trouble::File), &sight(), 0.0), Next::Fall(at(r"C:\uno")));
     }
 
     #[test]

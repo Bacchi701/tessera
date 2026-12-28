@@ -219,8 +219,9 @@ pub(crate) struct Going {
 
 /// El nombre que se está cambiando.
 pub(crate) struct Naming {
-    /// El que tiene ahora, entero.
+    /// El que lleva en la lista, y el que tiene ahora.
     pub name: String,
+    old: String,
     pub pad: Pad,
     /// Su extensión, si no se enseña.
     tail: String,
@@ -280,8 +281,9 @@ pub struct Browse {
     pub(crate) note: Option<Note>,
     /// Lo que se acaba de crear: en cuanto esté, se le cambia el nombre.
     born: Option<String>,
-    /// En qué pestaña se ha cambiado un nombre que aún no se ha vuelto a leer, cuál era y cuál es.
-    renamed: Option<(u64, String, String)>,
+    /// Los nombres que se han cambiado y aún no se han vuelto a leer: en qué pestaña, el de la lista y el de
+    /// ahora.
+    renamed: Vec<(u64, String, String)>,
     /// Lo que ha llegado mientras el ratón tenía algo cogido.
     pub(crate) held: Option<(u64, Result<Contents, Trouble>)>,
     /// Cuándo se hizo algo por última vez.
@@ -404,7 +406,7 @@ impl Browse {
             names: HashMap::new(),
             note: None,
             born: None,
-            renamed: None,
+            renamed: vec![],
             held: None,
             awake: now,
         };
@@ -475,13 +477,14 @@ impl Browse {
 
     /// Unos ajustes nuevos: los que ha dejado otra ventana.
     pub fn adjust(&mut self, prefs: Prefs, kit: &Kit) {
+        self.let_go(kit);
         self.prefs = prefs.tidy();
         self.arrange(kit);
     }
 
     /// No se ha podido cambiar un nombre, o crear algo.
     pub fn refused(&mut self, why: String, now: f64) {
-        (self.renamed, self.born) = (None, None);
+        (self.renamed, self.born) = (vec![], None);
         self.tab_mut().choose();
         self.tell(why, None, now);
     }
@@ -492,7 +495,7 @@ impl Browse {
     }
 
     pub(crate) fn is_cut(&self, i: usize) -> bool {
-        !self.cut.is_empty() && self.tab().path(i).is_some_and(|p| self.cut.contains(&p.to_uppercase()))
+        !self.cut.is_empty() && self.path(i).is_some_and(|p| self.cut.contains(&p.to_uppercase()))
     }
 
     // ---------------------------------------------------------------- cómo se llama cada sitio
@@ -509,11 +512,36 @@ impl Browse {
         format!("{} - {}", self.called(&self.tab().place), self.say("Explorador de archivos", "File Explorer"))
     }
 
-    /// El nombre que se lee de uno. El que se acaba de cambiar ya es el nuevo.
-    pub(crate) fn label(&self, i: usize) -> &str {
+    /// Ese de la lista se sigue llamando así.
+    fn is_as_read(&self, name: &str) -> bool {
+        !self.renamed.iter().any(|r| r.0 == self.tab().id && r.1 == name)
+    }
+
+    /// El nombre que se le acaba de poner a uno, mientras no se vuelva a leer.
+    fn new_name(&self, i: usize) -> Option<&str> {
         let t = self.tab();
-        let new = self.renamed.as_ref().filter(|r| r.0 == t.id && r.1 == t.name(i));
-        new.map_or_else(|| t.list.label(t.shown.all[i], self.show()), |r| &r.2)
+        self.renamed.iter().find(|r| r.0 == t.id && r.1 == t.name(i)).map(|r| r.2.as_str())
+    }
+
+    /// El que se lee de uno.
+    pub(crate) fn label(&self, i: usize) -> &str {
+        let (n, show, list) = (self.tab().shown.all[i], self.show(), &self.tab().list);
+        match self.new_name(i) {
+            Some(new) if list.hides(n, show) => &new[..route::stem(new)],
+            Some(new) => new,
+            None => list.label(n, show),
+        }
+    }
+
+    pub(crate) fn path(&self, i: usize) -> Option<String> {
+        let folder = self.tab().source().path();
+        let new = self.new_name(i).and_then(|new| Some(route::join(folder?, new)));
+        new.or_else(|| self.tab().path(i))
+    }
+
+    /// Las rutas de lo elegido.
+    fn picked(&self) -> Vec<String> {
+        self.tab().pick.all().filter_map(|i| self.path(i)).collect()
     }
 
     /// Los sitios del panel de al lado.
@@ -691,9 +719,7 @@ impl Browse {
         }
         let sight = self.sight(kit);
         let t = &mut self.tabs[i];
-        if self.renamed.as_ref().is_some_and(|r| r.0 == t.id) {
-            self.renamed = None;
-        }
+        self.renamed.retain(|r| r.0 != t.id);
         match t.read(got, &sight, kit.now) {
             Next::Nothing => {}
             Next::Fall(place) => {
@@ -737,7 +763,8 @@ impl Browse {
         if self.naming.as_ref().is_some_and(|n| self.find(&n.name).is_none()) {
             (self.naming, self.focus) = (None, Focus::List);
         }
-        if let Some(name) = self.born.take() {
+        // Si mientras tanto se ha ido a escribir a otra parte, no se le quita de allí.
+        if let Some(name) = self.born.take().filter(|_| self.focus == Focus::List) {
             if self.find(&name).is_some_and(|i| self.tab().pick.has(i)) {
                 self.rename(kit);
             } else {
@@ -809,6 +836,7 @@ impl Browse {
             (Focus::Field(Field::Name | Field::Address), _) | (_, Act::Menu(_)) => self.leave(kit),
             _ => {}
         }
+        self.let_go(kit);
         if self.note.as_ref().is_some_and(|n| n.act.as_ref().is_some_and(|own| own.1 == a)) {
             self.note = None;
         }
@@ -903,7 +931,7 @@ impl Browse {
                 }
             }
             Act::Paths(paths) => self.asks.push(Ask::Text(quoted(&paths))),
-            Act::CopyPaths => self.asks.push(Ask::Text(quoted(&self.tab().picked()))),
+            Act::CopyPaths => self.asks.push(Ask::Text(quoted(&self.picked()))),
             Act::Rename => self.rename(kit),
             Act::Bin => self.with_picked(Ask::Bin, kit),
             Act::Erase => self.with_picked(Ask::Erase, kit),
@@ -1019,7 +1047,7 @@ impl Browse {
         if odd.is_some_and(|i| self.refuses(i, now)) {
             return None;
         }
-        Some(self.tab().picked()).filter(|all| !all.is_empty())
+        Some(self.picked()).filter(|all| !all.is_empty())
     }
 
     /// Pide algo para lo elegido.
@@ -1399,7 +1427,7 @@ impl Browse {
         let on = t.pick.focus().filter(|i| t.pick.has(*i)).or_else(|| t.pick.all().next());
         let Some(i) = on.filter(|i| !self.refuses(*i, kit.now)) else { return };
         let t = self.tab();
-        let (n, name) = (t.shown.all[i], t.name(i));
+        let (n, name) = (t.shown.all[i], self.new_name(i).unwrap_or(t.name(i)));
         // Si no se le ve la extensión, se queda la que tiene.
         let own = if t.list.hides(n, show) { route::stem(name) } else { name.len() };
         let (text, tail) = name.split_at(own);
@@ -1407,7 +1435,7 @@ impl Browse {
         let mut pad = blank();
         pad.load(Text::new(text.into()));
         pad.pick(0..picked, kit.field);
-        self.naming = Some(Naming { name: name.into(), pad, tail: tail.into() });
+        self.naming = Some(Naming { name: t.name(i).into(), old: name.into(), pad, tail: tail.into() });
         self.focus = Focus::Field(Field::Name);
         self.tab_mut().reveal(i, kit.now, false);
     }
@@ -1420,10 +1448,10 @@ impl Browse {
         let t = self.tab();
         let own = said(&n.pad);
         let new = format!("{}{}", route::tidy(&own), n.tail);
-        if route::tidy(&own).is_empty() || new == n.name {
+        if route::tidy(&own).is_empty() || new == n.old {
             return true;
         }
-        let is_taken = !route::is_same(&new, &n.name) && t.list.find(&new).is_some();
+        let is_taken = self.is_taken(&new, &n.name);
         let why = match (route::wrong(&new), self.here.spanish) {
             (Some(Wrong::Taken), true) => format!("Windows se reserva el nombre «{new}»"),
             (Some(Wrong::Taken), false) => format!("Windows keeps the name “{new}” for itself"),
@@ -1441,11 +1469,20 @@ impl Browse {
             return !stays;
         }
         let Some(folder) = t.place.path() else { return true };
-        let path = route::join(folder, &n.name);
-        self.renamed = Some((t.id, n.name, new.clone()));
+        let (id, path) = (t.id, route::join(folder, &n.old));
+        self.renamed.retain(|r| r.0 != id || r.1 != n.name);
+        self.renamed.push((id, n.name, new.clone()));
         self.tab_mut().want(vec![new.clone()], kit.now);
         self.asks.push(Ask::Rename { path, name: new });
         true
+    }
+
+    /// Si ya hay otro con ese nombre. `own` es el que lleva en la lista el que se quiere llamar así.
+    fn is_taken(&self, new: &str, own: &str) -> bool {
+        let t = self.tab();
+        let mut changed = self.renamed.iter().filter(|r| r.0 == t.id && r.1 != own);
+        let is_there = t.list.find(new).map(|n| t.list.name(n)).is_some_and(|n| n != own && self.is_as_read(n));
+        is_there || changed.any(|r| route::is_same(&r.2, new))
     }
 
     /// Lo da por bueno y pasa a cambiar el del siguiente, o el del anterior.
@@ -1470,7 +1507,8 @@ impl Browse {
         };
         let t = self.tab();
         let Some(folder) = t.place.path().map(String::from) else { return };
-        let name = route::free(name, is_folder, |n| t.list.find(n).is_some());
+        let name = route::free(name, is_folder, |n| self.is_taken(n, ""));
+        self.focus = Focus::List;
         self.want(vec![name.clone()], kit);
         self.born = Some(name.clone());
         self.asks.push(Ask::Make { folder, name, is_folder });
@@ -1648,12 +1686,14 @@ pub(crate) mod tests {
     use crate::folder::tests::{clock, file, folder, key, named};
     use crate::folder::{Draft, Group, HIDDEN, Raw};
     use crate::keys;
+    use crate::menu::Does;
     use crate::notes_view::tests::inside;
     use crate::page::tests::Eights;
     use crate::panels::tests::{Mono, look};
     use crate::tab::{self, View};
+    use crate::text::tests::Dice;
     use crate::ui::Scene;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     /// Algo que hay en un disco.
     #[derive(Clone, Copy, Debug, Default)]
@@ -1720,6 +1760,9 @@ pub(crate) mod tests {
         pub watched: Option<(u64, Place)>,
         reads: Vec<String>,
         done: Vec<Ask>,
+        /// Lo que se ha pedido hacer con algo que no está, sin contar lo que se ha borrado.
+        pub lost: Vec<Ask>,
+        gone: BTreeSet<String>,
     }
 
     impl Desk {
@@ -1751,6 +1794,8 @@ pub(crate) mod tests {
                 watched: None,
                 reads: vec![],
                 done: vec![],
+                lost: vec![],
+                gone: BTreeSet::new(),
             };
             d.add(r"C:\Users\yo", "Downloads/ Documents/ Pictures/ Videos/ OneDrive/");
             d.add(r"D:\", "");
@@ -1791,6 +1836,12 @@ pub(crate) mod tests {
         /// Quita algo y lo que tenga dentro. Devuelve lo que era.
         pub fn take(&mut self, path: &str) -> Vec<(String, Thing)> {
             self.files.extract_if(.., |p, _| route::is_in(p, path) || route::is_same(p, path)).collect()
+        }
+
+        /// Lo borra. Puede que en la lista aún se vea.
+        pub fn drop(&mut self, path: &str) {
+            let gone = self.take(path);
+            self.gone.extend(gone.into_iter().map(|f| f.0));
         }
 
         fn list_of(&self, place: &Place) -> Result<Contents, Trouble> {
@@ -1852,6 +1903,15 @@ pub(crate) mod tests {
         }
 
         fn do_ask(&mut self, a: Ask) {
+            let on = match &a {
+                Ask::Open(all) | Ask::Bin(all) | Ask::Erase(all) | Ask::More { paths: all, .. } => all.as_slice(),
+                Ask::Files { paths, .. } | Ask::Drag { paths, .. } => paths,
+                Ask::OpenWith(path) | Ask::Rename { path, .. } => std::slice::from_ref(path),
+                _ => &[],
+            };
+            if on.iter().any(|p| self.get(p).is_none() && !self.gone.contains(p)) {
+                self.lost.push(a.clone());
+            }
             match a.clone() {
                 Ask::Read { turn, place, fresh } => {
                     self.reads.push(format!("{}{}", place.path().unwrap_or("inicio"), if fresh { "!" } else { "" }));
@@ -1875,17 +1935,19 @@ pub(crate) mod tests {
                     let new = route::join(route::parent(&path).unwrap(), &name);
                     for (p, t) in self.take(&path) {
                         self.files.insert(format!("{new}{}", &p[path.len()..]), t);
+                        // Lo que lleva dentro se puede estar viendo en otra pestaña.
+                        self.gone.extend(Some(p).filter(|p| *p != path));
                     }
                 }
                 Ask::Make { folder, name, is_folder } => {
                     self.put(&route::join(&folder, &name), Thing { is_folder, ..Thing::default() });
                 }
-                Ask::Bin(all) | Ask::Erase(all) => all.iter().for_each(|p| _ = self.take(p)),
+                Ask::Bin(all) | Ask::Erase(all) => all.iter().for_each(|p| self.drop(p)),
                 _ => {}
             }
             let changes = matches!(a, Ask::Rename { .. } | Ask::Make { .. } | Ask::Bin(_) | Ask::Erase(_));
             self.done.push(a);
-            if changes && !self.frozen {
+            if changes && !self.frozen && !self.slow {
                 self.answer();
             }
         }
@@ -2904,6 +2966,62 @@ pub(crate) mod tests {
         assert_eq!(d.b.label(0), "a");
     }
 
+    /// Mientras no se vuelve a leer la carpeta, lo que se pida de él va con el nombre nuevo.
+    #[test]
+    fn lo_que_se_pide_de_uno_recien_cambiado() {
+        let mut d = Desk::new(r"C:\uno", "a.txt b.txt c/");
+        d.slow = true;
+        d.keys("end f2");
+        d.write("z");
+        d.keys("enter ctrl+c");
+        d.act(Act::CopyPaths);
+        let z = || all(&[r"C:\uno\z.txt"]);
+        let copied = Ask::Files { paths: z(), cut: false };
+        assert_eq!(d.asks(), [renamed(r"C:\uno\b.txt", "z.txt"), copied, Ask::Text("\"C:\\uno\\z.txt\"".into())]);
+        // Otra vez, sin esperar.
+        d.key("f2");
+        assert_eq!(d.field(Field::Name), "[z].txt");
+        d.write("y");
+        d.key("enter");
+        d.act(Act::Exts);
+        assert_eq!((d.asks(), d.b.label(2)), (vec![renamed(r"C:\uno\z.txt", "y.txt"), Ask::Prefs], "y"));
+        // De varios seguidos, cada uno con el suyo. El que se acaba de poner a uno ya está cogido.
+        d.keys("up f2");
+        d.write("y");
+        d.key("tab");
+        assert_eq!((d.asks(), d.note()), (vec![], "Aquí ya hay uno que se llama «y.txt»"));
+        d.write("x");
+        d.key("tab");
+        d.key("esc");
+        d.keys("ctrl+a delete");
+        let gone = Ask::Bin(all(&[r"C:\uno\c", r"C:\uno\yx.txt", r"C:\uno\y.txt"]));
+        assert_eq!(d.asks(), [renamed(r"C:\uno\a.txt", "yx.txt"), gone]);
+        // Se puede volver al de antes, y ponerle a otro el que se ha quedado libre.
+        let mut d = Desk::new(r"C:\uno", "a b");
+        d.slow = true;
+        for (key, name, then) in [
+            ("home", "c", Some(renamed(r"C:\uno\a", "c"))),
+            ("home", "A", Some(renamed(r"C:\uno\c", "A"))),
+            ("home", "c", Some(renamed(r"C:\uno\A", "c"))),
+            ("end", "a", Some(renamed(r"C:\uno\b", "a"))),
+            ("end", "C", None),
+        ] {
+            d.keys(key);
+            d.key("f2");
+            d.write(name);
+            d.key("enter");
+            assert_eq!(d.asks(), then.into_iter().collect::<Vec<_>>(), "{name}");
+        }
+        assert_eq!(d.note(), "Aquí ya hay uno que se llama «C»");
+        // Una carpeta se abre por el nuevo.
+        let mut d = Desk::new(r"C:\uno", "c/");
+        d.slow = true;
+        d.keys("home f2");
+        d.write("d");
+        d.keys("enter enter");
+        assert_eq!((d.path(), d.lost.len()), (r"C:\uno\d".into(), 0));
+    }
+
     #[test]
     fn los_nombres_que_no_valen() {
         let mut d = Desk::new(r"C:\uno", "a.txt b.txt");
@@ -3082,6 +3200,21 @@ pub(crate) mod tests {
         d.put(r"C:\uno\Nueva carpeta (2)", Thing { is_folder: true, ..Thing::default() });
         d.arrive();
         assert_eq!((d.says(), d.field(Field::Name)), ("Nueva carpeta Nueva carpeta (2) a [b*]".into(), "-".into()));
+        // Si se ha puesto a escribir en otra parte, tampoco se le quita de allí.
+        for (key, focus) in [
+            ("ctrl+l", Focus::Field(Field::Address)),
+            ("ctrl+f", Focus::Field(Field::Seek)),
+            ("shift+tab", Focus::Side(0)),
+        ] {
+            let mut d = Desk::new(r"C:\uno", "a b");
+            d.frozen = true;
+            d.key("ctrl+shift+n");
+            d.keys(key);
+            d.put(r"C:\uno\Nueva carpeta", Thing { is_folder: true, ..Thing::default() });
+            d.arrive();
+            assert_eq!((d.b.focus, d.field(Field::Name)), (focus, "-".into()), "{key}");
+            assert_eq!(d.says(), "[Nueva carpeta*] a b");
+        }
         // Y si se va a otra pestaña, no se le pone nombre a nada de ella.
         d.key("ctrl+shift+n");
         d.key("ctrl+t");
@@ -3693,5 +3826,439 @@ pub(crate) mod tests {
         assert_eq!(d.note(), "Windows does not accept the name “0odd.”, so nothing can be done with it");
         d.go("");
         assert_eq!((d.b.title(), d.names()), ("Home - File Explorer".into(), "[Home]".into()));
+    }
+
+    // ---------------------------------------------------------------- todo junto, al azar
+
+    /// Una persona que lo toca todo sin mirar, con un disco que cambia por su cuenta y tarda en contarlo.
+    struct Monkey {
+        d: Desk,
+        dice: Dice,
+        /// El botón del ratón está bajado.
+        held: bool,
+        /// Cómo se llamaba lo que se ha cambiado de nombre. En otra pestaña puede seguir con el de antes.
+        old: Vec<String>,
+        /// Lo que se ha ido haciendo, para contarlo si algo falla.
+        log: Vec<String>,
+    }
+
+    impl Drop for Monkey {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.log.iter().for_each(|l| eprintln!("{l}"));
+            }
+        }
+    }
+
+    const WORLD: [(&str, &str); 7] = [
+        (r"C:\a", "b/ c/ 1.txt 2.txt 10.txt Ñu.pdf x ab.txt ba.txt oculto.txt"),
+        (r"C:\a\b", "d/ 1.txt 3.jpg"),
+        (r"C:\a\b\d", ""),
+        (r"C:\a\c", "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30/ 31/ 32/"),
+        (r"D:\e", "f/ g/ h.txt"),
+        (r"\\nas\fotos", "1.jpg 2.jpg viaje/"),
+        (r"C:\Users\yo\Pictures", "1.jpg 2.jpg 3.png 4.png 5.png 6.png 7.png"),
+    ];
+
+    impl Monkey {
+        fn new(seed: u64) -> Self {
+            let mut d = Desk::with(Prefs::default(), &WORLD, &[r"C:\a", r"C:\a\c"]);
+            d.put(r"C:\a\oculto.txt", Thing { bits: HIDDEN, ..Thing::default() });
+            d.put(r"C:\a\raro.", Thing { odd: true, ..Thing::default() });
+            d.recent = vec![r"C:\a\1.txt".into(), r"C:\a\b\3.jpg".into()];
+            d.moves = seed.is_multiple_of(3);
+            d.arrive();
+            Self { d, dice: Dice::new(seed), held: false, old: vec![], log: vec![format!("vuelta {seed}")] }
+        }
+
+        fn of<T: Clone>(&mut self, all: &[T]) -> T {
+            all[self.dice.below(all.len())].clone()
+        }
+
+        /// Uno de cada tantas veces.
+        fn is(&mut self, times: usize) -> bool {
+            self.dice.below(times) == 0
+        }
+
+        /// Un sitio de la ventana, casi siempre con algo que se puede pulsar.
+        fn point(&mut self) -> (f32, f32) {
+            let (w, h) = self.d.room;
+            let mut r = RectF::new(-20.0, -20.0, w + 40.0, h + 40.0);
+            if !self.is(4) {
+                let all: Vec<_> = self.d.draw().0.hits.iter().filter_map(|h| h.seen()).collect();
+                r = self.of(&all);
+            }
+            let mut part = |long: f32| long * self.dice.below(100) as f32 / 100.0;
+            (r.x + part(r.w), r.y + part(r.h))
+        }
+
+        fn a_folder(&mut self) -> String {
+            let all: Vec<_> = self.d.files.iter().filter(|f| f.1.is_folder).map(|f| f.0.clone()).collect();
+            self.of(&all)
+        }
+
+        /// Se ve lo que hay en el disco, menos lo oculto y lo que no lleve lo que se busca.
+        fn sees_all(&self, path: &str) -> bool {
+            let (t, hidden) = (self.d.b.tab(), self.d.b.show().hidden);
+            let is_in = |p: &str| route::parent(p).is_some_and(|up| route::is_same(up, path));
+            let own = self.d.files.iter().filter(|(p, t)| is_in(p) && (hidden || t.bits & HIDDEN == 0));
+            let all: BTreeSet<_> = own.map(|f| route::name(f.0)).collect();
+            let seen: BTreeSet<_> = (0..t.shown.all.len()).map(|i| t.name(i)).collect();
+            if t.sought().is_empty() { seen == all } else { seen.is_subset(&all) }
+        }
+
+        fn one(&mut self) {
+            const KEYS: [&str; 70] = [
+                "up",
+                "down",
+                "left",
+                "right",
+                "home",
+                "end",
+                "pageup",
+                "pagedown",
+                "shift+up",
+                "shift+down",
+                "shift+end",
+                "shift+home",
+                "ctrl+down",
+                "ctrl+space",
+                "space",
+                "enter",
+                "enter",
+                "ctrl+enter",
+                "shift+enter",
+                "backspace",
+                "delete",
+                "shift+delete",
+                "escape",
+                "escape",
+                "tab",
+                "tab",
+                "shift+tab",
+                "f2",
+                "f2",
+                "f2",
+                "f3",
+                "f4",
+                "f5",
+                "f6",
+                "f10",
+                "f11",
+                "alt+left",
+                "alt+right",
+                "alt+up",
+                "ctrl+a",
+                "ctrl+e",
+                "ctrl+c",
+                "ctrl+x",
+                "ctrl+v",
+                "ctrl+z",
+                "ctrl+y",
+                "ctrl+t",
+                "ctrl+w",
+                "ctrl+n",
+                "ctrl+l",
+                "ctrl+f",
+                "ctrl+f",
+                "ctrl+b",
+                "ctrl+shift+t",
+                "ctrl+shift+n",
+                "ctrl+shift+n",
+                "ctrl+shift+b",
+                "ctrl+tab",
+                "ctrl+shift+tab",
+                "ctrl+1",
+                "ctrl+2",
+                "ctrl+9",
+                "ctrl+shift+1",
+                "ctrl+shift+3",
+                "ctrl+shift+6",
+                "alt+home",
+                "alt+enter",
+                "ctrl+left",
+                "ctrl+backspace",
+                "ctrl+shift+c",
+            ];
+            match self.dice.below(100) {
+                0..28 => {
+                    let key = self.of(&KEYS);
+                    self.log.push(format!("tecla {key}"));
+                    self.d.key(key);
+                }
+                28..42 => {
+                    let text = self.of(&["a", "b", "1", "ñ", " ", ".", "\\", ":", "*", "?", "txt", r"C:\a", "nuevo"]);
+                    self.log.push(format!("escribe «{text}»"));
+                    self.d.write(text);
+                }
+                42..66 => self.mouse(),
+                66..74 => {
+                    let at = self.point();
+                    let Some(on) = self.d.on(at) else { return };
+                    let menu = if self.is(4) { self.d.b.aim_here() } else { self.d.b.aim(&on, at, &self.d.kit()) };
+                    self.log.push(format!("botón derecho en {on:?}: {menu:?}"));
+                    self.d.serve();
+                    self.choose(menu);
+                }
+                74..78 => {
+                    let (at, turns, ctrl) = (self.point(), self.of(&[-3.0, -1.0, -0.25, 1.0, 4.0]), self.is(4));
+                    self.log.push(format!("rueda {turns} en {at:?}, ctrl {ctrl}"));
+                    self.d.b.wheel(turns, 3.0, ctrl, at, &self.d.kit());
+                    self.d.serve();
+                }
+                78..88 => self.outside(),
+                88..92 => {
+                    let long = self.of(&[0.02, 0.2, 0.6, 3.0, 7.0]);
+                    self.log.push(format!("espera {long}"));
+                    self.d.wait(long);
+                }
+                92..94 => {
+                    self.d.room = self.of(&[(420.0, 300.0), (600.0, 900.0), (1000.0, 640.0), (1920.0, 1040.0)]);
+                    self.d.scale = self.of(&[1.0, 1.0, 1.25, 1.5]);
+                    self.log.push(format!("mide {:?} a {}", self.d.room, self.d.scale));
+                }
+                94..95 => self.d.b.front ^= true,
+                95..97 => {
+                    let (place, mut names) = (at(&self.a_folder()), vec![]);
+                    if self.is(2) {
+                        names = vec![self.of(&["1.txt", "2.txt", "no está", "oculto.txt"]).to_string()];
+                    }
+                    self.log.push(format!("abre desde fuera {place:?} con {names:?}"));
+                    self.d.b.open(place, names, &self.d.kit());
+                    self.d.serve();
+                }
+                97 => {
+                    self.log.push("otros ajustes".into());
+                    // Los ajustes que ha dejado otra ventana.
+                    let mut prefs = self.d.b.prefs.clone();
+                    prefs.side ^= self.is(2);
+                    prefs.columns.change(By::Made, |c| c.on ^= true);
+                    prefs.turn_hidden(self.d.b.here.show);
+                    self.d.b.adjust(prefs, &self.d.kit());
+                    self.d.serve();
+                }
+                98 => {
+                    self.log.push("otra unidad".into());
+                    let mut all = self.d.b.drives.clone();
+                    match all.iter().position(|d| d.path == r"E:\") {
+                        Some(i) => _ = all.remove(i),
+                        None => all.push(Drive { path: r"E:\".into(), name: "USB (E:)".into(), used: 1, total: 2 }),
+                    }
+                    self.d.b.set_drives(all);
+                    self.d.serve();
+                }
+                _ => match self.dice.below(3) {
+                    0 => self.d.b.refused("No se ha podido".into(), self.d.now),
+                    1 => {
+                        let paths = self.d.b.tab().picked();
+                        self.d.b.set_copied(&paths, true);
+                    }
+                    _ => self.d.b.set_deeds([Some("Borrar".into()), None]),
+                },
+            }
+        }
+
+        fn mouse(&mut self) {
+            let at = self.point();
+            let (ctrl, shift) = (self.is(5), self.is(5));
+            if self.held {
+                match self.dice.below(4) {
+                    0 => {
+                        self.log.push("suelta".into());
+                        self.held = false;
+                        self.d.up();
+                    }
+                    _ => {
+                        self.log.push(format!("mueve a {at:?}"));
+                        self.d.to(at);
+                        let on = self.d.on(at);
+                        self.d.b.hover(on.as_ref(), at, &self.d.kit());
+                    }
+                }
+                return;
+            }
+            if self.is(8) {
+                let Some(on) = self.d.on(at) else { return };
+                self.log.push(format!("botón del medio en {on:?}"));
+                self.d.b.middle(&on, &self.d.kit());
+                return self.d.serve();
+            }
+            for _ in 0..1 + self.dice.below(2) {
+                let on = self.d.on(at);
+                self.log.push(format!("pulsa en {at:?}, {on:?}, ctrl {ctrl}, mayús {shift}"));
+                match self.d.down(at, ctrl, shift) {
+                    // Al soltar, si no se ha ido a otro sitio.
+                    Some(a) if !self.is(6) => self.d.act(a),
+                    Some(_) => {}
+                    None if self.is(3) => {
+                        self.log.push("no suelta".into());
+                        return self.held = true;
+                    }
+                    None => self.d.up(),
+                }
+            }
+        }
+
+        /// Elige una cosa de un menú, o de los que salen de él.
+        fn choose(&mut self, menu: Option<Menu>) {
+            let Some(mut all) = menu.map(|m| self.d.b.menu(&m)) else { return };
+            while !self.is(6) && !all.is_empty() {
+                let n = self.dice.below(all.len());
+                match all.swap_remove(n).does {
+                    Does::Act(a) | Does::Switch(_, a) => {
+                        self.log.push(format!("elige {a:?}"));
+                        return self.d.act(a);
+                    }
+                    Does::More(own) => all = own,
+                    _ => {}
+                }
+            }
+        }
+
+        /// Algo cambia en los discos, y a veces se cuenta.
+        fn outside(&mut self) {
+            let folder = self.a_folder();
+            match self.dice.below(10) {
+                0..4 => {
+                    let own = self.of(&["1.txt", "nuevo.txt", "a/", "zeta/", "B", "Nueva", "7.png"]);
+                    self.log.push(format!("aparece {own} en {folder}"));
+                    self.d.add(&folder, own);
+                }
+                4..7 => {
+                    let mut all: Vec<_> = self.d.files.keys().filter(|p| !route::is_root(p)).cloned().collect();
+                    all.push(r"C:\nada".into());
+                    let own = self.of(&all);
+                    self.log.push(format!("desaparece {own}"));
+                    self.d.drop(&own);
+                }
+                7 => {
+                    let why = self.of(&[Trouble::Denied, Trouble::Away, Trouble::Other("x".into())]);
+                    self.log.push(format!("{folder} da {why:?}"));
+                    self.d.broken.insert(folder, why);
+                }
+                8 => self.d.broken.clear(),
+                _ => {
+                    self.d.slow ^= true;
+                    self.log.push(format!("lento: {}", self.d.slow));
+                }
+            }
+            if self.is(2) {
+                self.log.push("llega".into());
+                self.d.arrive();
+            }
+        }
+
+        /// Lo que tiene que ser verdad siempre.
+        fn check(&mut self) {
+            let (is_open, _) = (!self.d.b.tabs().is_empty(), self.d.draw());
+            assert!(is_open);
+            let b = &self.d.b;
+            let (t, focus) = (b.tab(), b.focus);
+            assert_eq!(b.naming.is_some(), focus == Focus::Field(Field::Name), "{focus:?}");
+            assert_eq!(b.going.is_some(), focus == Focus::Field(Field::Address), "{focus:?}");
+            let len = t.shown.all.len();
+            assert!(t.pick.all().chain(t.pick.focus()).all(|i| i < len), "{} de {len}", self.d.says());
+            assert_eq!(t.pick.all().count(), t.pick.many());
+            assert_eq!(said(&b.seek), t.sought());
+            let ids: Vec<_> = b.tabs().iter().map(|t| t.id).collect();
+            assert_eq!(
+                b.strip.places(self.d.now).iter().map(|p| p.0).collect::<BTreeSet<_>>(),
+                ids.into_iter().collect()
+            );
+            b.title();
+        }
+
+        /// Se suelta todo y se deja un rato: se ve lo que hay en el disco y no queda nada que hacer.
+        fn calm(&mut self) {
+            self.log.push("calma".into());
+            self.d.up();
+            (self.held, self.d.slow) = (false, false);
+            self.d.arrive();
+            self.d.wait(8.0);
+            self.check();
+            assert!(!self.d.step());
+            let b = &self.d.b;
+            assert_eq!(b.due(self.d.now), None);
+            let t = b.tab();
+            assert!(!t.is_stale(), "{:?} y se ve {:?}", t.place, t.source());
+            let Some(path) = t.place.path() else { return };
+            let why = self.d.broken.iter().find(|b| route::is_same(b.0, path)).map(|b| b.1.clone());
+            match (why, self.d.get(path)) {
+                (None, Some(Thing { is_folder: true, .. })) => {
+                    let is_right = t.trouble.is_none() && self.sees_all(path);
+                    assert!(is_right, "{path}: {:?}, {}", t.trouble, self.d.says());
+                }
+                (None, Some(_)) => assert_eq!(t.trouble, Some(Trouble::File), "{path}"),
+                (None, None) => assert_eq!(t.trouble, Some(Trouble::Missing), "{path}"),
+                (why, _) => assert_eq!(t.trouble, why, "{path}"),
+            }
+        }
+    }
+
+    /// Se hace de todo, en cualquier orden, y nada se rompe ni se le hace a un archivo lo que se pidió para
+    /// otro.
+    #[test]
+    fn vueltas_al_azar() {
+        let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+        let (from, many) = (number("DESDE").unwrap_or(1), number("VUELTAS").unwrap_or(12));
+        for seed in from..from + many {
+            let mut m = Monkey::new(seed);
+            for step in 0..120 {
+                let (was_home, was_on) = (*m.d.b.tab().source() == Place::Home, m.d.b.tab().id);
+                m.one();
+                let asks = m.d.asks();
+                let lost = std::mem::take(&mut m.d.lost);
+                // Lo del inicio puede no estar: nadie avisa.
+                assert!(was_home || lost.is_empty(), "{lost:?}");
+                let old = asks
+                    .iter()
+                    .filter_map(|a| if let Ask::Rename { path, .. } = a { Some(path.clone()) } else { None });
+                m.old.extend(old);
+                if m.d.b.tab().id != was_on {
+                    m.d.gone.extend(m.old.drain(..));
+                }
+                if asks.contains(&Ask::Close) {
+                    break;
+                }
+                for a in asks {
+                    match a {
+                        Ask::Menu(menu) => {
+                            m.log.push(format!("sale {menu:?}"));
+                            m.choose(Some(menu));
+                        }
+                        Ask::PasteText => {
+                            m.d.b.paste("pegado", &m.d.kit());
+                            m.d.serve();
+                        }
+                        Ask::CutText(_) => {
+                            m.d.b.cut(&m.d.kit());
+                            m.d.serve();
+                        }
+                        // Lo que se lleva con el ratón se suelta en otro programa.
+                        Ask::Drag { .. } => {
+                            m.held = false;
+                            m.d.up();
+                        }
+                        _ => {}
+                    }
+                }
+                if m.d.asks().contains(&Ask::Close) {
+                    break;
+                }
+                let (b, d) = (&m.d.b, &m.d);
+                m.log.push(format!(
+                    "    {step}: {} {:?} {:?} «{}» {}",
+                    d.path(),
+                    b.focus,
+                    b.grip,
+                    b.tab().sought(),
+                    d.says()
+                ));
+                m.check();
+                if step % 30 == 29 {
+                    m.calm();
+                }
+            }
+        }
     }
 }

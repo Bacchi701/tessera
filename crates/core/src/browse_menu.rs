@@ -464,7 +464,7 @@ impl Browse {
         let is_folder = |i: usize| t.list.is_folder(t.shown.all[i]);
         let has_folder = t.pick.all().any(is_folder);
         // Si es uno solo, dónde está, y si es una carpeta.
-        let one = t.pick.all().next().filter(|_| t.pick.many() == 1).and_then(|i| Some((t.path(i)?, is_folder(i))));
+        let one = t.pick.all().next().filter(|_| t.pick.many() == 1).and_then(|i| Some((self.path(i)?, is_folder(i))));
         let mut all = vec![self.item("", self.say("Abrir", "Open"), Act::Open)];
         if has_folder {
             all.extend([
