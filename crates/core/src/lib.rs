@@ -69,6 +69,7 @@ pub mod spread;
 pub mod start;
 pub mod startup;
 pub mod strip;
+pub mod tab;
 pub mod table;
 pub mod tasks;
 pub mod tasks_view;

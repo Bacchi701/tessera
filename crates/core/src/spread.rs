@@ -77,6 +77,12 @@ impl Spread {
         RectF::new(column as f32 * self.cell.0, y, self.cell.0, self.cell.1).inset(self.gap / 2.0)
     }
 
+    /// De dónde a dónde hay que enseñar para verla: la primera fila de un grupo, con su título.
+    pub fn whole(&self, i: usize) -> (f32, f32) {
+        let ((group, row, _), top) = (self.spot(i), self.place(i).y - self.gap / 2.0);
+        (if row == 0 { self.groups[group].1 } else { top }, top + self.cell.1)
+    }
+
     /// Los títulos de los grupos.
     pub fn heads(&self) -> impl Iterator<Item = RectF> {
         let width = self.across as f32 * self.cell.0;
@@ -325,5 +331,16 @@ mod tests {
                 assert!(all[back].y >= all[i].y + all[i].h - 150.0 || back == up, "{s:?} {i} {back}");
             }
         }
+    }
+
+    #[test]
+    fn la_primera_fila_se_ensena_con_su_titulo() {
+        let s = Spread::rows(4, (300.0, 30.0), &[0, 2], 40.0);
+        let whole = |s: &Spread, all: Range<usize>| all.map(|i| s.whole(i)).collect::<Vec<_>>();
+        assert_eq!(whole(&s, 0..4), [(0.0, 70.0), (70.0, 100.0), (100.0, 170.0), (170.0, 200.0)]);
+        let s = Spread::grid(5, 200.0, (100.0, 50.0), 10.0, &[0, 3], 40.0);
+        assert_eq!(whole(&s, 0..5), [(0.0, 90.0), (0.0, 90.0), (90.0, 140.0), (140.0, 230.0), (140.0, 230.0)]);
+        let s = Spread::rows(2, (300.0, 30.0), &[], 40.0);
+        assert_eq!(whole(&s, 0..2), [(0.0, 30.0), (30.0, 60.0)]);
     }
 }

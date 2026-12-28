@@ -72,6 +72,12 @@ impl Pick {
         self.look(at);
     }
 
+    /// Uno más, y se cuenta desde él.
+    pub fn add(&mut self, at: usize) {
+        self.set(at, true);
+        self.anchor = at;
+    }
+
     /// Con Ctrl y las flechas se va a otro sin cambiar lo elegido.
     pub fn look(&mut self, at: usize) {
         if at < self.on.len() {
@@ -179,6 +185,13 @@ mod tests {
         assert_eq!((all(&p), p.focus()), (vec![4, 5, 6, 7, 8], Some(7)));
         p.go(0, false, false);
         assert_eq!((all(&p), p.focus()), (vec![0], Some(0)));
+        // Añadir uno no quita los demás ni mueve el borde.
+        p.add(4);
+        p.add(4);
+        assert_eq!((all(&p), p.focus()), (vec![0, 4], Some(0)));
+        p.go(6, false, true);
+        assert_eq!(all(&p), [4, 5, 6]);
+        p.go(0, false, false);
         // En el hueco no hay ninguno, y las flechas siguen desde donde estaban.
         p.none();
         assert_eq!((all(&p), p.focus()), (vec![], Some(0)));

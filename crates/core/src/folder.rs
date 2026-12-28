@@ -94,6 +94,12 @@ pub struct Order {
     pub group: Option<By>,
 }
 
+impl Default for Order {
+    fn default() -> Self {
+        Self { by: By::Name, up: true, group: None }
+    }
+}
+
 /// Lo que se enseña, como en las opciones de carpeta de Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Show {
@@ -161,10 +167,16 @@ impl Draft {
         self.list.kinds[1..].iter().map(|k| k.ext.as_str())
     }
 
-    /// `key` pone detrás de lo que haya los bytes por los que se ordena un nombre.
-    pub fn finish(self, named: impl Fn(&str) -> (String, bool), key: impl Fn(&str, &mut Vec<u8>)) -> Listing {
+    /// En el orden en que se ha ido poniendo, para [`Listing::parted`].
+    pub fn as_is(self, named: impl Fn(&str) -> (String, bool)) -> Listing {
         let mut l = self.list;
         l.kinds[1..].iter_mut().for_each(|k| (k.name, k.known) = named(&k.ext));
+        l
+    }
+
+    /// `key` pone detrás de lo que haya los bytes por los que se ordena un nombre.
+    pub fn finish(self, named: impl Fn(&str) -> (String, bool), key: impl Fn(&str, &mut Vec<u8>)) -> Listing {
+        let mut l = self.as_is(named);
         let kinds = sorted(l.kinds.len(), |i| &l.kinds[i].name, &key);
         for (n, i) in kinds.iter().enumerate() {
             // Dos extensiones pueden ser del mismo tipo.
@@ -284,6 +296,19 @@ impl Listing {
             groups.extend(starts.map(|from| Group { title: self.group_title(all[from].3, by, clock, spanish), from }));
         }
         Shown { all: all.into_iter().map(|a| a.3).collect(), groups }
+    }
+
+    /// Lo mismo de lo que ya viene en su orden y en sus grupos, como el inicio.
+    pub fn parted(&self, parts: &[Group], filter: &str) -> Shown {
+        let (wanted, mut shown) = (Wanted::new(filter), Shown::default());
+        for (n, part) in parts.iter().enumerate() {
+            let (from, end) = (shown.all.len(), parts.get(n + 1).map_or(self.len(), |next| next.from));
+            shown.all.extend((part.from as u32..end as u32).filter(|i| wanted.fits(self.title(*i))));
+            if shown.all.len() > from {
+                shown.groups.push(Group { from, ..part.clone() });
+            }
+        }
+        shown
     }
 
     /// En qué grupo va: qué puesto tiene entre los demás.
@@ -781,5 +806,40 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lo_que_ya_viene_en_su_orden() {
+        let mut d = Draft::new("Carpeta de archivos");
+        let given = |name, given| Raw { given: Some(given), ..folder(name) };
+        [
+            given(r"C:\z", "z"),
+            given(r"C:\a", "a"),
+            given(r"D:\", "Datos (D:)"),
+            file(r"C:\z\b.txt"),
+            file(r"C:\z\a.txt"),
+        ]
+        .iter()
+        .for_each(|r| d.add(*r));
+        let l = d.as_is(named);
+        assert_eq!(
+            (0..5).map(|i| l.label(i, ALL)).collect::<Vec<_>>(),
+            ["z", "a", "Datos (D:)", r"C:\z\b.txt", r"C:\z\a.txt"]
+        );
+        assert_eq!((l.kind(0).name.as_str(), l.kind(3).name.as_str()), ("Carpeta de archivos", "Documento de texto"));
+        let part = |title: &str, from| Group { title: title.into(), from };
+        let parts = [part("Ancladas", 0), part("Unidades", 2), part("Recientes", 3)];
+        let all = l.parted(&parts, "");
+        assert_eq!((all.all, all.groups), (vec![0, 1, 2, 3, 4], parts.to_vec()));
+        // Los grupos que se quedan sin nada no salen.
+        let some = l.parted(&parts, "A");
+        assert_eq!(
+            (some.all, some.groups),
+            (vec![1, 2, 4], vec![part("Ancladas", 0), part("Unidades", 1), part("Recientes", 2)])
+        );
+        let some = l.parted(&parts, "txt");
+        assert_eq!((some.all, some.groups), (vec![3, 4], vec![part("Recientes", 0)]));
+        assert_eq!(l.parted(&parts, "nada"), Shown::default());
+        assert_eq!(l.parted(&[], ""), Shown { all: vec![], groups: vec![] });
     }
 }
