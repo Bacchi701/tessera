@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 use tessera_app::win::{self, hwnd, id};
-use tessera_core::center::{Ask, Dial, Tell};
+use tessera_core::center::{Ask, Dial, Tell, Watch};
 use tessera_core::config::DEFAULT;
 use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
@@ -399,11 +399,13 @@ pub struct Paneles<'a> {
     t: &'a Tessera,
     says: Vec<Tell>,
     read: usize,
+    /// Desde cuándo se ha mirado si queda algún aviso sin ver, cada vez que se ha mirado.
+    pub news: Vec<i64>,
 }
 
 impl<'a> Paneles<'a> {
     pub fn new(t: &'a Tessera) -> Self {
-        Self { t, says: vec![], read: 0 }
+        Self { t, says: vec![], read: 0, news: vec![] }
     }
 
     /// Lo que Windows cuenta desde ahora de una cosa. Que algo no se pudo hacer lo cuenta una vez.
@@ -411,17 +413,30 @@ impl<'a> Paneles<'a> {
         let kind = std::mem::discriminant(&t);
         self.says.retain(|o| std::mem::discriminant(o) != kind);
         self.says.push(t);
-        let script = serde_json::json!({"says": self.says}).to_string();
-        std::fs::write(self.t.dir.join("centro.json"), script).unwrap();
+        self.tell();
         self.says.retain(|t| !matches!(t, Tell::Failed(_)));
     }
 
-    /// Lo que se le ha pedido a Windows desde la última vez que se miró.
+    /// Windows no contesta.
+    pub fn hush(&mut self) {
+        self.says.clear();
+        self.tell();
+    }
+
+    fn tell(&self) {
+        let script = serde_json::json!({"says": self.says}).to_string();
+        std::fs::write(self.t.dir.join("centro.json"), script).unwrap();
+    }
+
+    /// Lo que se le ha pedido a Windows desde la última vez que se miró. Lo del punto del reloj, que puede
+    /// llegar en cualquier momento, va aparte.
     pub fn asked(&mut self) -> Vec<Ask> {
         let all = std::fs::read_to_string(self.t.dir.join("centro-pedido.txt")).unwrap_or_default();
         let new: Vec<Ask> = all.lines().skip(self.read).map(|l| serde_json::from_str(l).unwrap()).collect();
         self.read += new.len();
-        new
+        let since = |a: &Ask| if let Ask::Watch(Watch::News(since)) = a { Some(*since) } else { None };
+        self.news.extend(new.iter().filter_map(since));
+        new.into_iter().filter(|a| since(a).is_none()).collect()
     }
 
     /// Se le pide justo eso, y nada más.

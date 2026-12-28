@@ -24,6 +24,7 @@ use windows::Storage::StorageFile;
 use windows::Storage::Streams::RandomAccessStreamReference;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, WIN32_ERROR};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{GUID, HSTRING, Ref, Result, factory, s, w};
@@ -40,6 +41,7 @@ struct Knows {
     playing: Option<Option<Playing>>,
     cover: Option<Option<Cover>>,
     notices: Option<Option<Vec<Notice>>>,
+    news: Option<bool>,
     failed: Vec<Ask>,
 }
 
@@ -55,6 +57,7 @@ impl Knows {
             Tell::Playing(p) => self.playing = Some(p),
             Tell::Cover(c) => self.cover = Some(c),
             Tell::Notices(n) => self.notices = Some(n),
+            Tell::News(any) => self.news = Some(any),
             Tell::Failed(a) => self.failed.push(a),
         }
     }
@@ -356,10 +359,17 @@ fn centro() {
     c.finish();
 
     // -------------------------------------------------------------------- los avisos
-    let mut n = Talk::open(Watch::Notices);
+    let news = |since: i64| {
+        let mut n = Talk::open(Watch::News(since));
+        n.until("si queda alguno", |k| k.news.is_some());
+        let any = n.1.news.unwrap();
+        n.finish();
+        any
+    };
+    let start = filetime();
+    let mut n = Talk::open(Watch::Notices(vec![]));
     n.until("sin permiso", |k| k.notices == Some(None));
     let allowed = Changed::text(ALLOWED, "Value", "Allow");
-    n.until("con permiso", |k| matches!(k.notices, Some(Some(_))));
     let named = Changed::text(&format!(r"Software\Classes\AppUserModelId\{MAIL}"), "DisplayName", "Correo de prueba");
     let before = region::moment();
     notify(MAIL, "<text>Un título con eñe</text><text>Primera</text><text>Segunda</text>");
@@ -376,6 +386,12 @@ fn centro() {
     let now = tessera_core::notices::stamp(&sample());
     assert!((now - 60..=now).contains(&mail.at), "{} y son las {now}", mail.at);
     capture("aviso");
+    assert_eq!([start, filetime()].map(news), [true, false], "de los de antes quedan, y de después no hay");
+    // De los que ya se sabían no se vuelve a leer lo que dicen.
+    let mut again = Talk::open(Watch::Notices(vec![Notice { title: "El de antes".into(), ..mail.clone() }]));
+    again.until("el que se sabía", |k| find(k, "El de antes").is_some() && find(k, "De otro").is_some());
+    assert_eq!(find(&again.1, "Un título con eñe"), None);
+    again.finish();
 
     // Quitar uno, y al cerrar el panel acabar de quitar los demás.
     n.ask(Ask::Dismiss(vec![mail.id]));
@@ -395,18 +411,26 @@ fn centro() {
     n.rest("los avisos, con 41");
     n.ask(Ask::Dismiss(n.1.all().iter().map(|n| n.id).collect()));
     n.finish();
-    let mut n = Talk::open(Watch::Notices);
+    let mut n = Talk::open(Watch::Notices(vec![]));
     n.until("ninguno", |k| k.notices == Some(Some(vec![])));
     n.rest("los avisos, sin ninguno");
     drop(allowed);
+    notify(MAIL, "<text>Ya no se puede leer</text>");
     n.until("sin permiso otra vez", |k| k.notices == Some(None));
     n.finish();
+    assert!(!news(start), "sin permiso no se sabe de ninguno");
     drop((named, other));
 
     // Nada de lo que decían se ha quedado en ningún sitio.
     for text in ["Un título con eñe", "Una canción con eñe", "Primera", "Con su texto", "Alguien"] {
         assert_eq!(written(&t.dir, text), None, "{text}");
     }
+}
+
+/// Ahora, como lo cuenta Windows.
+fn filetime() -> i64 {
+    let t = unsafe { GetSystemTimeAsFileTime() };
+    (t.dwHighDateTime as i64) << 32 | t.dwLowDateTime as i64
 }
 
 fn sample() -> tessera_core::template::Time {

@@ -206,7 +206,7 @@ fn key(vk: VIRTUAL_KEY, shift: bool, again: bool) -> Option<Key> {
 }
 
 impl App {
-    fn dials(&mut self) -> Option<&mut Dials> {
+    pub(super) fn dials(&mut self) -> Option<&mut Dials> {
         self.panel.as_mut().and_then(Open::dials).map(|(d, ..)| d)
     }
 
@@ -223,8 +223,17 @@ impl App {
         Dials::new(Kind::Center(Box::new(c)))
     }
 
-    /// El panel ya está abierto: se empieza a preguntar.
+    /// El panel ya está abierto: se empieza a preguntar. Mientras contesta, los avisos son los que había.
     pub(super) fn start_dials(&mut self) {
+        let now = self.now();
+        if let Some((d, _, r)) = self.panel.as_mut().and_then(Open::dials)
+            && d.is(Panel::Notices)
+        {
+            if let Some(all) = self.notices.take() {
+                d.hear(Tell::Notices(Some(all)), None, &self.index, r, now);
+            }
+            self.see_news();
+        }
         self.open_side();
         self.refresh_volume();
         self.refresh_own();
@@ -235,12 +244,12 @@ impl App {
         let (main, brightness) = (id(self.main), self.settings.controls.brightness);
         let Some((d, surface, _)) = self.panel.as_mut().and_then(Open::dials) else { return };
         let Ok(me) = std::env::current_exe() else { return };
-        let what = match d.kind {
+        let what = match &d.kind {
             Kind::Center(_) => Watch::Center {
                 screen: brightness.then(|| win::output_of(surface.monitor)).flatten(),
                 cover: (center::COVER.0 * surface.scale).round() as u32,
             },
-            Kind::Notices(_) => Watch::Notices,
+            Kind::Notices(n) => Watch::Notices(n.kept().unwrap_or_default()),
         };
         let side = Side::open(me, ORDER, move || {
             let _ = unsafe { PostMessageW(Some(win::hwnd(main)), WM_CENTER, WPARAM(0), LPARAM(0)) };
@@ -254,8 +263,14 @@ impl App {
     pub(super) fn leave_dials(&mut self) {
         let Some(View::Dials(d)) = self.panel.as_mut().map(|p| &mut p.view) else { return };
         d.side.take().into_iter().for_each(Side::finish);
-        let Kind::Center(c) = &d.kind else { return };
-        let (known, written) = (c.known.kept(), |k: &Known| serde_json::to_string(k).ok());
+        let known = match &d.kind {
+            Kind::Center(c) => c.known.kept(),
+            Kind::Notices(n) => {
+                self.notices = n.kept();
+                return self.see_news();
+            }
+        };
+        let written = |k: &Known| serde_json::to_string(k).ok();
         if self.known.as_ref().and_then(written) != written(&known)
             && let Err(e) = paths::save(KNOWN, &known)
         {
@@ -403,10 +418,8 @@ impl App {
             }
             WM_MOUSEMOVE => {
                 d.board_mut().drag(&surface.scene, point(x, y), now);
-                let mut at = POINT::default();
-                let _ = unsafe { GetCursorPos(&mut at) };
                 // Lo que se arrastra se dibuja una vez por cuadro.
-                if !d.board_mut().moved((at.x, at.y)) {
+                if !d.board_mut().moved(win::pointer()) {
                     return;
                 }
                 vec![]

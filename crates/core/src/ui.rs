@@ -2,7 +2,7 @@
 //! de dibujo; si la lista no cambia respecto a la anterior no se repinta nada.
 
 use crate::center::Dial;
-use crate::command::Command;
+use crate::command::{Command, Panel};
 use crate::template::{Snapshot, Source, Template};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -603,6 +603,8 @@ pub struct Data {
     /// Escritorio activo; mientras se cambia, un punto entre dos.
     pub at: Option<f32>,
     pub apps: Vec<AppCell>,
+    /// Lo que se ve el punto del botón de los avisos: nada si no hay ninguno sin ver.
+    pub dot: f32,
     pub history: BTreeMap<Source, VecDeque<f32>>,
 }
 
@@ -625,6 +627,8 @@ const WS_PAD: f32 = 9.0;
 const APP_PAD: f32 = 8.0;
 /// La marca de un programa que pide atención.
 const CALL: Color = Color { r: 0xFF, g: 0xB4, b: 0x54, a: 0xFF };
+/// Lo que mide el punto del botón de los avisos.
+const DOT: f32 = 6.0;
 
 impl Node {
     pub fn sources(&self, all: &mut BTreeSet<Source>, graphs: &mut BTreeSet<Source>) {
@@ -654,6 +658,12 @@ impl Node {
                 Kind::Apps { .. } | Kind::Workspaces { .. } => true,
                 _ => false,
             }
+    }
+
+    /// Al pulsarlo, o al pulsar algo de lo que lleva dentro, pasa eso.
+    pub(crate) fn runs(&self, c: &Command) -> bool {
+        let inside = if let Kind::Row(all) | Kind::Column(all) = &self.kind { &all[..] } else { &[] };
+        self.on_click.as_ref() == Some(c) || inside.iter().any(|n| n.runs(c))
     }
 
     pub fn size(&self, d: &Data, m: &dyn Measure) -> (f32, f32) {
@@ -692,12 +702,19 @@ impl Node {
 
     /// Lo mismo, con el fondo ya puesto.
     pub fn fill(&self, rect: RectF, d: &Data, m: &dyn Measure, out: &mut Scene) {
-        if let Some(command) = &self.on_click {
-            // Algo de aire alrededor, para que el resalte no quede pegado al texto.
-            let grown = RectF::new(rect.x - 6.0, rect.y - 4.0, rect.w + 12.0, rect.h + 8.0);
-            let radius = self.radius.max(6.0);
-            out.click(if self.background.is_some() { rect } else { grown }, radius, command.clone());
+        let Some(command) = &self.on_click else { return self.content(rect, d, m, out) };
+        // Algo de aire alrededor, para que el resalte no quede pegado al texto.
+        let grown = RectF::new(rect.x - 6.0, rect.y - 4.0, rect.w + 12.0, rect.h + 8.0);
+        let hit = if self.background.is_some() { rect } else { grown };
+        out.click(hit, self.radius.max(6.0), command.clone());
+        self.content(rect, d, m, out);
+        if d.dot > 0.0 && *command == Command::Panel(Panel::Notices) {
+            let dot = RectF::new(hit.right() - DOT, hit.y, DOT, DOT).inset(DOT / 2.0 * (1.0 - d.dot));
+            out.rect(dot, dot.w / 2.0, CALL.faded(d.dot));
         }
+    }
+
+    fn content(&self, rect: RectF, d: &Data, m: &dyn Measure, out: &mut Scene) {
         let inner = rect.inset(self.padding);
         let fraction = |v: &Source, max: f32| (v.value(&d.snap) / max.max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
         match &self.kind {
@@ -1088,6 +1105,31 @@ mod tests {
         for bad in ["", "#", "123456", "#12345", "#ñ1234", "#zzzzzz"] {
             assert_eq!(Color::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn el_boton_de_los_avisos_lleva_un_punto_si_hay_alguno_sin_ver() {
+        let look = |panel, dot| {
+            let mut n = text("07:30");
+            n.on_click = Some(Command::Panel(panel));
+            let mut s = Scene::default();
+            n.draw(RectF::new(10.0, 10.0, 40.0, 16.0), &Data { dot, ..Default::default() }, &Mono, &mut s);
+            s
+        };
+        let plain = look(Panel::Notices, 0.0);
+        assert_eq!(plain.ops.len(), 1);
+        assert_eq!(look(Panel::Controls, 1.0).ops, plain.ops, "los demás botones no");
+        // Dentro del botón, arriba a la derecha y sin tocar la hora ni moverla.
+        let s = look(Panel::Notices, 1.0);
+        assert_eq!((&s.ops[..1], &s.hits), (&plain.ops[..], &plain.hits));
+        let Op::Rect { rect, radius, color } = s.ops[1] else { panic!("{:?}", s.ops) };
+        let hit = s.hits[0].rect;
+        assert_eq!((rect.w, rect.h, radius, color), (DOT, DOT, DOT / 2.0, CALL));
+        assert_eq!((rect.right(), rect.y), (hit.right(), hit.y));
+        assert_eq!(s.ops.len(), 2);
+        // Crece desde su centro.
+        let Op::Rect { rect: half, radius, color } = look(Panel::Notices, 0.5).ops[1] else { panic!() };
+        assert_eq!((half, radius, color), (rect.inset(DOT / 4.0), DOT / 4.0, CALL.faded(0.5)));
     }
 
     #[test]

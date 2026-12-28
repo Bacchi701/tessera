@@ -299,8 +299,8 @@ tiles = ["network", "bluetooth", "dark", "tiling", "energy", "night", "capture",
     p.asks(&[watch()]);
     // Mientras Windows contesta se enseña lo que ya se sabía del equipo.
     assert!(p.has(Dial::Light) && p.has(Dial::Tile(Tile::Energy)));
-    let (x, y) = win::visible_rect(win::hwnd(a)).unwrap().center();
-    click(x / 2, y);
+    let r = win::visible_rect(win::hwnd(a)).unwrap();
+    click(r.x + 40, r.center().1);
     until("cerrado al usar otra ventana", || p.window().is_none() && front() == a);
     let bar = win::taskbar().map(win::id);
     if let Some(bar) = bar {

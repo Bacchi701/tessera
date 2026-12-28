@@ -35,6 +35,7 @@ pub mod lens;
 pub mod live;
 pub mod math;
 pub mod menu;
+pub mod news;
 pub mod night;
 pub mod notes;
 pub mod notes_menu;

@@ -10,6 +10,7 @@
 
 pub mod animator;
 pub mod app;
+pub mod arrivals;
 pub mod audio;
 pub mod autostart;
 pub mod behind;

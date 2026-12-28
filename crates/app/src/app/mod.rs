@@ -4,6 +4,7 @@ mod apps;
 mod bars;
 mod dials;
 mod menu;
+mod news;
 mod overview;
 mod panel;
 mod preview;
@@ -41,6 +42,7 @@ use tessera_core::config::{self, Corners, Layer, Settings};
 use tessera_core::geom::{Dir, Rect};
 use tessera_core::keys::{self, Chord};
 use tessera_core::layout::Layout;
+use tessera_core::notices::Notice;
 use tessera_core::panels::Look;
 use tessera_core::policy::Activity;
 use tessera_core::rules;
@@ -84,6 +86,8 @@ const WM_ANSWER: u32 = WM_APP + 12;
 const WM_REPLACED: u32 = WM_APP + 13;
 /// Hay una respuesta de quien busca los archivos.
 const WM_FILES: u32 = WM_APP + 14;
+/// Ya se sabe si queda algún aviso sin ver.
+const WM_NEWS: u32 = WM_APP + 15;
 
 pub(crate) const CLASS_MAIN: PCWSTR = w!("TesseraMain");
 
@@ -107,6 +111,7 @@ const T_PREVIEW: usize = 17;
 const T_GLASS: usize = 18;
 const T_FRONT: usize = 19;
 const T_FILES: usize = 20;
+const T_NEWS: usize = 21;
 
 /// La calculadora de Tessera. Se usa encima de otra cosa: colocarla con las demás les quitaría sitio.
 const CALCULATOR: &str = "TesseraCalculadora";
@@ -357,6 +362,9 @@ struct App {
     panel: Option<panel::Open>,
     /// Lo que se sabía del equipo la última vez que se abrió el centro de control.
     known: Option<Known>,
+    /// Los avisos que quedaban la última vez que se vieron. Solo están aquí, y no en ningún archivo.
+    notices: Option<Vec<Notice>>,
+    dot: news::Dot,
     menu: Option<menu::Menu>,
     /// Las ventanas de un programa, sobre su botón, y el programa bajo el puntero.
     preview: Option<preview::Preview>,
@@ -487,6 +495,8 @@ impl App {
                 recent: vec![],
                 panel: None,
                 known: None,
+                notices: None,
+                dot: news::Dot::default(),
                 menu: None,
                 preview: None,
                 hovered: None,
@@ -556,6 +566,7 @@ impl App {
         self.flush();
         self.watch_keys();
         self.host_icons();
+        self.follow_news();
         if let Err(e) = guard::start() {
             log::line(&format!("sin proceso guardián: {e}"));
         }
@@ -612,21 +623,22 @@ impl App {
                 }
             }
             unsafe {
-                let handles: Vec<HANDLE> = self.watch.into_iter().collect();
+                let handles: Vec<HANDLE> = self.watch.into_iter().chain(self.dot.event()).collect();
                 let some = (!handles.is_empty()).then_some(handles.as_slice());
                 let wait = if moving { 0 } else { INFINITE };
                 let r = MsgWaitForMultipleObjectsEx(some, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 self.wakeups += 1;
+                let jumped = handles.get((r.0 - WAIT_OBJECT_0.0) as usize).copied();
                 if r == WAIT_FAILED {
-                    // El manejador dejó de ser válido; se sigue sin vigilar.
-                    self.watch = None;
-                } else if r == WAIT_OBJECT_0
-                    && let Some(w) = self.watch
-                {
+                    // Alguno dejó de ser válido; se sigue sin vigilar.
+                    (self.watch, self.dot) = (None, news::Dot::default());
+                } else if let Some(w) = jumped.filter(|j| self.watch == Some(*j)) {
                     self.timer(T_RELOAD, 150);
                     if FindNextChangeNotification(w).is_err() {
                         self.watch = None;
                     }
+                } else if jumped.is_some() {
+                    self.news_came();
                 }
                 let mut m = MSG::default();
                 while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
@@ -816,6 +828,7 @@ impl App {
                 self.refresh_volume();
             }
             WM_CENTER => self.hear_dials(),
+            WM_NEWS => self.hear_news(),
             WM_ELEVATED => {
                 let text = match (wp != 0, helper::installed()) {
                     (false, _) => "No se hizo ningún cambio.",
@@ -841,9 +854,8 @@ impl App {
                 self.ask_helper();
             }
             WM_TRAY if matches!(lp as u32, WM_RBUTTONUP | WM_LBUTTONUP) => {
-                let mut p = POINT::default();
-                let _ = unsafe { GetCursorPos(&mut p) };
-                self.open_menu(About::Tessera, At::Point(p.x, p.y));
+                let (x, y) = win::pointer();
+                self.open_menu(About::Tessera, At::Point(x, y));
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => self.timer(T_SCREENS, 200),
             WM_DWMCOMPOSITIONCHANGED => {
@@ -942,6 +954,7 @@ impl App {
             T_PREVIEW => self.preview_due(),
             T_GLASS => self.follow_glass(),
             T_FILES => self.enter_now(),
+            T_NEWS => self.look_news(),
             T_STAGE => self.end_transition(),
             T_VERIFY => {
                 self.stop_timer(T_VERIFY);
@@ -1265,9 +1278,8 @@ impl App {
             self.wm.resized(h, Rect::new(l, t, r - l, b - t));
             return self.wm.tile_of(h) != Some(old);
         }
-        let mut p = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut p) };
-        match self.wm.tile_at(p.x, p.y).filter(|o| *o != h) {
+        let (x, y) = win::pointer();
+        match self.wm.tile_at(x, y).filter(|o| *o != h) {
             Some(other) => {
                 self.wm.swap(h, other);
                 self.wm.on_focus(h);
@@ -1451,6 +1463,7 @@ impl App {
             self.sampler.forget();
             self.sample();
             self.schedule();
+            self.wait_news();
             self.paint();
         } else {
             self.stop_timer(T_CLOCK);
@@ -2081,6 +2094,7 @@ impl App {
             false => recovery::restore_taskbar(),
         }
         self.host_icons();
+        self.follow_news();
         self.restyle();
         self.refresh_glass();
         self.keys = None;
@@ -2178,6 +2192,7 @@ impl App {
             "hosting": self.icons.as_ref().is_some_and(notify::Host::ready),
             "buttons": buttons,
             "moving": self.moving(),
+            "news": self.dot.on(),
             "foreground": self.foreground,
             "config_error": self.config_error,
         })

@@ -1599,9 +1599,8 @@ fn place(o: &Options, kept: Option<&Memory>) -> Option<(Rect, f32)> {
     {
         return Some((m.rect, s.scale));
     }
-    let mut p = POINT::default();
-    let _ = unsafe { GetCursorPos(&mut p) };
-    let s = screens.iter().find(|s| s.full.contains(p.x, p.y)).or(screens.iter().find(|s| s.primary))?;
+    let (x, y) = win::pointer();
+    let s = screens.iter().find(|s| s.full.contains(x, y)).or(screens.iter().find(|s| s.primary))?;
     let px = |v: f32, most: i32| ((v * s.scale).round() as i32).min(most - most / 10);
     let (w, h) = (px(o.size.0, s.work.w), px(o.size.1, s.work.h));
     let (x, y) = s.work.center();

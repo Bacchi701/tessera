@@ -35,6 +35,7 @@ struct Raw {
     taskbar: Taskbar,
     launcher: Launcher,
     controls: Controls,
+    notices: Notices,
     keyboard: Keyboard,
     tools: Tools,
     system: System,
@@ -228,6 +229,19 @@ pub struct Controls {
 impl Default for Controls {
     fn default() -> Self {
         Self { tiles: Tile::USUAL.into(), brightness: true }
+    }
+}
+
+/// Los avisos de Windows.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Notices {
+    /// Un punto en el botón que los abre, en la barra de serie la hora, cuando hay alguno sin ver.
+    dot: bool,
+}
+impl Default for Notices {
+    fn default() -> Self {
+        Self { dot: true }
     }
 }
 
@@ -524,6 +538,8 @@ pub struct Settings {
     pub taskbar: Taskbar,
     pub launcher: Launcher,
     pub controls: Controls,
+    /// Hay que saber si queda algún aviso sin ver: hay un botón que lo dice con un punto.
+    pub dot: bool,
     pub keyboard: Keyboard,
     pub tools: Tools,
     pub look: Look,
@@ -903,9 +919,9 @@ impl Settings {
         }
 
         let (mut sources, mut graphs) = (BTreeSet::new(), BTreeSet::new());
-        bars.iter().flat_map(|b| &b.zones).chain(widgets.iter().map(|w| &w.root)).for_each(|n| {
-            n.sources(&mut sources, &mut graphs);
-        });
+        let nodes = || bars.iter().flat_map(|b| &b.zones).chain(widgets.iter().map(|w| &w.root));
+        nodes().for_each(|n| n.sources(&mut sources, &mut graphs));
+        let dot = raw.notices.dot && nodes().any(|n| n.runs(&Command::Panel(Panel::Notices)));
         for s in &sources {
             if let Source::Custom(n) = s
                 && !raw.source.iter().any(|p| p.name == *n)
@@ -933,6 +949,7 @@ impl Settings {
             taskbar: raw.taskbar,
             launcher: raw.launcher,
             controls: raw.controls,
+            dot,
             keyboard: raw.keyboard,
             tools: raw.tools,
             look,
@@ -1016,6 +1033,20 @@ mod tests {
         assert_eq!(Tile::written(&[]), "[]");
         let e = of("tiles = ['nocturna']").unwrap_err();
         assert!(e.contains("nocturna") && e.contains("night"), "{e}");
+    }
+
+    #[test]
+    fn el_punto_de_los_avisos_necesita_un_boton() {
+        let dot = |text: &str| Settings::parse(text).unwrap().dot;
+        assert!(dot(DEFAULT) && !dot(&format!("{DEFAULT}\n[notices]\ndot = false")));
+        assert!(!dot(""));
+        // Vale en cualquier sitio.
+        let widget = |click: &str| {
+            let button = format!("{{type='row', children=[{{type='text', text='a', on_click='{click}'}}]}}");
+            format!("[[widget]]\nname = 'uno'\nchildren = [{button}]")
+        };
+        assert!(dot(&widget("toggle notices")) && !dot(&widget("toggle controls")));
+        assert!(Settings::parse("[notices]\npunto = false").is_err());
     }
 
     /// Dónde queda cada texto de la barra y qué hace el clic en cada sitio.

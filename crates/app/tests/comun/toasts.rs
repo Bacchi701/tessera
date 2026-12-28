@@ -1,4 +1,5 @@
 //! Avisos de Windows de verdad, para las pruebas que los necesitan.
+#![allow(dead_code)]
 
 use tessera_app::win;
 use windows::Data::Xml::Dom::XmlDocument;

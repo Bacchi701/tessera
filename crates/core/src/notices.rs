@@ -1,7 +1,7 @@
 //! Avisos de Windows y calendario: cómo se juntan por programa, cuáles se ven, qué se quita y qué mes
 //! se mira. Cómo se ve está en [`crate::notices_view`].
 //!
-//! Lo que dicen los avisos solo está en la memoria mientras el panel está abierto.
+//! Lo que dicen los avisos solo está en la memoria.
 
 use crate::center::{Ask, Dial, Do, Tell, image_of};
 use crate::command::Command;
@@ -242,6 +242,12 @@ impl Notices {
     /// Hay algún aviso.
     pub(crate) fn any(&self) -> bool {
         self.cards.iter().any(Card::stays)
+    }
+
+    /// Los que hay, para enseñarlos la próxima vez mientras Windows contesta. Nada si no se sabe.
+    pub fn kept(&self) -> Option<Vec<Notice>> {
+        let own = self.cards.iter().filter(|c| c.stays());
+        (self.allowed == Some(true)).then(|| own.map(|c| c.notice.clone()).collect())
     }
 
     /// Olvida los que ya no están ni se ven.
@@ -631,6 +637,25 @@ pub(crate) mod tests {
         all[5].title = "Otra cosa".into();
         n.hear(Tell::Notices(Some(all)), 20.0);
         assert_eq!(n.notice(6).unwrap().title, "Otra cosa");
+    }
+
+    #[test]
+    fn los_que_se_recuerdan_para_la_proxima_vez() {
+        // Mientras no se sabe nada, nada.
+        let mut n = Notices::new(true, now());
+        assert_eq!(n.kept(), None);
+        n.hear(Tell::Notices(Some(some())), 0.0);
+        assert_eq!(n.kept(), Some(some()));
+        // Los que se quitan no, aunque Windows aún no haya contestado, ni los que ya se han ido.
+        act(&mut n, Note::Dismiss(8));
+        assert_eq!(n.kept(), Some(some()[..7].to_vec()));
+        n.hear(Tell::Notices(Some(some()[1..].to_vec())), 0.1);
+        assert_eq!(n.kept(), Some(some()[1..7].to_vec()));
+        act(&mut n, Note::DismissAll);
+        assert_eq!(n.kept(), Some(vec![]));
+        // Si ya no se pueden leer, tampoco.
+        n.hear(Tell::Notices(None), 0.2);
+        assert_eq!(n.kept(), None);
     }
 
     #[test]

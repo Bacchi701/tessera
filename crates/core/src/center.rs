@@ -284,15 +284,17 @@ pub enum Who {
     Voice(String),
 }
 
-/// El panel que se ha abierto.
+/// Para qué se ha arrancado.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Watch {
-    /// Los avisos.
-    Notices,
+    /// Los avisos, y los que ya se sabían: así solo se lee lo que dicen los demás.
+    Notices(Vec<Notice>),
     /// El centro de control: el nombre de la pantalla de la que se quiere el brillo, si se quiere, y los
     /// píxeles que mide la carátula.
     Center { screen: Option<String>, cover: u32 },
+    /// Solo si queda algún aviso de los que llegaron después de esa hora, contada como lo hace Windows.
+    News(i64),
 }
 
 /// Lo que se le pide al otro proceso.
@@ -403,6 +405,8 @@ pub enum Tell {
     Cover(Option<Cover>),
     /// Los avisos que hay. Ninguno si Windows no deja leerlos.
     Notices(Option<Vec<Notice>>),
+    /// Queda alguno de los nuevos. Falso también si Windows no deja leerlos.
+    News(bool),
     /// Eso no se pudo hacer.
     Failed(Ask),
 }
@@ -946,7 +950,7 @@ impl Board for Center {
                 self.known.sound = s;
             }
             Tell::Playing(p) => self.known.playing = p,
-            Tell::Notices(_) | Tell::Cover(_) => return,
+            Tell::Notices(_) | Tell::News(_) | Tell::Cover(_) => return,
             Tell::Failed(a) => {
                 self.wishes.retain(|(w, _)| !alike(w, &a));
                 self.failed = Some((a, now));

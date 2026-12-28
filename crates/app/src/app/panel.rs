@@ -17,7 +17,6 @@ use tessera_core::geom::Rect;
 use tessera_core::notify::{Gesture, Key};
 use tessera_core::panels::{self, Card, Kit};
 use tessera_core::sheet;
-use windows::Win32::Foundation::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -115,9 +114,8 @@ impl App {
             Panel::Tray => View::Tray(Icons::default()),
             Panel::Keys => View::Keys(!keyboard),
         };
-        let mut p = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut p) };
-        let under = self.screens.iter().find(|s| s.full.contains(p.x, p.y)).or(self.screens.first());
+        let (x, y) = win::pointer();
+        let under = self.screens.iter().find(|s| s.full.contains(x, y)).or(self.screens.first());
         let Some((monitor, scale)) = under.map(|s| (s.id, s.scale)) else { return };
         let (Ok(mut surface), Ok(renderer)) = (Surface::panel(monitor, scale, keyboard), Renderer::new()) else {
             return;
@@ -525,9 +523,7 @@ impl App {
             // El menú de Tessera ocupa el lugar del panel.
             self.close_panel(false);
         }
-        let mut at = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut at) };
-        notify::tell(&key, what, (at.x, at.y));
+        notify::tell(&key, what, win::pointer());
     }
 
     /// Qué iconos hay, para las pruebas y `tesserac`.

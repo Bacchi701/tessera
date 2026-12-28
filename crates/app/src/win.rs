@@ -625,6 +625,13 @@ pub fn is_fullscreen(h: HWND) -> bool {
     }
 }
 
+/// Dónde está el puntero.
+pub fn pointer() -> (i32, i32) {
+    let mut at = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut at) };
+    (at.x, at.y)
+}
+
 /// Renglones que avanza la rueda, según la Configuración de Windows.
 pub fn wheel_lines() -> f32 {
     let mut n = 3u32;

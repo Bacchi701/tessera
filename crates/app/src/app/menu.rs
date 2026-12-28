@@ -155,6 +155,8 @@ pub(super) struct Menu {
     back: isize,
     /// El último en el que estuvo el puntero.
     over: usize,
+    /// Dónde está el puntero.
+    pointer: (i32, i32),
 }
 
 impl Menu {
@@ -1005,7 +1007,8 @@ impl App {
         };
         let hwnd = id(surface.hwnd);
         let area = self.menu_area(&screen);
-        self.menu = Some(Menu { about, renderer, levels: vec![], closing: None, back, over: 0 });
+        let pointer = win::pointer();
+        self.menu = Some(Menu { about, renderer, levels: vec![], closing: None, back, over: 0, pointer });
         self.push_level(surface, items, 0, |(w, h)| match at {
             At::Bar(r) => {
                 let x = (r.x + (r.w - w) / 2).min(area.right() - w).max(area.x);
@@ -1232,8 +1235,16 @@ impl App {
     }
 
     pub(super) fn on_menu(&mut self, h: HWND, msg: u32, wp: usize, lp: isize) {
-        let Some(m) = self.menu.as_ref().filter(|m| m.closing.is_none()) else { return };
+        let Some(m) = self.menu.as_mut().filter(|m| m.closing.is_none()) else { return };
         let Some(level) = m.level(h) else { return };
+        // Windows también lo dice cuando no se mueve y le sale algo debajo: eso no elige nada.
+        if msg == WM_MOUSEMOVE {
+            let to = win::pointer();
+            if std::mem::replace(&mut m.pointer, to) == to {
+                return;
+            }
+        }
+        let Some(m) = &self.menu else { return };
         let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
         let under = match m.levels[level].surface.hit(x, y).map(|h| &h.command) {
             Some(Command::Pick(n)) => Some(*n),

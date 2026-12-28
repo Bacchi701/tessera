@@ -30,12 +30,14 @@ pub const ORDER: &str = "--centro";
 const GATHER: Duration = Duration::from_millis(30);
 /// Lo que se espera tras hacer algo. De una barra que se arrastra llega una cosa tras otra.
 const SETTLE: Duration = Duration::from_millis(60);
+/// Lo que se descansa después de mirar algo sin que nadie avise: las veces lo que se ha tardado, y como mucho.
+const REST: (u32, Duration) = (1000, Duration::from_secs(30));
 /// Lo que se da, al acabar, a lo que esté a medias.
 const LAST: Duration = Duration::from_secs(3);
 
 /// Algo de lo que se ocupa un hilo.
 trait Part {
-    /// Cada cuánto se vuelve a mirar lo que Windows cambia sin avisar.
+    /// Cada cuánto se vuelve a mirar lo que Windows cambia sin avisar. Lo que cueste más, menos veces.
     const EVERY: Option<Duration> = None;
 
     /// Cómo está ahora. Solo se cuenta lo que haya cambiado.
@@ -73,6 +75,7 @@ fn every(all: impl Iterator<Item = Result<()>>) -> Result<()> {
 fn work<P: Part>(mut part: P, words: &Receiver<Word>, mut say: impl FnMut(&Tell)) {
     let mut told: Vec<Tell> = vec![];
     let mut look = |part: &mut P, say: &mut dyn FnMut(&Tell)| {
+        let start = Instant::now();
         part.look(&mut |t| {
             if !told.contains(&t) {
                 say(&t);
@@ -80,7 +83,7 @@ fn work<P: Part>(mut part: P, words: &Receiver<Word>, mut say: impl FnMut(&Tell)
                 told.push(t);
             }
         });
-        P::EVERY.map(|e| Instant::now() + e)
+        P::EVERY.map(|e| Instant::now() + e.max(REST.1.min(start.elapsed() * REST.0)))
     };
     // Antes de hacer nada hay que saber cómo está todo.
     let mut due = look(&mut part, &mut say);
@@ -168,7 +171,10 @@ impl Crew {
 
     fn hear(&mut self, a: Ask) {
         match a {
-            Ask::Watch(Watch::Notices) => self.start(Who::Notices, |_| notices::Listener::open()),
+            Ask::Watch(Watch::Notices(known)) => {
+                self.start(Who::Notices, move |post| notices::Listener::open(post, known));
+            }
+            Ask::Watch(Watch::News(since)) => self.start(Who::Notices, move |_| notices::Newer(since)),
             Ask::Watch(Watch::Center { screen, cover }) => {
                 self.start(Who::State, state::State::open);
                 self.start(Who::Sound, sound::Sounds::open);
@@ -247,6 +253,8 @@ mod tests {
     #[derive(Default)]
     struct Shelf {
         light: f32,
+        /// Lo que se tarda en mirar.
+        slow: Duration,
         looks: usize,
         did: Vec<Ask>,
     }
@@ -260,6 +268,7 @@ mod tests {
         fn look(&mut self, say: &mut dyn FnMut(Tell)) {
             let mut s = self.0.lock().unwrap();
             s.looks += 1;
+            std::thread::sleep(s.slow);
             say(Tell::Night(Some(true)));
             say(Tell::Light(Some(s.light)));
         }
@@ -362,6 +371,19 @@ mod tests {
         let b = Bench::new::<100>(vec![]).ready();
         std::thread::sleep(Duration::from_millis(1000));
         assert!((6..=11).contains(&b.looks()), "{}", b.looks());
+    }
+
+    #[test]
+    fn lo_que_cuesta_mirar_se_mira_menos() {
+        let b = Bench::new::<20>(vec![]).ready();
+        b.shelf.lock().unwrap().slow = Duration::from_millis(10);
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(b.looks(), 2);
+        // Si algo avisa, al momento.
+        let before = b.looks();
+        b.post.stir();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(b.looks(), before + 1);
     }
 
     #[test]

@@ -109,9 +109,8 @@ impl App {
         if self.overview_on().is_some() {
             return self.close_overview(true);
         }
-        let mut p = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut p) };
-        let under = self.screens.iter().find(|s| s.full.contains(p.x, p.y)).or(self.screens.first());
+        let (x, y) = win::pointer();
+        let under = self.screens.iter().find(|s| s.full.contains(x, y)).or(self.screens.first());
         let Some((monitor, scale)) = under.map(|s| (s.id, s.scale)) else { return };
         let Some((i, area)) = self.wm.monitors.iter().enumerate().find(|m| m.1.id == monitor).map(|(i, m)| (i, m.area))
         else {
@@ -139,7 +138,7 @@ impl App {
             windows: vec![],
             over: Some(self.foreground),
             pointed: false,
-            mouse: (p.x - area.x, p.y - area.y),
+            mouse: (x - area.x, y - area.y),
             hold: None,
             onto: None,
             sent: None,

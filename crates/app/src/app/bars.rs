@@ -276,14 +276,13 @@ impl App {
     /// Esconde las barras que ya no usa nadie.
     pub(super) fn tuck_bars(&mut self) {
         self.stop_timer(T_TUCK);
-        let mut at = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut at) };
+        let (x, y) = win::pointer();
         let (now, seconds) = (self.now(), if self.pace() > 0.0 { TUCK } else { 0.0 });
         let busy = [self.panel_on(), self.menu_on(), self.preview_on()];
         let mut used = false;
         for p in &mut self.placed {
             let Some(t) = p.tuck.as_mut().filter(|t| t.out.goal() > 0.0) else { continue };
-            if p.bar.contains(at.x, at.y) || busy.contains(&Some(p.surface.monitor)) {
+            if p.bar.contains(x, y) || busy.contains(&Some(p.surface.monitor)) {
                 used = true;
             } else {
                 t.out.go(0.0, now, seconds);
@@ -414,6 +413,7 @@ impl App {
             }
             let spaces = self.spaces(self.placed[i].surface.monitor);
             self.placed[i].live.follow(&apps, &spaces, now, pace);
+            self.placed[i].live.dot(self.dot.on(), now, pace);
             self.placed[i].surface.animated = pace > 0.0;
             self.show_placed(i, now);
         }

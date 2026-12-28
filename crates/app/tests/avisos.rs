@@ -3,6 +3,8 @@
 #![cfg(windows)]
 
 mod comun;
+#[path = "comun/toasts.rs"]
+mod toasts;
 
 use comun::*;
 use std::process::Command;
@@ -11,6 +13,7 @@ use tessera_app::{sample, win};
 use tessera_core::center::*;
 use tessera_core::config::DEFAULT;
 use tessera_core::notices::{Note, Notice, Notices, stamp};
+use toasts::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 use windows::core::w;
@@ -50,12 +53,23 @@ fn avisos_y_calendario() {
     ];
     let without = |gone: &[u32]| Some(all.iter().filter(|n| !gone.contains(&n.id)).cloned().collect());
     let mut p = Paneles::new(&t);
+    // Lo que se pide al abrirlos: los que ya se sabían van con ello.
+    let opens = |p: &mut Paneles, known: Option<Vec<Notice>>| {
+        let (mut asked, mut known) = (vec![], known.unwrap());
+        until("se pregunta", || {
+            asked.extend(p.asked());
+            !asked.is_empty()
+        });
+        let [Ask::Watch(Watch::Notices(sent))] = &mut asked[..] else { panic!("{asked:?}") };
+        [&mut *sent, &mut known].into_iter().for_each(|all| all.sort_by_key(|n| n.id));
+        assert_eq!(*sent, known);
+    };
 
     // ---------------------------------------------------------------------- sin permiso
     p.says(Tell::Notices(None));
     let (x, y) = t.button("Panel(Notices)").unwrap().center();
     click(x, y);
-    p.asks(&[Ask::Watch(Watch::Notices)]);
+    opens(&mut p, Some(vec![]));
     until("que no se pueden leer", || p.reads("Abrir la configuración"));
     p.still();
     wait(300);
@@ -189,7 +203,7 @@ fn avisos_y_calendario() {
 
     // Quitarlos todos: con Windows+N, que lo abre y lo cierra.
     chord(&[VK_LWIN, VK_N]);
-    p.asks(&[Ask::Watch(Watch::Notices)]);
+    opens(&mut p, without(&[7, 8]));
     until("todos menos uno", || p.reads("El primero") && !p.reads("Uno largo"));
     p.press(note(Note::DismissAll));
     p.asks(&[Ask::Dismiss(vec![9, 7, 6, 5, 4, 3])]);
@@ -205,11 +219,12 @@ fn avisos_y_calendario() {
     p.says(Tell::Notices(without(&[])));
     let kill = |pid: u32| _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status();
     t.ask("toggle notices");
-    p.asks(&[Ask::Watch(Watch::Notices)]);
+    opens(&mut p, Some(vec![]));
+    until("otra vez todos", || p.reads("El primero") && p.reads("Alguien"));
     let side = p.side().unwrap();
     kill(side);
     until("otro proceso", || p.side().is_some_and(|s| s != side));
-    p.asks(&[Ask::Watch(Watch::Notices)]);
+    opens(&mut p, without(&[]));
     kill(p.side().unwrap());
     until("se cierra", || p.window().is_none());
     wait(2000);
@@ -218,17 +233,46 @@ fn avisos_y_calendario() {
     tap(VK_ESCAPE);
     wait(1000);
 
+    // Mientras Windows no contesta se enseñan los que había.
+    p.hush();
+    t.ask("toggle notices");
+    opens(&mut p, without(&[]));
+    until("los de antes", || p.reads("El primero"));
+    p.says(Tell::Notices(without(&[9])));
+    until("los de ahora", || !p.reads("El primero") && p.reads("Uno largo"));
+    t.ask("toggle notices");
+    until("cerrados los de ahora", || p.window().is_none());
+
+    // ------------------------------------------------------------------ el punto del reloj
+    let dot = || t.ask("query state")["news"] == true;
+    assert!(!dot());
+    p.says(Tell::News(true));
+    notify("MSEdge", "<text>Uno de verdad</text>");
+    // Se mira cuando ya se ha ido su cartel.
+    until_ms(45_000, "el punto", dot);
+    p.asked();
+    println!("se ha mirado desde {:?}", p.news);
+    p.still();
+    capture("a-punto");
+    let on = t.button("Panel(Notices)").unwrap();
+    // `GetPixel` da primero el azul.
+    let is = pixel(on.right() - 3, on.y + 3);
+    assert!([(16, 0x54), (8, 0xB4), (0, 0xFF)].iter().all(|(at, c)| (is >> at & 0xFF).abs_diff(*c) < 12), "{is:06X}");
+
     // --------------------------------------------------------------------- con el tema claro
     std::fs::write(t.dir.join("tessera.toml"), light_theme()).unwrap();
     t.ask("reload");
+    assert!(dot());
     t.ask("toggle notices");
-    p.asks(&[Ask::Watch(Watch::Notices)]);
-    until("los avisos, en claro", || p.reads("El primero"));
+    opens(&mut p, without(&[9]));
+    until("los avisos, en claro", || p.reads("Uno largo"));
+    assert!(!dot(), "ya se están viendo");
     p.still();
     wait(300);
     capture("a-claro");
     t.ask("toggle notices");
     until("cerrado el claro", || p.window().is_none());
+    assert!(!dot());
 
     // Nada de lo que decían se ha quedado en ningún sitio.
     ["centro.json", "centro-pedido.txt"].iter().for_each(|f| std::fs::remove_file(t.dir.join(f)).unwrap());
