@@ -1335,6 +1335,7 @@ impl App {
             if !self.asked.contains_key(&h) {
                 self.hurry();
             }
+            self.used_news();
             listen(&mut self.title_hook, EVENT_OBJECT_NAMECHANGE, w);
             listen(&mut self.moves_hook, EVENT_OBJECT_LOCATIONCHANGE, w);
             if self.wm.is_managed(previous) {

@@ -72,6 +72,12 @@ impl App {
         }
     }
 
+    /// Se usa otra ventana. Si es la del programa que avisó, puede que quite los suyos al leerlos en ella.
+    pub(super) fn used_news(&mut self) {
+        self.dot.news.used(self.now());
+        self.wait_news();
+    }
+
     pub(super) fn wait_news(&self) {
         if let Some(left) = self.dot.news.left(self.now()) {
             self.timer(T_NEWS, (left * 1000.0) as u32);
@@ -93,11 +99,15 @@ impl App {
         self.dot.side = Some(side);
     }
 
-    /// Ya ha contestado, o se ha caído.
+    /// Quien mira ha dicho algo, o se ha caído.
     pub(super) fn hear_news(&mut self) {
-        let Some(side) = self.dot.side.take() else { return };
-        self.dot.news.told(side.heard().contains(&Tell::News(true)));
-        side.finish();
+        let Some(side) = &self.dot.side else { return };
+        let any = side.heard().into_iter().find_map(|t| if let Tell::News(any) = t { Some(any) } else { None });
+        if any.is_none() && !side.over() {
+            return;
+        }
+        any.into_iter().for_each(|any| self.dot.news.told(any));
+        self.dot.side.take().into_iter().for_each(Side::finish);
         self.paint();
     }
 

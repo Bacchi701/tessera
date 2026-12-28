@@ -2,9 +2,10 @@
 //!
 //! De que llega uno se entera Tessera sin gastar nada, pero no de que se pulsa o se quita en el cartel con
 //! el que sale en la pantalla. Por eso se espera a que el cartel se vaya, y entonces se mira una vez si
-//! queda alguno de los nuevos. Con el punto puesto ya no hay nada más que mirar.
+//! queda alguno de los nuevos. Con el punto puesto solo se vuelve a mirar al cambiar de ventana, porque
+//! muchos programas quitan los suyos cuando se leen en ellos.
 
-/// Lo que se da a quien lo vio en el cartel para acabar de quitarlo, en segundos.
+/// Lo que se da a quien lo vio en el cartel, o a su programa, para acabar de quitarlo, en segundos.
 const AFTER: f64 = 3.0;
 /// Lo que se espera como mucho si no dejan de llegar, y lo que pasa entre mirar una vez y otra.
 const MOST: f64 = 30.0;
@@ -18,6 +19,8 @@ pub struct News {
     wait: Option<(f64, f64)>,
     /// Cuándo se miró la última vez.
     last: Option<f64>,
+    /// Ha llegado otro después.
+    late: bool,
 }
 
 impl News {
@@ -33,6 +36,7 @@ impl News {
 
     /// Ha llegado uno, y el cartel dura esos segundos.
     pub fn came(&mut self, now: f64, shown: f64) {
+        self.late = true;
         if self.on {
             return;
         }
@@ -50,14 +54,24 @@ impl News {
     /// Toca mirar si queda alguno, si es que hace falta: desde cuándo son nuevos.
     pub fn look(&mut self, now: f64) -> Option<i64> {
         self.wait.take()?;
-        self.last = Some(now);
+        (self.last, self.late) = (Some(now), false);
         Some(self.seen)
+    }
+
+    /// Se usa otra ventana.
+    pub fn used(&mut self, now: f64) {
+        if self.on {
+            let rest = self.last.map_or(now, |last| last + MOST);
+            self.wait = Some((now, rest.max(now + AFTER)));
+        }
     }
 
     /// Lo que se ha encontrado al mirar.
     pub fn told(&mut self, any: bool) {
-        if any {
+        if any && !self.on {
             (self.on, self.wait) = (true, None);
+        } else if !any && !self.late {
+            self.on = false;
         }
     }
 }
@@ -89,6 +103,51 @@ mod tests {
         n.see(900);
         assert!(!n.on());
         assert_eq!((n.look(150.0), came(&mut n, 200.0, 5.0), n.look(208.0)), (None, Some(8.0), Some(900)));
+    }
+
+    /// Se usa otra ventana: lo que falta para mirar.
+    fn used(n: &mut News, now: f64) -> Option<f64> {
+        n.used(now);
+        n.left(now)
+    }
+
+    #[test]
+    fn si_su_programa_los_quita_se_va_el_punto() {
+        let mut n = News::default();
+        assert_eq!(used(&mut n, 1.0), None, "sin punto no hay nada que quitar");
+        n.see(5);
+        n.came(0.0, 5.0);
+        n.look(8.0);
+        n.told(true);
+        // No se mira una vez detrás de otra, y siempre se da un momento para quitarlos.
+        assert_eq!((used(&mut n, 10.0), used(&mut n, 30.0), used(&mut n, 37.0)), (Some(28.0), Some(8.0), Some(3.0)));
+        assert_eq!((n.look(40.0), n.on()), (Some(5), true));
+        // Si se usa otra mientras se mira, se volverá a mirar.
+        assert_eq!(used(&mut n, 40.5), Some(29.5));
+        n.told(true);
+        assert_eq!((n.on(), n.left(41.0)), (true, Some(29.0)));
+        n.look(70.0);
+        n.told(false);
+        assert_eq!((n.on(), n.left(71.0)), (false, None));
+        assert_eq!(came(&mut n, 200.0, 5.0), Some(8.0));
+    }
+
+    #[test]
+    fn el_que_llega_mientras_se_mira_deja_el_punto() {
+        let mut n = News::default();
+        n.came(0.0, 5.0);
+        n.look(8.0);
+        n.told(true);
+        n.used(100.0);
+        n.look(103.0);
+        assert_eq!(came(&mut n, 103.1, 5.0), None);
+        n.told(false);
+        assert!(n.on(), "cuando se preguntó aún no estaba");
+        // La próxima vez vale lo que se encuentre.
+        n.used(200.0);
+        n.look(203.0);
+        n.told(false);
+        assert!(!n.on());
     }
 
     #[test]

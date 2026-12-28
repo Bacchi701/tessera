@@ -246,12 +246,12 @@ fn avisos_y_calendario() {
     // ------------------------------------------------------------------ el punto del reloj
     let dot = || t.ask("query state")["news"] == true;
     assert!(!dot());
+    // Quien mira si queda alguno no cuenta nada más.
+    p.hush();
     p.says(Tell::News(true));
     notify("MSEdge", "<text>Uno de verdad</text>");
     // Se mira cuando ya se ha ido su cartel.
     until_ms(45_000, "el punto", dot);
-    p.asked();
-    println!("se ha mirado desde {:?}", p.news);
     p.still();
     capture("a-punto");
     let on = t.button("Panel(Notices)").unwrap();
@@ -273,6 +273,19 @@ fn avisos_y_calendario() {
     t.ask("toggle notices");
     until("cerrado el claro", || p.window().is_none());
     assert!(!dot());
+
+    // Llega otro, y su programa lo quita cuando se lee en él: se vuelve a mirar al usar otra ventana.
+    p.hush();
+    p.says(Tell::News(true));
+    notify("MSEdge", "<text>Otro de verdad</text>");
+    until_ms(45_000, "otra vez el punto", dot);
+    p.hush();
+    p.says(Tell::News(false));
+    let b = window("rosa", false);
+    until_ms(45_000, "sin punto", || !dot());
+    close(b);
+    p.asked();
+    assert!(matches!(p.news[..], [a, b, c] if a < b && b == c), "desde cuándo son nuevos: {:?}", p.news);
 
     // Nada de lo que decían se ha quedado en ningún sitio.
     ["centro.json", "centro-pedido.txt"].iter().for_each(|f| std::fs::remove_file(t.dir.join(f)).unwrap());

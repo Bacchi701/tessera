@@ -439,15 +439,20 @@ impl<'a> Paneles<'a> {
         new.into_iter().filter(|a| since(a).is_none()).collect()
     }
 
-    /// Se le pide justo eso, y nada más.
+    /// Se le pide justo eso, y nada más. En qué orden se quitan unos avisos da igual.
     pub fn asks(&mut self, want: &[Ask]) {
-        let mut all = vec![];
+        let (mut all, mut want) = (vec![], want.to_vec());
         until(&format!("se pide {want:?}"), || {
             all.extend(self.asked());
             all.len() >= want.len()
         });
         wait(100);
         all.extend(self.asked());
+        for a in all.iter_mut().chain(&mut want) {
+            if let Ask::Dismiss(ids) = a {
+                ids.sort_unstable();
+            }
+        }
         assert_eq!(all, want);
     }
 
