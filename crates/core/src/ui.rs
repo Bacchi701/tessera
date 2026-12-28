@@ -288,6 +288,37 @@ impl Op {
             Op::Scroll(s) => s.map_or(RectF::default(), |s| s.clip),
         }
     }
+
+    /// Lo corre a un lado y deja ver solo esa parte de él, de 0 a 1.
+    pub fn drift(&mut self, dx: f32, seen: f32) {
+        match self {
+            Op::Rect { rect, color, .. }
+            | Op::Text { rect, color, .. }
+            | Op::Ring { rect, color, .. }
+            | Op::Wave { rect, color } => {
+                rect.x += dx;
+                *color = color.faded(seen);
+            }
+            Op::Edge { rect, light, .. } => {
+                rect.x += dx;
+                *light = light.map(|c| c.faded(seen));
+            }
+            Op::Image { rect, alpha, .. } => {
+                rect.x += dx;
+                *alpha *= seen;
+            }
+            Op::Graph { points, color, .. } => {
+                points.iter_mut().for_each(|p| p.0 += dx);
+                *color = color.faded(seen);
+            }
+            Op::Line { runs, color, clip, .. } => {
+                runs.iter_mut().flatten().for_each(|p| p.0 += dx);
+                clip.x += dx;
+                *color = color.faded(seen);
+            }
+            Op::Scroll(s) => s.iter_mut().for_each(|s| s.clip.x += dx),
+        }
+    }
 }
 
 /// Las operaciones que se ven y dónde pinta cada una, contando con las listas que se desplazan.
@@ -924,6 +955,34 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn todo_se_corre_y_se_desvanece() {
+        let c = Color { r: 9, g: 9, b: 9, a: 200 };
+        let half = c.faded(0.5);
+        let at = |x: f32| RectF::new(x, 5.0, 20.0, 10.0);
+        let font = Font::new("x", 12.0, 400);
+        let flow = Flow::Line(Align::Left);
+        let make = |x: f32, color: Color, alpha: f32| {
+            vec![
+                Op::Rect { rect: at(x), radius: 2.0, color },
+                Op::Text { rect: at(x), text: "a".into(), font: font.clone(), color, flow },
+                Op::Ring { rect: at(x), thickness: 1.0, fraction: 0.5, color },
+                Op::Edge { rect: at(x), radius: 2.0, line: 1.0, light: [color; 4] },
+                Op::Image { rect: at(x), image: 7, alpha },
+                Op::Graph { points: vec![(x, 1.0), (x + 9.0, 2.0)], base: 9.0, color },
+                Op::Line { runs: vec![vec![(x, 1.0), (x + 9.0, 2.0)]], width: 1.0, color, clip: at(x) },
+                Op::Wave { rect: at(x), color },
+                Op::Scroll(Some(Scroll { clip: at(x), by: 3.0, long: 90.0 })),
+                Op::Scroll(None),
+            ]
+        };
+        let mut all = make(10.0, c, 0.8);
+        all.iter_mut().for_each(|o| o.drift(-4.0, 0.5));
+        assert_eq!(all, make(6.0, half, 0.4));
+        all.iter_mut().for_each(|o| o.drift(4.0, 1.0));
+        assert_eq!(all, make(10.0, half, 0.4));
     }
 
     #[test]

@@ -1836,7 +1836,7 @@ impl App {
             Command::Snap(to) => self.snap(*to),
             Command::WorkspaceStep(by) => self.step_workspace(*by),
             Command::Overview => self.toggle_overview(),
-            Command::Pick(_) | Command::Fold(_) | Command::VolumeSlider | Command::Scrollbar => {}
+            Command::Pick(_) | Command::Fold(_) | Command::Dial(_) | Command::VolumeSlider | Command::Scrollbar => {}
             _ => {
                 let Outcome { relayout, focus } = self.wm.run(cmd);
                 // Primero el foco: al ocultar la ventana activa, Windows elegiría

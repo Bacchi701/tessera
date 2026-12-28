@@ -1,4 +1,5 @@
 use crate::catalog::Group;
+use crate::center::Dial;
 use crate::geom::Dir;
 use crate::layout::Layout;
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,8 @@ pub enum Command {
     VolumeSlider,
     /// Margen por el que se arrastra una lista. Solo lo generan los clics.
     Scrollbar,
+    /// Algo del centro de control. Solo lo generan los clics.
+    Dial(Dial),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +110,7 @@ impl Command {
                 | Command::App(_)
                 | Command::NewWindow(_)
                 | Command::Pick(_)
+                | Command::Dial(_)
         )
     }
 

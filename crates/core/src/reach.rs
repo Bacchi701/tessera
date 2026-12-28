@@ -2,7 +2,7 @@
 //! columnas, con otro más pequeño dentro, y barras que van de lado a lado.
 
 use crate::geom::Dir;
-use crate::ui::RectF;
+use crate::ui::{RectF, Scene};
 
 /// Por dónde se va moviendo el teclado. Al subir o bajar se conserva la columna, aunque por medio
 /// haya algo que ocupe todo el ancho.
@@ -41,6 +41,15 @@ impl Walk {
     }
 }
 
+/// Dónde está cada elemento de un dibujo como si se viera entero: lo que esconde una lista que se
+/// desplaza empuja hacia abajo lo que hay detrás de ella.
+pub fn spread(s: &Scene) -> Vec<RectF> {
+    let list = s.hits.iter().find_map(|h| h.within);
+    let below = |r: &RectF| list.filter(|l| r.y >= l.clip.bottom()).map_or(0.0, |l| (l.long - l.clip.h).max(0.0));
+    let place = |r: RectF, by| RectF { y: r.y + by, ..r };
+    s.hits.iter().map(|h| place(h.rect, if h.within.is_some() { 0.0 } else { below(&h.rect) })).collect()
+}
+
 fn middle(r: &RectF) -> (f32, f32) {
     (r.x + r.w / 2.0, r.y + r.h / 2.0)
 }
@@ -65,6 +74,30 @@ mod tests {
         all.push(RectF::new(306.0, 146.0, 36.0, 36.0));
         all.extend([RectF::new(18.0, 194.0, 157.0, 46.0), RectF::new(185.0, 194.0, 157.0, 46.0)]);
         all
+    }
+
+    #[test]
+    fn lo_que_esconde_una_lista_tambien_cuenta() {
+        use crate::command::Command;
+        use crate::ui::Scroll;
+        let mut s = Scene::default();
+        s.click(RectF::new(0.0, 0.0, 100.0, 30.0), 0.0, Command::Retile);
+        s.list(Scroll { clip: RectF::new(0.0, 40.0, 100.0, 100.0), by: 50.0, long: 300.0 });
+        (0..6).for_each(|i| s.click(RectF::new(0.0, 40.0 + 50.0 * i as f32, 100.0, 50.0), 0.0, Command::Pick(i)));
+        s.end_list(Default::default());
+        s.click(RectF::new(0.0, 150.0, 100.0, 30.0), 0.0, Command::Reload);
+        let all = spread(&s);
+        let tops: Vec<f32> = all.iter().map(|r| r.y).collect();
+        // Después de la lista va su marca, que está a su altura.
+        assert_eq!(tops, [0.0, 40.0, 90.0, 140.0, 190.0, 240.0, 290.0, 40.0, 350.0]);
+        // Con las flechas se pasa por todos.
+        let spots: Vec<RectF> = [&all[..7], &all[8..]].concat();
+        let (mut w, mut at) = (Walk::default(), 0);
+        for next in 1..8 {
+            at = w.go(&spots, at, Down).unwrap();
+            assert_eq!(at, next);
+        }
+        assert_eq!(w.go(&spots, at, Down), None);
     }
 
     /// Los sitios por los que se pasa con esas teclas.

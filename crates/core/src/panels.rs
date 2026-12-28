@@ -185,6 +185,18 @@ impl Look {
     }
 }
 
+/// Con qué se dibuja un panel que se mueve.
+pub struct Kit<'a> {
+    pub look: &'a Look,
+    pub letters: &'a dyn Measure,
+    /// Lo que hay de alto para el panel, en puntos, y cuántos píxeles son cada punto.
+    pub room: f32,
+    pub scale: f32,
+    pub now: f64,
+    /// Con animaciones.
+    pub moves: bool,
+}
+
 const SIDE: f32 = 18.0;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -535,6 +547,7 @@ pub fn closes(c: &Command) -> bool {
             | Command::Panel(_)
             | Command::Fold(_)
             | Command::Scrollbar
+            | Command::Dial(_)
     )
 }
 

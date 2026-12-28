@@ -98,7 +98,9 @@ fn about(c: &Command, spanish: bool) -> Option<(usize, String)> {
         Command::Send(_) => (SPACES, tr("Llevar la ventana a otro", "Send the window to another")),
         Command::FocusMonitor(_) => (SPACES, tr("Ir a otra pantalla", "Go to another screen")),
         Command::SendMonitor(_) => (SPACES, tr("Llevar la ventana a otra pantalla", "Send to another screen")),
-        Command::Pick(_) | Command::Fold(_) | Command::VolumeSlider | Command::Scrollbar => return None,
+        Command::Pick(_) | Command::Fold(_) | Command::VolumeSlider | Command::Scrollbar | Command::Dial(_) => {
+            return None;
+        }
     })
 }
 
