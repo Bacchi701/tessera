@@ -193,6 +193,13 @@ pub fn pid(h: HWND) -> u32 {
     pid
 }
 
+/// Una ventana de su mismo hilo, o ella, se está moviendo o estirando con el ratón o el teclado.
+pub fn is_held(h: HWND) -> bool {
+    let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    let thread = unsafe { GetWindowThreadProcessId(h, None) };
+    thread != 0 && unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok() && info.flags.contains(GUI_INMOVESIZE)
+}
+
 /// Ruta completa del ejecutable de una ventana.
 pub fn exe_path(h: HWND) -> String {
     path_of(pid(h))

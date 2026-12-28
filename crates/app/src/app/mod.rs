@@ -1010,6 +1010,11 @@ impl App {
             // Lo que pasa dentro de una ventana no cambia cuáles hay.
             _ if win::style(win::hwnd(h)).0.contains(WS_CHILD) => {}
             (EVENT_OBJECT_LOCATIONCHANGE, Some(g)) if g.moved(win::hwnd(h)).is_ok() => {}
+            (EVENT_SYSTEM_MOVESIZESTART, Some(g)) if g.drag(Some(win::hwnd(h))).is_ok() => {}
+            (EVENT_SYSTEM_MOVESIZEEND, Some(g)) => {
+                let _ = g.drag(None);
+                self.glance_soon();
+            }
             _ => self.glance_soon(),
         }
         // Ya ha hecho lo que se le mandó.

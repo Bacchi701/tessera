@@ -80,8 +80,8 @@ uno dormido, de menos de 1 MB.
     apaga hacia el canto para que se vea cómo dobla, y una curva que baja lo muy claro para
     que se lea. Las letras de color tenue se aclaran a medias por lo mismo. Las imágenes
     siguen solas a lo que pinta cada programa; dónde está cada ventana se lo dice Tessera
-    cuando Windows avisa de un cambio, y con la que se arrastra, en cada cuadro. En la vista
-    general, donde las de verdad quedan tapadas, cuenta lo que se ve en ella (`Scene`). Sin
+    cuando Windows avisa de un cambio. En la vista general, donde las de verdad quedan
+    tapadas, cuenta lo que se ve en ella (`Scene`), y la que se arrastra en cada cuadro. Sin
     ningún vidrio a la vista, como en un juego, se sueltan. No se captura la pantalla: los
     puntos no llegan a este programa.
   - Lo que cuesta no se ve en Tessera sino en `dwm.exe`. Por eso las imágenes van sueltas y no
@@ -89,6 +89,14 @@ uno dormido, de menos de 1 MB.
     cualquier aviso, y por eso todo se junta antes de desenfocar: una imagen usada a varios
     tamaños se calcula entera para cada uno. Quieto lo de detrás, no trabaja nadie; lo
     comprueba `tests/vidrio.rs`.
+  - Mientras se arrastra o se estira una ventana, los vidrios que toca, y el suyo si es de un
+    programa propio, dejan las imágenes vivas y enseñan el desenfoque de Windows con la misma
+    luz: parte de lo que el compositor ya tiene en la pantalla y cuesta lo mismo haya lo que
+    haya detrás. Con las imágenes vivas dibujaba en cada cuadro todas las ventanas de debajo, y
+    el bloc de notas encima de la calculadora cambiaba de sitio 9 veces por segundo donde otra
+    ventana lo hacía 55. Al soltarla se mira una vez y vuelve el claro. Por lo mismo ningún
+    vidrio enseña el de otro programa: calcularía también los que ese tiene debajo. Lo
+    comprueba `tests/arrastre.rs`.
   - Los programas propios (`frame.rs`) solo le piden a Windows que avise de la ventana que pasa
     delante y de la que se arrastra. De la que se abre por detrás o se cierra ella sola no se
     enteran, y por eso miran de vez en cuando: al segundo de un cambio y, mientras todo siga
