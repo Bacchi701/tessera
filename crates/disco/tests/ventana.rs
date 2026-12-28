@@ -268,8 +268,9 @@ fn los_mas_grandes(m: &Mapa, root: &str) {
     click(x, y);
     let v = m.at("antiguos");
     assert_eq!((&v["tab"], &v["chosen"]), (&json!("Here"), &json!("playa.avi")));
-    tap(VK_BROWSER_BACK);
-    tap(VK_BROWSER_BACK);
+    // Atrás dos veces seguidas son dos.
+    click_back();
+    click_back();
     m.at(root);
 }
 
@@ -307,7 +308,7 @@ fn leer_otra_vez(m: &Mapa, dir: &Place, root: &str) {
     assert_eq!(v["chain"], json!([root, "vídeos"]));
     let v = m.at("vídeos");
     assert_eq!((names(&v).len(), &v["size"]), (4, &json!(36 * MB)));
-    tap(VK_BACK);
+    tap(VK_BROWSER_BACK);
     m.at(root);
 }
 
@@ -316,7 +317,12 @@ fn borrar(m: &Mapa, dir: &Place, root: &str) {
     let (x, y) = m.on("todo.zip");
     glide((x, y));
     right_click(x, y);
-    let v = m.when("el menú", |v| !v["menu"].is_null());
+    m.when("el menú", |v| !v["menu"].is_null());
+    tap(VK_ESCAPE);
+    m.when("sin menú", |v| v["menu"].is_null());
+    // Otro enseguida y en el mismo sitio.
+    right_click(x, y);
+    let v = m.when("el menú otra vez", |v| !v["menu"].is_null());
     assert!(can_delete(&v), "{v:#}");
     wait(300);
     capture("d-menu");

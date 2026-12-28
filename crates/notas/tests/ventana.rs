@@ -484,6 +484,16 @@ fn varias(n: Aparte, dir: &Place) -> Aparte {
     n.when("una en blanco", |v| v["at"] == 3 && tab(v)["text"] == "");
     write("sin guardar");
     says(&n, "sin guardar");
+    // Con el botón del medio, dos seguidas: al cerrarse una, la otra se pone en su sitio.
+    for many in [5, 6] {
+        chord(&[VK_CONTROL, VK_T]);
+        n.when("otra en blanco", |v| names(v).len() == many && v["at"] == many - 1);
+    }
+    let (x, y) = n.button(&format!("Tab({})", n.view()["tabs"][4]["id"]));
+    for _ in 0..2 {
+        click_with([MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP], x, y);
+    }
+    n.when("cerradas", |v| names(v).len() == 4 && v["at"] == 3);
 
     chord(&[VK_CONTROL, VK_SHIFT, VK_N]);
     let class = |h: &HWND| win::class(*h) == NOTAS && id(*h) != n.hwnd && visible(id(*h));

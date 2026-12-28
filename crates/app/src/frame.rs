@@ -1046,7 +1046,7 @@ impl Window {
                 let (turns, at) = ((wp >> 16) as i16 as f32 / WHEEL_DELTA as f32, self.surface.rect);
                 p.on(Input::Sideways { turns, at: (x - at.x, y - at.y) }, self);
             }
-            WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+            WM_MBUTTONDOWN => {
                 let had = !self.menu.is_empty();
                 self.close_menu();
                 self.middle = self.at((x, y)).filter(|_| !had).cloned();
@@ -1423,6 +1423,17 @@ fn follow_caret(h: HWND) {
     }
 }
 
+/// Al pulsar un botón dos veces seguidas, Windows le da otro nombre a la segunda. Con el izquierdo importa. Con
+/// los demás es una más, y llamándola como a la primera no se queda sin atender.
+fn plain(msg: u32) -> u32 {
+    match msg {
+        WM_RBUTTONDBLCLK => WM_RBUTTONDOWN,
+        WM_MBUTTONDBLCLK => WM_MBUTTONDOWN,
+        WM_XBUTTONDBLCLK => WM_XBUTTONDOWN,
+        _ => msg,
+    }
+}
+
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let mut out = LRESULT(0);
@@ -1494,6 +1505,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         // Cuando se atienda, Ctrl o Mayús pueden estar ya sueltas: se apunta cómo están ahora.
         let extra = if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) { Mods::held().pack() } else { lp.0 };
+        let msg = plain(msg);
         QUEUE.with(|q| {
             let mut q = q.borrow_mut();
             if win::presses(msg) {
