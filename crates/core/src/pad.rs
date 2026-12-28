@@ -629,6 +629,17 @@ mod tests {
 
     use Move::*;
 
+    /// A un campo se le pone lo que dice y se elige en él antes de saber cuánto mide.
+    #[test]
+    fn se_puede_elegir_antes_de_tener_medidas() {
+        let mut p = Pad::new(Text::new("uno dos".into()), Eol::Crlf);
+        p.pick(0..3, T);
+        p.fit(Shape { high: 20, wrap: false, ..shape() });
+        assert_eq!(p.caret(T).map(|r| r.x), Some(30.0));
+        p.press((52.0, 5.0), 1, false, T);
+        assert_eq!(seen(&p), "uno d|os");
+    }
+
     #[test]
     fn escribir_y_borrar() {
         let mut p = pad("");

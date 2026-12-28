@@ -611,7 +611,7 @@ pub(crate) mod tests {
     }
 
     /// Todos, con los elegidos entre corchetes y el borde con un asterisco.
-    fn says(t: &Tab) -> String {
+    pub fn says(t: &Tab) -> String {
         let one = |i: usize| {
             let (name, edge) = (t.name(i), if t.pick.focus() == Some(i) { "*" } else { "" });
             if t.pick.has(i) { format!("[{name}{edge}]") } else { format!("{name}{edge}") }

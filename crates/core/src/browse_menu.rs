@@ -488,11 +488,12 @@ impl Browse {
         }
         all.extend([line(), self.item("", self.say("Copiar la ruta", "Copy path"), Act::CopyPaths)]);
         if let Some((path, true)) = &one {
-            // Lo demás de una carpeta sola, sin lo que ya está en este menú.
-            let more = self.folder(path).into_iter();
-            all.extend(
-                more.filter(|i| !matches!(i.does, Does::Act(Act::Paths(_) | Act::Properties(_) | Act::Windows(_)))),
-            );
+            // Lo demás de una carpeta sola, sin lo que ya está en este menú. Con un nombre que Windows no entiende
+            // sería de otra.
+            let is_odd = t.pick.all().any(|i| t.list.at(t.shown.all[i]).odd);
+            let is_here =
+                |i: &Item<Act>| matches!(i.does, Does::Act(Act::Paths(_) | Act::Properties(_) | Act::Windows(_)));
+            all.extend(self.folder(path).into_iter().filter(|i| !is_here(i)).map(|i| i.only_if(!is_odd)));
         }
         all.extend([
             line(),
