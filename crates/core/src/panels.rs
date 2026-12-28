@@ -1,14 +1,13 @@
-//! Paneles: centro de control, iconos de notificación y cambio de ventana. Cada uno
-//! recibe lo que hay que enseñar y devuelve un dibujo y su tamaño, en puntos. El de
-//! inicio está en [`crate::start`].
+//! Paneles: iconos de notificación y cambio de ventana. Cada uno recibe lo que hay que
+//! enseñar y devuelve un dibujo y su tamaño, en puntos. El de inicio está en
+//! [`crate::start`]; el centro de control y los avisos, en [`crate::center`] y
+//! [`crate::notices`], y usan lo que hay aquí en común.
 
 use crate::center::{Dial, Do, Tell};
-use crate::command::{Command, Media};
-use crate::dates::days_in;
+use crate::command::Command;
 use crate::menu::Item;
 use crate::reach::{Hand, Key, under};
 use crate::roll::Roll;
-use crate::template::Time;
 use crate::ui::{Align, Color, Font, Measure, Op, RectF, Scene};
 
 /// Colores y letra de los paneles, sacados del tema.
@@ -216,6 +215,9 @@ pub trait Board {
     /// Lo demás que se puede hacer con algo.
     fn menu(&self, d: Dial, now: f64) -> Vec<Item<Do>>;
 
+    /// Eso sigue estando: su menú puede seguir abierto.
+    fn there(&self, d: Dial, now: f64) -> bool;
+
     /// Lo que hace una tecla.
     fn key(&mut self, k: Key, now: f64, moves: bool) -> Vec<Do>;
 
@@ -343,143 +345,6 @@ impl Pen<'_> {
             self.s.edge(r, radius, 2.0, [self.k.look.ink(); 4]);
         }
     }
-}
-
-const SIDE: f32 = 18.0;
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Controls {
-    pub time: Time,
-    pub spanish: bool,
-    /// De 0 a 100; negativo si está silenciado.
-    pub volume: Option<f32>,
-    pub dark: bool,
-    pub tiling: bool,
-    /// Qué suena, si algún programa lo cuenta.
-    pub playing: Option<(String, String)>,
-    /// Falta hasta que pasa el tiempo de la primera medida.
-    pub cpu: Option<f32>,
-    pub ram: f32,
-    pub own_mb: f32,
-}
-
-pub fn controls(v: &Controls, k: &Look, m: &dyn Measure) -> ((f32, f32), Scene) {
-    let (w, h) = (360.0, if v.playing.is_some() { 624.0 } else { 584.0 });
-    let mut s = k.frame(w, h);
-    let tr = |es: &'static str, en: &'static str| if v.spanish { es } else { en };
-    let inner = w - 2.0 * SIDE;
-    let mut y = SIDE;
-
-    // Interruptores.
-    let gap = 10.0;
-    let bw = (inner - gap) / 2.0;
-    let tiles = [
-        ("dark", tr("Modo oscuro", "Dark mode"), v.dark, Command::DarkMode),
-        ("layout", tr("Mosaico", "Tiling"), v.tiling, Command::TogglePause),
-        ("network", tr("Red", "Network"), false, Command::Open("ms-availablenetworks:".into())),
-        ("taskbar", tr("Barra de Windows", "Windows taskbar"), false, Command::PeekTaskbar),
-    ];
-    for (i, (icon, label, on, command)) in tiles.into_iter().enumerate() {
-        let b = RectF::new(SIDE + (i % 2) as f32 * (bw + gap), y + (i / 2) as f32 * 62.0, bw, 52.0);
-        s.rect(b, 10.0, if on { k.accent.faded(0.28) } else { k.card });
-        s.click(b, 10.0, command);
-        let color = if on { k.ink() } else { k.text };
-        s.text(RectF::new(b.x + 8.0, b.y, 32.0, b.h), glyph(icon), &k.symbols(16.0), color, Align::Center);
-        s.text(RectF::new(b.x + 44.0, b.y, b.w - 50.0, b.h), label, &k.font(12.5, 500), k.text, Align::Left);
-    }
-    y += 2.0 * 62.0 + 4.0;
-
-    // Volumen.
-    let muted = v.volume.is_none_or(|v| v < 0.0);
-    let b = RectF::new(SIDE, y, 36.0, 36.0);
-    s.click(b, 8.0, Command::Mute);
-    s.text(b, glyph(if muted { "mute" } else { "volume" }), &k.symbols(16.0), k.text, Align::Center);
-    let level = v.volume.unwrap_or(0.0).max(0.0) / 100.0;
-    let track = RectF::new(SIDE + 46.0, y + 15.0, inner - 46.0 - 44.0, 6.0);
-    s.rect(track, 3.0, k.text.faded(0.16));
-    let full = (track.w * level).round();
-    s.rect(RectF::new(track.x, track.y, full, 6.0), 3.0, k.accent);
-    s.rect(RectF::new(track.x + full - 8.0, track.y - 5.0, 16.0, 16.0), 8.0, k.accent);
-    s.click(RectF::new(track.x, y, track.w, 36.0), 0.0, Command::VolumeSlider);
-    let text = if muted { "–".into() } else { format!("{:.0}", level * 100.0) };
-    s.text(RectF::new(SIDE + inner - 36.0, y, 36.0, 36.0), text, &k.font(13.0, 600), k.text, Align::Right);
-    y += 48.0;
-
-    // Música.
-    let card = if v.playing.is_some() { 92.0 } else { 52.0 };
-    let b = RectF::new(SIDE, y, inner, card);
-    s.rect(b, 10.0, k.card);
-    if let Some((title, artist)) = &v.playing {
-        let line = |dy| RectF::new(b.x + 14.0, b.y + dy, b.w - 28.0, 18.0);
-        s.text(line(8.0), title.clone(), &k.font(13.0, 600), k.text, Align::Center);
-        s.text(line(26.0), artist.clone(), &k.font(12.0, 400), k.dim, Align::Center);
-    }
-    for (i, (icon, what)) in
-        [("previous", Media::Previous), ("play", Media::PlayPause), ("next", Media::Next)].into_iter().enumerate()
-    {
-        let c = RectF::new(b.x + b.w / 2.0 - 66.0 + 44.0 * i as f32, b.y + b.h - 45.0, 44.0, 38.0);
-        s.click(c, 10.0, Command::Media(what));
-        s.text(c, glyph(icon), &k.symbols(16.0), k.text, Align::Center);
-    }
-    y += card + 12.0;
-
-    // Equipo.
-    let meters = [("CPU", v.cpu), ("RAM", Some(v.ram))];
-    for (i, (name, value)) in meters.into_iter().enumerate() {
-        let b = RectF::new(SIDE + i as f32 * (bw + gap), y, bw, 46.0);
-        s.rect(b, 10.0, k.card);
-        s.text(RectF::new(b.x + 12.0, b.y + 5.0, 60.0, 20.0), name, &k.font(12.0, 500), k.dim, Align::Left);
-        let at = RectF::new(b.x + 12.0, b.y + 5.0, b.w - 24.0, 20.0);
-        let text = value.map_or("–".into(), |v| format!("{v:.0}%"));
-        let value = value.unwrap_or(0.0);
-        s.text(at, text, &k.font(12.0, 600), k.text, Align::Right);
-        let bar = RectF::new(b.x + 12.0, b.y + 32.0, b.w - 24.0, 4.0);
-        s.rect(bar, 2.0, k.text.faded(0.14));
-        s.rect(RectF::new(bar.x, bar.y, (bar.w * value / 100.0).round().clamp(0.0, bar.w), 4.0), 2.0, k.accent);
-    }
-    y += 58.0;
-
-    calendar(&mut s, RectF::new(SIDE, y, inner, 216.0), v, k);
-    let own = format!("Tessera: {:.0} MB", v.own_mb);
-    let font = k.font(11.0, 400);
-    let tw = m.text(&own, &font).0;
-    s.text(RectF::new(w - SIDE - tw, h - 26.0, tw, 16.0), own, &font, k.dim, Align::Left);
-    ((w, h), s)
-}
-
-/// Mes actual, de lunes a domingo.
-fn calendar(s: &mut Scene, r: RectF, v: &Controls, k: &Look) {
-    let t = &v.time;
-    let title = t.format(if v.spanish { "%B de %Y" } else { "%B %Y" }, v.spanish);
-    s.text(RectF::new(r.x + 4.0, r.y, r.w, 24.0), title, &k.font(13.0, 600), k.text, Align::Left);
-    let cw = r.w / 7.0;
-    let names = if v.spanish { ["L", "M", "X", "J", "V", "S", "D"] } else { ["M", "T", "W", "T", "F", "S", "S"] };
-    for (i, n) in names.into_iter().enumerate() {
-        s.text(RectF::new(r.x + cw * i as f32, r.y + 28.0, cw, 20.0), n, &k.font(11.0, 600), k.dim, Align::Center);
-    }
-    let (start, days) = month(t);
-    for d in 1..=days {
-        let i = start + d - 1;
-        let cell = RectF::new(r.x + cw * (i % 7) as f32, r.y + 50.0 + 27.0 * (i / 7) as f32, cw, 26.0);
-        let today = d == t.day as u32;
-        if today {
-            s.rect(RectF::new(cell.x + (cw - 26.0) / 2.0, cell.y, 26.0, 26.0), 13.0, k.accent);
-        }
-        let color = if today { k.background } else { k.text };
-        s.text(
-            cell,
-            d.to_string(),
-            &k.font(12.0, if today { 700 } else { 400 }),
-            Color { a: 255, ..color },
-            Align::Center,
-        );
-    }
-}
-
-/// Columna del día 1 (lunes = 0) y número de días.
-fn month(t: &Time) -> (u32, u32) {
-    let monday = (t.weekday as i32 + 6) % 7;
-    ((monday - (t.day as i32 - 1)).rem_euclid(7) as u32, days_in(t.year.into(), t.month.into()))
 }
 
 /// Ventana en el cambio con Alt+Tab. `size` es el de la ventana real.
@@ -688,7 +553,6 @@ pub fn closes(c: &Command) -> bool {
     !matches!(
         c,
         Command::Mute
-            | Command::VolumeSlider
             | Command::Media(_)
             | Command::DarkMode
             | Command::TogglePause
@@ -888,28 +752,6 @@ pub(crate) mod tests {
         let ((w, h), s, places) = preview("Un nombre", &[], None, 60.0, &look(), &Mono);
         inside((w, h), &s);
         assert!(w <= 60.0 && places.is_empty() && s.hits.is_empty());
-    }
-
-    #[test]
-    fn el_centro_de_control_cabe_en_cualquier_mes() {
-        // 1 de agosto de 2026 es sábado: ese mes ocupa seis filas.
-        let time = Time { year: 2026, month: 8, day: 31, weekday: 1, ..Default::default() };
-        assert_eq!(month(&time), (5, 31));
-        assert_eq!(month(&Time { year: 2026, month: 12, day: 25, weekday: 5, ..time }), (1, 31));
-        for playing in [None, Some(("Canción".to_string(), "Artista".to_string()))] {
-            for volume in [None, Some(-1.0), Some(0.0), Some(100.0)] {
-                let v = Controls {
-                    time,
-                    volume,
-                    playing: playing.clone(),
-                    cpu: Some(100.0),
-                    spanish: true,
-                    ..Default::default()
-                };
-                let (size, s) = controls(&v, &look(), &Mono);
-                inside(size, &s);
-            }
-        }
     }
 
     #[test]

@@ -98,7 +98,7 @@ impl Roll {
         }
     }
 
-    /// Se suelta. Devuelve si se estaba arrastrando.
+    /// Se suelta.
     pub fn release(&mut self) {
         self.gripped = false;
     }

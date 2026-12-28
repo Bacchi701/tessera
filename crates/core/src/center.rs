@@ -15,6 +15,7 @@ use crate::reach::{Hand, Key};
 use crate::roll::Roll;
 use crate::ui::Scene;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Un botón. En la configuración se escribe con su nombre en inglés.
@@ -83,6 +84,11 @@ impl Tile {
         Tile::Capture,
         Tile::Taskbar,
     ];
+
+    /// Unos cuantos, como se escriben en la configuración.
+    pub fn written(all: &[Tile]) -> String {
+        format!("{:?}", all.iter().map(|t| format!("{t:?}").to_lowercase()).collect::<Vec<_>>())
+    }
 
     fn name(self) -> (&'static str, &'static str) {
         match self {
@@ -331,6 +337,8 @@ pub fn latest(asks: Vec<Ask>) -> Vec<Ask> {
 
 /// Lo que mide la carátula en el panel, y lo redondas que lleva las esquinas.
 pub const COVER: (f32, f32) = (48.0, 6.0);
+/// Lo que mide el icono de un programa que suena.
+pub const ICON: f32 = 24.0;
 
 /// La carátula de lo que suena, cuadrada: cuatro bytes por punto, como los quiere Windows, escritos en
 /// hexadecimal.
@@ -429,8 +437,8 @@ impl Known {
 pub struct Own {
     pub volume: Option<Level>,
     pub dark: bool,
-    /// Cómo coloca las ventanas. Ninguno si está en pausa.
-    pub tiling: Option<Layout>,
+    /// Cómo coloca las ventanas, o que está en pausa. Ninguno si la configuración lo apaga.
+    pub tiling: Option<Option<Layout>>,
     /// La barra de Windows está a la vista. Ninguno si Tessera no la esconde.
     pub taskbar: Option<bool>,
     pub battery: Option<f32>,
@@ -513,6 +521,8 @@ pub struct Center {
     track: (f32, f32),
     /// La carátula de lo que suena, si se tiene ya.
     pub cover: Option<u64>,
+    /// Los programas de los que ya se tiene el icono, por [`image_of`] su [`Voice::path`].
+    pub images: BTreeSet<u64>,
     /// Lo que tiene marcado el teclado.
     pub hand: Hand,
     pub(crate) stage: Stage,
@@ -576,6 +586,7 @@ impl Center {
             pulled: None,
             track: (0.0, 1.0),
             cover: None,
+            images: BTreeSet::new(),
             hand: Hand::default(),
             stage: Stage::default(),
         }
@@ -631,6 +642,12 @@ impl Center {
 
     pub fn page(&self) -> Page {
         self.page
+    }
+
+    /// De dónde sale el icono que falta, si se ve uno de un programa que aún no lo tiene.
+    pub fn lacks(&self) -> Option<&str> {
+        let mut all = self.known.sound.voices.iter().map(|v| v.path.as_str());
+        all.find(|p| self.page == Page::Sound && !p.is_empty() && !self.images.contains(&image_of(p)))
     }
 
     /// Las salidas de sonido y los micrófonos, con el elegido.
@@ -765,7 +782,7 @@ impl Center {
             Tile::Bluetooth => male(self.bluetooth(now)?),
             Tile::Airplane => male(self.airplane(now)?),
             Tile::Dark => male(self.own.dark),
-            Tile::Tiling => match self.own.tiling {
+            Tile::Tiling => match self.own.tiling? {
                 Some(l) => (self.named(short(l)), true),
                 None => (self.say("En pausa", "Paused"), false),
             },
@@ -1112,6 +1129,14 @@ impl Board for Center {
         v
     }
 
+    fn there(&self, d: Dial, now: f64) -> bool {
+        match d {
+            Dial::Tile(t) | Dial::More(t) => self.button(t, now).is_some(),
+            Dial::Light | Dial::Mic | Dial::HushMic | Dial::Voice(_) | Dial::Hush(_) => self.level(d, now).is_some(),
+            _ => true,
+        }
+    }
+
     /// Moverse por lo que hay, pulsarlo o cambiar la barra que esté marcada.
     fn key(&mut self, k: Key, now: f64, moves: bool) -> Vec<Do> {
         let sound = self.page == Page::Sound;
@@ -1241,7 +1266,7 @@ pub(crate) mod tests {
         c.own = Own {
             volume: Some(Level { at: 40.0, muted: false }),
             dark: true,
-            tiling: Some(Layout::Grid),
+            tiling: Some(Some(Layout::Grid)),
             taskbar: Some(false),
             ..Default::default()
         };
@@ -1331,11 +1356,12 @@ pub(crate) mod tests {
     fn lo_que_este_equipo_no_tiene_no_sale() {
         let c = center();
         let tiles: Vec<Tile> = c.buttons(0.0).iter().map(|b| b.tile).collect();
-        // El de la barra de Windows solo está si Tessera la esconde: si no, no haría nada.
-        for gone in [Tile::Wifi, Tile::Bluetooth, Tile::Airplane, Tile::Energy, Tile::Taskbar] {
+        // El de la barra de Windows solo está si Tessera la esconde, y el del mosaico si la configuración
+        // no lo apaga: si no, no harían nada.
+        for gone in [Tile::Wifi, Tile::Bluetooth, Tile::Airplane, Tile::Energy, Tile::Taskbar, Tile::Tiling] {
             assert!(!tiles.contains(&gone), "{gone:?}");
         }
-        assert_eq!(tiles.len(), Tile::ALL.len() - 5);
+        assert_eq!(tiles.len(), Tile::ALL.len() - 6);
         // En el orden de cada uno.
         let all = full().buttons(0.0);
         assert_eq!(all.iter().map(|b| b.tile).collect::<Vec<_>>(), Tile::ALL);
@@ -1385,7 +1411,7 @@ pub(crate) mod tests {
             assert_eq!(says(&c, tile, 0.0), (state.to_string(), on), "{tile:?}");
         }
         assert_eq!(button(&c, Tile::Network).name, "Casa");
-        c.own.tiling = None;
+        c.own.tiling = Some(None);
         assert_eq!(says(&c, Tile::Tiling, 0.0), ("En pausa".into(), false));
         c.hear(Tell::Net(Net { link: Link::Wire, name: String::new(), internet: false }), 0.0);
         assert_eq!(
@@ -1793,6 +1819,46 @@ pub(crate) mod tests {
         c.press(Dial::Light, 0.1, 10.0);
         c.hear(Tell::Light(None), 10.0);
         assert_eq!((c.level(Dial::Light, 10.0), c.step(10.0)), (None, vec![]));
+    }
+
+    #[test]
+    fn se_sabe_que_programa_no_tiene_aun_su_icono() {
+        let mut c = loaded();
+        c.known.sound.voices[1].path = r"C:\Dos.exe".into();
+        c.known.sound.voices[2].path = r"C:\Tres.exe".into();
+        assert_eq!(c.lacks(), None, "aún no se ve su página");
+        c.click(Dial::Mixer, 0.0);
+        assert_eq!(c.lacks(), Some(r"C:\Dos.exe"), "el primero no tiene de dónde sacarlo");
+        c.images.insert(image_of(r"c:\dos.exe"));
+        assert_eq!(c.lacks(), Some(r"C:\Tres.exe"));
+        c.images.insert(image_of(r"c:\tres.exe"));
+        assert_eq!(c.lacks(), None);
+    }
+
+    #[test]
+    fn se_sabe_si_algo_ha_dejado_de_estar() {
+        let mut c = loaded();
+        let all = [
+            Dial::Tile(Tile::Bluetooth),
+            Dial::More(Tile::Bluetooth),
+            Dial::Tile(Tile::Dark),
+            Dial::Light,
+            Dial::Mic,
+            Dial::HushMic,
+            Dial::Voice(2),
+            Dial::Hush(2),
+            Dial::Volume,
+            Dial::Output(0),
+        ];
+        all.iter().for_each(|d| assert!(c.there(*d, 0.0), "{d:?}"));
+        // El que se quita de los que salen sigue teniendo su menú, que es de donde se ha quitado.
+        c.tiles.clear();
+        assert!(c.there(Dial::Tile(Tile::Bluetooth), 0.0));
+        c.hear(Tell::Radios(Radios::default()), 0.0);
+        c.hear(Tell::Light(None), 0.0);
+        c.hear(Tell::Sound(Sound::default()), 0.0);
+        let gone: Vec<Dial> = all.into_iter().filter(|d| !c.there(*d, 0.0)).collect();
+        assert_eq!(gone, [&all[..2], &all[3..8]].concat());
     }
 
     #[test]

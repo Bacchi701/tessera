@@ -432,6 +432,14 @@ impl Board for Notices {
         v
     }
 
+    fn there(&self, d: Dial, _now: f64) -> bool {
+        match d {
+            Dial::Note(Note::Open(id) | Note::Dismiss(id)) => !self.left(id),
+            Dial::Note(Note::DismissApp(app) | Note::More(app)) => self.cards.iter().any(|c| c.app == app && c.stays()),
+            _ => true,
+        }
+    }
+
     fn key(&mut self, k: Key, now: f64, _moves: bool) -> Vec<Do> {
         let what = match (k, self.hand.on) {
             (Key::Escape, _) => return vec![Do::Close],
@@ -721,6 +729,20 @@ pub(crate) mod tests {
         act(&mut n, Note::Month(3));
         n.tick(Time { day: 2, weekday: 6, ..next });
         assert_eq!((month(&n), n.today().day), ((2027, 4, 1), 2));
+    }
+
+    #[test]
+    fn se_sabe_si_un_aviso_o_su_programa_ya_no_estan() {
+        let mut n = told(some());
+        let (mail, clock) = (of("Correo"), of("Reloj"));
+        let all = [Note::Open(6), Note::Dismiss(6), Note::DismissApp(clock), Note::More(clock)];
+        let there = |n: &Notices, what: Note| n.there(Dial::Note(what), 0.0);
+        all.iter().for_each(|d| assert!(there(&n, *d), "{d:?}"));
+        act(&mut n, Note::Dismiss(6));
+        all.iter().for_each(|d| assert!(!there(&n, *d), "{d:?}"));
+        for d in [Note::Open(1), Note::DismissApp(mail), Note::Settings, Note::DismissAll, Note::Today] {
+            assert!(there(&n, d), "{d:?}");
+        }
     }
 
     #[test]

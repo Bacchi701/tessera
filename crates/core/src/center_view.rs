@@ -1,7 +1,7 @@
 //! Cómo se ve el centro de control: la página principal y la de sonido.
 
 use crate::anim::{Track, steps};
-use crate::center::{Ask, Button, COVER, Center, Device, Dial, Level, Page, Playing, Tile, image_of};
+use crate::center::{Ask, Button, COVER, Center, Device, Dial, ICON, Level, Page, Playing, Tile, image_of};
 use crate::command::{Command, Media};
 use crate::panels::{Kit, Pen};
 use crate::roll::Roll;
@@ -396,12 +396,12 @@ impl Center {
                 let level = self.level(Dial::Voice(*i), now).unwrap_or(v.level);
                 let b = RectF::new(r.x, r.y + 8.0, 40.0, 40.0);
                 p.dial(b, 8.0, Dial::Hush(*i));
-                let side = b.inset(8.0);
+                let image = image_of(&v.path);
                 if v.path.is_empty() {
                     p.icon(b, "desktop", 18.0, if level.muted { l.text.faded(0.35) } else { l.text });
-                } else {
+                } else if self.images.contains(&image) {
                     let alpha = if level.muted { 0.35 } else { 1.0 };
-                    p.s.ops.push(Op::Image { rect: side, image: image_of(&v.path), alpha });
+                    p.s.ops.push(Op::Image { rect: b.inset((b.w - ICON) / 2.0), image, alpha });
                 }
                 let name = RectF::new(r.x + 52.0, r.y + 6.0, r.w - 56.0, 18.0);
                 p.text(name, v.name.clone(), (12.0, 500), l.text, Align::Left);
@@ -504,6 +504,29 @@ pub(crate) mod tests {
             next: true,
             previous: true,
         }
+    }
+
+    #[test]
+    fn el_icono_de_un_programa_sale_cuando_se_tiene() {
+        let mut c = whole();
+        let mut s = noisy();
+        for (v, path) in s.voices.iter_mut().zip([r"C:\Uno.exe", r"C:\Dos.exe", ""]) {
+            v.path = path.into();
+        }
+        c.hear(Tell::Sound(s), 0.0);
+        c.click(Dial::Mixer, 0.0);
+        let mut d = Desk::new(c);
+        d.draw();
+        let icons = |d: &Desk<Center>| {
+            let is = |o: &Op| if let Op::Image { image, rect, .. } = o { Some((*image, *rect)) } else { None };
+            d.s.ops.iter().filter_map(is).filter(|i| Some(i.0) != d.c.cover).collect::<Vec<_>>()
+        };
+        assert_eq!(icons(&d), []);
+        d.c.images.insert(image_of(r"c:\dos.exe"));
+        d.draw();
+        let one = icons(&d);
+        assert_eq!((one.len(), one[0].0), (1, image_of(r"C:\Dos.exe")));
+        assert!(within(&one[0].1, &place(&d.s, Dial::Hush(1))));
     }
 
     #[test]

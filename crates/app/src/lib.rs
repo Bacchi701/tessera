@@ -29,7 +29,6 @@ pub mod input;
 pub mod ipc;
 pub mod letters;
 pub mod log;
-pub mod music;
 pub mod notify;
 pub mod openers;
 pub mod paths;

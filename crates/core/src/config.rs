@@ -1011,6 +1011,9 @@ mod tests {
         // Repetido no hace falta y ninguno también vale.
         assert_eq!(of("tiles = ['night', 'wifi', 'night']").unwrap().controls.tiles, own.tiles);
         assert!(of("tiles = []").unwrap().controls.tiles.is_empty());
+        // Como los escribe Tessera al elegirlos en el menú.
+        assert_eq!(of(&format!("tiles = {}", Tile::written(&Tile::ALL))).unwrap().controls.tiles, Tile::ALL);
+        assert_eq!(Tile::written(&[]), "[]");
         let e = of("tiles = ['nocturna']").unwrap_err();
         assert!(e.contains("nocturna") && e.contains("night"), "{e}");
     }

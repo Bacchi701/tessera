@@ -108,6 +108,11 @@ impl App {
         if moved {
             self.drop_overview();
         }
+        // Un panel no sobrevive a su pantalla.
+        let on = self.panel.as_ref().map(|p| p.surface.monitor);
+        if on.is_some_and(|on| self.screens.iter().all(|s| s.id != on)) {
+            self.close_panel(false);
+        }
         if rebuild {
             self.shadows.clear();
             self.retile_tries = 0;

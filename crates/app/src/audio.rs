@@ -4,6 +4,7 @@
 use crate::win::{self, id};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use tessera_core::center::Level;
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
@@ -145,12 +146,11 @@ impl Audio {
         None
     }
 
-    /// De 0 a 100, negativo si está silenciado.
-    pub fn level(&mut self) -> Option<f32> {
-        self.with(|c| unsafe {
-            let v = c.GetMasterVolumeLevelScalar()? * 100.0;
-            Ok(if c.GetMute()?.as_bool() { -1.0 } else { v })
-        })
+    pub fn level(&mut self) -> Option<Level> {
+        let read = |c: &IAudioEndpointVolume| unsafe {
+            Ok(Level { at: c.GetMasterVolumeLevelScalar()? * 100.0, muted: c.GetMute()?.as_bool() })
+        };
+        self.with(read)
     }
 
     pub fn change(&mut self, by: i32) {

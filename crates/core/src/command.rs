@@ -61,8 +61,6 @@ pub enum Command {
     Pick(usize),
     /// Pliega o despliega un grupo del inicio. Solo lo generan los clics.
     Fold(Group),
-    /// Control deslizante del volumen. Solo lo generan los clics.
-    VolumeSlider,
     /// Margen por el que se arrastra una lista. Solo lo generan los clics.
     Scrollbar,
     /// Algo del centro de control. Solo lo generan los clics.

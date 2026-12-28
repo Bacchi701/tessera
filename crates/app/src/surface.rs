@@ -440,6 +440,13 @@ impl Surface {
         self.aim(now);
     }
 
+    /// La lista no se va a mover más, aunque nadie haya dicho que ha llegado.
+    pub fn settle(&mut self, now: f64) {
+        if std::mem::take(&mut self.sliding) {
+            self.aim(now);
+        }
+    }
+
     /// Se pulsa o se suelta el botón sobre lo que hay bajo el puntero.
     pub fn press(&mut self, down: bool, now: f64) {
         let seconds = match (self.animated, down) {

@@ -296,6 +296,13 @@ mod tests {
             Self { shelf, post: Post(send), said, thread }
         }
 
+        /// Espera a que haya contado cómo estaba todo: el hilo puede tardar en arrancar.
+        fn ready(self) -> Self {
+            let first: Vec<_> = (0..2).map(|_| self.said.recv_timeout(Duration::from_secs(10)).unwrap()).collect();
+            assert_eq!(first, [NIGHT, light(50.0)]);
+            self
+        }
+
         fn ask(&self, a: Ask) {
             self.post.0.send(Word::Ask(a)).unwrap();
         }
@@ -319,8 +326,7 @@ mod tests {
 
     #[test]
     fn cuenta_como_esta_todo_y_despues_solo_lo_que_cambia() {
-        let b = Bench::new::<0>(vec![]);
-        assert_eq!(b.says(200), [NIGHT, light(50.0)]);
+        let b = Bench::new::<0>(vec![]).ready();
         // Sin que nadie avise no vuelve a mirar.
         assert_eq!((b.says(200), b.looks()), (vec![], 1));
         b.shelf.lock().unwrap().light = 60.0;
@@ -336,8 +342,7 @@ mod tests {
 
     #[test]
     fn muchos_avisos_seguidos_son_uno() {
-        let b = Bench::new::<0>(vec![]);
-        b.says(100);
+        let b = Bench::new::<0>(vec![]).ready();
         for _ in 0..6 {
             b.post.stir();
             std::thread::sleep(Duration::from_millis(3));
@@ -354,15 +359,14 @@ mod tests {
 
     #[test]
     fn lo_que_no_avisa_se_mira_cada_tanto() {
-        let b = Bench::new::<100>(vec![]);
+        let b = Bench::new::<100>(vec![]).ready();
         std::thread::sleep(Duration::from_millis(1000));
         assert!((6..=11).contains(&b.looks()), "{}", b.looks());
     }
 
     #[test]
     fn hace_lo_que_se_le_pide_y_cuenta_como_queda() {
-        let b = Bench::new::<0>(vec![]);
-        b.says(100);
+        let b = Bench::new::<0>(vec![]).ready();
         b.ask(Ask::Light(70.0));
         assert_eq!(b.says(300), [light(70.0)]);
         // Si no se puede, lo dice.
@@ -377,16 +381,15 @@ mod tests {
         let level = |v| Ask::Level(Whose::Mic, v);
         let next = Ask::Media(Media::Next);
         let first = [level(1.0), Ask::Light(10.0), next.clone(), level(2.0), Ask::Light(20.0), next.clone()];
-        let b = Bench::new::<0>(first.into_iter().map(Word::Ask).collect());
         // Primero se mira: hasta que no se sabe cómo está no se puede cambiar.
-        assert_eq!(b.says(300), [NIGHT, light(50.0), light(20.0)]);
+        let b = Bench::new::<0>(first.into_iter().map(Word::Ask).collect()).ready();
+        assert_eq!(b.says(300), [light(20.0)]);
         assert_eq!(b.shelf.lock().unwrap().did, [next.clone(), level(2.0), Ask::Light(20.0), next]);
     }
 
     #[test]
     fn mientras_se_arrastra_no_mira() {
-        let b = Bench::new::<100>(vec![]);
-        b.says(50);
+        let b = Bench::new::<100>(vec![]).ready();
         let before = b.looks();
         for i in 1..=40 {
             b.ask(Ask::Light(i as f32));

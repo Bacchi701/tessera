@@ -2,6 +2,7 @@
 
 mod apps;
 mod bars;
+mod dials;
 mod menu;
 mod overview;
 mod panel;
@@ -34,6 +35,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use tessera_core::anim::Easing;
 use tessera_core::bridge::State;
+use tessera_core::center::Known;
 use tessera_core::command::{Command, Media, Panel, Power};
 use tessera_core::config::{self, Corners, Layer, Settings};
 use tessera_core::geom::{Dir, Rect};
@@ -69,7 +71,8 @@ pub const WM_DENIED: u32 = WM_APP + 3;
 const WM_APPBAR: u32 = WM_APP + 4;
 const WM_PROGRAM: u32 = WM_APP + 5;
 const WM_INDEX: u32 = WM_APP + 6;
-const WM_MUSIC: u32 = WM_APP + 7;
+/// Hay algo de quien le pregunta a Windows lo que enseñan el centro de control y los avisos.
+const WM_CENTER: u32 = WM_APP + 7;
 pub const WM_KEYS: u32 = WM_APP + 8;
 const WM_ELEVATED: u32 = WM_APP + 9;
 const WM_VOLUME: u32 = WM_APP + 10;
@@ -352,6 +355,8 @@ struct App {
     /// Ventanas por uso, la última primero.
     recent: Vec<isize>,
     panel: Option<panel::Open>,
+    /// Lo que se sabía del equipo la última vez que se abrió el centro de control.
+    known: Option<Known>,
     menu: Option<menu::Menu>,
     /// Las ventanas de un programa, sobre su botón, y el programa bajo el puntero.
     preview: Option<preview::Preview>,
@@ -481,6 +486,7 @@ impl App {
                 owners: HashMap::new(),
                 recent: vec![],
                 panel: None,
+                known: None,
                 menu: None,
                 preview: None,
                 hovered: None,
@@ -809,11 +815,7 @@ impl App {
                 self.sampler.audio.heard();
                 self.refresh_volume();
             }
-            WM_MUSIC if lp != 0 => {
-                // SAFETY: lo crea y lo cede `toggle_panel`.
-                let found = unsafe { Box::from_raw(lp as *mut Option<(String, String)>) };
-                self.set_playing(*found);
-            }
+            WM_CENTER => self.hear_dials(),
             WM_ELEVATED => {
                 let text = match (wp != 0, helper::installed()) {
                     (false, _) => "No se hizo ningún cambio.",
@@ -928,13 +930,7 @@ impl App {
                 self.refresh_apps();
                 self.paint();
             }
-            T_PANEL => {
-                self.timer(T_PANEL, 1000);
-                self.sample_dials();
-                if !self.sampler.audio.tells() {
-                    self.refresh_volume();
-                }
-            }
+            T_PANEL => self.tick_dials(),
             T_FOLLOW => self.follow_moves(),
             T_HELPER => {
                 self.stop_timer(T_HELPER);
@@ -965,6 +961,7 @@ impl App {
                 self.stop_timer(T_SCREENS);
                 self.refresh_glass();
                 self.refresh_screens(false);
+                self.refresh_own();
             }
             _ => {}
         }
@@ -1783,6 +1780,7 @@ impl App {
         if !stays {
             self.land();
         }
+        self.refresh_own();
     }
 
     fn obey(&mut self, cmd: &Command) {
@@ -1836,7 +1834,7 @@ impl App {
             Command::Snap(to) => self.snap(*to),
             Command::WorkspaceStep(by) => self.step_workspace(*by),
             Command::Overview => self.toggle_overview(),
-            Command::Pick(_) | Command::Fold(_) | Command::Dial(_) | Command::VolumeSlider | Command::Scrollbar => {}
+            Command::Pick(_) | Command::Fold(_) | Command::Dial(_) | Command::Scrollbar => {}
             _ => {
                 let Outcome { relayout, focus } = self.wm.run(cmd);
                 // Primero el foco: al ocultar la ventana activa, Windows elegiría
@@ -1986,8 +1984,9 @@ impl App {
     fn refresh_volume(&mut self) {
         let now = self.sampler.audio.level();
         self.show_volume(now);
-        if self.data.snap.volume != now {
-            self.data.snap.volume = now;
+        let shown = now.map(sample::shown);
+        if self.data.snap.volume != shown {
+            self.data.snap.volume = shown;
             self.paint();
         }
     }
@@ -2095,6 +2094,7 @@ impl App {
         } else {
             self.refresh_screens(true);
         }
+        self.refresh_own();
         log::line("configuración aplicada");
     }
 

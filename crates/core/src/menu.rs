@@ -2,6 +2,7 @@
 //! y cómo se recorren con el teclado; qué hace cada elemento lo decide quien lo abre.
 
 use crate::command::Command;
+use crate::geom::Rect;
 use crate::panels::{Look, glyph};
 use crate::ui::{Align, Color, Measure, RectF, Scene};
 
@@ -194,6 +195,29 @@ pub fn numbered<A>(items: Vec<Item<A>>) -> (Vec<Item<usize>>, Vec<A>) {
     (items, acts)
 }
 
+/// Dicen lo mismo, aunque haya cambiado cómo está algo o lo que hace: se puede poner uno en lugar del
+/// otro mientras se mira, sin que nada cambie de sitio.
+pub fn alike<A>(a: &[Item<A>], b: &[Item<A>]) -> bool {
+    let same = |(a, b): (&Item<A>, &Item<A>)| {
+        a.text == b.text
+            && match (&a.does, &b.does) {
+                (Does::More(a), Does::More(b)) => alike(a, b),
+                (Does::More(_), _) | (_, Does::More(_)) => false,
+                _ => true,
+            }
+    };
+    a.len() == b.len() && a.iter().zip(b).all(same)
+}
+
+/// Dónde va el menú de un botón, que mide eso: debajo, o encima si no cabe. Devuelve si va encima.
+pub fn beside(of: Rect, (w, h): (i32, i32), area: Rect, gap: i32) -> (Rect, bool) {
+    let x = of.x.min(area.right() - w).max(area.x);
+    let (above, below) = (of.y - gap - h, of.bottom() + gap);
+    let fits = below + h <= area.bottom();
+    let y = if fits || above < area.y { below.min(area.bottom() - h).max(area.y) } else { above };
+    (Rect::new(x, y, w, h), !fits && above >= area.y)
+}
+
 /// Dónde está un elemento dentro del menú: su altura desde arriba.
 pub fn top_of<A>(items: &[Item<A>], n: usize) -> f32 {
     PAD + items.iter().take(n).map(Item::height).sum::<f32>()
@@ -334,5 +358,36 @@ mod tests {
         let n = |v| tidy(v).iter().map(|i| matches!(i.does, Does::Line)).collect::<Vec<_>>();
         assert_eq!(n(vec![line(), one(), line(), line(), one(), line()]), [false, true, false]);
         assert!(n(vec![line()]).is_empty());
+    }
+
+    #[test]
+    fn es_el_mismo_menu_mientras_diga_lo_mismo() {
+        let of = |on: bool, inner: &str| {
+            let own = vec![Item::new("", "Uno", 1), Item::new("", inner, 2)];
+            vec![Item::switch("wifi", "Wi-Fi", on, u8::from(on)), Item::line(), Item::more("", "Más", own)]
+        };
+        let is = of(true, "Dos");
+        assert!(alike(&is, &of(true, "Dos")));
+        assert!(alike(&is, &of(false, "Dos")), "puede cambiar cómo está y lo que hace");
+        assert!(!alike(&is, &of(true, "Tres")), "también cuentan los submenús");
+        assert!(!alike(&is, &is[..2]) && !alike(&is[..2], &is));
+        let closed = vec![is[0].clone(), is[1].clone(), Item::new("", "Más", 1)];
+        assert!(!alike(&is, &closed) && !alike(&closed, &is), "uno se abre y el otro no");
+    }
+
+    #[test]
+    fn el_de_un_boton_va_debajo_o_encima_si_no_cabe() {
+        let area = Rect::new(10, 20, 1000, 800);
+        let of = |x, y, h| beside(Rect::new(x, y, 150, 50), (200, h), area, 4);
+        assert_eq!(of(100, 100, 300), (Rect::new(100, 154, 200, 300), false));
+        assert_eq!(of(100, 700, 300), (Rect::new(100, 396, 200, 300), true));
+        // Justo, sin que sobre nada.
+        assert_eq!(of(100, 466, 300), (Rect::new(100, 520, 200, 300), false));
+        assert_eq!(of(100, 467, 300), (Rect::new(100, 163, 200, 300), true));
+        // Sin salirse por los lados.
+        assert_eq!((of(900, 100, 300).0.x, of(-50, 100, 300).0.x), (810, 10));
+        // Donde no cabe ni encima ni debajo, tapando el botón.
+        assert_eq!(of(100, 400, 700).0, Rect::new(100, 120, 200, 700));
+        assert_eq!(of(100, 400, 900).0.y, 20, "lo primero, que se vea dónde empieza");
     }
 }

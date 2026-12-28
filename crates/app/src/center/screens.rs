@@ -6,7 +6,7 @@ use std::time::Duration;
 use tessera_core::center::{Ask, Screens, Tell};
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::core::{BOOL, Result, s, w};
 
 /// Una pantalla contesta despacio, y a veces a la primera no contesta.
@@ -64,7 +64,7 @@ fn insist(mut f: impl FnMut() -> bool) -> Option<()> {
 
 impl Panel {
     fn open(name: &str) -> Option<Self> {
-        let monitor = monitor(name)?;
+        let monitor = win::monitor_at(name)?;
         // Lo que habla con las pantallas solo se carga aquí.
         let dll = w!("dxva2.dll");
         unsafe {
@@ -85,24 +85,6 @@ impl Panel {
         insist(|| unsafe { (self.read)(self.handle, &mut low, &mut at, &mut high) } != 0)?;
         (high > low).then(|| (low, high, at.saturating_sub(low) as f32 * 100.0 / (high - low) as f32))
     }
-}
-
-fn monitor(name: &str) -> Option<HMONITOR> {
-    struct Search<'a>(&'a str, Option<HMONITOR>);
-    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, to: LPARAM) -> BOOL {
-        let search = unsafe { &mut *(to.0 as *mut Search) };
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        let read = unsafe { GetMonitorInfoW(m, &mut info as *mut _ as _) }.as_bool();
-        let own = info.szDevice.split(|c| *c == 0).next().unwrap_or_default();
-        if read && String::from_utf16_lossy(own) == search.0 {
-            search.1 = Some(m);
-        }
-        search.1.is_none().into()
-    }
-    let mut search = Search(name, None);
-    let _ = unsafe { EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut search as *mut _ as isize)) };
-    search.1
 }
 
 fn project(s: Screens) -> Result<()> {

@@ -4,6 +4,7 @@ use crate::audio::Audio;
 use crate::win::wide;
 use std::collections::BTreeSet;
 use std::time::Instant;
+use tessera_core::center::Level;
 use tessera_core::cpu::Meter;
 use tessera_core::template::{Snapshot, Source, Time};
 use windows::Win32::Foundation::FILETIME;
@@ -45,6 +46,11 @@ fn ticks(f: FILETIME) -> u64 {
     (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
 }
 
+/// Un volumen como lo leen la barra y los widgets: negativo si está silenciado.
+pub fn shown(l: Level) -> f32 {
+    if l.muted { -1.0 } else { l.at }
+}
+
 #[derive(Default)]
 pub struct Sampler {
     pub cpu: Meter,
@@ -83,7 +89,7 @@ impl Sampler {
             s.uptime_s = unsafe { GetTickCount64() } / 1000;
         }
         if has(|s| matches!(s, Source::Volume)) {
-            s.volume = self.audio.level();
+            s.volume = self.audio.level().map(shown);
         }
         s.disks.clear();
         for d in wanted.iter() {
