@@ -123,7 +123,7 @@ impl Pad {
     pub fn renew(&mut self, text: Text) {
         self.stop();
         self.writer.renew(text);
-        (self.late, self.goal, self.hand) = (false, None, Hand::Idle);
+        self.hand = Hand::Idle;
     }
 
     /// Vuelve a elegir desde un sitio hasta otro, que es donde queda el cursor. Se verá en cuanto se
@@ -308,14 +308,14 @@ impl Pad {
     fn steady(&mut self, t: &dyn Typist, change: impl FnOnce(&mut Writer, usize) -> usize) {
         let head = self.spot();
         let v = self.view(t);
-        let (at, y) = match v.place(head) {
-            Some((_, y)) => (head.at, y),
-            None => (v.seen()[0].piece.at.start, v.seen()[0].y),
+        let (from, y) = match v.place(head) {
+            Some((_, y)) => (head, y),
+            None => (v.seen()[0].piece.at.start.into(), v.seen()[0].y),
         };
         self.stop();
-        let to = change(&mut self.writer, at);
-        (self.late, self.goal, self.hand) = (false, None, Hand::Idle);
-        self.view(t).show(to.into(), y);
+        let to = Spot { at: change(&mut self.writer, from.at), ..from };
+        (self.goal, self.hand) = (None, Hand::Idle);
+        self.view(t).show(to, y);
     }
 
     /// El sitio más cercano a un punto, y la letra. También si el punto está en ella.
@@ -759,6 +759,7 @@ mod tests {
         assert_eq!((p.writer.picked(), p.writer.head()), (0..800, 800));
         assert_eq!((top, p.view(T).seen()[0].piece.at.start), (160, 160));
         // Ni al pintarlo, ni si sobra un clic a medias.
+        (0..2).for_each(|_| _ = (p.press((0.0, 0.0), 1, false, T), p.release(false, T)));
         p.press((0.0, 0.0), 1, false, T);
         p.all();
         p.drag((50.0, 50.0), T);
@@ -780,6 +781,13 @@ mod tests {
         p.set_eol(Eol::Lf, T);
         assert_eq!((p.writer.text().len(), p.writer.eol()), (700, Eol::Lf));
         assert_eq!(place(&mut p), before);
+        // Tampoco con el cursor al final de un renglón que sigue en el de abajo.
+        let mut p = pad(&"una línea que no cabe entera\r\n".repeat(100));
+        go(&mut p, &[Rows(40), End]);
+        let before = place(&mut p);
+        assert!(p.spot().late && before.0.is_some());
+        p.set_eol(Eol::Lf, T);
+        assert_eq!((place(&mut p), p.spot().late), (before, true));
         // Aunque no haya ninguno, los que se escriban serán así.
         let mut p = pad("a");
         p.set_eol(Eol::Cr, T);
@@ -803,18 +811,62 @@ mod tests {
         let all = (0..100).map(|i| i * 11 + 7..i * 11 + 10);
         p.change(all.collect(), "muchos", T);
         assert_eq!((top(&mut p), &*p.writer.text().read(0..28)), ((20, -10), "línea muchos\nlínea muchos\n"));
+        // Si aún se estaba desplazando, se queda donde iba.
+        p.wheel(400.0, 0.0, 1.0);
+        p.step(0.1, T);
+        let before = top(&mut p);
+        assert_ne!(before, (20, -10));
+        p.set_eol(Eol::Crlf, T);
+        assert!(!p.step(0.2, T));
+        assert_eq!(top(&mut p), before);
+    }
+
+    #[test]
+    fn cambiar_muchas_cosas_olvida_lo_que_se_estaba_haciendo() {
+        let mut p = pad("largo largo\r\nx\r\nlargo largo");
+        let change = |p: &mut Pad, at, new| p.change(Vec::from_iter(Some(at)), new, T);
+        // Lo que se elegía con el ratón: el sitio en el que se empezó ya no dice lo mismo.
+        p.press((40.0, 5.0), 1, false, T);
+        change(&mut p, 0..5, "ancho");
+        p.drag((90.0, 5.0), T);
+        assert!(p.writer.picked().is_empty());
+        // Y la distancia que se conservaba al bajar.
+        go(&mut p, &[Top, End]);
+        assert_eq!(go(&mut p, &[Rows(1)]), "ancho largo\r\nx|\r\nlargo largo");
+        change(&mut p, 13..14, "yy");
+        assert_eq!(go(&mut p, &[Rows(1)]), "ancho largo\r\nyy\r\nla|rgo largo");
+    }
+
+    #[test]
+    fn elegir_una_parte_la_ensena_entera() {
+        let mut p = pad(&"línea\r\n".repeat(100));
+        // El final ya se ve, y el principio no.
+        p.wheel(440.0, 0.0, 0.0);
+        p.step(0.0, T);
+        p.press((0.0, 5.0), 1, false, T);
+        p.pick(20 * 8..25 * 8, T);
+        let line = p.view(T).seen()[0].piece.at.start / 8;
+        assert_eq!((line, p.writer.picked(), p.writer.head()), (20, 160..200, 200));
+        // Un clic a medias se olvida.
+        p.drag((0.0, 5.0), T);
+        assert_eq!(p.writer.picked(), 160..200);
+        // Si no cabe, manda el final, que es donde está el cursor.
+        p.pick(0..60 * 8, T);
+        assert!(p.caret(T).is_some());
     }
 
     #[test]
     fn la_barra_lleva_a_un_sitio() {
         let mut p = pad(&"línea\r\n".repeat(100));
         // Lo que quedara por desplazarse se olvida.
-        p.wheel(400.0, 0.0, 1.0);
-        p.step(0.1, T);
-        p.jump(1.0, T);
-        assert_eq!(p.view(T).bar().unwrap().0, 1.0);
-        assert!(!p.step(0.2, T));
-        assert_eq!(p.view(T).bar().unwrap().0, 1.0);
+        for to in [0.5, 1.0] {
+            p.wheel(400.0, 0.0, 1.0);
+            p.step(0.1, T);
+            p.jump(to, T);
+            assert_eq!(p.view(T).bar().unwrap().0, to);
+            assert!(!p.step(0.2, T));
+            assert_eq!(p.view(T).bar().unwrap().0, to);
+        }
         p.jump(0.0, T);
         assert_eq!((p.view(T).bar().unwrap().0, p.writer.head()), (0.0, 0));
     }
@@ -1041,6 +1093,26 @@ mod tests {
         p.renew(Text::new(lines + "una más"));
         assert_eq!((top(&mut p), p.spot()), (was, 400.into()));
         assert!(p.caret(T).is_none() && p.writer.is_saved());
+    }
+
+    #[test]
+    fn el_archivo_cambia_y_lo_demas_sigue_en_su_sitio() {
+        let lines = "una línea que no cabe entera\r\n".repeat(100);
+        let mut p = pad(&lines);
+        // Al final de un renglón que sigue en el de abajo.
+        go(&mut p, &[Rows(40), End]);
+        let before = p.caret(T);
+        assert!(p.spot().late && before.is_some());
+        p.renew(Text::new(lines.clone() + "una más"));
+        assert_eq!(p.caret(T), before);
+        // Lo que se estuviera haciendo se deja.
+        p.press((0.0, 5.0), 1, false, T);
+        p.wheel(400.0, 0.0, 1.0);
+        assert!(p.step(0.1, T));
+        p.renew(Text::new(lines));
+        assert!(!p.step(0.2, T));
+        p.drag((50.0, 50.0), T);
+        assert!(p.writer.picked().is_empty());
     }
 
     #[test]

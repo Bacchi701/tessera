@@ -662,7 +662,7 @@ impl View<'_> {
         let more = rows(&more, inner, &look.font(13.0, 400), *measure, 4);
         let text = title.len() as f32 * 20.0 + if more.is_empty() { 0.0 } else { 6.0 + more.len() as f32 * 18.0 };
         let high = EDGE - 2.0 + text + 16.0 + CAP + EDGE - 4.0;
-        let rect = RectF::new(((room.0 - wide) / 2.0).round(), ((room.1 - high) / 2.0).max(4.0).round(), wide, high);
+        let rect = RectF::new(((room.0 - wide) / 2.0).round(), ((room.1 - high) / 2.0).round(), wide, high);
         let names: Vec<_> = q.answers().iter().map(|a| answer(*a, &q.doubt, spanish)).collect();
         let widths: Vec<f32> = names.iter().map(|t| (cap_wide(t, self.kit) + 8.0).max(84.0)).collect();
         let mut x = rect.right() - EDGE - widths.iter().sum::<f32>() - GAP * (n - 1.0);
@@ -712,6 +712,7 @@ pub(crate) mod tests {
     use crate::notes::Prefs;
     use crate::notes::tests::Desk;
     use crate::panels::tests::Mono;
+    use crate::seek::LINE;
     use crate::text::Eol;
     use crate::ui::{Flow, Op};
 
@@ -747,6 +748,29 @@ pub(crate) mod tests {
 
     fn says(d: &mut Desk, what: &str) -> bool {
         texts(&d.draw().0).iter().any(|t| t.0 == what)
+    }
+
+    /// Pone un color distinto en cada cosa.
+    fn paint(d: &mut Desk) {
+        let c = |r| Color { r, g: 0, b: 0, a: 255 };
+        d.look(|k| (k.background, k.text, k.dim, k.accent) = (c(10), c(200), c(90), c(150)));
+    }
+
+    /// Los recuadros de un color.
+    fn boxes(d: &mut Desk, c: Color) -> Vec<RectF> {
+        let is_it = |o: &Op| match o {
+            Op::Rect { rect, color, .. } if *color == c => Some(*rect),
+            _ => None,
+        };
+        d.draw().0.ops.iter().filter_map(is_it).collect()
+    }
+
+    /// De qué color sale un texto.
+    fn color_of(d: &mut Desk, what: &str) -> Option<Color> {
+        d.draw().0.ops.iter().find_map(|o| match o {
+            Op::Text { text, color, .. } if text == what => Some(*color),
+            _ => None,
+        })
     }
 
     /// Lo que cabe de cada texto es todo: nada acaba en puntos suspensivos.
@@ -831,6 +855,12 @@ pub(crate) mod tests {
             for tool in [Tool::Find, Tool::Replace, Tool::Line] {
                 d.act(Act::Tool(tool));
                 notes_draw(&mut d);
+                d.n.docs.now().notice = Some(Notice::Gone);
+                let p = parts(&d.n, &d.kit());
+                for r in [p.strip, p.note, p.page, p.sheet, p.down, p.across, p.tool, p.status] {
+                    assert!(r.w >= 0.0 && r.h >= 0.0, "{r:?} en {room:?}");
+                    assert!(r.h == 0.0 || r.bottom() <= room.1.max(HEAD), "{r:?} en {room:?}");
+                }
             }
             d.write("x");
             d.keys("down ctrl+w");
@@ -859,8 +889,66 @@ pub(crate) mod tests {
                 }
                 // Con sitio para las barras y para lo que asoma por los lados.
                 assert!(p.sheet.right() + 4.0 <= p.down.x && p.sheet.x >= 4.0);
-                assert!(p.sheet.bottom() <= if wrap { p.page.bottom() } else { p.across.y });
+                assert!(p.sheet.bottom() <= if wrap { p.page.bottom() - TOP } else { p.across.y });
+                // La de ir a los lados solo está si hace falta, y no se pisa con la otra.
+                assert_eq!(
+                    (p.across.h, p.down.bottom()),
+                    if wrap { (0.0, p.page.bottom()) } else { (BAR, p.across.y) }
+                );
             }
+        }
+    }
+
+    #[test]
+    fn lo_que_no_se_ve_deja_su_sitio() {
+        let mut d = Desk::new();
+        assert!(parts(&d.n, &d.kit()).page.bottom() < d.room.1);
+        d.act(Act::Status);
+        let p = parts(&d.n, &d.kit());
+        assert_eq!((p.page.y, p.page.bottom(), p.status.h, p.tool.h, p.note.h), (HEAD, d.room.1, 0.0, 0.0, 0.0));
+        assert!(!says(&mut d, "Línea 1, columna 1"));
+        // Ni hay barras si cabe todo.
+        assert!(d.find(&Act::Down).is_none() && d.find(&Act::Across).is_none());
+    }
+
+    #[test]
+    fn los_avisos_se_leen_enteros() {
+        let all = [Notice::Changed(Mark { time: 1, size: 1 }), Notice::Gone, Notice::Damaged];
+        for (what, spanish) in all.into_iter().flat_map(|n| [(n, true), (n, false)]) {
+            for room in ROOMS {
+                let mut d = Desk::new();
+                (d.room, d.n.here.spanish) = (room, spanish);
+                d.n.docs.now().notice = Some(what);
+                let text = notice(&d.n, what).0;
+                let (_, r) = texts(&d.draw().0).into_iter().find(|t| t.0 == text).unwrap();
+                assert!(Mono.text(text, &Font::new("", 13.0, 400)).0 <= r.w, "«{text}» en {r:?}");
+                // En una sola fila, si hay sitio.
+                let high = parts(&d.n, &d.kit()).note.h;
+                assert!(high == NOTE || room.0 < WIDE, "{high} en {room:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn lo_que_miden_los_campos() {
+        for (room, spanish) in ROOMS.into_iter().flat_map(|r| [(r, true), (r, false)]) {
+            let mut d = Desk::new();
+            (d.room, d.n.here.spanish) = (room, spanish);
+            d.act(Act::Tool(Tool::Replace));
+            let p = parts(&d.n, &d.kit());
+            for r in [p.boxes[WHAT], p.boxes[WITH]] {
+                assert!((FIELD.0..=FIELD.1).contains(&r.w), "{r:?} en {room:?}");
+            }
+            // Los nombres enteros de cómo se busca, si hay sitio.
+            let whole = if spanish { "Palabra entera" } else { "Whole word" };
+            assert_eq!(says(&mut d, whole), room.0 >= WIDE);
+            // El de la línea es corto, y lo que dice para qué es cabe a su izquierda.
+            d.act(Act::Tool(Tool::Line));
+            let own = parts(&d.n, &d.kit()).boxes[LINE];
+            let label = if spanish { "Ir a la línea" } else { "Go to line" };
+            let (_, r) = texts(&d.draw().0).into_iter().find(|t| t.0 == label).unwrap();
+            assert!(Mono.text(label, &Font::new("", 13.0, 400)).0 <= r.w && r.right() <= own.x, "{r:?} {own:?}");
+            assert_eq!(own.w, FIELD.0);
         }
     }
 
@@ -889,7 +977,7 @@ pub(crate) mod tests {
         let small = y((1.0, 0.001));
         assert_eq!((small.h, small.bottom()), (30.0, 250.0));
         let side = marks(&p, None, Some((0.5, 0.5)));
-        assert_eq!((side.0, side.1.x, side.1.w), (RectF::default(), 25.0, 50.0));
+        assert_eq!(side, (RectF::default(), RectF::new(25.0, 250.0, 50.0, 12.0)));
         // Ni en una barra más corta que eso.
         let p = Parts { down: RectF::new(0.0, 0.0, 12.0, 20.0), ..p };
         assert_eq!(marks(&p, Some((0.7, 0.1)), None).0, p.down);
@@ -910,14 +998,15 @@ pub(crate) mod tests {
         d.act(Act::Code(Code { kind: Kind::Ansi(1252), mark: false }));
         d.act(Act::ZoomTo(150));
         assert!(says(&mut d, "150 %") && says(&mut d, "Unix (LF)") && says(&mut d, "ANSI (1252)"));
+        assert!(says(&mut d, "7.405 caracteres"));
         // Si no caben todos, sale lo que más se mira, y entero.
         d.room = MIN;
         d.act(Act::Code(Code { kind: Kind::Utf16Le, mark: false }));
         assert!(says(&mut d, "UTF-16 LE sin BOM") && says(&mut d, "Línea 1, columna 7"));
-        assert!(!says(&mut d, "6 de 7.405 caracteres"));
+        assert!(!says(&mut d, "7.405 caracteres"));
         fits(&d.draw().0);
         d.act(Act::Status);
-        assert!(!says(&mut d, "UTF-16 LE sin BOM"));
+        assert!(!says(&mut d, "UTF-16 LE sin BOM") && !says(&mut d, "Línea 1, columna 7"));
     }
 
     #[test]
@@ -941,19 +1030,71 @@ pub(crate) mod tests {
         assert_eq!(dots(&mut d), 1);
         d.act(Act::New);
         assert!(says(&mut d, "Sin título"));
+        let wide = Mono.text("Sin título", &Font::new("", 13.0, 400)).0;
+        assert_eq!(tabs(&d.n, &d.kit()).pop().map(|t| t.1), Some(TAB + wide));
         // El botón de una nueva va detrás de la última, y no se mueve de la ventana aunque haya muchas.
         d.wait(1.0);
         let last = d.n.docs.now().id;
         assert!(d.find(&Act::New).unwrap().x - d.find(&Act::Tab(last)).unwrap().right() < 10.0);
         assert!(d.find(&Act::Menu(Menu::Tabs)).is_none());
         (0..30).for_each(|_| d.act(Act::New));
+        for i in [30, 0] {
+            d.act(Act::Nth(i));
+            d.wait(1.0);
+            assert!(d.find(&Act::New).is_some() && d.find(&Act::Menu(Menu::Tabs)).is_some());
+        }
+    }
+
+    #[test]
+    fn cada_pestaña_por_dentro() {
+        let mut d = Desk::new();
+        paint(&mut d);
+        d.moves = true;
+        d.open("a.txt", "1");
+        // Al ponerse aún no mide nada, y no lleva nada.
+        d.act(Act::New);
+        let id = d.n.docs.now().id;
+        assert!(!says(&mut d, "Sin título") && d.find(&Act::Close(Some(id))).is_none());
         d.wait(1.0);
-        assert!(d.find(&Act::New).is_some() && d.find(&Act::Menu(Menu::Tabs)).is_some());
+        assert!(d.find(&Act::Close(Some(id))).is_some());
+        // La que se ve se distingue de las demás.
+        let (text, dim) = (Some(d.look.text), Some(d.look.dim));
+        assert_eq!((color_of(&mut d, "Sin título"), color_of(&mut d, "a.txt")), (text, dim));
+        // Un nombre largo no llega a la «x».
+        d.open(&"largo".repeat(20), "1");
+        d.wait(1.0);
+        let close = Act::Close(Some(d.n.docs.now().id));
+        let (_, r) = texts(&d.draw().0).into_iter().find(|t| t.0.starts_with("largolargo")).unwrap();
+        assert!(r.w > 50.0 && r.right() <= d.find(&close).unwrap().x);
+        // Y si no hay sitio para la carpeta, no sale.
+        (0..12).for_each(|i| d.open(&format!("carpeta {i}\\b.txt"), "1"));
+        d.wait(1.0);
+        assert!(says(&mut d, "b.txt") && !says(&mut d, "carpeta 11"));
+    }
+
+    #[test]
+    fn un_boton_puesto_se_nota() {
+        let mut d = Desk::new();
+        paint(&mut d);
+        d.act(Act::Tool(Tool::Find));
+        let (on, off) = (d.look.accent.faded(0.28), d.look.text.faded(0.055));
+        let (case, whole) = (d.find(&Act::Case).unwrap(), d.find(&Act::Whole).unwrap());
+        // Con un símbolo no hace falta fondo.
+        for (name, back) in [("up", false), ("down", true)] {
+            let r = d.find(&Act::Seek(back)).unwrap();
+            assert!(texts(&d.draw().0).contains(&(glyph(name), r)), "{name}");
+        }
+        assert_eq!((boxes(&mut d, on), boxes(&mut d, off)), (vec![], vec![case, whole]));
+        d.act(Act::Case);
+        assert_eq!((boxes(&mut d, on), boxes(&mut d, off)), (vec![case], vec![whole]));
+        assert_eq!(color_of(&mut d, "Mayúsculas"), Some(d.look.ink()));
+        assert_eq!(color_of(&mut d, "Palabra entera"), Some(d.look.text));
     }
 
     #[test]
     fn la_que_se_lleva_va_encima() {
         let mut d = Desk::new();
+        paint(&mut d);
         (0..3).for_each(|i| d.open(&format!("{i}"), "x"));
         let ids: Vec<u64> = d.n.docs.all().iter().map(|d| d.id).collect();
         let r = d.find(&Act::Tab(ids[0])).unwrap();
@@ -967,17 +1108,24 @@ pub(crate) mod tests {
             _ => None,
         });
         assert_eq!(over, Some(Act::Tab(ids[0])));
+        // Y no se ve la de debajo.
+        let ground = d.look.background;
+        assert!(boxes(&mut d, ground).contains(&RectF::new(r.x + 40.0, r.y, r.w, r.h)));
     }
 
     #[test]
     fn lo_que_se_busca() {
         let mut d = Desk::new();
+        paint(&mut d);
         d.write("uno dos uno dos uno");
         d.act(Act::Tool(Tool::Find));
         assert!(says(&mut d, "Buscar"), "el campo dice para qué es");
+        assert!(says(&mut d, ""), "aún no se busca nada");
         d.write("uno");
         d.wait(1.0);
         assert!(says(&mut d, "1 de 3"), "{:?}", texts(&d.draw().0));
+        let found = d.look.accent.faded(0.22);
+        assert_eq!(boxes(&mut d, found).len(), 3);
         assert!(!says(&mut d, "Buscar"));
         d.write("z");
         d.wait(1.0);
@@ -994,6 +1142,23 @@ pub(crate) mod tests {
         assert!(says(&mut d, "Más de 20"), "{:?}", texts(&d.draw().0));
         d.act(Act::Tool(Tool::Line));
         assert!(says(&mut d, "de 1"));
+        d.n.seek.focus = None;
+        d.n.paste(&"\n".repeat(1234), &d.kit());
+        assert!(says(&mut d, "de 1.235"));
+    }
+
+    #[test]
+    fn lo_elegido_se_ve_donde_se_escribe() {
+        let mut d = Desk::new();
+        paint(&mut d);
+        d.act(Act::Tool(Tool::Replace));
+        d.write("abc");
+        d.key("ctrl+a");
+        let picked = d.look.accent.faded(0.38);
+        let field = d.n.fit(&d.kit()).fields[WHAT];
+        assert_eq!(boxes(&mut d, picked), [RectF::new(field.x, field.y, 24.0, 16.0)]);
+        d.key("tab");
+        assert_eq!((d.n.seek.focus, boxes(&mut d, picked)), (Some(WITH), vec![]));
     }
 
     /// Todo lo que se puede llegar a preguntar.
@@ -1026,6 +1191,7 @@ pub(crate) mod tests {
                     inside(room, &v.s);
                     fits(&v.s);
                     let card = v.card(&q, name, spanish).rect;
+                    assert!(card.x >= SIDE && card.y >= SIDE, "{card:?} en {room:?}");
                     for (text, r) in texts(&v.s) {
                         assert!(
                             card.contains(r.x, r.y) && card.contains(r.right(), r.bottom()),
@@ -1051,6 +1217,19 @@ pub(crate) mod tests {
         let save = d.find(&Act::Answer(Answer::Save)).unwrap();
         d.click(Act::Answer(Answer::Cancel));
         assert!(d.answers().is_empty() && d.find(&Act::Sheet).is_some());
+        // También si es de otra pestaña, y aunque no tenga nombre.
+        let (id, unnamed) = (d.n.docs.now().id, "¿Guardar los cambios de «Sin título»?");
+        d.act(Act::New);
+        d.write("\n");
+        let blank = d.n.docs.now().id;
+        for (id, what) in [(id, "¿Guardar los cambios de «algo»?"), (blank, unnamed)] {
+            d.act(Act::Nth(if id == blank { 0 } else { 1 }));
+            d.act(Act::Close(Some(id)));
+            assert!(says(&mut d, what), "{what} {:?}", texts(&d.draw().0));
+            d.wait(1.0);
+            d.act(Act::Answer(Answer::Cancel));
+        }
+        d.act(Act::Nth(0));
         // La que vale con Intro se distingue.
         let filled = |d: &mut Desk| {
             let is = |o: &Op| matches!(o, Op::Rect { rect, .. } if *rect == save);
@@ -1077,6 +1256,11 @@ pub(crate) mod tests {
                 assert!(is_plain || answers.len() > 1);
             }
         }
+        // Lo mismo se llama de otra manera según lo que se vaya a hacer.
+        let anyway = |d: Doubt| answer(Answer::Anyway, &d, true);
+        let write = Doubt::NoWrite(Trouble::Changed, "a".into(), Code::default());
+        let read = Doubt::NoRead(Trouble::Binary);
+        assert_eq!([read, write, Doubt::Damaged].map(anyway), ["Abrir igual", "Guardar lo mío", "Guardar igual"]);
         let why = |t| asked(&Doubt::NoRead(t), "a.txt", true).1;
         assert_eq!((why(Trouble::Folder), why(Trouble::Big)), ("Es una carpeta.".into(), "Mide más de 1 GB.".into()));
         let locked = Doubt::NoWrite(Trouble::Locked, "C:\\a.txt".into(), Code::default());
@@ -1109,6 +1293,7 @@ pub(crate) mod tests {
         assert_eq!(rows("a bcdef", 3.0, 9), ["a", "bcd", "ef"]);
         assert_eq!(rows("uno dos tres", 4.0, 2), ["uno", "dos…"]);
         assert_eq!(rows("uno dos tres", 3.0, 2), ["uno", "do…"]);
+        assert_eq!(rows("uno dos", 3.0, 2), ["uno", "dos"]);
         assert_eq!(rows("  ", 3.0, 2), Vec::<String>::new());
         assert_eq!(rows("ab", 0.0, 9), ["a", "b"]);
     }
@@ -1119,6 +1304,20 @@ pub(crate) mod tests {
         let name = short(&format!("{}fin.txt", "ñ".repeat(200)));
         assert_eq!(name.chars().count(), NAME);
         assert!(name.starts_with("ññññ") && name.contains('…') && name.ends_with("fin.txt"));
+        for n in [NAME - 1, NAME, NAME + 1] {
+            let (name, is_whole) = ("ñ".repeat(n), n <= NAME);
+            assert_eq!((short(&name) == name, short(&name).chars().count()), (is_whole, n.min(NAME)));
+        }
+        // Así, en una pregunta se ve de qué tipo es.
+        let what = asked(&Doubt::Unsaved, &format!("{}fin.txt", "ñ".repeat(200)), true).0;
+        assert!(what.contains("…") && what.ends_with("fin.txt»?"), "{what}");
+    }
+
+    #[test]
+    fn los_miles_van_separados() {
+        let all = [0, 12, 123, 1234, 123456, 1234567].map(|n| grouped(n, Some('.')));
+        assert_eq!(all, ["0", "12", "123", "1.234", "123.456", "1.234.567"]);
+        assert_eq!(grouped(1234567, None), "1234567");
     }
 
     #[test]
@@ -1135,6 +1334,15 @@ pub(crate) mod tests {
         d.n.docs.read(turn, Err(Trouble::Other("Acceso denegado.".into())));
         d.step();
         assert!(says(&mut d, "No se puede abrir «grande.txt»") && says(&mut d, "Acceso denegado."));
+        // De un nombre muy largo se ve de qué tipo es.
+        let mut d = Desk::new();
+        d.n.open(vec![format!("C:\\{}.log", "ñ".repeat(200))]);
+        d.step();
+        d.now += 1.0;
+        d.step();
+        let seen = texts(&d.draw().0);
+        let what = seen.iter().find(|t| t.0.starts_with("Abriendo")).unwrap();
+        assert!(what.0.chars().count() < 80 && what.0.ends_with(".log»…"), "{}", what.0);
     }
 
     #[test]
@@ -1158,6 +1366,8 @@ pub(crate) mod tests {
         let field = d.n.fit(&d.kit()).fields[WHAT];
         assert_eq!(carets(&mut d), [RectF::new(field.x + 24.0, field.y, 1.0, 16.0)]);
         assert_eq!(d.n.caret(&d.kit()), Some(carets(&mut d)[0]));
+        d.act(Act::Tool(Tool::Replace));
+        assert_eq!(carets(&mut d).len(), 1);
         d.n.front = false;
         assert!(carets(&mut d).is_empty());
         d.n.front = true;

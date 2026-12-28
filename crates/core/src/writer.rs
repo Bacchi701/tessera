@@ -531,6 +531,10 @@ mod tests {
         assert_eq!(w.change([], "nada", 9), 9);
         w.undo();
         assert!(!w.can_undo(), "no cambiar nada no es un paso");
+        // Justo antes de una parte que cambia no se mueve, y justo después va con ella.
+        w.go(8, false);
+        assert_eq!(w.change(Some(8..11), "x\ny", 11), 12);
+        assert_eq!((all(&w).as_str(), w.picked()), ("uno dos x\r\ny dos uno", 8..8));
     }
 
     #[test]
@@ -543,10 +547,20 @@ mod tests {
         assert_eq!((all(&w).as_str(), w.picked()), ("uno dos tres", 0..4));
         w.bring(12, true);
         assert_eq!((all(&w).as_str(), w.picked()), ("uno dos tresuno ", 12..16));
-        // Dejarlo donde estaba no cambia nada.
-        w.bring(14, false);
+        // Dejarlo donde estaba no cambia nada, ni copiarlo dentro de lo mismo.
+        for to in [12, 14, 16] {
+            w.bring(to, false);
+        }
+        w.bring(14, true);
         assert_eq!((all(&w).as_str(), w.picked()), ("uno dos tresuno ", 12..16));
         assert_eq!([(); 4].map(|_| w.undo()), [true, true, true, false]);
+        // Pero en sus orillas sí se copia.
+        for (to, end) in [(4, 4..8), (8, 8..12)] {
+            w.pick(4..8);
+            w.bring(to, true);
+            assert_eq!((all(&w).as_str(), w.picked()), ("uno dos dos tres", end));
+            w.undo();
+        }
         assert_eq!(all(&w), "uno dos tres");
     }
 

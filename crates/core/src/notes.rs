@@ -1112,7 +1112,7 @@ pub(crate) mod tests {
         pub room: (f32, f32),
         pub scale: f32,
         pub moves: bool,
-        look: &'static Look,
+        pub look: &'static Look,
         /// Lo que hay en el disco, y cuántas veces ha cambiado cada archivo.
         pub files: BTreeMap<String, (String, u64)>,
         pub is_closed: bool,
