@@ -241,10 +241,10 @@ impl Glass {
 
     /// Mira otra vez qué ventanas hay detrás y dónde. Falla si Windows ya no da las imágenes:
     /// hay que hacer otro vidrio.
-    pub fn refresh(&self) -> Result<()> {
+    pub fn refresh(&self) -> Result<bool> {
         match &self.maker {
             Maker::Liquid(view) => view.refresh(),
-            Maker::Frosted { .. } => Ok(()),
+            Maker::Frosted { .. } => Ok(false),
         }
     }
 

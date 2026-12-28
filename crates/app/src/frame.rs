@@ -6,7 +6,7 @@
 
 use crate::board::{self, Board};
 use crate::glass::Style;
-use crate::glazier::{Glazier, NoGlass};
+use crate::glazier::{Glance, Glazier, NoGlass};
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, wheel_lines, wide};
 use crate::{animator, log, paths, sample};
@@ -58,6 +58,11 @@ const T_BEHIND: usize = 1;
 const T_PROGRAM: usize = 2;
 /// El tablero se perdió con el compositor de Windows, y hay que volver a hacerlo.
 const T_BOARD: usize = 3;
+/// Cada cuánto se mira qué ventanas hay detrás del vidrio, en milisegundos. Windows avisa de la que pasa
+/// delante y de la que se arrastra, pero no de la que se abre por detrás o se cierra ella sola. Mientras
+/// todo siga igual, cada vez menos.
+const SOON: u32 = 1000;
+const LATE: u32 = 4000;
 /// Reloj de los submenús.
 const T_MENU: usize = 4;
 /// Lo que se espera con el ratón parado para abrir o cerrar un submenú: da tiempo a llegar
@@ -280,6 +285,8 @@ pub struct Window {
     others: Vec<Hook>,
     /// Los pasos de la que se arrastra.
     dragged: Option<Hook>,
+    /// Cada cuánto se mira ahora qué hay detrás. Cero, nunca.
+    every: u32,
     /// Cuándo se guardó la configuración que se está usando.
     stamp: Option<SystemTime>,
     scroll: Track,
@@ -316,6 +323,8 @@ pub struct Window {
     /// Último sitio sin maximizar.
     normal: Rect,
     paints: u64,
+    /// Las veces que se ha mirado qué hay detrás del vidrio.
+    glances: u64,
 }
 
 impl Window {
@@ -849,7 +858,6 @@ impl Window {
     /// Mientras se ve el vidrio se entera de qué ventanas pasan por detrás; y si Windows no puede
     /// ponerlo, por si es solo un momento, se le pide otra vez.
     fn watch_behind(&mut self) {
-        let h = Some(self.surface.hwnd);
         let on = self.glazier.glass.is_some() && self.seen;
         if !on {
             (self.others, self.dragged) = (vec![], None);
@@ -860,13 +868,17 @@ impl Window {
             ];
             self.others = of.map(|(first, last)| Hook::new(first, last, None)).into();
         }
-        unsafe {
-            if on || self.is_missing() {
-                SetTimer(h, T_BEHIND, 1000, None);
-            } else {
-                let _ = KillTimer(h, T_BEHIND);
-            }
+        if on || self.is_missing() {
+            self.look_every(SOON);
+        } else {
+            self.every = 0;
+            let _ = unsafe { KillTimer(Some(self.surface.hwnd), T_BEHIND) };
         }
+    }
+
+    fn look_every(&mut self, ms: u32) {
+        self.every = ms;
+        unsafe { SetTimer(Some(self.surface.hwnd), T_BEHIND, ms, None) };
     }
 
     /// Falta el vidrio que se pidió, y puede volver en cualquier momento.
@@ -883,13 +895,22 @@ impl Window {
             EVENT_OBJECT_LOCATIONCHANGE if self.glazier.glass.as_ref().is_none_or(|g| g.moved(h).is_ok()) => return,
             _ => {}
         }
-        self.look_behind();
+        self.look_behind(true);
     }
 
-    /// Cuáles son las ventanas de detrás y en qué orden están.
-    fn look_behind(&mut self) {
-        if (self.seen && self.glazier.look().is_err()) || self.is_missing() {
-            self.glaze();
+    /// Cuáles son las ventanas de detrás y en qué orden están. Lo que acaba de cambiar puede no haber
+    /// acabado: entonces se vuelve a mirar pronto.
+    fn look_behind(&mut self, stirs: bool) {
+        self.glances += 1;
+        let seen = if self.seen { self.glazier.look() } else { Ok(Glance::default()) };
+        match seen {
+            Ok(g) if !self.is_missing() => {
+                let next = if stirs || g.changed || g.soon { SOON } else { (self.every * 2).min(LATE) };
+                if self.every != 0 && next != self.every {
+                    self.look_every(next);
+                }
+            }
+            _ => self.glaze(),
         }
     }
 
@@ -958,9 +979,9 @@ impl Window {
                     self.release(p);
                 }
                 p.on(Input::Front(on), self);
-                self.look_behind();
+                self.look_behind(true);
             }
-            WM_TIMER if wp == T_BEHIND => self.look_behind(),
+            WM_TIMER if wp == T_BEHIND => self.look_behind(false),
             WM_TIMER if wp == T_PROGRAM => {
                 let _ = unsafe { KillTimer(Some(self.surface.hwnd), T_PROGRAM) };
                 p.on(Input::Woken, self);
@@ -1124,6 +1145,7 @@ impl Window {
                 v["window"] = (self.surface.hwnd.0 as isize).into();
                 v["glass"] = self.glazier.glass.as_ref().map(|g| format!("{:?}", g.style.kind)).into();
                 v["paints"] = self.paints.into();
+                v["glances"] = self.glances.into();
                 // Los elementos de todos los niveles, seguidos.
                 let mut items = vec![];
                 for (level, l) in self.menu.iter().enumerate() {
@@ -1702,6 +1724,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             title: title.into(),
             others: vec![],
             dragged: None,
+            every: 0,
             options: o,
             surface,
             renderer,
@@ -1729,6 +1752,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             started: Instant::now(),
             normal: at,
             paints: 0,
+            glances: 0,
         };
         window.theme();
         let (own, zoomed) = kept.map_or((Value::Null, false), |m| (m.own, m.zoomed));

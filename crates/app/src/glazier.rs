@@ -42,6 +42,15 @@ impl NoGlass {
     }
 }
 
+/// Lo que se ha visto al mirar detrás del vidrio.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Glance {
+    /// Las ventanas no son las mismas que la última vez, o no están en el mismo sitio.
+    pub changed: bool,
+    /// Aún hay que comprobar, en un segundo, que el vidrio se ha puesto bien.
+    pub soon: bool,
+}
+
 /// El vidrio líquido usa funciones de Windows sin documentar. Por si en alguna edición
 /// cerraran el programa o el compositor, se apunta que se va a usar y se borra al verlo puesto:
 /// si la nota sigue ahí dos arranques después, se usa el esmerilado hasta la próxima versión.
@@ -121,20 +130,22 @@ impl Glazier {
         self.glass.is_none() && !is_past(self.gone, 20_000)
     }
 
-    /// Mira qué ventanas hay ahora detrás. Devuelve si aún hay que comprobar, en un segundo, que
-    /// se ha puesto bien. Si falla, hay que volver a pedirlo.
-    pub fn look(&mut self) -> Result<bool> {
-        let Some(glass) = &self.glass else { return Ok(false) };
-        if let Err(e) = glass.refresh() {
-            self.fell();
-            return Err(e);
-        }
+    /// Mira qué ventanas hay ahora detrás. Si falla, hay que volver a pedir el vidrio.
+    pub fn look(&mut self) -> Result<Glance> {
+        let Some(glass) = &self.glass else { return Ok(Glance::default()) };
+        let changed = match glass.refresh() {
+            Ok(changed) => changed,
+            Err(e) => {
+                self.fell();
+                return Err(e);
+            }
+        };
         let soon = !is_past(self.since, 900);
         let seen = glass.is_seen();
         if seen && !soon {
             self.forget();
         }
-        Ok(seen && soon)
+        Ok(Glance { changed, soon: seen && soon })
     }
 
     /// El compositor se reinicia, y con él se va el vidrio. Dos veces seguidas al poco de poner
