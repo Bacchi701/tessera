@@ -28,6 +28,8 @@ Esa opción es la que manda; «Efectos de animación» de Windows no influye en 
 | `[keyboard]` | `win`: la tecla Windows abre el inicio; `alt_tab`: Alt+Tab de Tessera; `win_shortcuts`: los atajos de abajo con la tecla Windows; `hold_for_help`: mantenerla pulsada enseña todos los atajos |
 | `[tools]` | `task_manager`: Ctrl+Mayús+Esc, los menús y el inicio abren el Administrador de tareas de Tessera; con `false`, el de Windows. `calculator`: lo mismo con la calculadora y su tecla. Valen también fuera de Tessera si has activado «Ocupar el lugar de las herramientas de Windows» en su menú. `photos`: el visor de fotos de Tessera sale en la lista de Windows de los programas que las abren; con cuál se abren se elige allí. `notepad`: lo mismo con el bloc de notas y los archivos de texto, y además es el que abre el inicio de Tessera |
 | `[launcher]` | `web`: dirección del buscador, con `{}` donde va el texto; `files`: buscar también tus archivos por su nombre |
+| `[controls]` | `tiles`: los botones del centro de control, en su orden (la lista está más abajo). `brightness`: la barra del brillo, en los monitores que lo dejan cambiar por su cable |
+| `[notices]` | `dot`: un punto en la hora cuando hay notificaciones sin ver |
 | `[system]` | `dark_mode`, `transparency`, `taskbar_align`, `show_extensions`, `show_hidden_files`, `clock_seconds`, `wallpaper` |
 
 Lo que no pongas en `[system]` no se toca. Si quitas una opción que habías puesto,
@@ -36,6 +38,29 @@ vuelve el valor que tenía Windows antes.
 Disposiciones: `dwindle`, `master`, `columns`, `rows`, `grid`, `monocle`.
 
 Curvas: `spring` (de serie; conserva la velocidad si cambia el destino), `linear`, `out-cubic`, `out-expo`, `in-out-cubic`.
+
+### Los botones del centro de control
+
+```toml
+[controls]
+tiles = ["network", "bluetooth", "dark", "tiling", "energy", "night", "capture", "taskbar"]
+```
+
+Esos son los de serie. También se eligen con el botón derecho sobre cualquiera. Los que tu equipo no
+tiene no salen, aunque estén en la lista.
+
+| Nombre | Qué hace |
+| --- | --- |
+| `network` | Dice por dónde llega internet y abre las redes disponibles |
+| `wifi`, `bluetooth`, `airplane` | Encienden y apagan el Wi-Fi, el Bluetooth y el modo avión |
+| `dark`, `night` | Modo oscuro y luz nocturna |
+| `tiling` | El mosaico de ventanas |
+| `energy` | El modo de energía. Windows solo le hace caso con el plan «Equilibrado», y con otro no sale |
+| `capture` | Captura la pantalla |
+| `taskbar` | Enseña un momento la barra de Windows. Sale si Tessera la esconde |
+| `project`, `cast` | Qué se ve en cada pantalla, y las pantallas inalámbricas |
+| `captions`, `accessibility` | Subtítulos en directo; lupa, narrador y teclado en pantalla |
+| `quiet`, `hotspot`, `sharing`, `vpn` | Abren su página de Configuración: «No molestar», la zona Wi-Fi, el uso compartido y la VPN |
 
 ### Qué archivos encuentra el inicio
 
@@ -78,7 +103,8 @@ pones uno de ellos en `[keys]`, manda el tuyo:
 | --- | --- |
 | `win+tab` | `toggle overview` |
 | `win+s`, `win+q` | `toggle launcher` |
-| `win+a`, `win+b`, `win+x`, `win+f1` | `toggle controls`, `toggle tray`, `toggle menu`, `toggle keys` |
+| `win+a`, `win+n` | `toggle controls`, `toggle notices` |
+| `win+b`, `win+x`, `win+f1` | `toggle tray`, `toggle menu`, `toggle keys` |
 | `win+1`…`9`, `win+shift+1`…`9` | `app 1`…`9`, `app new 1`…`9` |
 | `win+left\|right\|up\|down` | `snap left\|right\|up\|down` |
 | `win+ctrl+left\|right` | `workspace prev\|next` |
@@ -99,7 +125,7 @@ Valen en atajos, en `on_click` y, salvo `exec`, `open`, `power` y `app`, en `tes
 | `send 1`…`9`, `send monitor next\|prev` | Envía la ventana |
 | `layout <nombre>\|next` | Cambia la disposición |
 | `toggle float\|monocle\|pause\|bar\|widgets` | Alterna |
-| `toggle launcher\|controls\|tray\|keys` | Abre o cierra el inicio, el centro de control, los iconos de notificación o la hoja de atajos |
+| `toggle launcher\|controls\|notices\|tray\|keys` | Abre o cierra el inicio, el centro de control, las notificaciones con el calendario, los iconos de notificación o la hoja de atajos |
 | `toggle overview` | Todas las ventanas a la vista |
 | `toggle menu` | Menú con las herramientas de Windows |
 | `toggle taskbar` | Muestra un momento la barra de Windows |
@@ -133,6 +159,10 @@ Si coinciden varias reglas, manda la última.
 agranda o encoge la barra con todo lo que lleva dentro, de 0.5 a 2. Con `islands = true`
 cada lista lleva su propio fondo y entre ellas se ve el escritorio. Con `autohide = true` la
 barra se esconde sola, deja su sitio a las ventanas y vuelve al llevar el ratón a su borde.
+
+En una fila que abre el centro de control y lleva la hora, como la de la barra de serie, la hora abre
+las notificaciones. Si prefieres otra cosa, pon un `on_click` en cualquiera de sus elementos y cada uno
+hará solo lo que diga el suyo o, si no tiene, lo que diga la fila.
 
 ## Widgets
 

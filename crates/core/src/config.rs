@@ -223,7 +223,7 @@ impl Default for Launcher {
 pub struct Controls {
     /// Los botones y su orden. Los que este equipo no tiene no salen.
     pub tiles: Vec<Tile>,
-    /// El brillo, también el de los monitores de sobremesa que lo dejan cambiar.
+    /// El brillo, en los monitores que lo dejan cambiar por su cable.
     pub brightness: bool,
 }
 impl Default for Controls {

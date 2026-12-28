@@ -17,7 +17,7 @@ principal los procesa de uno en uno, actualiza el modelo y aplica la diferencia.
 
 | Hilo | Cuándo despierta |
 | --- | --- |
-| Principal | Eventos de ventanas, atajos, cambios en la configuración y temporizadores |
+| Principal | Eventos de ventanas, atajos, notificaciones que llegan, cambios en la configuración y temporizadores |
 | Animador | Solo mientras algo se mueve |
 | Teclas | Con cada pulsación, si `[keyboard]` lo pide; nunca durante un juego |
 | Iconos de notificación | Cuando un programa cambia el suyo |
@@ -30,7 +30,7 @@ termina:
 | Proceso | Vida |
 | --- | --- |
 | Índice de programas e iconos | Un par de segundos cuando cambian los programas instalados |
-| Qué suena | Un instante al abrir los ajustes rápidos |
+| Preguntas a Windows | Con el centro de control o las notificaciones abiertos, y un instante después de llegar una |
 | Abrir un programa | Hasta que enseña su ventana, tres segundos como mucho. Windows carga para ello decenas de bibliotecas, que así no se quedan en Tessera ni detienen su dibujo |
 | Buscar archivos | Desde la segunda letra que escribes en el inicio hasta que lo cierras. Es quien pregunta al índice de Windows |
 | Repaso | Un instante después de que Tessera termine, para devolver lo que hubiera quedado a medias |
@@ -153,6 +153,35 @@ contesta a lo último.
   espera dos segundos como mucho.
 - Lo que al abrirse ejecuta algo no se elige solo. Lo borrado hace un momento no sale, y
   tampoco lo que guardan los programas en `AppData` y `ProgramData`.
+
+## Centro de control y notificaciones
+
+Qué hay en los dos paneles, cómo se ve y qué hace cada clic y cada tecla está en `core` (`center.rs` y
+`notices.rs`, cada uno con su `_view`), sin nada de Windows. Preguntarle a Windows por todo eso carga
+decenas de bibliotecas. Lo hace otro proceso, `tessera.exe --centro` (`center/`), que nace al abrir uno
+de los dos y termina al cerrarlo. Dentro, cada cosa va en su hilo, porque algunas tardan: un monitor
+puede necesitar décimas de segundo para decir su brillo.
+
+- **Sin esperas.** El panel sale en el acto, con lo que se sabía la última vez, y lo que falta llega
+  después. Lo que pides se ve hecho antes de que Windows conteste. Si Windows no quiere hacerlo, el panel
+  lo dice; si en cinco segundos no contesta, vuelve a verse como estaba.
+- **Lo que Windows avisa no se vuelve a preguntar**: el sonido, lo que suena, la red, el Wi-Fi y el
+  Bluetooth. Del modo de energía y de la luz nocturna no avisa, y se miran cada dos segundos, solo con el
+  panel abierto.
+- **Las notificaciones** (`center/notices.rs`). Lo que cuesta es saber de qué programa es cada una, y por
+  eso solo se leen las que no se conocían. Cuando llega una, Windows lo apunta en su registro, y esperar a
+  que ese apunte cambie (`arrivals.rs`) no gasta nada. De las que se quitan en otro sitio no avisa: se
+  vuelve a pedir la lista tras un descanso mil veces más largo que lo que se tardó en leerla, y de medio
+  minuto como mucho.
+- **El punto de la hora** (`news.rs`). Con los paneles cerrados solo queda esa espera. Cuando llega una, se
+  deja que se vaya su cartel, y entonces ese otro proceso mira una vez si sigue ahí y termina. Con el punto
+  puesto solo se vuelve a mirar al pasar a otra ventana, porque muchos programas quitan las suyas cuando se
+  leen en ellos. Entre una vez y otra pasa medio minuto como mínimo.
+- **Lo que Windows no documenta.** La salida de sonido se cambia como lo hacen todos los programas que la
+  cambian, y la luz nocturna, reescribiendo el valor en el que Windows la guarda. Si ese valor no es
+  exactamente como se espera no se toca, y el botón abre su página de Configuración.
+- **Si ese proceso se cae** se arranca otro, una vez. A la segunda, las notificaciones las enseña Windows,
+  y el centro de control sigue con lo que sabe Tessera.
 
 ## Administrador de tareas
 
@@ -380,11 +409,15 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
   nada de un texto, ni su nombre ni su carpeta, y al proceso que pregunta o imprime le llega por su
   entrada, que no ve nadie más. El corrector trabaja en el equipo. «Añadir al diccionario» apunta la
   palabra en el de Windows, que vale para todos los programas.
+- **Lo que dicen las notificaciones y lo que suena.** No se escribe en ningún archivo ni en el registro, y
+  `tesserac` no lo cuenta. Las que quedaban al cerrar el panel se recuerdan en la memoria de Tessera, para
+  enseñarlas al abrirlo otra vez. Tessera no se da permiso para leerlas: se da y se quita en la
+  Configuración de Windows, en «Privacidad y seguridad».
 - **Registro de Windows.** Solo escribe en una lista cerrada de valores del usuario
-  actual y guarda antes el original. El visor de fotos y el bloc de notas se apuntan aparte, en
-  valores que son solo suyos (`openers.rs`). La excepción es el reemplazo de las herramientas de
-  Windows, que es del equipo entero: lo justo para desviar cada una, y solo si no había nada de
-  otro programa.
+  actual y guarda antes el original. La luz nocturna se cambia solo cuando la pulsas. El visor de
+  fotos y el bloc de notas se apuntan aparte, en valores que son solo suyos (`openers.rs`). La excepción
+  es el reemplazo de las herramientas de Windows, que es del equipo entero: lo justo para desviar cada
+  una, y solo si no había nada de otro programa.
 - **Programas externos.** Solo se lanzan los de tu configuración, sin intérprete de
   comandos. Cualquiera que pueda editar ese archivo puede hacer que Tessera abra
   un programa, igual que con el inicio automático de Windows.

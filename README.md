@@ -1,15 +1,16 @@
 # Tessera
 
 Un escritorio completo para Windows 11 en un solo programa nativo: mosaico de
-ventanas, escritorios, barra con tus programas, inicio, centro de control, vista general
-de las ventanas, widgets y apariencia. Lo corriente se cambia con el botón derecho; todo
-lo demás, en un archivo de texto que se aplica al guardar.
+ventanas, escritorios, barra con tus programas, inicio, centro de control, notificaciones,
+vista general de las ventanas, widgets y apariencia. Lo corriente se cambia con el botón
+derecho; todo lo demás, en un archivo de texto que se aplica al guardar.
 
 | Antes | En Tessera |
 | --- | --- |
 | GlazeWM, komorebi | Mosaico automático, nueve escritorios, reglas, atajos y animaciones |
 | Rainmeter | Barra y widgets declarativos con datos del sistema o de tus programas |
 | Windhawk | Vidrio, bordes, esquinas, barra de tareas propia y ajustes de Windows |
+| Configuración rápida y notificaciones de Windows | Su centro de control, con el volumen de cada programa y los botones que elijas, y sus notificaciones, con el calendario debajo. Los de Windows siguen ahí |
 | Administrador de tareas | El suyo, con las siete páginas del de Windows. Si quieres, ocupa su lugar; el de Windows sigue ahí y sale con Ctrl+Alt+Supr |
 | Calculadora de Windows | La suya, con las mismas páginas menos la de moneda, porque Tessera no usa la red. Si quieres, ocupa su lugar |
 | Bloc de notas de Windows | El suyo, con pestañas y corrector. Recuerda lo que no guardes y abre sin esperas archivos enormes. Con cuál se abren tus textos lo eliges en Windows |
@@ -40,7 +41,8 @@ Tessera sustituye a la barra de tareas:
   ventanas en vivo, para elegir una o cerrarla. El que pide atención, por ejemplo por un
   mensaje nuevo, da unos botes y queda marcado hasta que vas a él.
 - **Derecha:** la flecha abre los iconos de notificación, con sus clics y sus menús de
-  siempre. El reloj abre volumen, música, modo oscuro y calendario.
+  siempre. El volumen abre el centro de control, y la fecha y la hora, las notificaciones y el
+  calendario. Un punto en la hora dice que hay alguna sin ver.
 
 El **botón derecho** da acciones rápidas en cada cosa:
 
@@ -51,8 +53,8 @@ El **botón derecho** da acciones rápidas en cada cosa:
   Si pides vidrio y Windows no lo permite, ahí pone por qué y se activa con un clic.
 - En un programa: sus ventanas, abrirlo como administrador, abrir su carpeta, llevarlo a
   otro escritorio, sacarlo del mosaico, cerrarlo o terminarlo.
-- En el inicio, las herramientas de Windows, como `Windows` + `X`. En el reloj, sonido, red
-  y fecha. En un escritorio, su disposición y sus ventanas.
+- En el inicio, las herramientas de Windows, como `Windows` + `X`. En el volumen y en la hora,
+  sonido, notificaciones, red y fecha. En un escritorio, su disposición y sus ventanas.
 
 La **vista general** (`Windows` + `Tab`) enseña todas las ventanas a la vez, en vivo y sin
 taparse. Un clic va a una; arrastrándola a un escritorio de arriba se la lleva allí, y sobre
@@ -67,6 +69,20 @@ barra o lo llevas a otro grupo.
 También basta con escribir: encuentra programas, páginas de Configuración y tus archivos por
 su nombre, hace cuentas y, si no hay nada, busca en la web. Con el botón derecho sobre un
 archivo abres su carpeta o copias su ruta.
+
+El **centro de control** (`Windows` + `A`) tiene en botones la red, el Bluetooth, el modo oscuro, el
+mosaico, la energía, la luz nocturna y las capturas, y debajo el brillo, el volumen y lo que suena. La
+flecha de un botón da lo demás que se puede hacer con él, y la del volumen lleva al de cada programa,
+a la salida de sonido y al micrófono. La rueda sube y baja el volumen o, con el puntero en su barra, el
+brillo. Con el botón derecho en cualquiera se elige cuáles salen: hay dieciocho, también el modo avión,
+proyectar, los subtítulos en directo y la VPN. Lo que tu equipo no tiene no sale. El brillo es el de los
+monitores que dejan cambiarlo por su cable; el de la pantalla de un portátil, todavía no.
+
+Las **notificaciones** (`Windows` + `N`) van juntas por programa, con la más nueva arriba, y debajo está el
+calendario. Un clic en una abre su programa y la quita; su `×`, o `Supr`, la quita sin abrir nada. Windows
+no deja llegar desde aquí al mensaje exacto ni contestarlo: para eso, el botón derecho tiene «Ver en
+Windows». Si Windows no permite que los programas las lean, el panel lo dice y abre la página donde se
+permite.
 
 El **Administrador de tareas** tiene procesos, rendimiento, historial de aplicaciones,
 programas de inicio, usuarios, detalles y servicios. Un clic en una columna ordena por ella,
@@ -138,6 +154,7 @@ artificial.
 | `Windows` + `Tab` | Todas las ventanas a la vista |
 | `Alt` + `Tab` | Cambiar de ventana, con vistas en vivo |
 | `Windows` + `A` | Centro de control |
+| `Windows` + `N` | Notificaciones y calendario |
 | `Windows` + `X` | Herramientas de Windows |
 | `Ctrl` + `Mayús` + `Esc` | Administrador de tareas de Tessera |
 | Tecla de la calculadora | Calculadora de Tessera |
@@ -167,10 +184,12 @@ Lo que no hayas guardado en el bloc de notas está en `%LOCALAPPDATA%\Tessera\no
 guárdalo antes de borrar esa carpeta.
 
 Tessera es un único proceso. El Administrador de tareas, la calculadora, el bloc de notas, el visor de
-fotos y el mapa del disco son otros, solo mientras estén abiertos, y el que busca tus archivos, solo
-mientras buscas en el inicio. Si Tessera se cierra de forma inesperada, Windows lo nota y devuelve las
-ventanas y la barra por sí solo: de eso se ocupa una tarea del Programador de tareas, sin horario ni
-permisos de administrador, que Tessera crea la primera vez que se abre.
+fotos y el mapa del disco son otros, solo mientras estén abiertos. El que busca tus archivos está solo
+mientras buscas en el inicio, y el que le pregunta a Windows por el equipo y las notificaciones, solo con
+uno de sus dos paneles abierto y un instante después de llegar una. Si Tessera se cierra de forma
+inesperada, Windows lo nota y devuelve las ventanas y la barra por sí solo: de eso se ocupa una tarea del
+Programador de tareas, sin horario ni permisos de administrador, que Tessera crea la primera vez que se
+abre.
 
 ## Documentación
 
@@ -184,8 +203,8 @@ permisos de administrador, que Tessera crea la primera vez que se abre.
   licencia MIT/Apache-2.0.
 - Recibir los iconos de notificación y separar las herramientas de Windows se aprendió de
   [WinRust](https://github.com/HuhDept/WinRust) (MIT, © 2026 Lemxy). El Administrador de
-  tareas, el visor de fotos, el mapa del disco y el bloc de notas toman los suyos como referencia,
-  sin copiar su código.
+  tareas, el visor de fotos, el mapa del disco, el bloc de notas y el centro de control toman los
+  suyos como referencia, sin copiar su código.
 - La calculadora sigue las páginas, las medidas y el sitio de las teclas de la
   [de Windows](https://github.com/microsoft/calculator) (MIT, © Microsoft), también sin copiar su
   código.
