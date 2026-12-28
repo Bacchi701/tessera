@@ -1,6 +1,8 @@
 //! Por dónde va una lista que no cabe entera.
 
 use crate::anim::Track;
+use crate::command::Command;
+use crate::ui::Scene;
 
 /// Lo que avanza por cada renglón de los que mueve la rueda, en puntos, y lo que tarda en llegar, en
 /// segundos.
@@ -16,6 +18,8 @@ pub struct Roll {
     high: f32,
     /// Se ha pedido moverla y aún no se ha dicho que ha llegado.
     sliding: bool,
+    /// Se arrastra su marca.
+    gripped: bool,
 }
 
 impl Roll {
@@ -71,6 +75,27 @@ impl Roll {
         if to != at {
             self.go(to, now, if animated { GLIDE } else { 0.0 });
         }
+    }
+
+    /// El botón del ratón baja ahí. Si es en la marca, la lista va a ese sitio y luego la sigue.
+    pub fn grab(&mut self, s: &Scene, at: (f32, f32), now: f64, animated: bool) -> bool {
+        self.gripped = s.at(at.0, at.1).is_some_and(|i| s.hits[i].command == Command::Scrollbar);
+        if self.gripped {
+            let to = s.scrolled_to(at.1).unwrap_or_default();
+            self.go(to, now, if animated { GLIDE / 2.0 } else { 0.0 });
+        }
+        self.gripped
+    }
+
+    pub fn drag(&mut self, s: &Scene, at: (f32, f32), now: f64) {
+        if self.gripped {
+            self.go(s.scrolled_to(at.1).unwrap_or_default(), now, 0.0);
+        }
+    }
+
+    /// Se suelta. Devuelve si se estaba arrastrando.
+    pub fn release(&mut self) -> bool {
+        std::mem::take(&mut self.gripped)
     }
 }
 
@@ -150,6 +175,30 @@ mod tests {
     }
 
     #[test]
+    fn se_arrastra_por_su_marca() {
+        use crate::ui::{RectF, Scroll};
+        let clip = RectF::new(0.0, 40.0, 100.0, 100.0);
+        let mut s = Scene::default();
+        s.list(Scroll { clip, by: 0.0, long: 300.0 });
+        s.end_list(Default::default());
+        let mark = s.hits.iter().find(|h| h.command == Command::Scrollbar).unwrap().rect;
+        let mut r = roll(300.0, 100.0);
+        // Abajo del todo llega poco a poco, y luego sigue al puntero aunque se salga.
+        assert!(r.grab(&s, (mark.x + 1.0, mark.bottom() - 1.0), 0.0, true));
+        assert!(r.moves(0.02) && r.at(0.02, 1.0) < 200.0);
+        assert_eq!(r.at(f64::from(GLIDE), 1.0), 200.0);
+        r.drag(&s, (500.0, mark.y - 50.0), 1.0);
+        assert_eq!(r.at(1.0, 1.0), 0.0);
+        assert!(r.release() && !r.release());
+        r.drag(&s, (0.0, mark.bottom()), 1.0);
+        assert_eq!(r.at(1.0, 1.0), 0.0, "ya no se arrastra");
+        // En otro sitio no hay nada que arrastrar. Sin animaciones, de golpe.
+        assert!(!r.grab(&s, (10.0, 60.0), 2.0, true) && !r.release());
+        r.grab(&s, (mark.x + 1.0, mark.bottom() - 1.0), 2.0, false);
+        assert_eq!((r.at(2.0, 1.0), r.moves(2.0)), (200.0, false));
+    }
+
+    #[test]
     fn va_por_pixeles_enteros() {
         let mut r = roll(1000.0, 300.0);
         r.go(333.0, 0.0, 1.0);
@@ -157,6 +206,8 @@ mod tests {
             for i in 0..50 {
                 let px = r.at(i as f64 / 50.0, scale) * scale;
                 assert!((px - px.round()).abs() < 0.01, "{px}");
+                let exact = r.by.at(i as f64 / 50.0) * scale;
+                assert!((px - exact).abs() <= 0.51, "{px} {exact}");
             }
         }
     }

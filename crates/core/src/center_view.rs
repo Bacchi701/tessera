@@ -3,10 +3,9 @@
 use crate::anim::{Track, steps};
 use crate::center::{Ask, Button, Center, Device, Dial, Level, Page, Playing, Tile, image_of};
 use crate::command::{Command, Media};
-use crate::panels::{Kit, glyph};
-use crate::reach;
+use crate::panels::{Kit, Pen};
 use crate::roll::Roll;
-use crate::ui::{Align, Color, Op, RectF, Scene, Scroll};
+use crate::ui::{Align, Op, RectF, Scene, Scroll};
 
 const WIDE: f32 = 360.0;
 const SIDE: f32 = 18.0;
@@ -61,49 +60,7 @@ impl Stage {
     }
 }
 
-/// Un elemento de los que se eligen con el teclado: dónde está, como si el panel se viera entero, y el
-/// hueco de la lista en la que va, si va en una.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Spot {
-    pub dial: Dial,
-    pub rect: RectF,
-    pub clip: Option<RectF>,
-}
-
-/// Con qué se escribe cada página.
-struct Pen<'a> {
-    s: Scene,
-    k: &'a Kit<'a>,
-    focus: Option<Dial>,
-    spanish: bool,
-}
-
 impl Pen<'_> {
-    fn tr(&self, es: &'static str, en: &'static str) -> &'static str {
-        if self.spanish { es } else { en }
-    }
-
-    fn text(&mut self, r: RectF, text: impl Into<String>, (size, weight): (f32, u16), color: Color, align: Align) {
-        self.s.text(r, text, &self.k.look.font(size, weight), color, align);
-    }
-
-    fn icon(&mut self, r: RectF, name: &str, size: f32, color: Color) {
-        self.s.text(r, glyph(name), &self.k.look.symbols(size), color, Align::Center);
-    }
-
-    /// Algo que se pulsa. Lo que lleve va después.
-    fn dial(&mut self, r: RectF, radius: f32, d: Dial) {
-        self.s.click(r, radius, Command::Dial(d));
-        self.ring(r, radius, d);
-    }
-
-    /// La marca de lo que tiene elegido el teclado.
-    fn ring(&mut self, r: RectF, radius: f32, d: Dial) {
-        if self.focus == Some(d) {
-            self.s.edge(r, radius, 2.0, [self.k.look.ink(); 4]);
-        }
-    }
-
     /// Una barra que se arrastra. Lo que se pulsa es justo su ancho: así el puntero dice hasta dónde.
     fn bar(&mut self, r: RectF, d: Dial, level: Level) {
         let l = self.k.look;
@@ -150,7 +107,7 @@ impl Row {
 
 impl Center {
     /// El panel y lo que mide.
-    pub fn draw(&mut self, k: &Kit) -> ((f32, f32), Scene) {
+    pub(crate) fn show(&mut self, k: &Kit) -> ((f32, f32), Scene) {
         let now = k.now;
         let buttons = self.buttons(now);
         self.pose(&buttons, k);
@@ -167,7 +124,7 @@ impl Center {
         let more = (wanted.min(ROOMY).min(k.room) - fixed - seen).max(0.0);
         let h = (fixed + seen + more * turn).round();
 
-        let mut p = Pen { s: k.look.frame(WIDE, h), k, focus: self.focus, spanish: self.spanish };
+        let mut p = Pen { s: k.look.frame(WIDE, h), k, focus: self.hand.on, spanish: self.spanish };
         // La que se va, primero y sin que se pueda pulsar. La que llega espera a que casi no se vea,
         // para que no se lean las dos a la vez.
         let here = if sound { turn } else { 1.0 - turn };
@@ -175,7 +132,7 @@ impl Center {
             if seen_by <= 0.0 && page != sound {
                 continue;
             }
-            let (ops, hits) = (p.s.ops.len(), p.s.hits.len());
+            let (ops, hits) = p.mark();
             if page {
                 self.sound_page(&mut p, &rows, h);
             } else {
@@ -190,12 +147,7 @@ impl Center {
                 p.s.ops[ops..].iter_mut().for_each(|o| o.drift(dx, seen_by));
             }
         }
-        let places = reach::spread(&p.s);
-        let spot = |(h, rect): (&crate::ui::Hit, RectF)| match h.command {
-            Command::Dial(dial) => Some(Spot { dial, rect, clip: h.within.map(|l| l.clip) }),
-            _ => None,
-        };
-        self.spots = p.s.hits.iter().zip(places).filter_map(spot).collect();
+        self.hand.learn(&p.s);
         ((WIDE, h), p.s)
     }
 
@@ -254,11 +206,11 @@ impl Center {
         // Brillo y volumen.
         let lamp = self.stage.lamp.at(now).clamp(0.0, 1.0);
         if lamp > 0.0 {
-            let from = (p.s.ops.len(), p.s.hits.len());
+            let from = p.mark();
             let r = RectF::new(SIDE, y, INNER, BAR);
             p.icon(RectF::new(r.x, r.y, 36.0, r.h), "brightness", 16.0, l.text);
             row(p, r, Dial::Light, self.stage.light);
-            fade(&mut p.s, from, lamp, self.known.light.is_some());
+            p.fade(from, lamp, self.known.light.is_some());
             y += BAR * lamp;
         }
         let r = RectF::new(SIDE, y, INNER, BAR);
@@ -282,9 +234,9 @@ impl Center {
         // Lo que suena.
         let song = self.stage.song.at(now).clamp(0.0, 1.0);
         if song > 0.0 {
-            let from = (p.s.ops.len(), p.s.hits.len());
+            let from = p.mark();
             self.song(p, RectF::new(SIDE, y, INNER, SONG));
-            fade(&mut p.s, from, song, self.known.playing.is_some());
+            p.fade(from, song, self.known.playing.is_some());
             y += (SONG + GAP) * song;
         }
 
@@ -506,19 +458,6 @@ fn tile(p: &mut Pen, b: &Button, r: RectF, lit: f32) {
     }
 }
 
-/// Una fila que aparece o se va, desde los dibujos y lo pulsable de `from`. Hasta que no tiene la
-/// mitad de su sitio no se ve, para no pisar a la siguiente; y si se está yendo, no se puede pulsar.
-fn fade(s: &mut Scene, from: (usize, usize), grown: f32, stays: bool) {
-    if grown <= 0.5 {
-        s.ops.truncate(from.0);
-    } else if grown < 1.0 {
-        s.ops[from.0..].iter_mut().for_each(|o| o.drift(0.0, 2.0 * grown - 1.0));
-    }
-    if grown <= 0.5 || !stays {
-        s.hits.truncate(from.1);
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -526,24 +465,11 @@ pub(crate) mod tests {
     use crate::center::*;
     use crate::command::{Command, Media};
     use crate::geom::Dir;
-    use crate::panels::tests::{Mono, inside, look};
-    use crate::panels::{Look, glyph};
-    use crate::ui::{Color, Op, RectF};
+    use crate::panels::tests::{Desk, Mono, dials, inside, paints, place, says, texts, tidy, within};
+    use crate::panels::{Board, glyph};
+    use crate::reach::Key;
 
-    /// Un aspecto con un color distinto en cada cosa.
-    pub fn paints() -> Look {
-        let c = |r, a| Color { r, g: 0, b: 0, a };
-        Look {
-            background: c(10, 255),
-            card: c(20, 255),
-            text: c(200, 255),
-            dim: c(90, 255),
-            accent: c(150, 255),
-            ..look()
-        }
-    }
-
-    pub fn draw_in(c: &mut Center, room: f32, now: f64) -> ((f32, f32), Scene) {
+    fn draw_in(c: &mut Center, room: f32, now: f64) -> ((f32, f32), Scene) {
         let look = paints();
         c.draw(&Kit { look: &look, letters: &Mono, room, scale: 1.0, now, moves: false })
     }
@@ -580,46 +506,6 @@ pub(crate) mod tests {
         }
     }
 
-    fn texts(s: &Scene) -> Vec<(String, RectF)> {
-        let text = |o: &Op| if let Op::Text { rect, text, .. } = o { Some((text.clone(), *rect)) } else { None };
-        s.ops.iter().filter_map(text).collect()
-    }
-
-    fn says(s: &Scene, what: &str) -> bool {
-        texts(s).iter().any(|t| t.0 == what)
-    }
-
-    fn dials(s: &Scene) -> Vec<Dial> {
-        let dial = |c: &Command| if let Command::Dial(d) = c { Some(*d) } else { None };
-        s.hits.iter().filter_map(|h| dial(&h.command)).collect()
-    }
-
-    pub fn place(s: &Scene, d: Dial) -> RectF {
-        s.hits.iter().find(|h| h.command == Command::Dial(d)).unwrap_or_else(|| panic!("{d:?}")).rect
-    }
-
-    fn within(a: &RectF, b: &RectF) -> bool {
-        a.x >= b.x && a.y >= b.y && a.right() <= b.right() && a.bottom() <= b.bottom()
-    }
-
-    /// Nada se sale, ningún texto tapa a otro y lo que se pulsa no se pisa, salvo lo que está dentro
-    /// de un botón.
-    fn tidy(size: (f32, f32), s: &Scene) {
-        inside(size, s);
-        let all = texts(s);
-        for (i, (a, ra)) in all.iter().enumerate() {
-            for (b, rb) in &all[i + 1..] {
-                assert!(!ra.meets(rb) || ra.area() == 0.0 || rb.area() == 0.0, "«{a}» {ra:?} y «{b}» {rb:?}");
-            }
-        }
-        for (i, a) in s.hits.iter().enumerate() {
-            for b in &s.hits[i + 1..] {
-                let (Some(ra), Some(rb)) = (a.seen(), b.seen()) else { continue };
-                assert!(!ra.meets(&rb) || within(&rb, &ra), "{:?} y {:?}", a.command, b.command);
-            }
-        }
-    }
-
     #[test]
     fn la_pagina_principal_ensena_todo() {
         let mut c = whole();
@@ -652,6 +538,60 @@ pub(crate) mod tests {
         }
         assert!(!has.contains(&Dial::More(Tile::Dark)), "no tiene nada más");
         assert!(!has.contains(&Dial::Voice(0)) && !has.contains(&Dial::Back));
+    }
+
+    #[test]
+    fn cada_cosa_lleva_su_dibujo_y_su_nombre() {
+        let mut c = whole();
+        let shows = |s: &Scene, what: &str, on: Dial| {
+            let r = place(s, on);
+            assert!(texts(s).iter().any(|t| t.0 == what && within(&t.1, &r)), "«{what}» en {on:?}");
+        };
+        let (_, s) = draw(&mut c);
+        for b in c.buttons(0.0) {
+            shows(&s, &glyph(b.icon), Dial::Tile(b.tile));
+            shows(&s, &b.name, Dial::Tile(b.tile));
+            if !b.state.is_empty() {
+                shows(&s, &b.state, Dial::Tile(b.tile));
+            }
+            if b.more {
+                shows(&s, &glyph("forward"), Dial::More(b.tile));
+            }
+        }
+        for (icon, d) in [
+            ("volume", Dial::Mute),
+            ("forward", Dial::Mixer),
+            ("previous", Dial::Media(Media::Previous)),
+            ("next", Dial::Media(Media::Next)),
+            ("battery", Dial::Battery),
+            ("settings", Dial::Settings),
+        ] {
+            shows(&s, &glyph(icon), d);
+        }
+        assert!(says(&s, &glyph("brightness")) && says(&s, &glyph("music")));
+        c.click(Dial::Mixer, 0.0);
+        c.hear(Tell::Failed(Ask::Output("b".into())), 0.0);
+        let (_, s) = draw(&mut c);
+        for text in ["Salida", "Programas", "Micrófono"] {
+            assert!(says(&s, text), "{text}");
+        }
+        for (what, d) in [
+            (glyph("back"), Dial::Back),
+            (glyph("speakers"), Dial::Output(1)),
+            ("No se pudo".into(), Dial::Output(1)),
+            (glyph("microphone"), Dial::Input(0)),
+            (glyph("microphone"), Dial::HushMic),
+            ("Más ajustes de sonido".into(), Dial::Sound),
+            (glyph("settings"), Dial::Sound),
+        ] {
+            shows(&s, &what, d);
+        }
+        // Lo elegido, y lo que se pulsa abajo, van sobre una tarjeta.
+        let card = |d: Dial| {
+            let r = place(&s, d);
+            s.ops.iter().any(|o| matches!(o, Op::Rect { rect, color, .. } if *rect == r && *color == paints().card))
+        };
+        assert!(card(Dial::Output(0)) && !card(Dial::Output(1)) && card(Dial::Sound));
     }
 
     #[test]
@@ -797,6 +737,18 @@ pub(crate) mod tests {
             };
             let (x, w) = s.ops.iter().find_map(bar).unwrap_or((at.x, 0.0));
             assert_eq!(x, at.x, "lo que se pulsa es justo la barra");
+            // Todo va centrado a lo alto, y la bola, en la punta.
+            let middle = |r: &RectF| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            let round = |o: &Op| match o {
+                Op::Rect { rect, radius, .. } if *radius == 8.0 && rect.w == 16.0 && rect.h == 16.0 => {
+                    Some(middle(rect))
+                }
+                _ => None,
+            };
+            let ball = s.ops.iter().filter_map(round).find(|b| b.1 == middle(&at).1).unwrap();
+            assert!((ball.0 - x - w).abs() < 0.01, "{ball:?} {x} {w}");
+            assert!(s.ops.iter().any(|o| matches!(o, Op::Rect { rect, .. }
+                if rect.h == 6.0 && middle(rect) == middle(&at) && rect.w == at.w)));
             w / at.w * 100.0
         };
         let mut c = whole();
@@ -847,85 +799,29 @@ pub(crate) mod tests {
 
     // ------------------------------------------------------------------ teclado
 
-    /// Un centro con su último dibujo: lo que hace la ventana de verdad.
-    struct Desk {
-        c: Center,
-        s: Scene,
-        now: f64,
-        room: f32,
-        moves: bool,
-    }
-
-    impl Desk {
-        fn new(c: Center) -> Self {
-            let mut d = Desk { c, s: Scene::default(), now: 10.0, room: 900.0, moves: false };
-            d.draw();
-            d
-        }
-
-        fn draw(&mut self) -> (f32, f32) {
-            let look = paints();
-            let (room, now, moves) = (self.room, self.now, self.moves);
-            let (size, s) = self.c.draw(&Kit { look: &look, letters: &Mono, room, scale: 1.0, now, moves });
-            self.s = s;
-            size
-        }
-
-        fn key(&mut self, k: Key) -> Vec<Do> {
-            let does = self.c.key(k, self.now, self.moves);
-            self.draw();
-            does
-        }
-
-        fn wait(&mut self, seconds: f64) {
-            self.now += seconds;
-            if let Some((by, _)) = self.c.roll(self.now, 1.0) {
-                self.s.scroll(by);
-            }
-        }
-
-        /// El anillo que marca lo elegido, y lo que tiene debajo.
-        fn ring(&self) -> Option<RectF> {
-            let ring =
-                |o: &Op| if let Op::Edge { rect, line, .. } = o { (*line == 2.0).then_some(*rect) } else { None };
-            let all: Vec<RectF> = self.s.ops.iter().filter_map(ring).collect();
-            assert!(all.len() <= 1, "{all:?}");
-            all.first().copied()
-        }
-
-        fn wheel(&mut self, turns: f32, on: Dial) -> Vec<Do> {
-            let r = place(&self.s, on);
-            self.c.wheel(turns, 3.0, &self.s, (r.x + 20.0, r.y + r.h / 2.0), self.now, self.moves)
-        }
-
-        fn seen(&self, d: Dial) -> Option<RectF> {
-            self.s.hits.iter().find(|h| h.command == Command::Dial(d)).and_then(|h| h.seen())
-        }
-    }
-
     #[test]
     fn el_tabulador_pasa_por_todo() {
         let mut d = Desk::new(whole());
-        assert_eq!((d.c.focus, d.ring()), (None, None));
+        assert_eq!((d.c.hand.on, d.ring()), (None, None));
         let all = dials(&d.s);
         let mut been = vec![];
         for _ in &all {
             assert_eq!(d.key(Key::Next), []);
-            let on = d.c.focus.unwrap();
+            let on = d.c.hand.on.unwrap();
             assert!(d.ring().is_some(), "{on:?}");
             been.push(on);
         }
         assert_eq!(been, all);
         d.key(Key::Next);
-        assert_eq!(d.c.focus, Some(all[0]));
+        assert_eq!(d.c.hand.on, Some(all[0]));
         d.key(Key::Previous);
-        assert_eq!(d.c.focus, all.last().copied());
+        assert_eq!(d.c.hand.on, all.last().copied());
         // Con el ratón deja de verse, y la próxima tecla empieza otra vez.
-        assert!(d.c.unmark() && !d.c.unmark());
+        assert!(d.c.hand.leave() && !d.c.hand.leave());
         d.draw();
         assert_eq!(d.ring(), None);
         d.key(Key::Previous);
-        assert_eq!(d.c.focus, all.last().copied());
+        assert_eq!(d.c.hand.on, all.last().copied());
     }
 
     #[test]
@@ -933,7 +829,7 @@ pub(crate) mod tests {
         let mut d = Desk::new(whole());
         let mut go = |keys: &[Key]| {
             keys.iter().for_each(|k| assert_eq!(d.key(*k), []));
-            d.c.focus.unwrap()
+            d.c.hand.on.unwrap()
         };
         let (up, down, right) = (Key::Go(Dir::Up), Key::Go(Dir::Down), Key::Go(Dir::Right));
         assert_eq!(go(&[down]), Dial::Tile(Tile::Network), "la primera tecla marca lo primero");
@@ -950,11 +846,11 @@ pub(crate) mod tests {
     fn con_el_teclado_se_pulsa_y_se_abren_los_menus() {
         let mut d = Desk::new(whole());
         assert_eq!(d.key(Key::Act), [], "sin nada marcado, marca lo primero");
-        assert_eq!(d.c.focus, Some(Dial::Tile(Tile::Network)));
-        d.c.focus = Some(Dial::Tile(Tile::Dark));
+        assert_eq!(d.c.hand.on, Some(Dial::Tile(Tile::Network)));
+        d.c.hand.on = Some(Dial::Tile(Tile::Dark));
         assert_eq!(d.key(Key::Act), [Do::Run(Command::DarkMode)]);
         assert_eq!(d.key(Key::More), [Do::Menu(Dial::Tile(Tile::Dark))]);
-        assert_eq!(d.c.focus, Some(Dial::Tile(Tile::Dark)));
+        assert_eq!(d.c.hand.on, Some(Dial::Tile(Tile::Dark)));
         assert_eq!(d.key(Key::Escape), [Do::Close]);
         assert_eq!(d.key(Key::Back), []);
     }
@@ -963,7 +859,7 @@ pub(crate) mod tests {
     fn en_una_barra_las_flechas_cambian_el_valor() {
         let mut d = Desk::new(whole());
         let (left, right) = (Key::Go(Dir::Left), Key::Go(Dir::Right));
-        d.c.focus = Some(Dial::Volume);
+        d.c.hand.on = Some(Dial::Volume);
         d.c.own.volume = Some(Level { at: 40.4, muted: false });
         assert_eq!(d.key(right), [Do::Volume(42.0)]);
         assert_eq!(d.key(left), [Do::Volume(40.0)]);
@@ -972,15 +868,15 @@ pub(crate) mod tests {
         assert_eq!(d.key(Key::End), [Do::Volume(100.0)]);
         assert_eq!(d.key(right), []);
         assert_eq!(d.key(Key::Home), [Do::Volume(0.0)]);
-        assert_eq!(d.c.focus, Some(Dial::Volume));
+        assert_eq!(d.c.hand.on, Some(Dial::Volume));
         d.key(Key::Go(Dir::Up));
-        assert_eq!(d.c.focus, Some(Dial::Light));
+        assert_eq!(d.c.hand.on, Some(Dial::Light));
         assert_eq!(d.key(left), [Do::Ask(Ask::Light(55.0))]);
         d.c.click(Dial::Mixer, d.now);
         d.draw();
-        d.c.focus = Some(Dial::Voice(1));
+        d.c.hand.on = Some(Dial::Voice(1));
         assert_eq!(d.key(right), [Do::Ask(Ask::Level(Who::Voice("dos".into()), 52.0))]);
-        d.c.focus = Some(Dial::Mic);
+        d.c.hand.on = Some(Dial::Mic);
         assert_eq!(d.key(Key::PageDown), [Do::Ask(Ask::Level(Who::Mic, 70.0))]);
     }
 
@@ -988,17 +884,17 @@ pub(crate) mod tests {
     fn a_la_pagina_de_sonido_se_va_y_se_vuelve_con_el_teclado() {
         for back in [Key::Escape, Key::Back, Key::Act] {
             let mut d = Desk::new(whole());
-            d.c.focus = Some(Dial::Mixer);
+            d.c.hand.on = Some(Dial::Mixer);
             assert_eq!(d.key(Key::Act), []);
-            assert_eq!((d.c.page(), d.c.focus), (Page::Sound, Some(Dial::Back)));
+            assert_eq!((d.c.page(), d.c.hand.on), (Page::Sound, Some(Dial::Back)));
             assert_eq!(d.key(back), [], "{back:?}");
-            assert_eq!((d.c.page(), d.c.focus), (Page::Main, Some(Dial::Mixer)));
+            assert_eq!((d.c.page(), d.c.hand.on), (Page::Main, Some(Dial::Mixer)));
         }
         // Con el ratón no se marca nada.
         let mut d = Desk::new(whole());
         d.c.click(Dial::Mixer, d.now);
         d.draw();
-        assert_eq!((d.c.focus, d.ring()), (None, None));
+        assert_eq!((d.c.hand.on, d.ring()), (None, None));
         assert_eq!(d.key(Key::Escape), []);
         assert_eq!(d.c.page(), Page::Main);
     }
@@ -1021,7 +917,7 @@ pub(crate) mod tests {
                     for _ in 0..n + 3 {
                         d.key(key);
                         d.wait(1.0);
-                        let on = d.c.focus.unwrap();
+                        let on = d.c.hand.on.unwrap();
                         let (r, seen) = (place(&d.s, on), d.seen(on).unwrap_or_else(|| panic!("{room} {on:?}")));
                         assert_eq!((r.w, r.h), (seen.w, seen.h), "{room} {on:?}: entero");
                     }
@@ -1036,9 +932,9 @@ pub(crate) mod tests {
         d.key(Key::End);
         d.key(Key::Previous);
         assert!(d.c.roll(d.now, 1.0).is_some_and(|r| r.0 > 100.0));
-        d.c.focus = Some(Dial::Output(1));
+        d.c.hand.on = Some(Dial::Output(1));
         d.key(Key::Go(Dir::Up));
-        assert_eq!((d.c.focus, d.c.roll(d.now, 1.0)), (Some(Dial::Output(0)), Some((0.0, false))));
+        assert_eq!((d.c.hand.on, d.c.roll(d.now, 1.0)), (Some(Dial::Output(0)), Some((0.0, false))));
     }
 
     #[test]
@@ -1060,17 +956,17 @@ pub(crate) mod tests {
             (Dial::Back, Some(Dial::Back)),
         ] {
             d.c.hear(Tell::Sound(noisy()), d.now);
-            d.c.focus = Some(was);
+            d.c.hand.on = Some(was);
             d.c.hear(Tell::Sound(s.clone()), d.now);
-            assert_eq!(d.c.focus, is, "{was:?}");
+            assert_eq!(d.c.hand.on, is, "{was:?}");
         }
         // Si lo marcado ya no está, se empieza por lo primero.
         d.draw();
-        d.c.focus = Some(Dial::Mic);
+        d.c.hand.on = Some(Dial::Mic);
         d.c.hear(Tell::Sound(Sound::default()), d.now);
         d.draw();
         d.key(Key::Next);
-        assert_eq!(d.c.focus, Some(Dial::Back));
+        assert_eq!(d.c.hand.on, Some(Dial::Back));
     }
 
     // ------------------------------------------------------------ ratón y rueda
@@ -1153,7 +1049,7 @@ pub(crate) mod tests {
     #[test]
     fn los_cambios_se_ven_poco_a_poco() {
         let mut d = Desk::new(with(&[Tile::Dark, Tile::Night]));
-        let red = |d: &Desk| {
+        let red = |d: &Desk<Center>| {
             let at = place(&d.s, Dial::Tile(Tile::Night));
             let is =
                 |o: &Op| if let Op::Rect { rect, color, .. } = o { (*rect == at).then_some(color.r) } else { None };
@@ -1229,7 +1125,7 @@ pub(crate) mod tests {
         assert!(sound.contains(&Dial::Back) && !main.contains(&Dial::Back));
         assert!(sound.iter().all(|s| !main.contains(s)), "lo que se va no se puede pulsar");
         // A medias se ven las dos, y la que llega, corrida hacia el lado del que viene.
-        let title = |d: &Desk| texts(&d.s).into_iter().find(|t| t.0 == "Sonido").map(|t| t.1.x);
+        let title = |d: &Desk<Center>| texts(&d.s).into_iter().find(|t| t.0 == "Sonido").map(|t| t.1.x);
         d.wait(f64::from(TURN) * 0.1);
         assert_eq!(d.draw(), size);
         let from = title(&d).unwrap();

@@ -2,8 +2,12 @@
 //! recibe lo que hay que enseñar y devuelve un dibujo y su tamaño, en puntos. El de
 //! inicio está en [`crate::start`].
 
+use crate::center::{Dial, Do, Tell};
 use crate::command::{Command, Media};
 use crate::dates::days_in;
+use crate::menu::Item;
+use crate::reach::{Hand, Key};
+use crate::roll::Roll;
 use crate::template::Time;
 use crate::ui::{Align, Color, Font, Measure, Op, RectF, Scene};
 
@@ -195,6 +199,120 @@ pub struct Kit<'a> {
     pub now: f64,
     /// Con animaciones.
     pub moves: bool,
+}
+
+/// Un panel que se usa con el ratón y con el teclado. La ventana que lo enseña le cuenta lo que pasa y
+/// hace lo que le devuelve.
+pub trait Board {
+    /// El panel y lo que mide.
+    fn draw(&mut self, k: &Kit) -> ((f32, f32), Scene);
+
+    /// Lo que se acaba de oír del otro proceso.
+    fn hear(&mut self, t: Tell, now: f64);
+
+    /// Lo que hace un clic, o Intro.
+    fn click(&mut self, d: Dial, now: f64) -> Vec<Do>;
+
+    /// Lo demás que se puede hacer con algo.
+    fn menu(&self, d: Dial, now: f64) -> Vec<Item<Do>>;
+
+    /// Lo que hace una tecla.
+    fn key(&mut self, k: Key, now: f64, moves: bool) -> Vec<Do>;
+
+    /// Lo que hace la rueda ahí. `lines` es lo que Windows dice que mueve cada muesca.
+    fn wheel(&mut self, turns: f32, lines: f32, s: &Scene, at: (f32, f32), now: f64, moves: bool) -> Vec<Do>;
+
+    /// Lo que tiene marcado el teclado.
+    fn hand(&mut self) -> &mut Hand;
+
+    /// La lista que se desplaza.
+    fn list(&mut self) -> &mut Roll;
+
+    /// Hay algo a medias: hay que volver a dibujar en el próximo cuadro.
+    fn stirs(&self) -> bool;
+
+    /// Algo se va a pedir, desde aquí o desde un menú.
+    fn choose(&mut self, _d: &Do, _now: f64) {}
+
+    /// El botón del ratón baja ahí. Devuelve si es para arrastrar algo.
+    fn grab(&mut self, s: &Scene, at: (f32, f32), now: f64, moves: bool) -> bool {
+        self.list().grab(s, at, now, moves)
+    }
+
+    /// El puntero va por ahí con el botón pulsado.
+    fn drag(&mut self, s: &Scene, at: (f32, f32), now: f64) {
+        self.list().drag(s, at, now);
+    }
+
+    /// Se suelta el botón. Devuelve si se estaba arrastrando algo: entonces no es un clic.
+    fn release(&mut self, _now: f64) -> bool {
+        self.list().release()
+    }
+
+    /// Un cuadro.
+    fn step(&mut self, _now: f64) -> Vec<Do> {
+        vec![]
+    }
+
+    /// Por dónde va la lista, si se está moviendo, y si aún le queda. Para esto no hace falta volver
+    /// a dibujar.
+    fn roll(&mut self, now: f64, scale: f32) -> Option<(f32, bool)> {
+        self.list().step(now, scale)
+    }
+}
+
+/// Con qué se escribe una página de un panel.
+pub(crate) struct Pen<'a> {
+    pub s: Scene,
+    pub k: &'a Kit<'a>,
+    /// Lo que tiene marcado el teclado.
+    pub focus: Option<Dial>,
+    pub spanish: bool,
+}
+
+impl Pen<'_> {
+    pub fn tr(&self, es: &'static str, en: &'static str) -> &'static str {
+        if self.spanish { es } else { en }
+    }
+
+    pub fn text(&mut self, r: RectF, text: impl Into<String>, (size, weight): (f32, u16), color: Color, align: Align) {
+        self.s.text(r, text, &self.k.look.font(size, weight), color, align);
+    }
+
+    pub fn icon(&mut self, r: RectF, name: &str, size: f32, color: Color) {
+        self.s.text(r, glyph(name), &self.k.look.symbols(size), color, Align::Center);
+    }
+
+    /// Algo que se pulsa. Lo que lleve va después.
+    pub fn dial(&mut self, r: RectF, radius: f32, d: Dial) {
+        self.s.click(r, radius, Command::Dial(d));
+        self.ring(r, radius, d);
+    }
+
+    /// Por dónde va el dibujo, para [`Pen::fade`].
+    pub fn mark(&self) -> (usize, usize) {
+        (self.s.ops.len(), self.s.hits.len())
+    }
+
+    /// Una fila que aparece o se va: lo que se ha dibujado desde ahí. Hasta que no tiene la mitad de su
+    /// sitio no se ve, para no pisar a la siguiente; y si se está yendo, no se puede pulsar.
+    pub fn fade(&mut self, from: (usize, usize), grown: f32, stays: bool) {
+        if grown <= 0.5 {
+            self.s.ops.truncate(from.0);
+        } else if grown < 1.0 {
+            self.s.ops[from.0..].iter_mut().for_each(|o| o.drift(0.0, 2.0 * grown - 1.0));
+        }
+        if grown <= 0.5 || !stays {
+            self.s.hits.truncate(from.1);
+        }
+    }
+
+    /// La marca del teclado.
+    pub fn ring(&mut self, r: RectF, radius: f32, d: Dial) {
+        if self.focus == Some(d) {
+            self.s.edge(r, radius, 2.0, [self.k.look.ink(); 4]);
+        }
+    }
 }
 
 const SIDE: f32 = 18.0;
@@ -589,6 +707,115 @@ pub(crate) mod tests {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Un aspecto con un color distinto en cada cosa.
+    pub fn paints() -> Look {
+        let c = |r, a| Color { r, g: 0, b: 0, a };
+        Look {
+            background: c(10, 255),
+            card: c(20, 255),
+            text: c(200, 255),
+            dim: c(90, 255),
+            accent: c(150, 255),
+            ..look()
+        }
+    }
+
+    pub fn texts(s: &Scene) -> Vec<(String, RectF)> {
+        let text = |o: &Op| if let Op::Text { rect, text, .. } = o { Some((text.clone(), *rect)) } else { None };
+        s.ops.iter().filter_map(text).collect()
+    }
+
+    pub fn says(s: &Scene, what: &str) -> bool {
+        texts(s).iter().any(|t| t.0 == what)
+    }
+
+    pub fn dials(s: &Scene) -> Vec<Dial> {
+        let dial = |c: &Command| if let Command::Dial(d) = c { Some(*d) } else { None };
+        s.hits.iter().filter_map(|h| dial(&h.command)).collect()
+    }
+
+    pub fn place(s: &Scene, d: Dial) -> RectF {
+        s.hits.iter().find(|h| h.command == Command::Dial(d)).unwrap_or_else(|| panic!("{d:?}")).rect
+    }
+
+    pub fn within(a: &RectF, b: &RectF) -> bool {
+        a.x >= b.x && a.y >= b.y && a.right() <= b.right() && a.bottom() <= b.bottom()
+    }
+
+    /// Nada se sale, ningún texto tapa a otro y lo que se pulsa no se pisa, salvo lo que está dentro
+    /// de un botón.
+    pub fn tidy(size: (f32, f32), s: &Scene) {
+        inside(size, s);
+        let all = texts(s);
+        for (i, (a, ra)) in all.iter().enumerate() {
+            for (b, rb) in &all[i + 1..] {
+                assert!(!ra.meets(rb) || ra.area() == 0.0 || rb.area() == 0.0, "«{a}» {ra:?} y «{b}» {rb:?}");
+            }
+        }
+        for (i, a) in s.hits.iter().enumerate() {
+            for b in &s.hits[i + 1..] {
+                let (Some(ra), Some(rb)) = (a.seen(), b.seen()) else { continue };
+                assert!(!ra.meets(&rb) || within(&rb, &ra), "{:?} y {:?}", a.command, b.command);
+            }
+        }
+    }
+
+    /// Un panel con su último dibujo: lo que hace la ventana de verdad.
+    pub struct Desk<B> {
+        pub c: B,
+        pub s: Scene,
+        pub now: f64,
+        pub room: f32,
+        pub moves: bool,
+    }
+
+    impl<B: Board> Desk<B> {
+        pub fn new(c: B) -> Self {
+            let mut d = Desk { c, s: Scene::default(), now: 10.0, room: 900.0, moves: false };
+            d.draw();
+            d
+        }
+
+        pub fn draw(&mut self) -> (f32, f32) {
+            let look = paints();
+            let (room, now, moves) = (self.room, self.now, self.moves);
+            let (size, s) = self.c.draw(&Kit { look: &look, letters: &Mono, room, scale: 1.0, now, moves });
+            self.s = s;
+            size
+        }
+
+        pub fn key(&mut self, k: Key) -> Vec<Do> {
+            let does = self.c.key(k, self.now, self.moves);
+            self.draw();
+            does
+        }
+
+        pub fn wait(&mut self, seconds: f64) {
+            self.now += seconds;
+            if let Some((by, _)) = self.c.roll(self.now, 1.0) {
+                self.s.scroll(by);
+            }
+        }
+
+        /// El anillo que marca lo elegido, y lo que tiene debajo.
+        pub fn ring(&self) -> Option<RectF> {
+            let ring =
+                |o: &Op| if let Op::Edge { rect, line, .. } = o { (*line == 2.0).then_some(*rect) } else { None };
+            let all: Vec<RectF> = self.s.ops.iter().filter_map(ring).collect();
+            assert!(all.len() <= 1, "{all:?}");
+            all.first().copied()
+        }
+
+        pub fn wheel(&mut self, turns: f32, on: Dial) -> Vec<Do> {
+            let r = place(&self.s, on);
+            self.c.wheel(turns, 3.0, &self.s, (r.x + 20.0, r.y + r.h / 2.0), self.now, self.moves)
+        }
+
+        pub fn seen(&self, d: Dial) -> Option<RectF> {
+            self.s.hits.iter().find(|h| h.command == Command::Dial(d)).and_then(|h| h.seen())
         }
     }
 

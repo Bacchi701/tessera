@@ -1,6 +1,7 @@
 //! Disposición de barra y widgets. Convierte un árbol declarativo en una lista
 //! de dibujo; si la lista no cambia respecto a la anterior no se repinta nada.
 
+use crate::center::Dial;
 use crate::command::Command;
 use crate::template::{Snapshot, Source, Template};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -396,6 +397,11 @@ pub struct Hit {
 }
 
 impl Hit {
+    /// Lo que es, si es de un panel.
+    pub fn dial(&self) -> Option<Dial> {
+        if let Command::Dial(d) = self.command { Some(d) } else { None }
+    }
+
     /// Dónde se ve en la superficie, si se ve.
     pub fn seen(&self) -> Option<RectF> {
         self.within.map_or(Some(self.rect), |s| s.seen(&self.rect))
@@ -914,16 +920,57 @@ pub fn bar(zones: &[Node; 3], area: RectF, island: Option<Island>, d: &Data, m: 
     }
 }
 
+/// Parte un texto por sus saltos de línea y por las palabras o, si una no cabe entera, por donde toque.
+/// Lo que pase de `most` renglones no se dice, ni se mide.
+pub fn rows(text: &str, wide: f32, font: &Font, m: &dyn Measure, most: usize) -> Vec<String> {
+    let fits = |t: &str| m.text(t, font).0 <= wide;
+    let (mut out, mut now) = (vec![], String::new());
+    for line in text.lines() {
+        for word in line.split_whitespace() {
+            let gap = if now.is_empty() { "" } else { " " };
+            if fits(&format!("{now}{gap}{word}")) {
+                now = format!("{now}{gap}{word}");
+                continue;
+            }
+            if !now.is_empty() {
+                out.push(std::mem::take(&mut now));
+            }
+            for c in word.chars() {
+                if !now.is_empty() && !fits(&format!("{now}{c}")) {
+                    out.push(std::mem::take(&mut now));
+                }
+                now.push(c);
+                if out.len() > most {
+                    break;
+                }
+            }
+            if out.len() > most {
+                break;
+            }
+        }
+        if !now.is_empty() {
+            out.push(std::mem::take(&mut now));
+        }
+        if out.len() > most {
+            break;
+        }
+    }
+    if out.len() > most {
+        out.truncate(most);
+        let last = &mut out[most - 1];
+        last.push('…');
+        while !fits(last) && last.chars().count() > 2 {
+            last.truncate(last.trim_end_matches('…').char_indices().next_back().map_or(0, |(i, _)| i));
+            last.push('…');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct Mono;
-    impl Measure for Mono {
-        fn text(&self, t: &str, f: &Font) -> (f32, f32) {
-            (t.chars().count() as f32 * f.size * 0.5, f.size)
-        }
-    }
+    use crate::panels::tests::Mono;
 
     fn node(kind: Kind) -> Node {
         Node {
@@ -1252,5 +1299,46 @@ mod tests {
         assert_eq!(d.history[&Source::Cpu].len(), HISTORY);
         d.record(&BTreeSet::new());
         assert!(d.history.is_empty());
+    }
+
+    #[test]
+    fn se_parte_por_las_palabras() {
+        let font = Font::new("x", 20.0, 400);
+        let rows = |t: &str, wide: f32, most: usize| rows(t, wide * 10.0, &font, &Mono, most);
+        assert_eq!(rows("uno dos tres", 8.0, 9), ["uno dos", "tres"]);
+        assert_eq!(rows("uno dos tres", 7.0, 9), ["uno dos", "tres"]);
+        assert_eq!(rows("uno dos tres", 6.0, 9), ["uno", "dos", "tres"]);
+        assert_eq!(rows("abcdefgh ij", 3.0, 9), ["abc", "def", "gh", "ij"]);
+        assert_eq!(rows("a bcdef", 3.0, 9), ["a", "bcd", "ef"]);
+        assert_eq!(rows("uno dos tres", 4.0, 2), ["uno", "dos…"]);
+        assert_eq!(rows("uno dos tres", 3.0, 2), ["uno", "do…"]);
+        assert_eq!(rows("uno dos", 3.0, 2), ["uno", "dos"]);
+        assert_eq!(rows("  ", 3.0, 2), Vec::<String>::new());
+        assert_eq!(rows("ab", 0.0, 9), ["a", "b"]);
+    }
+
+    #[test]
+    fn cada_salto_de_linea_empieza_un_renglon() {
+        let font = Font::new("x", 20.0, 400);
+        let rows = |t: &str, wide: f32, most: usize| rows(t, wide * 10.0, &font, &Mono, most);
+        assert_eq!(rows("uno\r\ndos\n\n tres cuatro\n", 12.0, 9), ["uno", "dos", "tres cuatro"]);
+        assert_eq!(rows("uno dos\ntres", 5.0, 9), ["uno", "dos", "tres"]);
+        assert_eq!(rows("uno\ndos\ntres", 12.0, 2), ["uno", "dos…"]);
+    }
+
+    #[test]
+    fn un_texto_larguisimo_no_cuesta_mas_que_lo_que_se_ve() {
+        struct Counted(std::cell::Cell<usize>);
+        impl Measure for Counted {
+            fn text(&self, t: &str, f: &Font) -> (f32, f32) {
+                self.0.set(self.0.get() + 1);
+                Mono.text(t, f)
+            }
+        }
+        for text in ["palabra ".repeat(100_000), "x".repeat(100_000), "renglón\n".repeat(100_000)] {
+            let m = Counted(Default::default());
+            assert_eq!(rows(&text, 200.0, &Font::new("x", 20.0, 400), &m, 3).len(), 3);
+            assert!(m.0.get() < 200, "{}", m.0.get());
+        }
     }
 }

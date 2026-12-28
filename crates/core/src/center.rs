@@ -4,14 +4,16 @@
 //! Lo que carga componentes pesados de Windows lo hace otro proceso, mientras el panel está
 //! abierto: se le pide con [`Ask`] y cuenta con [`Tell`] lo que hay y lo que cambia.
 
-use crate::center_view::{Spot, Stage};
+use crate::center_view::Stage;
 use crate::command::{Command, Media};
 use crate::geom::Dir;
 use crate::layout::Layout;
 use crate::menu::Item;
-use crate::reach::Walk;
-use crate::roll::{GLIDE, Roll};
-use crate::ui::{RectF, Scene};
+use crate::notices::{Note, Notice};
+use crate::panels::{Board, Kit};
+use crate::reach::{Hand, Key};
+use crate::roll::Roll;
+use crate::ui::Scene;
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -135,6 +137,8 @@ pub enum Dial {
     /// La configuración de sonido y la de Windows.
     Sound,
     Settings,
+    /// Lo del panel de los avisos.
+    Note(Note),
 }
 
 /// El modo de energía de Windows.
@@ -294,6 +298,8 @@ pub enum Ask {
     Input(String),
     /// A lo que suena.
     Media(Media),
+    /// Quitar esos avisos.
+    Dismiss(Vec<u32>),
 }
 
 /// Lo que cuenta.
@@ -310,6 +316,8 @@ pub enum Tell {
     Light(Option<f32>),
     Sound(Sound),
     Playing(Option<Playing>),
+    /// Los avisos que hay. Ninguno si Windows no deja leerlos.
+    Notices(Option<Vec<Notice>>),
     /// Eso no se pudo hacer.
     Failed(Ask),
 }
@@ -353,28 +361,12 @@ pub enum Do {
     Menu(Dial),
     /// Los botones que se quieren.
     Tiles(Vec<Tile>),
+    /// Lo mismo que pulsar eso en los avisos.
+    Note(Note),
     /// El volumen general, de 0 a 100.
     Volume(f32),
     /// Cerrar el panel.
     Close,
-}
-
-/// Una tecla, por lo que hace aquí.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key {
-    Go(Dir),
-    /// Lo que va después y lo que va antes.
-    Next,
-    Previous,
-    /// Pulsar lo marcado, y abrir su menú.
-    Act,
-    More,
-    Escape,
-    Back,
-    Home,
-    End,
-    PageUp,
-    PageDown,
 }
 
 /// Cómo está un botón.
@@ -429,14 +421,10 @@ pub struct Center {
     pulled: Option<(Bar, f32)>,
     /// Dónde empieza y lo que mide esa barra.
     track: (f32, f32),
-    /// Se arrastra la marca de la lista.
-    gripped: bool,
     /// La carátula de lo que suena, si se tiene ya.
     pub cover: Option<u64>,
-    /// Lo que tiene elegido el teclado, y todo lo que puede elegir según el último dibujo.
-    pub(crate) focus: Option<Dial>,
-    pub(crate) spots: Vec<Spot>,
-    walk: Walk,
+    /// Lo que tiene marcado el teclado.
+    pub hand: Hand,
     pub(crate) stage: Stage,
 }
 
@@ -497,11 +485,8 @@ impl Center {
             held: None,
             pulled: None,
             track: (0.0, 1.0),
-            gripped: false,
             cover: None,
-            focus: None,
-            spots: vec![],
-            walk: Walk::default(),
+            hand: Hand::default(),
             stage: Stage::default(),
         }
     }
@@ -639,144 +624,9 @@ impl Center {
         self.pulled = self.held.clone().map(|b| (b, along)).or(self.pulled.take());
     }
 
-    /// Se suelta el botón. Devuelve si se estaba arrastrando algo.
-    pub fn release(&mut self, now: f64) -> bool {
-        if std::mem::take(&mut self.gripped) {
-            return true;
-        }
-        let Some(b) = self.held.take() else { return false };
-        // Desde ahora cuenta lo que tarda en hacerse caso a lo que llega.
-        for (a, at) in &mut self.wishes {
-            let same = match a {
-                Ask::Light(_) => b == Bar::Light,
-                Ask::Level(who, _) => b == Bar::Of(who.clone()),
-                _ => false,
-            };
-            if same {
-                *at = now;
-            }
-        }
-        true
-    }
-
     /// Se está arrastrando una barra.
     pub fn held(&self) -> bool {
         self.held.is_some()
-    }
-
-    /// Un cuadro. Lo que se arrastra se pide una vez en cada uno y no con cada aviso del ratón, que
-    /// con algunos son mil por segundo.
-    pub fn step(&mut self, now: f64) -> Vec<Do> {
-        match self.pulled.take() {
-            Some((b, along)) => self.turn(&b, along * 100.0, now),
-            None => vec![],
-        }
-    }
-
-    /// La rueda: desplaza la lista que tenga debajo y, si no hay ninguna, cambia el brillo o el
-    /// volumen.
-    pub fn wheel(&mut self, turns: f32, lines: f32, s: &Scene, at: (f32, f32), now: f64, moves: bool) -> Vec<Do> {
-        let list = s.hits.iter().find_map(|h| h.within).filter(|l| l.long > l.clip.h);
-        if self.page == Page::Sound || list.is_some_and(|l| l.clip.contains(at.0, at.1)) {
-            self.list().wheel(turns, lines, now, moves);
-            return vec![];
-        }
-        let over = s.at(at.0, at.1).map(|i| &s.hits[i].command);
-        let light = over == Some(&Command::Dial(Dial::Light));
-        let (bar, by) = if light { (Bar::Light, 5.0) } else { (Bar::Volume, 2.0) };
-        let Some(is) = self.shows(&bar, now) else { return vec![] };
-        self.turn(&bar, is.at + turns * by, now)
-    }
-
-    /// El botón del ratón baja ahí. Devuelve si es para arrastrar algo: una barra o la marca de la
-    /// lista.
-    pub fn grab(&mut self, s: &Scene, at: (f32, f32), now: f64, moves: bool) -> bool {
-        let Some(h) = s.at(at.0, at.1).map(|i| &s.hits[i]) else { return false };
-        match h.command {
-            Command::Scrollbar => {
-                self.gripped = true;
-                let to = s.scrolled_to(at.1).unwrap_or_default();
-                self.list().go(to, now, if moves { GLIDE / 2.0 } else { 0.0 });
-                true
-            }
-            Command::Dial(d) => {
-                self.track = (h.rect.x, h.rect.w.max(1.0));
-                self.press(d, (at.0 - self.track.0) / self.track.1, now)
-            }
-            _ => false,
-        }
-    }
-
-    /// El puntero va por ahí con el botón pulsado.
-    pub fn drag(&mut self, s: &Scene, at: (f32, f32), now: f64) {
-        if self.gripped {
-            let to = s.scrolled_to(at.1).unwrap_or_default();
-            self.list().go(to, now, 0.0);
-        } else if self.held.is_some() {
-            self.pull((at.0 - self.track.0) / self.track.1);
-        }
-    }
-
-    /// La lista de la página que se ve.
-    fn list(&mut self) -> &mut Roll {
-        match self.page {
-            Page::Main => &mut self.stage.tiles,
-            Page::Sound => &mut self.stage.sound,
-        }
-    }
-
-    /// Por dónde va la lista, si se está moviendo, y si aún le queda. Para esto no hace falta volver
-    /// a dibujar.
-    pub fn roll(&mut self, now: f64, scale: f32) -> Option<(f32, bool)> {
-        self.list().step(now, scale)
-    }
-
-    /// Hay algo a medias: hay que volver a dibujar en el próximo cuadro.
-    pub fn stirs(&self) -> bool {
-        self.pulled.is_some() || self.stage.moving
-    }
-
-    /// Lo que hace una tecla: moverse por lo que hay, pulsarlo o cambiar la barra que esté marcada.
-    pub fn key(&mut self, k: Key, now: f64, moves: bool) -> Vec<Do> {
-        let sound = self.page == Page::Sound;
-        match (k, self.focus) {
-            (Key::Escape | Key::Back, _) if sound => {
-                (self.page, self.focus) = (Page::Main, Some(Dial::Mixer));
-                return vec![];
-            }
-            (Key::Escape, _) => return vec![Do::Close],
-            (Key::Back, _) => return vec![],
-            (Key::More, Some(d)) => return vec![Do::Menu(d)],
-            (Key::Act, Some(d)) => {
-                let does = self.click(d, now);
-                if sound != (self.page == Page::Sound) {
-                    self.focus = Some(if sound { Dial::Mixer } else { Dial::Back });
-                }
-                return does;
-            }
-            _ => {}
-        }
-        if let Some(does) = self.focus.and_then(|d| self.nudge(d, k, now)) {
-            return does;
-        }
-        let Some(last) = self.spots.len().checked_sub(1) else { return vec![] };
-        let at = self.focus.and_then(|d| self.spots.iter().position(|s| s.dial == d));
-        let to = match (k, at) {
-            (Key::Go(to), Some(i)) => {
-                let places: Vec<RectF> = self.spots.iter().map(|s| s.rect).collect();
-                let next = self.walk.go(&places, i, to).unwrap_or(i);
-                self.mark(next, now, moves);
-                return vec![];
-            }
-            (Key::Next, Some(i)) if i < last => i + 1,
-            (Key::Previous, Some(i)) if i > 0 => i - 1,
-            (Key::Previous | Key::End, _) => last,
-            (Key::PageUp | Key::PageDown, Some(i)) => i,
-            _ => 0,
-        };
-        self.walk = Walk::default();
-        self.mark(to, now, moves);
-        vec![]
     }
 
     /// Con una barra marcada, lo que cambian las teclas.
@@ -794,24 +644,6 @@ impl Center {
             _ => return None,
         };
         Some(self.turn(&bar, to.round(), now))
-    }
-
-    /// Marca uno y mueve la lista lo justo para que se vea.
-    fn mark(&mut self, i: usize, now: f64, moves: bool) {
-        let Some(s) = self.spots.get(i).copied() else { return };
-        self.focus = Some(s.dial);
-        let Some(clip) = s.clip else { return };
-        // Al llegar a una punta se ve también lo que no se puede marcar, como los títulos.
-        let listed = |all: &[Spot]| all.iter().any(|s| s.clip.is_some());
-        let top = if listed(&self.spots[..i]) { s.rect.y - clip.y } else { 0.0 };
-        let bottom = if listed(&self.spots[i + 1..]) { s.rect.bottom() - clip.y } else { f32::INFINITY };
-        self.list().reveal(top, bottom, now, moves);
-    }
-
-    /// Se usa el ratón: deja de verse la marca del teclado. Devuelve si la había.
-    pub fn unmark(&mut self) -> bool {
-        self.walk = Walk::default();
-        self.focus.take().is_some()
     }
 
     /// Los botones que se ven, en su orden. Los que este equipo no tiene no están.
@@ -903,42 +735,6 @@ impl Center {
         }
     }
 
-    /// Lo que se acaba de oír del otro proceso.
-    pub fn hear(&mut self, t: Tell, now: f64) {
-        match t {
-            Tell::Net(n) => self.known.net = Some(n),
-            Tell::Radios(r) => self.known.radios = r,
-            Tell::Energy(e) => self.known.energy = e,
-            Tell::Night(on) => self.known.night = on,
-            Tell::Light(at) => self.known.light = at,
-            Tell::Sound(s) => {
-                self.focus = self.focus.and_then(|d| follow(d, &self.known.sound, &s));
-                self.known.sound = s;
-            }
-            Tell::Playing(p) => self.known.playing = p,
-            Tell::Failed(a) => {
-                self.wishes.retain(|(w, _)| !alike(w, &a));
-                self.failed = Some((a, now));
-            }
-        }
-        // Lo que ya está como se pidió deja de esperarse.
-        let k = &self.known;
-        self.wishes.retain(|(w, _)| match w {
-            Ask::Wifi(on) => k.radios.wifi != Some(*on),
-            Ask::Bluetooth(on) => k.radios.bluetooth != Some(*on),
-            Ask::Airplane(on) => k.radios.airplane() != Some(*on),
-            Ask::Energy(e) => k.energy != Some(*e),
-            Ask::Night(on) => k.night != Some(*on),
-            Ask::Output(id) => k.sound.outputs.iter().any(|d| d.id == *id && !d.chosen),
-            Ask::Input(id) => k.sound.inputs.iter().any(|d| d.id == *id && !d.chosen),
-            Ask::Hush(Who::Mic, on) => k.sound.mic.is_some_and(|m| m.muted != *on),
-            Ask::Hush(Who::Voice(key), on) => k.sound.voices.iter().any(|v| v.key == *key && v.level.muted != *on),
-            // Lo que cuentan de una barra puede ser de por donde ha pasado: se espera un rato.
-            Ask::Light(_) | Ask::Level(..) => true,
-            Ask::Project(_) | Ask::Media(_) => false,
-        });
-    }
-
     /// El botón en el que se cuenta cómo fue algo que se pidió. Lo de las radios, si no tienen el
     /// suyo, en el de la red, que es de donde sale su menú.
     fn whose(&self, a: &Ask) -> Option<Tile> {
@@ -953,51 +749,6 @@ impl Center {
         };
         let network = matches!(own, Tile::Wifi | Tile::Airplane).then_some(Tile::Network);
         [Some(own), network].into_iter().flatten().find(|t| self.tiles.contains(t))
-    }
-
-    /// Lo que hace un clic, o Intro.
-    pub fn click(&mut self, d: Dial, now: f64) -> Vec<Do> {
-        let does = match d {
-            Dial::Tile(tile) => self.does(tile, now),
-            Dial::More(_) => Do::Menu(d),
-            Dial::Mixer | Dial::Back => {
-                self.page = if d == Dial::Mixer { Page::Sound } else { Page::Main };
-                return vec![];
-            }
-            Dial::Mute => Do::Run(Command::Mute),
-            Dial::Hush(_) | Dial::HushMic => match (self.bar(d), self.level(d, now)) {
-                (Some(Bar::Of(who)), Some(is)) => Do::Ask(Ask::Hush(who, !is.muted)),
-                _ => return vec![],
-            },
-            Dial::Output(i) => match self.outputs(now).get(i).filter(|d| !d.chosen) {
-                Some(d) => Do::Ask(Ask::Output(d.id.clone())),
-                None => return vec![],
-            },
-            Dial::Input(i) => match self.inputs(now).get(i).filter(|d| !d.chosen) {
-                Some(d) => Do::Ask(Ask::Input(d.id.clone())),
-                None => return vec![],
-            },
-            Dial::Media(what) => Do::Ask(Ask::Media(what)),
-            Dial::Tasks => Do::Tool(TASKS),
-            Dial::Battery => open("ms-settings:powersleep"),
-            Dial::Sound => open("ms-settings:sound"),
-            Dial::Settings => open("ms-settings:"),
-            Dial::Volume | Dial::Light | Dial::Voice(_) | Dial::Mic => return vec![],
-        };
-        self.choose(&does, now);
-        vec![does]
-    }
-
-    /// Algo se va a pedir, desde aquí o desde un menú: se enseña como si ya estuviera hecho.
-    pub fn choose(&mut self, d: &Do, now: f64) {
-        let Do::Ask(a) = d else { return };
-        self.wishes.retain(|(w, _)| !alike(w, a));
-        self.wishes.push((a.clone(), now));
-        // Al intentarlo otra vez, o al pedir otra cosa al mismo botón, deja de decirse que no se pudo.
-        let same = |f: &Ask| alike(f, a) || self.whose(f).is_some_and(|t| Some(t) == self.whose(a));
-        if self.failed.as_ref().is_some_and(|(f, _)| same(f)) {
-            self.failed = None;
-        }
     }
 
     fn does(&self, tile: Tile, now: f64) -> Do {
@@ -1053,10 +804,108 @@ impl Center {
             _ => vec![],
         }
     }
+}
 
-    /// Lo demás que se puede hacer con algo. Con el clic derecho en un botón, también elegir cuáles
-    /// salen. Lo del mosaico lo pone Tessera, que es de quien es.
-    pub fn menu(&self, d: Dial, now: f64) -> Vec<Item<Do>> {
+impl Board for Center {
+    fn draw(&mut self, k: &Kit) -> ((f32, f32), Scene) {
+        self.show(k)
+    }
+
+    fn hand(&mut self) -> &mut Hand {
+        &mut self.hand
+    }
+
+    /// La lista de la página que se ve.
+    fn list(&mut self) -> &mut Roll {
+        match self.page {
+            Page::Main => &mut self.stage.tiles,
+            Page::Sound => &mut self.stage.sound,
+        }
+    }
+
+    fn hear(&mut self, t: Tell, now: f64) {
+        match t {
+            Tell::Net(n) => self.known.net = Some(n),
+            Tell::Radios(r) => self.known.radios = r,
+            Tell::Energy(e) => self.known.energy = e,
+            Tell::Night(on) => self.known.night = on,
+            Tell::Light(at) => self.known.light = at,
+            Tell::Sound(s) => {
+                self.hand.on = self.hand.on.and_then(|d| follow(d, &self.known.sound, &s));
+                self.known.sound = s;
+            }
+            Tell::Playing(p) => self.known.playing = p,
+            Tell::Notices(_) => return,
+            Tell::Failed(a) => {
+                self.wishes.retain(|(w, _)| !alike(w, &a));
+                self.failed = Some((a, now));
+            }
+        }
+        // Lo que ya está como se pidió deja de esperarse.
+        let k = &self.known;
+        self.wishes.retain(|(w, _)| match w {
+            Ask::Wifi(on) => k.radios.wifi != Some(*on),
+            Ask::Bluetooth(on) => k.radios.bluetooth != Some(*on),
+            Ask::Airplane(on) => k.radios.airplane() != Some(*on),
+            Ask::Energy(e) => k.energy != Some(*e),
+            Ask::Night(on) => k.night != Some(*on),
+            Ask::Output(id) => k.sound.outputs.iter().any(|d| d.id == *id && !d.chosen),
+            Ask::Input(id) => k.sound.inputs.iter().any(|d| d.id == *id && !d.chosen),
+            Ask::Hush(Who::Mic, on) => k.sound.mic.is_some_and(|m| m.muted != *on),
+            Ask::Hush(Who::Voice(key), on) => k.sound.voices.iter().any(|v| v.key == *key && v.level.muted != *on),
+            // Lo que cuentan de una barra puede ser de por donde ha pasado: se espera un rato.
+            Ask::Light(_) | Ask::Level(..) => true,
+            Ask::Project(_) | Ask::Media(_) | Ask::Dismiss(_) => false,
+        });
+    }
+
+    fn click(&mut self, d: Dial, now: f64) -> Vec<Do> {
+        let does = match d {
+            Dial::Tile(tile) => self.does(tile, now),
+            Dial::More(_) => Do::Menu(d),
+            Dial::Mixer | Dial::Back => {
+                self.page = if d == Dial::Mixer { Page::Sound } else { Page::Main };
+                return vec![];
+            }
+            Dial::Mute => Do::Run(Command::Mute),
+            Dial::Hush(_) | Dial::HushMic => match (self.bar(d), self.level(d, now)) {
+                (Some(Bar::Of(who)), Some(is)) => Do::Ask(Ask::Hush(who, !is.muted)),
+                _ => return vec![],
+            },
+            Dial::Output(i) => match self.outputs(now).get(i).filter(|d| !d.chosen) {
+                Some(d) => Do::Ask(Ask::Output(d.id.clone())),
+                None => return vec![],
+            },
+            Dial::Input(i) => match self.inputs(now).get(i).filter(|d| !d.chosen) {
+                Some(d) => Do::Ask(Ask::Input(d.id.clone())),
+                None => return vec![],
+            },
+            Dial::Media(what) => Do::Ask(Ask::Media(what)),
+            Dial::Tasks => Do::Tool(TASKS),
+            Dial::Battery => open("ms-settings:powersleep"),
+            Dial::Sound => open("ms-settings:sound"),
+            Dial::Settings => open("ms-settings:"),
+            Dial::Volume | Dial::Light | Dial::Voice(_) | Dial::Mic | Dial::Note(_) => return vec![],
+        };
+        self.choose(&does, now);
+        vec![does]
+    }
+
+    /// Se enseña como si ya estuviera hecho.
+    fn choose(&mut self, d: &Do, now: f64) {
+        let Do::Ask(a) = d else { return };
+        self.wishes.retain(|(w, _)| !alike(w, a));
+        self.wishes.push((a.clone(), now));
+        // Al intentarlo otra vez, o al pedir otra cosa al mismo botón, deja de decirse que no se pudo.
+        let same = |f: &Ask| alike(f, a) || self.whose(f).is_some_and(|t| Some(t) == self.whose(a));
+        if self.failed.as_ref().is_some_and(|(f, _)| same(f)) {
+            self.failed = None;
+        }
+    }
+
+    /// Con el clic derecho en un botón, también elegir cuáles salen. Lo del mosaico lo pone Tessera,
+    /// que es de quien es.
+    fn menu(&self, d: Dial, now: f64) -> Vec<Item<Do>> {
         let (Dial::Tile(tile) | Dial::More(tile)) = d else { return self.extras(d, now) };
         let page = |icon, es, en, target| Item::new(icon, self.say(es, en), open(target));
         let tool = |icon, es, en, name| Item::new(icon, self.say(es, en), Do::Tool(name));
@@ -1168,6 +1017,95 @@ impl Center {
             v.push(Item::more("edit", self.say("Elegir los botones", "Choose the buttons"), choice.into()));
         }
         v
+    }
+
+    /// Moverse por lo que hay, pulsarlo o cambiar la barra que esté marcada.
+    fn key(&mut self, k: Key, now: f64, moves: bool) -> Vec<Do> {
+        let sound = self.page == Page::Sound;
+        match (k, self.hand.on) {
+            (Key::Escape | Key::Back, _) if sound => {
+                (self.page, self.hand.on) = (Page::Main, Some(Dial::Mixer));
+                return vec![];
+            }
+            (Key::Escape, _) => return vec![Do::Close],
+            (Key::Back, _) => return vec![],
+            (Key::More, Some(d)) => return vec![Do::Menu(d)],
+            (Key::Act, Some(d)) => {
+                let does = self.click(d, now);
+                if sound != (self.page == Page::Sound) {
+                    self.hand.on = Some(if sound { Dial::Mixer } else { Dial::Back });
+                }
+                return does;
+            }
+            _ => {}
+        }
+        if let Some(does) = self.hand.on.and_then(|d| self.nudge(d, k, now)) {
+            return does;
+        }
+        if let Some((top, bottom)) = self.hand.go(k) {
+            self.list().reveal(top, bottom, now, moves);
+        }
+        vec![]
+    }
+
+    /// Desplaza la lista que tenga debajo y, si no hay ninguna, cambia el brillo o el volumen.
+    fn wheel(&mut self, turns: f32, lines: f32, s: &Scene, at: (f32, f32), now: f64, moves: bool) -> Vec<Do> {
+        let list = s.hits.iter().find_map(|h| h.within).filter(|l| l.long > l.clip.h);
+        if self.page == Page::Sound || list.is_some_and(|l| l.clip.contains(at.0, at.1)) {
+            self.list().wheel(turns, lines, now, moves);
+            return vec![];
+        }
+        let over = s.at(at.0, at.1).map(|i| &s.hits[i].command);
+        let light = over == Some(&Command::Dial(Dial::Light));
+        let (bar, by) = if light { (Bar::Light, 5.0) } else { (Bar::Volume, 2.0) };
+        let Some(is) = self.shows(&bar, now) else { return vec![] };
+        self.turn(&bar, is.at + turns * by, now)
+    }
+
+    /// Para arrastrar una barra o la marca de la lista.
+    fn grab(&mut self, s: &Scene, at: (f32, f32), now: f64, moves: bool) -> bool {
+        if let Some((d, r)) = s.at(at.0, at.1).map(|i| &s.hits[i]).and_then(|h| Some((h.dial()?, h.rect))) {
+            self.track = (r.x, r.w.max(1.0));
+            return self.press(d, (at.0 - r.x) / self.track.1, now);
+        }
+        self.list().grab(s, at, now, moves)
+    }
+
+    fn drag(&mut self, s: &Scene, at: (f32, f32), now: f64) {
+        if self.held() {
+            self.pull((at.0 - self.track.0) / self.track.1);
+        }
+        self.list().drag(s, at, now);
+    }
+
+    fn release(&mut self, now: f64) -> bool {
+        let listed = self.stage.tiles.release() | self.stage.sound.release();
+        let Some(b) = self.held.take() else { return listed };
+        // Desde ahora cuenta lo que tarda en hacerse caso a lo que llega.
+        for (a, at) in &mut self.wishes {
+            let same = match a {
+                Ask::Light(_) => b == Bar::Light,
+                Ask::Level(who, _) => b == Bar::Of(who.clone()),
+                _ => false,
+            };
+            if same {
+                *at = now;
+            }
+        }
+        true
+    }
+
+    /// Lo que se arrastra se pide una vez en cada cuadro y no con cada aviso del ratón, que con
+    /// algunos son mil por segundo.
+    fn step(&mut self, now: f64) -> Vec<Do> {
+        match self.pulled.take() {
+            Some((b, along)) => self.turn(&b, along * 100.0, now),
+            None => vec![],
+        }
+    }
+
+    fn stirs(&self) -> bool {
+        self.pulled.is_some() || self.stage.moving
     }
 }
 
@@ -1334,6 +1272,86 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn lo_que_windows_ya_ha_hecho_deja_de_esperarse() {
+        // Cómo está algo antes de pedirlo y después: lo que se cuenta y lo que se ve.
+        let radios =
+            |wifi, bluetooth| Tell::Radios(Radios { wifi: Some(wifi), bluetooth: Some(bluetooth), mobile: None });
+        let sound = |change: &dyn Fn(&mut Sound)| {
+            let mut s = noisy();
+            change(&mut s);
+            Tell::Sound(s)
+        };
+        let mute = |l: &mut Level| l.muted = true;
+        let muted = |c: &Center, d| c.level(d, 100.0).unwrap().muted.to_string();
+        let chosen = |all: Vec<Device>| all.into_iter().filter(|d| d.chosen).map(|d| d.id).collect::<String>();
+        type See<'a> = &'a dyn Fn(&Center) -> String;
+        let cases: [(Ask, Tell, Tell, See); 9] = [
+            (Ask::Wifi(false), radios(true, false), radios(false, false), &|c| says(c, Tile::Wifi, 100.0).0),
+            (Ask::Bluetooth(true), radios(true, false), radios(true, true), &|c| says(c, Tile::Bluetooth, 100.0).0),
+            (Ask::Airplane(true), radios(true, false), radios(false, false), &|c| says(c, Tile::Airplane, 100.0).0),
+            (Ask::Energy(Energy::Best), Tell::Energy(Some(Energy::Balanced)), Tell::Energy(Some(Energy::Best)), &|c| {
+                says(c, Tile::Energy, 100.0).0
+            }),
+            (Ask::Night(true), Tell::Night(Some(false)), Tell::Night(Some(true)), &|c| says(c, Tile::Night, 100.0).0),
+            (
+                Ask::Output("b".into()),
+                Tell::Sound(noisy()),
+                sound(&|s| s.outputs.iter_mut().for_each(|d| d.chosen = !d.chosen)),
+                &|c| chosen(c.outputs(100.0)),
+            ),
+            (
+                Ask::Input("n".into()),
+                Tell::Sound(noisy()),
+                sound(&|s| s.inputs.iter_mut().for_each(|d| d.chosen = !d.chosen)),
+                &|c| chosen(c.inputs(100.0)),
+            ),
+            (Ask::Hush(Who::Mic, true), Tell::Sound(noisy()), sound(&|s| s.mic.iter_mut().for_each(mute)), &|c| {
+                muted(c, Dial::Mic)
+            }),
+            (
+                Ask::Hush(Who::Voice("dos".into()), true),
+                Tell::Sound(noisy()),
+                sound(&|s| mute(&mut s.voices[1].level)),
+                &|c| muted(c, Dial::Voice(1)),
+            ),
+        ];
+        for (ask, before, after, see) in cases {
+            let mut c = loaded();
+            let was = see(&c);
+            c.choose(&Do::Ask(ask.clone()), 99.0);
+            let wished = see(&c);
+            assert_ne!(was, wished, "{ask:?}");
+            // Lo que cuente de otra cosa, o de cómo estaba, no lo devuelve a su sitio.
+            c.hear(Tell::Net(Net::default()), 99.1);
+            c.hear(before.clone(), 99.2);
+            assert_eq!(see(&c), wished, "{ask:?}");
+            // Una vez hecho, si alguien lo cambia fuera se ve al momento.
+            c.hear(after, 99.3);
+            assert_eq!(see(&c), wished, "{ask:?}");
+            c.hear(before, 99.4);
+            assert_eq!(see(&c), was, "{ask:?}");
+        }
+        // Lo que se pide de un programa no quita lo que se ha pedido de otro.
+        let mut c = loaded();
+        for (key, at) in [("uno", 10.0), ("tres", 30.0)] {
+            c.choose(&Do::Ask(Ask::Level(Who::Voice(key.into()), at)), 100.0);
+            c.choose(&Do::Ask(Ask::Hush(Who::Voice(key.into()), true)), 100.0);
+        }
+        let level = |c: &Center, i| c.level(Dial::Voice(i), 100.0);
+        assert_eq!(level(&c, 0), Some(Level { at: 10.0, muted: true }));
+        assert_eq!((level(&c, 1), level(&c, 2)), (loud(50.0), Some(Level { at: 30.0, muted: true })));
+        // Lo pedido que ya no está tampoco cambia lo que hay.
+        c.choose(&Do::Ask(Ask::Output("z".into())), 100.0);
+        assert_eq!(chosen(c.outputs(100.0)), "a");
+    }
+
+    #[test]
+    fn el_nombre_de_un_icono_no_mira_las_mayusculas() {
+        assert_eq!(image_of("C:\\Uno\\Chat.EXE"), image_of("c:\\uno\\chat.exe"));
+        assert_ne!(image_of("C:\\Uno\\Chat.exe"), image_of("C:\\Dos\\Chat.exe"));
+    }
+
+    #[test]
     fn si_no_se_pudo_se_dice() {
         let mut c = full();
         for (tile, ask) in [
@@ -1355,6 +1373,20 @@ pub(crate) mod tests {
             assert!(!c.buttons(2.0).iter().any(|b| b.failed));
             c.wishes.clear();
         }
+        // También al pedirle otra cosa al mismo botón, y no a otro.
+        let mut c = with_tiles(&[Tile::Network, Tile::Night]);
+        let failed = |c: &Center| c.buttons(100.0).iter().map(|b| b.failed).collect::<Vec<_>>();
+        c.hear(Tell::Failed(Ask::Wifi(false)), 99.0);
+        assert_eq!(failed(&c), [true, false]);
+        c.choose(&Do::Ask(Ask::Night(true)), 99.5);
+        c.choose(&Do::Ask(Ask::Media(Media::Next)), 99.5);
+        assert_eq!(failed(&c), [true, false]);
+        c.choose(&Do::Ask(Ask::Airplane(true)), 99.5);
+        assert_eq!(failed(&c), [false, false]);
+    }
+
+    fn with_tiles(tiles: &[Tile]) -> Center {
+        Center { tiles: tiles.into(), ..full() }
     }
 
     /// Lo que hay en un menú, sin los submenús: el texto y lo que hace, y si está puesto.
@@ -1390,6 +1422,18 @@ pub(crate) mod tests {
         let all = [Screens::First, Screens::Same, Screens::Extend, Screens::Second];
         assert_eq!(screens, all.map(|s| Some(Do::Ask(Ask::Project(s)))));
         assert_eq!(find(Dial::More(Tile::Accessibility), "Lupa").1, Some(Do::Tool("Magnify.exe")));
+        assert_eq!(find(Dial::More(Tile::Energy), "Energía y suspensión").1, open("ms-settings:powersleep"));
+        // Lo que se enciende y se apaga pide lo contrario de lo que hay.
+        for (tile, on, off) in [
+            (Tile::Bluetooth, Ask::Bluetooth(true), Ask::Bluetooth(false)),
+            (Tile::Night, Ask::Night(true), Ask::Night(false)),
+        ] {
+            let mut c = full();
+            let first = |c: &Center| items(c, Dial::More(tile)).swap_remove(0);
+            assert_eq!((first(&c).1, first(&c).2), (Some(Do::Ask(on.clone())), false), "{tile:?}");
+            c.choose(&Do::Ask(on), 0.0);
+            assert_eq!((first(&c).1, first(&c).2), (Some(Do::Ask(off)), true), "{tile:?}");
+        }
         // Lo que elija el usuario en el menú también se ve al momento.
         let mut c = full();
         c.choose(&Do::Ask(Ask::Energy(Energy::Saver)), 0.0);
@@ -1520,6 +1564,7 @@ pub(crate) mod tests {
         c.hear(Tell::Light(Some(60.0)), 9.0);
         assert_eq!(c.level(Dial::Light, 9.0), loud(10.0));
         c.release(9.0);
+        assert_eq!(c.level(Dial::Light, 9.0 + SETTLING - 0.01), loud(10.0));
         assert_eq!(c.level(Dial::Light, 9.0 + SETTLING + 0.01), loud(60.0));
         // Si la pantalla ya no se deja, no hay barra.
         c.press(Dial::Light, 0.1, 10.0);
@@ -1564,6 +1609,9 @@ pub(crate) mod tests {
         assert_eq!(chosen(&c, 1.0), says("b", "n"));
         c.hear(Tell::Failed(Ask::Output("b".into())), 1.2);
         assert_eq!(chosen(&c, 1.2), says("a", "n"));
+        c.hear(Tell::Failed(Ask::Output("b".into())), 100.0);
+        assert!(c.refused(&Ask::Output("b".into()), 100.1));
+        c.hear(Tell::Failed(Ask::Output("b".into())), 1.2);
         assert!(c.refused(&Ask::Output("b".into()), 1.2) && !c.refused(&Ask::Output("a".into()), 1.2));
         assert!(!c.refused(&Ask::Output("b".into()), 1.3 + PATIENCE));
         // Tocar otra cosa no lo quita; elegir otra vez, sí.

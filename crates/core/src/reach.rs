@@ -1,19 +1,108 @@
-//! A qué elemento lleva cada flecha del teclado cuando lo que hay no es una lista: botones en
-//! columnas, con otro más pequeño dentro, y barras que van de lado a lado.
+//! Moverse con el teclado por un panel: a qué elemento lleva cada flecha cuando lo que hay no es una
+//! lista, sino botones en columnas, con otro más pequeño dentro, y barras que van de lado a lado.
 
+use crate::center::Dial;
 use crate::geom::Dir;
-use crate::ui::{RectF, Scene};
+use crate::ui::{Hit, RectF, Scene};
+
+/// Una tecla, por lo que hace en un panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Go(Dir),
+    /// Lo que va después y lo que va antes.
+    Next,
+    Previous,
+    /// Pulsar lo marcado, y abrir su menú.
+    Act,
+    More,
+    Escape,
+    Back,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+/// Un elemento de los que se marcan: dónde está, como si el panel se viera entero, y el hueco de la
+/// lista en la que va, si va en una.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Spot {
+    dial: Dial,
+    rect: RectF,
+    clip: Option<RectF>,
+}
+
+/// Lo que tiene marcado el teclado, y todo lo que puede marcar según el último dibujo.
+#[derive(Default)]
+pub struct Hand {
+    pub on: Option<Dial>,
+    spots: Vec<Spot>,
+    walk: Walk,
+}
+
+impl Hand {
+    /// Lo que hay para marcar en un dibujo.
+    pub fn learn(&mut self, s: &Scene) {
+        let spot = |(h, rect): (&Hit, RectF)| Some(Spot { dial: h.dial()?, rect, clip: h.within.map(|l| l.clip) });
+        self.spots = s.hits.iter().zip(spread(s)).filter_map(spot).collect();
+    }
+
+    /// Lo que mueve una tecla. La primera marca lo primero. Devuelve entre qué alturas de la lista
+    /// está lo marcado, si es de una, para que se vea.
+    pub fn go(&mut self, k: Key) -> Option<(f32, f32)> {
+        let last = self.spots.len().checked_sub(1)?;
+        let at = self.on.and_then(|d| self.spots.iter().position(|s| s.dial == d));
+        let to = match (k, at) {
+            (Key::Go(to), Some(i)) => {
+                let places: Vec<RectF> = self.spots.iter().map(|s| s.rect).collect();
+                let next = self.walk.go(&places, i, to).unwrap_or(i);
+                return self.mark(next);
+            }
+            (Key::Next, Some(i)) if i < last => i + 1,
+            (Key::Previous, Some(i)) if i > 0 => i - 1,
+            (Key::Previous | Key::End, _) => last,
+            (Key::Next | Key::Home, _) | (_, None) => 0,
+            (_, Some(i)) => i,
+        };
+        self.walk = Walk::default();
+        self.mark(to)
+    }
+
+    fn mark(&mut self, i: usize) -> Option<(f32, f32)> {
+        self.on = Some(self.spots.get(i)?.dial);
+        self.place()
+    }
+
+    /// Entre qué alturas de la lista está lo marcado, si es de una.
+    pub fn place(&self) -> Option<(f32, f32)> {
+        let i = self.spots.iter().position(|s| Some(s.dial) == self.on)?;
+        let s = &self.spots[i];
+        let clip = s.clip?;
+        // Al llegar a una punta se ve también lo que no se puede marcar, como los títulos.
+        let listed = |all: &[Spot]| all.iter().any(|s| s.clip.is_some());
+        let top = if listed(&self.spots[..i]) { s.rect.y - clip.y } else { 0.0 };
+        let bottom = if listed(&self.spots[i + 1..]) { s.rect.bottom() - clip.y } else { f32::INFINITY };
+        Some((top, bottom))
+    }
+
+    /// Se usa el ratón: deja de verse la marca. Devuelve si la había.
+    pub fn leave(&mut self) -> bool {
+        self.walk = Walk::default();
+        self.on.take().is_some()
+    }
+}
 
 /// Por dónde se va moviendo el teclado. Al subir o bajar se conserva la columna, aunque por medio
 /// haya algo que ocupe todo el ancho.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Walk {
+struct Walk {
     column: Option<f32>,
 }
 
 impl Walk {
     /// El que toca desde `from`, si hay algo por ese lado.
-    pub fn go(&mut self, places: &[RectF], from: usize, to: Dir) -> Option<usize> {
+    fn go(&mut self, places: &[RectF], from: usize, to: Dir) -> Option<usize> {
         let a = places.get(from)?;
         let (x, _) = middle(a);
         let others = places.iter().enumerate().filter(|(i, _)| *i != from);
@@ -43,7 +132,7 @@ impl Walk {
 
 /// Dónde está cada elemento de un dibujo como si se viera entero: lo que esconde una lista que se
 /// desplaza empuja hacia abajo lo que hay detrás de ella.
-pub fn spread(s: &Scene) -> Vec<RectF> {
+fn spread(s: &Scene) -> Vec<RectF> {
     let list = s.hits.iter().find_map(|h| h.within);
     let below = |r: &RectF| list.filter(|l| r.y >= l.clip.bottom()).map_or(0.0, |l| (l.long - l.clip.h).max(0.0));
     let place = |r: RectF, by| RectF { y: r.y + by, ..r };
@@ -57,6 +146,7 @@ fn middle(r: &RectF) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::Command;
     use Dir::*;
 
     /// Dos columnas de botones, cada uno con su flecha dentro, una barra de lado a lado con un botón
@@ -78,7 +168,6 @@ mod tests {
 
     #[test]
     fn lo_que_esconde_una_lista_tambien_cuenta() {
-        use crate::command::Command;
         use crate::ui::Scroll;
         let mut s = Scene::default();
         s.click(RectF::new(0.0, 0.0, 100.0, 30.0), 0.0, Command::Retile);
@@ -109,6 +198,69 @@ mod tests {
             next
         };
         keys.iter().map(&mut step).collect()
+    }
+
+    /// Tres botones encima de una lista de cuatro, que se ve de dos en dos, y otro debajo.
+    fn hand() -> Hand {
+        use crate::center::Tile;
+        use crate::ui::Scroll;
+        let mut s = Scene::default();
+        let dial = |i: usize| Command::Dial(Dial::Voice(i));
+        s.click(RectF::new(0.0, 0.0, 40.0, 30.0), 0.0, Command::Dial(Dial::Back));
+        s.click(RectF::new(60.0, 0.0, 40.0, 30.0), 0.0, Command::Dial(Dial::Mute));
+        s.click(RectF::new(110.0, 0.0, 40.0, 30.0), 0.0, Command::Reload);
+        s.list(Scroll { clip: RectF::new(0.0, 40.0, 100.0, 100.0), by: 0.0, long: 240.0 });
+        (0..4).for_each(|i| s.click(RectF::new(0.0, 60.0 + 50.0 * i as f32, 100.0, 50.0), 0.0, dial(i)));
+        s.end_list(Default::default());
+        s.click(RectF::new(0.0, 150.0, 40.0, 30.0), 0.0, Command::Dial(Dial::Tile(Tile::Dark)));
+        s.click(RectF::new(60.0, 150.0, 40.0, 30.0), 0.0, Command::Dial(Dial::Settings));
+        let mut h = Hand::default();
+        h.learn(&s);
+        h
+    }
+
+    #[test]
+    fn el_tabulador_va_de_uno_en_uno_y_da_la_vuelta() {
+        let mut h = hand();
+        let mut go = |k| {
+            let seen = h.go(k);
+            (h.on.unwrap(), seen)
+        };
+        // Lo que no es del panel no se marca.
+        assert_eq!(go(Key::Next), (Dial::Back, None));
+        assert_eq!(go(Key::Next), (Dial::Mute, None));
+        assert_eq!(go(Key::Previous), (Dial::Back, None));
+        assert_eq!(go(Key::Previous), (Dial::Settings, None));
+        assert_eq!(go(Key::Next), (Dial::Back, None));
+        assert_eq!(go(Key::End), (Dial::Settings, None));
+        assert_eq!(go(Key::Home), (Dial::Back, None));
+        // De la lista dice qué trozo tiene que verse: en las puntas, hasta el final.
+        go(Key::Next);
+        assert_eq!(go(Key::Next), (Dial::Voice(0), Some((0.0, 70.0))));
+        assert_eq!(go(Key::Next), (Dial::Voice(1), Some((70.0, 120.0))));
+        go(Key::Next);
+        assert_eq!(go(Key::Next), (Dial::Voice(3), Some((170.0, f32::INFINITY))));
+    }
+
+    #[test]
+    fn el_tabulador_y_el_raton_olvidan_la_columna() {
+        let (up, down) = (Key::Go(Up), Key::Go(Down));
+        let at = |keys: &[Key], leave: bool| {
+            let mut h = hand();
+            h.on = Some(Dial::Settings);
+            keys.iter().for_each(|k| _ = h.go(*k));
+            if leave {
+                assert!(h.leave());
+                h.on = Some(Dial::Voice(0));
+            }
+            h.go(up);
+            h.on.unwrap()
+        };
+        // Desde el botón de la derecha se vuelve a la derecha, salvo que en medio se use otra cosa.
+        assert_eq!(at(&[up, up, up, up], false), Dial::Mute);
+        assert_eq!(at(&[up, up, up, up, Key::Next, Key::Previous], false), Dial::Back);
+        assert_eq!(at(&[up, up, up, up, down, up], false), Dial::Mute);
+        assert_eq!(at(&[up, up, up, up], true), Dial::Back);
     }
 
     #[test]

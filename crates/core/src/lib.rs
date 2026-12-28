@@ -38,6 +38,8 @@ pub mod menu;
 pub mod notes;
 pub mod notes_menu;
 pub mod notes_view;
+pub mod notices;
+pub(crate) mod notices_view;
 pub mod notify;
 pub mod number;
 pub mod overview;

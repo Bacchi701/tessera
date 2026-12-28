@@ -8,7 +8,7 @@ use crate::notes_menu::{self, Act, Menu};
 use crate::pad::Ink;
 use crate::panels::glyph;
 use crate::seek::{Found, MOST, Tool, WHAT, WITH};
-use crate::ui::{Align, Color, Font, Measure, RectF, Scene, Scroll};
+use crate::ui::{Align, Color, Font, RectF, Scene, Scroll, rows};
 
 /// Lo que mide la ventana, como mínimo y la primera vez.
 pub const MIN: (f32, f32) = (420.0, 260.0);
@@ -288,42 +288,6 @@ fn short(name: &str) -> String {
     }
     let (start, end) = (&all[..NAME * 2 / 3], &all[all.len() - (NAME - NAME * 2 / 3 - 1)..]);
     start.iter().chain(['…'].iter()).chain(end).collect()
-}
-
-/// Parte un texto por las palabras o, si una no cabe entera, por donde toque. Lo que pase de `most`
-/// renglones no se dice.
-fn rows(text: &str, wide: f32, font: &Font, m: &dyn Measure, most: usize) -> Vec<String> {
-    let fits = |t: &str| m.text(t, font).0 <= wide;
-    let (mut out, mut now) = (vec![], String::new());
-    for word in text.split_whitespace() {
-        let gap = if now.is_empty() { "" } else { " " };
-        if fits(&format!("{now}{gap}{word}")) {
-            now = format!("{now}{gap}{word}");
-            continue;
-        }
-        if !now.is_empty() {
-            out.push(std::mem::take(&mut now));
-        }
-        for c in word.chars() {
-            if !now.is_empty() && !fits(&format!("{now}{c}")) {
-                out.push(std::mem::take(&mut now));
-            }
-            now.push(c);
-        }
-    }
-    if !now.is_empty() {
-        out.push(now);
-    }
-    if out.len() > most {
-        out.truncate(most);
-        let last = &mut out[most - 1];
-        last.push('…');
-        while !fits(last) && last.chars().count() > 2 {
-            last.truncate(last.trim_end_matches('…').char_indices().next_back().map_or(0, |(i, _)| i));
-            last.push('…');
-        }
-    }
-    out
 }
 
 /// Un número con sus miles separados.
@@ -714,7 +678,7 @@ pub(crate) mod tests {
     use crate::panels::tests::Mono;
     use crate::seek::LINE;
     use crate::text::Eol;
-    use crate::ui::{Flow, Op};
+    use crate::ui::{Flow, Measure, Op};
 
     const ROOMS: [(f32, f32); 5] = [MIN, (460.0, 900.0), SIZE, (WIDE, 300.0), (1900.0, 1000.0)];
 
@@ -1280,22 +1244,6 @@ pub(crate) mod tests {
                 assert!(names.iter().all(|n| !n.is_empty()));
             }
         }
-    }
-
-    #[test]
-    fn se_parte_por_las_palabras() {
-        let font = Font::new("x", 20.0, 400);
-        let rows = |t: &str, wide: f32, most: usize| rows(t, wide * 10.0, &font, &Mono, most);
-        assert_eq!(rows("uno dos tres", 8.0, 9), ["uno dos", "tres"]);
-        assert_eq!(rows("uno dos tres", 7.0, 9), ["uno dos", "tres"]);
-        assert_eq!(rows("uno dos tres", 6.0, 9), ["uno", "dos", "tres"]);
-        assert_eq!(rows("abcdefgh ij", 3.0, 9), ["abc", "def", "gh", "ij"]);
-        assert_eq!(rows("a bcdef", 3.0, 9), ["a", "bcd", "ef"]);
-        assert_eq!(rows("uno dos tres", 4.0, 2), ["uno", "dos…"]);
-        assert_eq!(rows("uno dos tres", 3.0, 2), ["uno", "do…"]);
-        assert_eq!(rows("uno dos", 3.0, 2), ["uno", "dos"]);
-        assert_eq!(rows("  ", 3.0, 2), Vec::<String>::new());
-        assert_eq!(rows("ab", 0.0, 9), ["a", "b"]);
     }
 
     #[test]
