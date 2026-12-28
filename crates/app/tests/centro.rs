@@ -301,6 +301,7 @@ impl Drop for Changed {
 const ALLOWED: &str =
     r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\userNotificationListener";
 const MAIL: &str = "Tessera.Prueba.Correo";
+const CHAT: &str = "Tessera.Prueba.Chat";
 
 fn notify(app: &str, inside: &str) {
     let xml = XmlDocument::new().unwrap();
@@ -435,10 +436,14 @@ fn centro() {
     wait(500);
     n.until("ya no estaba", |_| true);
     println!("quitar uno que ya no está: {:?}", n.1.failed);
+    // Windows guarda como mucho veinte de cada programa.
+    let other = Changed::text(&format!(r"Software\Classes\AppUserModelId\{CHAT}"), "DisplayName", "Chat de prueba");
     for i in 0..40 {
-        notify(MAIL, &format!("<text>Aviso {i}</text><text>Con su texto, de lo más corriente</text>"));
+        let from = if i % 2 == 0 { MAIL } else { CHAT };
+        notify(from, &format!("<text>Aviso {i}</text><text>Con su texto, de lo más corriente</text>"));
     }
-    n.until("muchos", |k| k.all().iter().filter(|n| n.title.starts_with("Aviso")).count() == 40);
+    let many = |k: &Knows| k.all().iter().filter(|n| n.title.starts_with("Aviso")).count();
+    n.until("muchos", |k| many(k) == 40);
     n.rest("los avisos, con 41");
     n.ask(Ask::Dismiss(n.1.all().iter().map(|n| n.id).collect()));
     n.finish();
@@ -448,7 +453,7 @@ fn centro() {
     drop(allowed);
     n.until("sin permiso otra vez", |k| k.notices == Some(None));
     n.finish();
-    drop(named);
+    drop((named, other));
 
     // Nada de lo que decían se ha quedado en ningún sitio.
     for text in ["Un título con eñe", "Una canción con eñe", "Primera", "Con su texto", "Alguien"] {
