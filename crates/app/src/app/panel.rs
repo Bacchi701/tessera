@@ -96,7 +96,7 @@ impl App {
                 && matches!(
                     (&p.view, which),
                     (View::Launcher(_), Panel::Launcher)
-                        | (View::Controls(_), Panel::Controls)
+                        | (View::Controls(_), Panel::Controls | Panel::Notices)
                         | (View::Tray(_), Panel::Tray)
                         | (View::Keys(_), Panel::Keys)
                 )
@@ -116,7 +116,7 @@ impl App {
                 self.update_index();
                 View::Launcher(Box::new(Home::new()))
             }
-            Panel::Controls => View::Controls(Box::default()),
+            Panel::Controls | Panel::Notices => View::Controls(Box::default()),
             Panel::Tray => View::Tray(Notices::default()),
             Panel::Keys => View::Keys(!keyboard),
         };
@@ -140,7 +140,7 @@ impl App {
         self.panel = Some(Open { surface, renderer, view, since, closing: false, settled: false, back });
         match which {
             Panel::Launcher => self.fill_home(false),
-            Panel::Controls => {
+            Panel::Controls | Panel::Notices => {
                 self.sample_dials();
                 self.refresh_volume();
                 let main = id(self.main);

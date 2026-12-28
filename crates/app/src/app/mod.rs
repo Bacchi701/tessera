@@ -773,7 +773,7 @@ impl App {
                 // Sobre los escritorios, la rueda pasa de uno a otro; en el resto, volumen.
                 match on {
                     Some(Command::Workspace(_)) => self.step_workspace(if up { -1 } else { 1 }),
-                    Some(Command::Panel(Panel::Controls)) => {
+                    Some(Command::Panel(Panel::Controls | Panel::Notices)) => {
                         self.run_command(&Command::Volume(if up { 2 } else { -2 }));
                     }
                     _ => {}

@@ -921,7 +921,7 @@ impl App {
             },
             Some(Command::Workspace(n)) => About::Space(n),
             Some(Command::Panel(Panel::Launcher)) => About::Windows,
-            Some(Command::Panel(Panel::Controls)) => About::Status,
+            Some(Command::Panel(Panel::Controls | Panel::Notices)) => About::Status,
             Some(Command::Panel(Panel::Tray)) => About::Icons,
             _ => About::Bar,
         };

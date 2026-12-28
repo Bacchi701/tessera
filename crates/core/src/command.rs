@@ -69,6 +69,8 @@ pub enum Command {
 pub enum Panel {
     Launcher,
     Controls,
+    /// Los avisos de Windows y el calendario.
+    Notices,
     /// Iconos de notificación de los programas.
     Tray,
     /// Los atajos de teclado.
@@ -148,6 +150,7 @@ impl Command {
             ["media", "prev"] => Command::Media(Media::Previous),
             ["toggle", "launcher"] => Command::Panel(Panel::Launcher),
             ["toggle", "controls"] => Command::Panel(Panel::Controls),
+            ["toggle", "notices"] => Command::Panel(Panel::Notices),
             ["toggle", "tray"] => Command::Panel(Panel::Tray),
             ["toggle", "taskbar"] => Command::PeekTaskbar,
             ["toggle", "dark"] => Command::DarkMode,
@@ -239,6 +242,7 @@ mod tests {
         assert_eq!(Command::parse("workspace prev"), Ok(Command::WorkspaceStep(-1)));
         assert_eq!(Command::parse("app new 3"), Ok(Command::NewWindow(2)));
         assert_eq!(Command::parse("snap up"), Ok(Command::Snap(Dir::Up)));
+        assert_eq!(Command::parse("toggle notices"), Ok(Command::Panel(Panel::Notices)));
         assert_eq!(
             Command::parse(r#"exec "C:\Program Files\a.exe" --x "a b""#),
             Ok(Command::Exec(vec![r"C:\Program Files\a.exe".into(), "--x".into(), "a b".into()]))

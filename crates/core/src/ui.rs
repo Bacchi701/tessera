@@ -604,8 +604,19 @@ impl Node {
         }
     }
 
-    fn is_spacer(&self) -> bool {
+    /// Se queda con el sitio que sobra.
+    pub(crate) fn is_spacer(&self) -> bool {
         matches!(self.kind, Kind::Spacer) && self.width.is_none() && self.height.is_none()
+    }
+
+    /// Al pulsarlo, o al pulsar algo de lo que lleva dentro, pasa algo.
+    pub(crate) fn clicks(&self) -> bool {
+        self.on_click.is_some()
+            || match &self.kind {
+                Kind::Row(c) | Kind::Column(c) => c.iter().any(Node::clicks),
+                Kind::Apps { .. } | Kind::Workspaces { .. } => true,
+                _ => false,
+            }
     }
 
     pub fn size(&self, d: &Data, m: &dyn Measure) -> (f32, f32) {
