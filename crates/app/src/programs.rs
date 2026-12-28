@@ -20,7 +20,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use crate::{log, photos, replace, win};
+use crate::{log, openers, replace, win};
 
 /// Clase de la ventana desde la que se abren los programas: Tessera no la toma por uno.
 pub const OWNER: &str = "TesseraAbrir";
@@ -224,7 +224,25 @@ pub const CALCULATOR: Own = Own {
     enabled: |t| t.calculator,
 };
 
+/// Solo ocupa su lugar en Tessera. En el del registro hay ya algo del propio Windows, que lleva al de la
+/// Tienda, y con cuál se abren los textos se elige en su Configuración ([`openers`]).
+pub const NOTES: Own = Own {
+    key: "notepad",
+    exe: "tessera-notas.exe",
+    name: ("Bloc de notas", "Notepad"),
+    windows: &[r"System32\notepad.exe", "notepad.exe", r"SysWOW64\notepad.exe"],
+    exact: true,
+    listed: Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+    older: None,
+    keeps: "",
+    setting: "notepad",
+    enabled: |t| t.notepad,
+};
+
+/// Los que ocupan su lugar en todo Windows, con el puente.
 pub static OWN: [Own; 2] = [TASKS, CALCULATOR];
+/// Los que lo ocupan en Tessera.
+pub static HERE: [Own; 3] = [TASKS, CALCULATOR, NOTES];
 
 impl Own {
     pub fn by_key(key: &str) -> Option<&'static Own> {
@@ -234,7 +252,7 @@ impl Own {
     /// El que ocupa el lugar de ese programa de Windows, por su ruta o por su dirección en la lista
     /// de programas.
     pub fn instead_of(target: &str) -> Option<&'static Own> {
-        OWN.iter().find(|o| o.is_original(target.strip_prefix(LISTED).unwrap_or_default(), target))
+        HERE.iter().find(|o| o.is_original(target.strip_prefix(LISTED).unwrap_or_default(), target))
     }
 
     /// Si el de Windows es ese, por su identificador en la lista de programas o por su ruta.
@@ -246,7 +264,7 @@ impl Own {
     /// El que es este ejecutable.
     pub fn of(path: &str) -> Option<&'static Own> {
         let dir = own_dir()?;
-        OWN.iter().find(|o| dir.join(o.exe).display().to_string().eq_ignore_ascii_case(path))
+        HERE.iter().find(|o| dir.join(o.exe).display().to_string().eq_ignore_ascii_case(path))
     }
 
     /// Dónde está, si está junto a `tessera.exe`.
@@ -294,15 +312,20 @@ const PHOTOS: Extra = Extra {
     id: "tessera:fotos",
     exe: "tessera-fotos.exe",
     // Como sale en la lista de Windows para abrir una foto.
-    name: photos::NAME,
+    name: openers::PHOTOS.name,
     group: Group::Media,
 };
 
-/// La Calculadora, cuando Windows no tiene la suya.
-const SPARE: Extra =
-    Extra { id: "tessera:calculadora", exe: CALCULATOR.exe, name: CALCULATOR.name, group: Group::Utilities };
+/// La Calculadora y el Bloc de notas, cuando Windows no tiene el suyo.
+const SPARE: [Extra; 2] = [
+    Extra { id: "tessera:calculadora", exe: CALCULATOR.exe, name: CALCULATOR.name, group: Group::Utilities },
+    Extra { id: "tessera:notas", exe: NOTES.exe, name: NOTES.name, group: Group::Utilities },
+];
 
-pub const EXTRA: [Extra; 3] = [DISK, PHOTOS, SPARE];
+pub const EXTRA: [Extra; 4] = {
+    let [calculator, notes] = SPARE;
+    [DISK, PHOTOS, calculator, notes]
+};
 
 impl Extra {
     /// Dónde está, si está junto a `tessera.exe`.
@@ -582,19 +605,24 @@ mod tests {
         assert_eq!([of(&windows(r"System32\calc.exe")), of(&windows(r"syswow64\Calc.exe"))], [Some("calc"); 2]);
         assert_eq!(of(r"shell:AppsFolder\microsoft.windowscalculator_8wekyb3d8bbwe!app"), Some("calc"));
         assert_eq!(of(&windows(r"System32\win32calc.exe")), Some("calc"));
-        let notepad = windows(r"System32\notepad.exe");
-        for other in [notepad.as_str(), r"D:\otro\taskmgr.exe", r"D:\otro\calc.exe", "calc.exe", LISTED, ""] {
+        assert_eq!([of(&windows(r"system32\notepad.exe")), of(&windows("Notepad.exe"))], [Some("notepad"); 2]);
+        assert_eq!(of(r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"), Some("notepad"));
+        let write = windows(r"System32\write.exe");
+        for other in [write.as_str(), r"D:\otro\taskmgr.exe", r"D:\otro\calc.exe", "calc.exe", LISTED, ""] {
             assert_eq!(of(other), None, "{other}");
         }
         assert_eq!(CALCULATOR.original(), windows(r"System32\calc.exe"));
         let off = Tools { task_manager: false, ..Default::default() };
-        assert_eq!(OWN.each_ref().map(|o| (o.enabled)(&off)), [false, true]);
+        assert_eq!(HERE.each_ref().map(|o| (o.enabled)(&off)), [false, true, true]);
+        // El puente no sabe nada del bloc de notas: Windows ya tiene algo puesto en su sitio.
+        assert_eq!(OWN.each_ref().map(|o| Own::by_key(o.key).is_some()), [true; 2]);
+        assert!(Own::by_key(NOTES.key).is_none());
     }
 
     /// En una sola prueba, porque hay programas que están en las dos listas y corren a la vez.
     #[test]
     fn los_de_tessera_cuentan_si_esta_su_ejecutable() {
-        for own in &OWN {
+        for own in &HERE {
             assert_eq!(own.path(), None);
             let path = own_dir().unwrap().join(own.exe);
             std::fs::write(&path, "").unwrap();

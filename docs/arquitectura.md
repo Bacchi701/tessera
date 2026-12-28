@@ -204,7 +204,7 @@ Es un programa aparte, con la misma ventana (`frame.rs`) que el Administrador de
   apagada, el visor, porque con ella apagada Windows la borraría sin decir nada.
 - **Lo que hace Windows** (`act.rs`), como imprimir o mandar a la Papelera, carga decenas de
   bibliotecas. Lo pide el mismo ejecutable con otra orden, que termina con ello.
-- **Con cuál se abren tus fotos** (`photos.rs`) lo eliges tú en la Configuración de Windows, que no
+- **Con cuál se abren tus fotos** (`openers.rs`) lo eliges tú en la Configuración de Windows, que no
   deja que un programa lo cambie. Tessera solo se apunta en esa lista, en tu cuenta y sin permisos
   de administrador, y se borra de ella con `photos = false` o al dejar Windows como estaba.
 - **Límites comprobados** (`crates/fotos/tests/consumo.rs`): 8 MB y 0,1 % de un núcleo con una foto
@@ -334,8 +334,8 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
   al cerrar la ventana y no se escriben en ningún archivo. De una vez a otra solo se recuerdan la
   página, las medidas elegidas y ajustes como los grados.
 - **Registro de Windows.** Solo escribe en una lista cerrada de valores del usuario
-  actual y guarda antes el original. El visor se apunta aparte, en valores que son solo suyos
-  (`photos.rs`). La excepción es el reemplazo de las herramientas de
+  actual y guarda antes el original. El visor de fotos y el bloc de notas se apuntan aparte, en
+  valores que son solo suyos (`openers.rs`). La excepción es el reemplazo de las herramientas de
   Windows, que es del equipo entero: lo justo para desviar cada una, y solo si no había nada de
   otro programa.
 - **Programas externos.** Solo se lanzan los de tu configuración, sin intérprete de

@@ -243,10 +243,12 @@ pub struct Tools {
     pub calculator: bool,
     /// El visor de fotos está en la lista de Windows de los que las abren. Cuál las abre se elige allí.
     pub photos: bool,
+    /// Lo mismo con el bloc de notas y los textos. Y en Tessera se abre él y no el de Windows.
+    pub notepad: bool,
 }
 impl Default for Tools {
     fn default() -> Self {
-        Self { task_manager: true, calculator: true, photos: true }
+        Self { task_manager: true, calculator: true, photos: true, notepad: true }
     }
 }
 
@@ -905,12 +907,13 @@ mod tests {
         assert_eq!(s.shortcut(&Command::Close), "Win+A");
         assert_eq!(s.shortcut(&Command::Panel(crate::command::Panel::Controls)), "");
         assert!(Settings::parse("[keyboard]\nwin_shortcuts = false").unwrap().win_keys.is_empty());
-        let all = Tools { task_manager: true, calculator: true, photos: true };
+        let all = Tools { task_manager: true, calculator: true, photos: true, notepad: true };
         assert_eq!(s.tools, all);
         let no = |tool: &str| Settings::parse(&format!("[tools]\n{tool} = false")).unwrap().tools;
         assert_eq!(no("task_manager"), Tools { task_manager: false, ..all.clone() });
         assert_eq!(no("calculator"), Tools { calculator: false, ..all.clone() });
-        assert_eq!(no("photos"), Tools { photos: false, ..all });
+        assert_eq!(no("photos"), Tools { photos: false, ..all.clone() });
+        assert_eq!(no("notepad"), Tools { notepad: false, ..all });
     }
 
     #[test]

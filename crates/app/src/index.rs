@@ -361,7 +361,8 @@ mod tests {
         };
         let here = |exe: &str| std::env::current_exe().unwrap().with_file_name(exe).display().to_string();
         let (tasks, calculator) = (here("tessera-tareas.exe"), here("tessera-calculadora.exe"));
-        let taskmgr = programs::TASKS.original();
+        let notes = here("tessera-notas.exe");
+        let (taskmgr, notepad) = (programs::TASKS.original(), programs::NOTES.original());
         let store = programs::CALCULATOR.listed.unwrap();
 
         let i = index(&[
@@ -369,12 +370,13 @@ mod tests {
             ("inicio", &taskmgr, false),
             ("tareas", &taskmgr, true),
             (store, "", true),
+            ("notas", &notepad, true),
         ]);
-        assert_eq!([i.owner("", &tasks), i.owner("", &calculator)], [Some(2), Some(3)]);
+        assert_eq!([&tasks, &calculator, &notes].map(|p| i.owner("", p)), [Some(2), Some(3), Some(4)]);
         // La de Windows, abierta de verdad, va al mismo.
         assert_eq!(i.owner(store, r"C:\Windows\System32\ApplicationFrameHost.exe"), Some(3));
         // Windows no tiene la suya: la de Tessera sale con su propio nombre.
-        let i = index(&[("otro", r"C:\otro.exe", true), ("tessera:calculadora", &calculator, true)]);
-        assert_eq!([i.owner("", &calculator), i.owner("", &tasks)], [Some(1), None]);
+        let i = index(&[("tessera:notas", &notes, true), ("tessera:calculadora", &calculator, true)]);
+        assert_eq!([&calculator, &tasks, &notes].map(|p| i.owner("", p)), [Some(1), None, Some(0)]);
     }
 }
