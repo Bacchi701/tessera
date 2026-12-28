@@ -9,6 +9,7 @@ crates/fotos  El visor de fotos. Produce tessera-fotos.exe, también con ellas.
 crates/disco  El mapa del disco. Produce tessera-disco.exe, igual.
 crates/calculadora
               La calculadora. Produce tessera-calculadora.exe, igual.
+crates/notas  El bloc de notas. Produce tessera-notas.exe, igual.
 ```
 
 `core` decide y `app` ejecuta. Los eventos de Windows solo se encolan; el hilo
@@ -40,6 +41,8 @@ termina:
 | Mapa del disco | Mientras su ventana esté abierta. Es otro ejecutable, `tessera-disco.exe` |
 | Encargo del mapa | Lo que dure mandar algo a la Papelera |
 | Calculadora | Mientras su ventana esté abierta, uno por ventana. Es otro ejecutable, `tessera-calculadora.exe` |
+| Bloc de notas | Mientras su ventana esté abierta, uno por ventana. Es otro ejecutable, `tessera-notas.exe` |
+| Preguntas del bloc de notas | Lo que dure la ventana de Windows que las hace: abrir, guardar, elegir la letra, configurar la página o imprimir |
 | Puente a las herramientas de Windows | Opcional. Un instante, al abrir una |
 | Ayudante de administrador | Opcional. Lo que tarda en colocar una ventana de administrador, o mientras tenga alguna oculta |
 
@@ -114,6 +117,7 @@ uno dormido, de menos de 1 MB.
     punto. Se aparta en tres cosas, a propósito: los bordes que caen entre dos puntos se tapan
     con su parte exacta, las líneas se doblan y acaban en redondo, y los emojis salen a color
     pero sin degradados, que piden cargarlo entero.
+  - A cambio, los lectores de pantalla no leen lo que se dibuja así. Es algo pendiente.
 - **Memoria.** Cada panel carga lo suyo al abrirse y lo suelta entero al cerrarse.
 - **Juegos.** Con una ventana a pantalla completa se detienen temporizadores,
   dibujo y animaciones, y se oculta la barra de ese monitor con su vidrio. También con la
@@ -257,6 +261,43 @@ Windows, y las que se escriben en el inicio de Tessera las hace el mismo código
 - **Límites comprobados** (`crates/calculadora/tests/consumo.rs`): 6 MB y 0,05 % de un núcleo
   quieta, también con una gráfica a la vista, y lo mismo minimizada.
 
+## Bloc de notas
+
+Otro programa aparte con la misma ventana, y con un editor propio. El que trae Windows para otros
+programas, RichEdit, junta todas las maneras de acabar una línea en una, y así un archivo no se puede
+guardar como estaba; con uno de 40 MB tardaba casi tres segundos y ocupaba 97.
+
+- **El texto** (`core/text.rs`) va en trozos: los que nadie ha tocado son el archivo tal como se leyó,
+  y al escribir solo se copia el que cambia. Una copia entera es la lista de trozos, así que guardar,
+  imprimir y apuntar lo no guardado trabajan con una mientras se sigue escribiendo.
+- **Lo que se ve** (`core/page.rs`). Solo se colocan los renglones a la vista, y una línea larguísima
+  se parte cada 4.096 letras. Escribir cuesta lo mismo en un archivo de una línea que en uno de medio
+  millón.
+- **Las codificaciones** (`core/codec.rs`). Se reconocen UTF-8, UTF-16 y las de antes de Unicode, y
+  leer un archivo y guardarlo sin tocarlo da los mismos bytes, aunque no sea un texto. Con un UTF-16
+  estropeado no es posible, y se avisa. Si algo que has escrito no existe en la suya, se pregunta antes
+  de guardarlo.
+- **Guardar** (`files.rs`). Se escribe otro archivo al lado y se cambian de una vez, con sus permisos y
+  su fecha de creación: si se va la luz queda uno de los dos entero. Donde no se puede, se escribe en
+  él. Si otro programa lo ha cambiado mientras tanto, se pregunta.
+- **Lo que no se guarda** (`nest.rs`) se apunta en `%LOCALAPPDATA%\Tessera\notas` a los dos segundos de
+  escribirlo, o algo más si es muy grande, y al cerrar la ventana. Cada una tiene su lista de pestañas,
+  y la de la que se cayó la recoge la siguiente. Se apaga en «Ver», y entonces pregunta al cerrar.
+- **El corrector** (`spell.rs`) es el de Windows. Vive en un hilo que se va, con sus diccionarios, si en
+  medio minuto no se le pregunta nada. Solo mira lo que se ve, cuando se deja de escribir, y lo que ya
+  sabe de un párrafo no lo pregunta otra vez. Usa los idiomas de la configuración de Windows, hasta
+  tres, y si no está el diccionario de uno, el de otro de su familia: para el español de Chile, el de
+  España o el de México.
+- **Las ventanas de Windows** (`dialogs.rs`), como las de abrir, guardar e imprimir, cargan decenas de
+  bibliotecas que luego se quedan. Las abre otro proceso, que termina con ellas.
+- **Con cuál se abren tus textos** lo eliges tú, igual que con las fotos. Tessera se apunta como otro
+  programa, y nunca para archivos que hacen algo al abrirse, como los `.bat` o los `.reg`.
+  `notepad.exe` no se toca: abre siempre el de Windows.
+- **Probado a golpes.** Las pruebas de `core` juegan miles de partidas de teclas, clics, archivos que
+  cambian y cierres de repente, y comparan cada una con un modelo sencillo que no puede perder nada.
+- **Límites comprobados** (`crates/notas/tests/consumo.rs`): 6 MB y 0,05 % de un núcleo con un texto a
+  la vista, y lo mismo minimizada. Con un archivo de 36 MB, 50.
+
 ## En el lugar de las herramientas de Windows
 
 Con «Ocupar el lugar de las herramientas de Windows» en el menú de Tessera, su Administrador
@@ -333,6 +374,12 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
 - **Lo que calculas.** Las operaciones, el historial, la memoria y las funciones de la gráfica se van
   al cerrar la ventana y no se escriben en ningún archivo. De una vez a otra solo se recuerdan la
   página, las medidas elegidas y ajustes como los grados.
+- **Lo que escribes.** Lo que no guardas en un archivo se apunta en la carpeta de Tessera de tu cuenta,
+  para que siga ahí la próxima vez, y se borra al guardarlo o al cerrar su pestaña. También se
+  recuerdan los diez últimos archivos abiertos; las dos cosas se pueden apagar. En el registro no queda
+  nada de un texto, ni su nombre ni su carpeta, y al proceso que pregunta o imprime le llega por su
+  entrada, que no ve nadie más. El corrector trabaja en el equipo. «Añadir al diccionario» apunta la
+  palabra en el de Windows, que vale para todos los programas.
 - **Registro de Windows.** Solo escribe en una lista cerrada de valores del usuario
   actual y guarda antes el original. El visor de fotos y el bloc de notas se apuntan aparte, en
   valores que son solo suyos (`openers.rs`). La excepción es el reemplazo de las herramientas de

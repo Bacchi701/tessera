@@ -12,6 +12,7 @@ lo demás, en un archivo de texto que se aplica al guardar.
 | Windhawk | Vidrio, bordes, esquinas, barra de tareas propia y ajustes de Windows |
 | Administrador de tareas | El suyo, con las siete páginas del de Windows. Si quieres, ocupa su lugar; el de Windows sigue ahí y sale con Ctrl+Alt+Supr |
 | Calculadora de Windows | La suya, con las mismas páginas menos la de moneda, porque Tessera no usa la red. Si quieres, ocupa su lugar |
+| Bloc de notas de Windows | El suyo, con pestañas y corrector. Recuerda lo que no guardes y abre sin esperas archivos enormes. Con cuál se abren tus textos lo eliges en Windows |
 | Fotos de Windows | Su visor, que se abre en un instante y no gasta nada mientras miras. Con cuál se abren tus fotos lo eliges en Windows |
 | WinDirStat, WizTree | Su mapa del disco, que enseña qué ocupa cada carpeta y cada archivo |
 
@@ -25,6 +26,8 @@ abierto y la devuelve al salir.
 Windows no deja que un programa normal mueva ventanas de administrador, como el
 Administrador de tareas. Para incluirlas, activa «Colocar también los programas de
 administrador» en el menú del icono de Tessera; Windows pedirá confirmación una vez.
+
+Los lectores de pantalla, como el Narrador, todavía no leen lo que hay en sus ventanas.
 
 ## Uso
 
@@ -97,9 +100,22 @@ botón cambia las teclas por la lista de sus puntos notables: cortes con los eje
 cruces con las demás. De la de Windows le faltan las desigualdades y las variables con un control
 deslizante.
 
+El **bloc de notas** tiene pestañas, y al abrirlo otra vez sigue ahí lo que no hayas guardado. Busca
+y reemplaza (`Ctrl` + `F` y `Ctrl` + `H`), va a una línea (`Ctrl` + `G`), pone la fecha (`F5`) e
+imprime con encabezado y pie. La rueda con `Ctrl` amplía. Al guardar conserva la codificación del
+archivo y su manera de acabar las líneas; abajo se ven las dos y con un clic se cambian. Si otro
+programa cambia el archivo que tienes abierto, te lo dice. Suelta archivos encima para abrirlos.
+
+Lo mal escrito y lo repetido salen subrayados, y el botón derecho sobre una palabra da sugerencias, la
+añade al diccionario o la omite. El corrector usa los diccionarios que ya hay en Windows, para los
+idiomas de su configuración y sin que nada salga del equipo; con varios idiomas, una palabra está mal
+si lo está en todos. En los archivos que son para programas está apagado, y si lo enciendes, en «Ver»,
+es solo para ese. Del de Windows le faltan el texto con formato, la autocorrección y la inteligencia
+artificial.
+
 1. Descarga el zip de [Releases](https://github.com/Bacchi701/tessera/releases), extráelo
    en una carpeta fija y abre `tessera.exe`. Aparece un icono junto al reloj. Los
-   seis ejecutables tienen que quedar en la misma carpeta. No están firmados, así que
+   siete ejecutables tienen que quedar en la misma carpeta. No están firmados, así que
    Windows puede pedir confirmación la primera vez.
 2. Para que arranque con Windows, marca «Iniciar con Windows» en el menú de ese icono.
 3. Lo que no está en los menús se cambia con «Editar la configuración», en el mismo sitio.
@@ -111,8 +127,10 @@ deslizante.
    abras desde donde los abras. Se cambia en su menú, con «Ocupar el lugar de las herramientas de
    Windows». En el menú Inicio de Windows sigue saliendo su calculadora; en el de Tessera, con el
    botón derecho sobre la suya se abre la de Windows.
-6. Para abrir tus fotos con Tessera, botón derecho en la barra, **Personalizar**, «Con qué se
-   abren las fotos». Se abre la pantalla de Windows, que es donde se elige, tipo por tipo.
+6. Para abrir tus fotos o tus textos con Tessera, botón derecho en la barra, **Personalizar**, «Con
+   qué se abren las fotos» o «Con qué se abren los textos». Se abre la pantalla de Windows, que es
+   donde se elige, tipo por tipo. En el inicio de Tessera, «Bloc de notas» es el suyo; el de Windows
+   se abre con el botón derecho sobre él, y al escribir `notepad` en Windows+R.
 
 | Atajo | Acción |
 | --- | --- |
@@ -139,16 +157,18 @@ el tamaño con el ratón; las demás se van acomodando mientras tanto.
 
 En el menú de Tessera, «Salir y dejar Windows como estaba» muestra las ventanas ocultas,
 devuelve la barra de tareas y los ajustes de Windows a sus valores originales y quita el
-inicio automático, la tarea programada, el sitio de Tessera entre los programas de fotos y, si
-los activaste, el ayudante de administrador y el reemplazo de las herramientas de Windows. Si
-habías elegido Tessera para tus fotos, Windows te preguntará con qué abrirlas. Después solo
-queda borrar la carpeta. `tesserac
-restore` hace lo mismo desde una terminal, salvo quitar esos dos, que piden permiso de
-administrador.
+inicio automático, la tarea programada, el sitio de Tessera entre los programas de fotos y de textos
+y, si los activaste, el ayudante de administrador y el reemplazo de las herramientas de Windows. Si
+habías elegido Tessera para tus fotos o tus textos, Windows te preguntará con qué abrirlos. Después
+solo queda borrar la carpeta. `tesserac restore` hace lo mismo desde una terminal, salvo quitar esos
+dos, que piden permiso de administrador.
 
-Tessera es un único proceso. El Administrador de tareas, la calculadora, el visor de fotos y el
-mapa del disco son otros, solo mientras estén abiertos, y el que busca tus archivos, solo mientras
-buscas en el inicio. Si Tessera se cierra de forma inesperada, Windows lo nota y devuelve las
+Lo que no hayas guardado en el bloc de notas está en `%LOCALAPPDATA%\Tessera\notas` y ahí se queda:
+guárdalo antes de borrar esa carpeta.
+
+Tessera es un único proceso. El Administrador de tareas, la calculadora, el bloc de notas, el visor de
+fotos y el mapa del disco son otros, solo mientras estén abiertos, y el que busca tus archivos, solo
+mientras buscas en el inicio. Si Tessera se cierra de forma inesperada, Windows lo nota y devuelve las
 ventanas y la barra por sí solo: de eso se ocupa una tarea del Programador de tareas, sin horario ni
 permisos de administrador, que Tessera crea la primera vez que se abre.
 
@@ -164,8 +184,8 @@ permisos de administrador, que Tessera crea la primera vez que se abre.
   licencia MIT/Apache-2.0.
 - Recibir los iconos de notificación y separar las herramientas de Windows se aprendió de
   [WinRust](https://github.com/HuhDept/WinRust) (MIT, © 2026 Lemxy). El Administrador de
-  tareas, el visor de fotos y el mapa del disco toman los suyos como referencia, sin copiar su
-  código.
+  tareas, el visor de fotos, el mapa del disco y el bloc de notas toman los suyos como referencia,
+  sin copiar su código.
 - La calculadora sigue las páginas, las medidas y el sitio de las teclas de la
   [de Windows](https://github.com/microsoft/calculator) (MIT, © Microsoft), también sin copiar su
   código.
