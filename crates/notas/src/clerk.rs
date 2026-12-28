@@ -167,6 +167,15 @@ mod tests {
         all.into_iter().map(|d| if let Done::Looked(id, _) = d { id } else { 0 }).collect()
     }
 
+    /// Espera a que no quede ningún hilo.
+    fn alone(c: &Clerk) {
+        let start = Instant::now();
+        while Arc::strong_count(&c.0) > 1 {
+            assert!(start.elapsed() < LONG);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn lo_de_un_disco_va_en_orden_y_lo_de_otro_no_espera() {
         let (c, says, go) = slow();
@@ -224,6 +233,8 @@ mod tests {
         // Antes de tener a quién avisar no pasa nada.
         c.ask(look(1, r"Z:\a"));
         assert_eq!(ids(c.done(LONG)), [1]);
+        // Se recoge antes de que toque avisar: sin esperar al hilo, ese aviso contaría entre los de abajo.
+        alone(&c);
         let (times, (said, says)) = (Arc::new(AtomicUsize::new(0)), mpsc::channel());
         let count = times.clone();
         c.tell(move || {
@@ -267,10 +278,6 @@ mod tests {
         while n < 50 {
             n += c.done(LONG).len();
         }
-        let start = Instant::now();
-        while Arc::strong_count(&c.0) > 1 {
-            assert!(start.elapsed() < LONG);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        alone(&c);
     }
 }
