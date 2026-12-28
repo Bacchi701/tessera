@@ -96,7 +96,7 @@ uno dormido, de menos de 1 MB.
     el bloc de notas encima de la calculadora cambiaba de sitio 9 veces por segundo donde otra
     ventana lo hacía 55. Al soltarla se mira una vez y vuelve el claro. Por lo mismo ningún
     vidrio enseña el de otro programa: calcularía también los que ese tiene debajo. Lo
-    comprueba `tests/arrastre.rs`.
+    comprueba `tests/vidrio_al_arrastrar.rs`.
   - Los programas propios (`frame.rs`) solo le piden a Windows que avise de la ventana que pasa
     delante y de la que se arrastra. De la que se abre por detrás o se cierra ella sola no se
     enteran, y por eso miran de vez en cuando: al segundo de un cambio y, mientras todo siga
