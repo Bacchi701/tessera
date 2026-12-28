@@ -247,6 +247,9 @@ struct Desk {
     painted: Option<Color>,
 }
 
+/// Dónde se pone un menú, con lo que mide y el sitio que hay.
+type Place = Box<dyn Fn(i32, i32, Rect) -> (i32, i32)>;
+
 /// Un menú abierto, o el submenú de un elemento del anterior.
 struct Level {
     surface: Surface,
@@ -254,6 +257,9 @@ struct Level {
     selected: Option<usize>,
     /// De qué elemento salió.
     from: usize,
+    place: Place,
+    /// Lo que puede ocupar de su pantalla.
+    area: Rect,
 }
 
 pub struct Window {
@@ -345,28 +351,41 @@ impl Window {
 
     /// Abre un menú. Lo elegido llega como [`Input::Chosen`].
     pub fn menu(&mut self, items: Vec<Item<usize>>, at: (i32, i32)) {
-        self.open_menu(items, at, |w, h, area| {
+        let place = move |w, h, area: Rect| {
             let x = if at.0 + w > area.right() { at.0 - w } else { at.0 };
             let y = if at.1 + h > area.bottom() { at.1 - h } else { at.1 };
             (x, y)
-        });
+        };
+        self.open_menu(items, at, Box::new(place));
     }
 
     /// Lo mismo, pegado a un botón y sin taparlo: debajo o, si no cabe o se prefiere con `up`, encima.
     pub fn menu_by(&mut self, items: Vec<Item<usize>>, r: Rect, up: bool) {
-        self.open_menu(items, r.center(), |_, h, area| {
+        let place = move |_, h, area: Rect| {
             let (above, below) = (r.y - h, r.bottom());
             let is_up = above >= area.y && (up || below + h > area.bottom());
             (r.x, if is_up { above } else { below })
-        });
+        };
+        self.open_menu(items, r.center(), Box::new(place));
     }
 
-    /// `place` dice dónde ponerlo, como en [`Window::open_level`], en la pantalla en la que está `at`.
-    fn open_menu(&mut self, items: Vec<Item<usize>>, at: (i32, i32), place: impl FnOnce(i32, i32, Rect) -> (i32, i32)) {
+    /// En la pantalla en la que está `at`.
+    fn open_menu(&mut self, items: Vec<Item<usize>>, at: (i32, i32), place: Place) {
         self.close_menu();
         let screens = win::screens();
         let Some(screen) = screens.iter().find(|s| s.full.contains(at.0, at.1)).or(screens.first()) else { return };
         self.open_level(items, 0, screen, place);
+    }
+
+    /// Cambia lo que lleva el menú abierto. Sigue marcado lo mismo, si aún está.
+    pub fn change_menu(&mut self, items: Vec<Item<usize>>) {
+        self.menu.truncate(1);
+        let Some(l) = self.menu.first_mut() else { return };
+        let items = menu::tidy(items);
+        let was = l.selected.map(|n| &l.items[n].text);
+        l.selected = was.and_then(|t| items.iter().position(|i| i.text == *t));
+        l.items = items;
+        self.draw_level(0);
     }
 
     /// Al atender [`Input::Chosen`]: el menú no se cierra, y enseña cómo queda ahora.
@@ -391,14 +410,7 @@ impl Window {
         let _ = unsafe { KillTimer(Some(self.surface.hwnd), T_MENU) };
     }
 
-    /// `at` dice dónde ponerlo, con lo que mide y el sitio que hay.
-    fn open_level(
-        &mut self,
-        items: Vec<Item<usize>>,
-        from: usize,
-        screen: &win::Screen,
-        at: impl FnOnce(i32, i32, Rect) -> (i32, i32),
-    ) {
+    fn open_level(&mut self, items: Vec<Item<usize>>, from: usize, screen: &win::Screen, place: Place) {
         let items = menu::tidy(items);
         if items.is_empty() {
             return;
@@ -409,12 +421,7 @@ impl Window {
         };
         (surface.animated, surface.hover) = (false, self.look.hover());
         surface.glass = self.glazier.glass.clone();
-        let ((w, h), _) = menu::draw(&items, None, &self.look, &self.renderer);
-        let px = |v: f32| (v * screen.scale).round() as i32;
-        let (w, h, area) = (px(w), px(h), screen.work);
-        let (x, y) = at(w, h, area);
-        surface.rect = Rect::new(x.min(area.right() - w).max(area.x), y.min(area.bottom() - h).max(area.y), w, h);
-        self.menu.push(Level { surface, items, selected: None, from });
+        self.menu.push(Level { surface, items, selected: None, from, place, area: screen.work });
         let last = self.menu.len() - 1;
         self.draw_level(last);
         self.menu[last].surface.show(true);
@@ -431,12 +438,13 @@ impl Window {
         let (items, parent, scale) = (items.clone(), l.surface.rect, l.surface.scale);
         let top = parent.y + ((menu::top_of(&l.items, n) - menu::top_of(&items, 0)) * scale).round() as i32;
         let Some(screen) = win::screens().into_iter().find(|s| s.id == l.surface.monitor) else { return };
-        self.open_level(items, n, &screen, |w, _, area| {
+        let place = move |w, _, area: Rect| {
             // Se monta un poco sobre el otro; si no cabe a la derecha, sale a la izquierda.
             let lap = (4.0 * scale).round() as i32;
             let right = parent.right() - lap;
             (if right + w > area.right() { parent.x - w + lap } else { right }, top)
-        });
+        };
+        self.open_level(items, n, &screen, Box::new(place));
     }
 
     /// El puntero se ha movido hace nada, o hay un menú abierto: que no cambie el orden.
@@ -752,8 +760,12 @@ impl Window {
     fn draw_level(&mut self, n: usize) {
         let now = self.now();
         let Some(l) = self.menu.get_mut(n) else { return };
-        let (_, scene) = menu::draw(&l.items, l.selected, &self.look, &self.renderer);
-        if let Err(e) = l.surface.present(&self.renderer, l.surface.rect, scene, now) {
+        let ((w, h), scene) = menu::draw(&l.items, l.selected, &self.look, &self.renderer);
+        let px = |v: f32| (v * l.surface.scale).round() as i32;
+        let (w, h, area) = (px(w), px(h), l.area);
+        let (x, y) = (l.place)(w, h, area);
+        let rect = Rect::new(x.min(area.right() - w).max(area.x), y.min(area.bottom() - h).max(area.y), w, h);
+        if let Err(e) = l.surface.present(&self.renderer, rect, scene, now) {
             log::line(&format!("menú: {}", e.message()));
         }
     }

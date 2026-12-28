@@ -69,6 +69,16 @@ pub enum Act {
     /// Recordar lo que no se guarde.
     Keep,
 
+    /// Subrayar lo mal escrito.
+    Spell,
+    /// Cambiar por esto la palabra a la que se ha apuntado.
+    Fix(String),
+    /// Darla por buena: siempre y en todos los programas, o solo aquí.
+    Learn,
+    Skip,
+    /// Los idiomas de Windows, que es donde se ponen los diccionarios.
+    Tongues,
+
     Eol(Eol),
     Code(Code),
     ReadAs(Kind),
@@ -279,6 +289,7 @@ impl Notes {
                 Item::switch("", self.say("Barra de estado", "Status bar"), self.prefs.status, Act::Status),
                 self.item("font", self.say("Fuente…", "Font…"), Act::Font),
                 line(),
+                self.spelling(),
                 Item::switch(
                     "",
                     self.say("Recordar lo que no se guarde", "Remember unsaved text"),
@@ -286,7 +297,8 @@ impl Notes {
                     Act::Keep,
                 ),
             ],
-            Menu::Text | Menu::Field => [self.edits(), vec![line(), self.all()]].concat(),
+            Menu::Text => [self.words(), self.edits(), vec![line(), self.all()]].concat(),
+            Menu::Field => [self.edits(), vec![line(), self.all()]].concat(),
             Menu::Zoom => {
                 let item = |z: u16| Item::switch("", format!("{z} %"), z == self.prefs.zoom, Act::ZoomTo(z));
                 ZOOMS.map(item).to_vec()
@@ -332,6 +344,34 @@ impl Notes {
                 ]
             }
         }
+    }
+
+    /// Lo que se puede hacer con la palabra mal escrita a la que se ha apuntado, si es que hay una.
+    fn words(&self) -> Vec<Item<Act>> {
+        let Some(aim) = self.aimed() else { return vec![] };
+        let nothing = |text| vec![Item::new("", text, Act::Skip).only_if(false)];
+        let skip = Item::new("", self.say("Omitir", "Ignore"), Act::Skip);
+        if aim.mark.twice {
+            let text = self.say("Quitar la repetida", "Delete repeated word");
+            return vec![Item::new("delete", text, Act::Fix(String::new())), skip, Item::line()];
+        }
+        let mut all = match &aim.ideas {
+            None => nothing(self.say("Buscando sugerencias…", "Looking for suggestions…")),
+            Some(ideas) if ideas.is_empty() => nothing(self.say("Sin sugerencias", "No suggestions")),
+            Some(ideas) => ideas.iter().map(|t| Item::new("", t, Act::Fix(t.clone()))).collect(),
+        };
+        let learn = Item::new("add", self.say("Añadir al diccionario", "Add to dictionary"), Act::Learn);
+        all.extend([Item::line(), learn, skip, Item::line()]);
+        all
+    }
+
+    /// El interruptor del corrector. Sin ningún diccionario, lleva a donde se ponen.
+    fn spelling(&self) -> Item<Act> {
+        if self.spell.is_lost() {
+            let text = self.say("Corrector ortográfico: poner un diccionario…", "Spell check: add a dictionary…");
+            return Item::new("", text, Act::Tongues);
+        }
+        Item::switch("", self.say("Corrector ortográfico", "Spell check"), self.is_spelled(), Act::Spell)
     }
 
     /// Lo que se le puede hacer a lo escrito donde está el cursor.
@@ -458,7 +498,7 @@ mod tests {
             Act::Recents, Act::Folder(None), Act::Reopen, Act::Close(None), Act::Quit, Act::Forget,
             Act::Undo, Act::Redo, Act::Cut, Act::Copy, Act::Paste, Act::Erase, Act::All, Act::Date,
             Act::Tool(Tool::Find), Act::Tool(Tool::Replace), Act::Tool(Tool::Line), Act::Seek(true), Act::Seek(false),
-            Act::Zoom(1), Act::Zoom(-1), Act::Zoom(0), Act::Wrap, Act::Status, Act::Font, Act::Keep,
+            Act::Zoom(1), Act::Zoom(-1), Act::Zoom(0), Act::Wrap, Act::Status, Act::Font, Act::Keep, Act::Spell,
         ];
         for a in wanted {
             let i = find(&all, &a).unwrap_or_else(|| panic!("falta {a:?}, o está apagado"));

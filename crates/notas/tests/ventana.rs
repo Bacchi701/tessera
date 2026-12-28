@@ -119,6 +119,7 @@ fn se_escribe_se_guarda_y_se_recuerda() {
     let n = Aparte::notas(DEFAULT, None);
     let v = n.when("una hoja en blanco", |v| v["title"] == "Sin título - Bloc de notas" && v["front"] == true);
     assert_eq!((front(), &v["tabs"].as_array().unwrap().len()), (n.hwnd, &1));
+    corregir(&n);
     escribir(&n);
     menus(&n);
     guardar(&n, &dir);
@@ -137,6 +138,72 @@ fn se_escribe_se_guarda_y_se_recuerda() {
         assert!(!log.contains(word), "{log}");
     }
     std::fs::remove_dir_all(&dir.0).unwrap();
+}
+
+/// Lo mal escrito, con los diccionarios que tenga Windows: en la máquina de las pruebas, los de inglés.
+fn corregir(n: &Aparte) {
+    let wrong = |what: &str, all: Value| {
+        n.when(what, |v| v["wrong"] == all);
+    };
+    write("This sentense is is wrong ");
+    let start = Instant::now();
+    wrong("lo subrayado", json!(["sentense", "is"]));
+    println!("subrayado en {:?}", start.elapsed());
+    wait(100);
+    capture("n-corrector");
+    chord(&[VK_CONTROL, VK_HOME]);
+    n.when("al principio", |v| v["picked"] == json!([0, 0]));
+    let spot = spots(n);
+    let right = |column: f32| {
+        let (x, y) = spot(column, 0.0);
+        right_click(x, y);
+        let start = Instant::now();
+        let v = n.when("el menú", |v| v["menu"].is_array());
+        println!("en {:?}: {:?}", start.elapsed(), items(&v));
+        wait(300);
+        v
+    };
+    assert!(items(&right(8.5)).contains(&"Añadir al diccionario"));
+    capture("n-sugerencias");
+    n.choose("sentence");
+    says(n, "This sentence is is wrong ");
+    assert_eq!(items(&right(18.0))[0], "Quitar la repetida");
+    n.choose("Quitar la repetida");
+    says(n, "This sentence is wrong ");
+    wrong("todo bien", json!([]));
+
+    chord(&[VK_CONTROL, VK_END]);
+    write("tesserxq asdfqx");
+    // La que se está escribiendo aún puede acabar bien, pero ya se sabe.
+    wrong("las dos", json!(["tesserxq", "asdfqx"]));
+    tap(VK_APPS);
+    let v = n.when("el menú, con el teclado", |v| v["menu"].is_array());
+    println!("{:?}", items(&v));
+    n.choose("Omitir");
+    wrong("solo una", json!(["tesserxq"]));
+    right(25.0);
+    n.choose("Añadir al diccionario");
+    wrong("ninguna", json!([]));
+    // Es el de Windows, y vale para todos los programas.
+    let own = PathBuf::from(std::env::var("APPDATA").unwrap()).join(r"Microsoft\Spelling");
+    let has = |dir: std::fs::DirEntry| {
+        let all = std::fs::read(dir.path().join("default.dic")).unwrap_or_default();
+        let all: Vec<u16> = all.as_chunks().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+        String::from_utf16_lossy(&all).contains("tesserxq")
+    };
+    until("en el diccionario", || std::fs::read_dir(&own).is_ok_and(|d| d.flatten().any(has)));
+
+    write(" qwxerty ");
+    wrong("otra", json!(["qwxerty"]));
+    for (is_on, all) in [(false, json!([])), (true, json!(["qwxerty"]))] {
+        chord(&[VK_MENU, VK_V]);
+        n.when("«Ver»", |v| v["menu"].is_array());
+        n.choose("Corrector ortográfico");
+        n.when("encendido o apagado", |v| v["spelled"] == is_on && v["wrong"] == all);
+    }
+    chord(&[VK_CONTROL, VK_A]);
+    tap(VK_DELETE);
+    says(n, "");
 }
 
 /// Teclado, ratón y portapapeles.

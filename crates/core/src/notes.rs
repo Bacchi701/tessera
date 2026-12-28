@@ -10,6 +10,7 @@ use crate::page::{Move, Shape, Typist};
 use crate::panels::Look;
 use crate::paper::Paper;
 use crate::seek::{LINE, Seek, Tool, WITH, only};
+use crate::spell::{Mark, Spell};
 use crate::strip::Strip;
 use crate::ui::{Font, Measure, RectF};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,8 @@ const SLIDE: f32 = 0.2;
 const GLIDE: f32 = 0.24;
 /// Lo que corre la tira de pestañas con cada muesca de la rueda, en puntos.
 const NOTCH: f32 = 80.0;
+/// Lo que se mira, en bytes, buscando el hueco que hay antes de una palabra repetida.
+const GAP: usize = 200;
 
 /// Con qué se mide y se escribe, y qué hora es.
 pub struct Kit<'a> {
@@ -101,6 +104,8 @@ pub struct Prefs {
     /// Se recuerdan los archivos que se abren, y cuáles han sido, el último primero.
     pub recents: bool,
     pub recent: Vec<String>,
+    /// Se subraya lo mal escrito, menos en los archivos que son para programas.
+    pub spell: bool,
     pub paper: Paper,
 }
 
@@ -117,6 +122,7 @@ impl Default for Prefs {
             keep: true,
             recents: true,
             recent: vec![],
+            spell: true,
             paper: Paper::default(),
         }
     }
@@ -184,6 +190,14 @@ pub enum Ask {
     Prefs,
     /// Escribir lo que dé [`Docs::keep`].
     Keep,
+    /// Mirar cómo están escritos estos trozos, para [`Spell::answer`], o [`Spell::lose`] si no hay con qué.
+    Check(Vec<String>),
+    /// Con qué se podría cambiar esta palabra, para [`Notes::suggested`].
+    Suggest(String),
+    /// Añadirla al diccionario de Windows.
+    Learn(String),
+    /// Enseñar los idiomas de Windows.
+    Tongues,
 }
 
 /// Lo que se tiene cogido con el ratón.
@@ -208,10 +222,21 @@ struct Taps {
     many: u8,
 }
 
+/// La palabra marcada a la que se ha apuntado para sacar su menú.
+pub(crate) struct Aim {
+    /// De qué texto es, y en qué parte.
+    stamp: u64,
+    pub mark: Mark,
+    word: String,
+    /// Con qué se puede cambiar, cuando se sabe.
+    pub ideas: Option<Vec<String>>,
+}
+
 pub struct Notes {
     pub docs: Docs,
     pub seek: Seek,
     pub strip: Strip,
+    pub spell: Spell,
     pub prefs: Prefs,
     pub here: Here,
     pub asks: Vec<Ask>,
@@ -235,6 +260,7 @@ pub struct Notes {
     waits: Option<f64>,
     /// Qué documento se veía la última vez.
     shown: u64,
+    aimed: Option<Aim>,
 }
 
 /// La carpeta en la que está un archivo, y su nombre.
@@ -303,6 +329,7 @@ impl Notes {
             docs,
             seek: Seek::default(),
             strip: Strip::default(),
+            spell: Spell::default(),
             prefs,
             here,
             asks: vec![],
@@ -317,6 +344,7 @@ impl Notes {
             awake: 0.0,
             unkept: None,
             waits: None,
+            aimed: None,
         }
     }
 
@@ -567,6 +595,34 @@ impl Notes {
                 self.answer(a);
             }
             Act::Menu(m) => self.asks.push(Ask::Menu(m)),
+            Act::Spell => {
+                let is_on = !self.is_spelled();
+                let d = self.docs.now();
+                // En un texto se elige para todos; en lo que es para un programa, solo para él.
+                d.spell = (!d.is_prose()).then_some(is_on);
+                if d.spell.is_none() {
+                    self.set(|p| p.spell = is_on);
+                }
+            }
+            Act::Fix(new) => {
+                if let Some(a) = self.take_aim() {
+                    let text = self.docs.now().pad.writer.text();
+                    let mut r = a.mark.at;
+                    if a.mark.twice {
+                        // Con el hueco que la separa de la de antes.
+                        let before = text.read(text.near(r.start.saturating_sub(GAP))..r.start);
+                        r.start -= before.len() - before.trim_end().len();
+                    }
+                    self.find(kit, |_, p, t| p.put_in(r, &new, t));
+                }
+            }
+            Act::Learn | Act::Skip => {
+                if let Some(aim) = self.take_aim() {
+                    self.spell.accept(&aim.word, aim.mark.twice);
+                    self.asks.extend((a == Act::Learn).then_some(Ask::Learn(aim.word)));
+                }
+            }
+            Act::Tongues => self.asks.push(Ask::Tongues),
             Act::Date | Act::Answer(_) => {}
             Act::Sheet | Act::Field(_) | Act::Down | Act::Across | Act::Strip | Act::Veil => {}
         }
@@ -839,11 +895,13 @@ impl Notes {
             return None;
         }
         let p = self.fit(kit);
-        self.awake = kit.now;
+        (self.awake, self.aimed) = (kit.now, None);
         match *on {
             Act::Sheet => {
                 self.seek.focus = None;
-                self.docs.now().pad.aim(within(&p.sheet, at), kit.page);
+                let at = within(&p.sheet, at);
+                self.docs.now().pad.aim(at, kit.page);
+                self.point_out(Some(at), kit);
                 Some(Menu::Text)
             }
             Act::Field(i) => {
@@ -855,6 +913,63 @@ impl Notes {
             Act::Strip | Act::Menu(Menu::Tabs) => Some(Menu::Tabs),
             _ => None,
         }
+    }
+
+    /// Lo mismo con la tecla del menú, que es para donde está el cursor.
+    pub fn aim_here(&mut self, kit: &Kit) -> Option<Menu> {
+        self.look_again(kit);
+        self.fit(kit);
+        self.aimed = None;
+        match self.seek.focus {
+            _ if self.asked.is_some() => None,
+            Some(_) => Some(Menu::Field),
+            None => {
+                self.point_out(None, kit);
+                Some(Menu::Text)
+            }
+        }
+    }
+
+    /// Apunta a la palabra marcada que haya en un sitio de la hoja, o en el del cursor, y pregunta con qué
+    /// se podría cambiar.
+    fn point_out(&mut self, at: Option<(f32, f32)>, kit: &Kit) {
+        let pad = &mut self.docs.now().pad;
+        let Some(mark) = pad.flaw(&self.spell, at, kit.page) else { return };
+        let text = pad.writer.text();
+        let word = text.read(mark.at.clone()).into_owned();
+        // La que está repetida solo se puede quitar.
+        let ideas = mark.twice.then(Vec::new);
+        self.asks.extend(ideas.is_none().then(|| Ask::Suggest(word.clone())));
+        self.aimed = Some(Aim { stamp: text.stamp(), mark, word, ideas });
+    }
+
+    /// La palabra a la que se ha apuntado, si no ha cambiado nada desde entonces.
+    pub(crate) fn aimed(&self) -> Option<&Aim> {
+        let stamp = self.doc().pad.writer.text().stamp();
+        self.aimed.as_ref().filter(|a| a.stamp == stamp)
+    }
+
+    fn take_aim(&mut self) -> Option<Aim> {
+        self.aimed()?;
+        self.aimed.take()
+    }
+
+    /// Lo que contestan a [`Ask::Suggest`].
+    pub fn suggested(&mut self, word: &str, ideas: Vec<String>) {
+        if let Some(a) = self.aimed.as_mut().filter(|a| a.word == word) {
+            a.ideas = Some(ideas);
+        }
+    }
+
+    /// Aún no han contestado a lo que va en el menú que se ha pedido.
+    pub fn is_thinking(&self) -> bool {
+        self.aimed().is_some_and(|a| a.ideas.is_none())
+    }
+
+    /// Si en lo que se ve se subraya lo mal escrito.
+    pub fn is_spelled(&self) -> bool {
+        let d = self.doc();
+        !self.spell.is_lost() && d.spell.unwrap_or(self.prefs.spell && d.is_prose())
     }
 
     /// Si ahí el puntero es el de los textos: con él se pone el cursor, o se elige.
@@ -917,7 +1032,18 @@ impl Notes {
         }
         goes_on |= self.seek.count(d.pad.writer.text());
         self.lay_tabs(&p, kit);
+        self.check(kit);
         goes_on || self.strip.moves(kit.now)
+    }
+
+    /// Pregunta cómo está escrito lo que se ve, si toca.
+    fn check(&mut self, kit: &Kit) {
+        let is_on = self.is_spelled();
+        let d = self.docs.now();
+        let all = if is_on && d.is_ready() { d.pad.pieces(kit.page) } else { vec![] };
+        self.spell.see(&all, kit.now);
+        let all = self.spell.ask(kit.now);
+        self.asks.extend((!all.is_empty()).then_some(Ask::Check(all)));
     }
 
     fn has_caret(&self) -> bool {
@@ -942,7 +1068,7 @@ impl Notes {
         let blinks = self.here.blink.filter(|_| self.has_caret() && long < REST);
         let blink = blinks.map(|b| self.awake + (((long / b).floor() + 1.0) * b).min(REST));
         let slow = self.waits.map(|since| since + SLOW).filter(|t| *t > now);
-        [blink, slow, self.unkept.map(|u| u.1)].into_iter().flatten().min_by(f64::total_cmp)
+        [blink, slow, self.unkept.map(|u| u.1), self.spell.due()].into_iter().flatten().min_by(f64::total_cmp)
     }
 
     /// Dónde está el cursor en la ventana, si se ve.
@@ -974,8 +1100,9 @@ pub(crate) mod tests {
     use crate::page::tests::{Eights, Tens};
     use crate::panels::tests::{Mono, look};
     use crate::seek::WHAT;
+    use crate::spell::tests::check;
     use crate::text::{Eol, tests::Dice};
-    use crate::ui::Scene;
+    use crate::ui::{Op, Scene};
     use std::collections::BTreeMap;
 
     /// El bloc de notas con un equipo de mentira alrededor.
@@ -997,8 +1124,9 @@ pub(crate) mod tests {
     }
 
     impl Desk {
+        /// Sin corrector, que para lo demás estorba.
         pub fn new() -> Self {
-            Self::with(Prefs::default())
+            Self::with(Prefs { spell: false, ..Prefs::default() })
         }
 
         pub fn with(prefs: Prefs) -> Self {
@@ -1107,6 +1235,43 @@ pub(crate) mod tests {
                 docs::Ask::Recover { turn, .. } => self.n.docs.recovered(turn, None),
                 docs::Ask::Close { .. } => self.is_closed = true,
             }
+        }
+
+        /// Windows mira lo que se le haya preguntado de cómo está escrito. Devuelve qué trozos eran.
+        pub fn check(&mut self) -> Vec<String> {
+            let is_it = |a: &mut Ask| matches!(a, Ask::Check(_));
+            let asks: Vec<_> = self.n.asks.extract_if(.., is_it).collect();
+            let all = asks.into_iter().flat_map(|a| if let Ask::Check(all) = a { all } else { vec![] });
+            let all: Vec<String> = all.collect();
+            if !all.is_empty() {
+                self.n.spell.answer(all.iter().map(|t| (t.clone(), check(t))).collect());
+                self.step();
+            }
+            all
+        }
+
+        /// Las palabras que se ven subrayadas.
+        pub fn waves(&mut self) -> Vec<String> {
+            let size = self.n.prefs.font().size;
+            let (s, _) = self.draw();
+            let color = self.look.danger;
+            let waves: Vec<RectF> = s
+                .ops
+                .iter()
+                .filter_map(|o| match o {
+                    Op::Wave { rect, color: c } if *c == color => Some(*rect),
+                    Op::Wave { .. } => panic!("{o:?}"),
+                    _ => None,
+                })
+                .collect();
+            assert!(size > 0.0);
+            let p = self.n.fit(&self.kit());
+            let lines: Vec<String> = self.text().lines().map(String::from).collect();
+            let word = |r: RectF| {
+                let (row, from) = (((r.y - p.sheet.y) / 20.0) as usize, ((r.x - p.sheet.x) / 10.0) as usize);
+                lines[row].chars().skip(from).take((r.w / 10.0) as usize).collect()
+            };
+            waves.into_iter().map(word).collect()
         }
 
         /// Apunta aparte lo no guardado, si toca.
@@ -2381,7 +2546,7 @@ pub(crate) mod tests {
 
     /// Hace una cosa cualquiera. Devuelve si la ventana sigue abierta.
     fn wild(d: &mut Desk, dice: &mut Dice, clip: &mut String, is_held: &mut bool) -> bool {
-        const WORDS: [&str; 9] = ["a", "é", "\u{301}", "👍🏽", " ", "\t", "una frase ", "ש", "1"];
+        const WORDS: [&str; 10] = ["a", "é", "\u{301}", "👍🏽", " ", "\t", "una frase ", "malx y y ", "ש", "1"];
         const KEYS: [u16; 33] = [
             BACK, TAB, ENTER, ESC, DELETE, PAGE_UP, PAGE_DOWN, 0x23, 0x24, LEFT, UP, RIGHT, DOWN, 0x41, 0x43, 0x46,
             0x47, 0x48, 0x4E, 0x4F, 0x50, 0x53, 0x54, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x31, 0x39, 0x72, 0x74, 0xBB,
@@ -2409,7 +2574,9 @@ pub(crate) mod tests {
                 }
             }
             20 => {
-                let menu = under(d, at).and_then(|a| d.n.aim(&a, at, &d.kit()));
+                let on = under(d, at);
+                let menu =
+                    if is(dice, 3) { d.n.aim_here(&d.kit()) } else { on.and_then(|a| d.n.aim(&a, at, &d.kit())) };
                 d.n.asks.extend(menu.map(Ask::Menu));
             }
             21 => {
@@ -2473,6 +2640,13 @@ pub(crate) mod tests {
                 Ask::Keep => drop(d.n.docs.keep()),
                 Ask::Open => d.n.open(vec![some_path(dice), some_path(dice)]),
                 Ask::Font => d.n.adjust(Prefs { size: 20.0, ..d.n.prefs.clone() }),
+                // Windows contesta cuando quiere.
+                a @ (Ask::Check(_) | Ask::Suggest(_)) if is(dice, 2) => d.n.asks.push(a),
+                Ask::Check(all) => {
+                    d.n.spell.answer(all.into_iter().map(|t| (check(&t), t)).map(|(m, t)| (t, m)).collect());
+                }
+                Ask::Suggest(word) => d.n.suggested(&word, vec![word.replace('x', ""), "dos palabras".into()]),
+                Ask::Learn(_) | Ask::Tongues => {}
                 Ask::Print | Ask::Setup | Ask::Window | Ask::Folder(_) | Ask::Prefs => {}
             }
         }
@@ -2490,7 +2664,8 @@ pub(crate) mod tests {
     #[test]
     fn a_golpes_no_se_rompe_y_quieto_no_cambia() {
         for seed in 1..=100 {
-            let (mut d, mut dice) = (Desk::new(), Dice::new(seed));
+            let prefs = Prefs { spell: seed % 2 == 0, ..Prefs::default() };
+            let (mut d, mut dice) = (Desk::with(prefs), Dice::new(seed));
             let (mut clip, mut is_held) = (String::from("uno\r\ndos"), false);
             for n in 0..60 {
                 if !wild(&mut d, &mut dice, &mut clip, &mut is_held) {
@@ -2520,6 +2695,234 @@ pub(crate) mod tests {
                 assert_eq!(d.n.asked().map(|a| a.0), d.n.docs.question());
             }
         }
+    }
+
+    /// Con el corrector, como viene de serie.
+    fn speller(name: &str, says: &str) -> Desk {
+        let mut d = Desk::with(Prefs::default());
+        d.n.here.blink = None;
+        if name.is_empty() {
+            d.write(says)
+        } else {
+            d.open(name, says)
+        }
+        d.wait(1.0);
+        d.check();
+        d.asks();
+        d
+    }
+
+    /// Lo que se puede hacer con un menú, hasta donde empieza lo de siempre. Lo que está apagado, entre paréntesis.
+    fn labels(menu: &[Item<Act>]) -> Vec<String> {
+        let own = menu.iter().take_while(|i| i.text != "Deshacer");
+        let text = |i: &Item<Act>| match i.does {
+            Does::Line => "-".into(),
+            Does::Title | Does::Nothing => format!("({})", i.text),
+            _ => i.text.clone(),
+        };
+        own.map(text).collect()
+    }
+
+    /// El menú que saca el botón derecho en una letra de la hoja.
+    fn right(d: &mut Desk, column: f32, row: f32) -> Vec<Item<Act>> {
+        let at = d.at(column, row);
+        let m = d.n.aim(&Act::Sheet, at, &d.kit()).unwrap();
+        d.step();
+        d.n.menu(m)
+    }
+
+    #[test]
+    fn se_subraya_lo_mal_escrito_al_dejar_de_escribir() {
+        let mut d = Desk::with(Prefs::default());
+        d.n.here.blink = None;
+        d.write("una malx y ");
+        // Hay que volver a mirar aunque no pase nada.
+        assert_eq!(d.n.due(d.now).map(|t| (t - d.now) as f32), Some(0.4));
+        d.wait(0.39);
+        assert_eq!((d.asks(), d.waves()), (vec![], vec![]));
+        d.wait(0.02);
+        assert_eq!(d.asks(), [Ask::Check(vec!["una malx y ".into()])]);
+        assert_eq!(d.waves(), [""; 0]);
+        d.n.spell.answer(vec![("una malx y ".into(), check("una malx y "))]);
+        assert_eq!(d.waves(), ["malx"]);
+        // Lo que se ve al bajar se pregunta una vez, y lo que ya se sabe, no.
+        d.keys("enter enter");
+        d.write("otra");
+        d.wait(0.5);
+        assert_eq!((d.check(), d.waves()), (vec!["otra".into()], vec!["malx".into()]));
+        // En la barra de buscar no se corrige nada.
+        d.act(Act::Tool(Tool::Find));
+        d.write("pex ");
+        d.wait(1.0);
+        assert_eq!((d.check(), d.waves()), (vec![], vec!["malx".to_string()]));
+    }
+
+    #[test]
+    fn se_corrige_lo_que_es_para_leer() {
+        let mut d = speller("a.txt", "malx");
+        assert!(d.n.is_spelled() && d.waves() == ["malx"]);
+        d.open("b.rs", "pex");
+        d.wait(1.0);
+        assert!(!d.n.is_spelled() && d.check().is_empty() && d.waves().is_empty());
+        d.asks();
+        // Ahí se enciende solo para él, y no se recuerda.
+        d.act(Act::Spell);
+        d.wait(1.0);
+        assert_eq!((d.check(), d.waves()), (vec!["pex".to_string()], vec!["pex".to_string()]));
+        assert!(d.n.prefs.spell && d.asks().is_empty());
+        d.open("c.rs", "pex");
+        d.asks();
+        assert!(!d.n.is_spelled());
+        d.act(Act::Turn(false));
+        assert!(d.n.is_spelled());
+        d.act(Act::Spell);
+        assert!(!d.n.is_spelled() && d.n.prefs.spell && d.waves().is_empty() && d.asks().is_empty());
+        // En los demás, para todos.
+        d.act(Act::Turn(false));
+        assert!(d.n.is_spelled() && d.waves() == ["malx"]);
+        d.act(Act::Spell);
+        assert!(!d.n.is_spelled() && !d.n.prefs.spell && d.waves().is_empty());
+        assert_eq!(d.asks(), [Ask::Prefs]);
+        d.act(Act::New);
+        assert!(!d.n.is_spelled());
+        d.act(Act::Spell);
+        assert!(d.n.is_spelled() && d.n.prefs.spell && d.asks() == [Ask::Prefs]);
+        // Si se había encendido para uno y se guarda como texto, manda lo de ahora.
+        d.open("d.rs", "malx");
+        d.act(Act::Spell);
+        d.n.docs.now().path = Some("C:\\notas\\d.txt".into());
+        d.asks();
+        d.act(Act::Spell);
+        assert!(!d.n.is_spelled() && !d.n.prefs.spell && d.asks() == [Ask::Prefs]);
+        d.act(Act::Spell);
+        assert!(d.n.is_spelled() && d.n.prefs.spell);
+    }
+
+    #[test]
+    fn con_el_boton_derecho_salen_las_sugerencias() {
+        let mut d = speller("", "una malx y ");
+        // En lo que está bien, lo de siempre.
+        assert_eq!(labels(&right(&mut d, 1.5, 0.0)), [""; 0]);
+        assert!(!d.n.is_thinking() && d.asks().is_empty());
+        let menu = right(&mut d, 5.5, 0.0);
+        assert_eq!(d.asks(), [Ask::Suggest("malx".into())]);
+        // Mientras no contestan se dice, y se puede hacer lo demás.
+        assert!(d.n.is_thinking());
+        assert_eq!(labels(&menu), ["(Buscando sugerencias…)", "-", "Añadir al diccionario", "Omitir", "-"]);
+        d.n.suggested("otra", vec!["nada".into()]);
+        assert!(d.n.is_thinking(), "es de otra palabra");
+        d.n.suggested("malx", vec!["mal".into(), "mala".into()]);
+        assert!(!d.n.is_thinking());
+        let menu = d.n.menu(Menu::Text);
+        assert_eq!(labels(&menu), ["mal", "mala", "-", "Añadir al diccionario", "Omitir", "-"]);
+        assert_eq!(menu[0].does, Does::Act(Act::Fix("mal".into())));
+        d.act(Act::Fix("mal".into()));
+        // El cursor queda detrás, y se deshace de una vez.
+        assert_eq!((d.text().as_str(), d.head(), d.picked().as_str()), ("una mal y ", 7, ""));
+        assert_eq!(labels(&d.n.menu(Menu::Text)), [""; 0]);
+        d.act(Act::Undo);
+        assert_eq!(d.text(), "una malx y ");
+        // De una palabra de la que no se sabe nada.
+        right(&mut d, 5.5, 0.0);
+        d.n.suggested("malx", vec![]);
+        assert_eq!(labels(&d.n.menu(Menu::Text)), ["(Sin sugerencias)", "-", "Añadir al diccionario", "Omitir", "-"]);
+        // En un campo no sale nada de esto.
+        d.act(Act::Tool(Tool::Find));
+        assert_eq!(labels(&d.n.menu(Menu::Field)), [""; 0]);
+        assert_eq!(d.n.aim_here(&d.kit()), Some(Menu::Field));
+        assert!(!d.n.is_thinking());
+    }
+
+    #[test]
+    fn con_la_tecla_del_menu_tambien() {
+        let mut d = speller("a.txt", "una malx");
+        assert_eq!(d.n.aim_here(&d.kit()), Some(Menu::Text));
+        assert!(!d.n.is_thinking());
+        d.keys("ctrl+end");
+        assert_eq!(d.n.aim_here(&d.kit()), Some(Menu::Text));
+        assert_eq!(d.asks(), [Ask::Suggest("malx".into())]);
+        d.n.suggested("malx", vec!["mal".into()]);
+        d.act(Act::Fix("mal".into()));
+        assert_eq!(d.text(), "una mal");
+        // Con una pregunta delante, nada.
+        d.act(Act::Close(None));
+        assert_eq!(d.n.aim_here(&d.kit()), None);
+    }
+
+    #[test]
+    fn lo_que_sobra_por_repetido_se_quita() {
+        let mut d = speller("a.txt", "es la  la casa");
+        assert_eq!(d.waves(), ["la"]);
+        let menu = right(&mut d, 7.5, 0.0);
+        assert_eq!(labels(&menu), ["Quitar la repetida", "Omitir", "-"]);
+        assert!(!d.n.is_thinking() && d.asks().is_empty());
+        assert_eq!(menu[0].does, Does::Act(Act::Fix(String::new())));
+        d.act(Act::Fix(String::new()));
+        assert_eq!((d.text().as_str(), d.head()), ("es la casa", 5));
+        d.act(Act::Undo);
+        right(&mut d, 7.5, 0.0);
+        d.act(Act::Skip);
+        assert_eq!((d.waves(), d.asks()), (vec![], vec![]));
+    }
+
+    #[test]
+    fn una_palabra_se_puede_dar_por_buena() {
+        let mut d = speller("a.txt", "malx pex\r\nMalx");
+        assert_eq!(d.waves(), ["malx", "pex", "Malx"]);
+        right(&mut d, 5.5, 0.0);
+        d.asks();
+        d.act(Act::Skip);
+        assert_eq!((d.waves(), d.asks()), (vec!["malx".to_string(), "Malx".into()], vec![]));
+        right(&mut d, 0.5, 1.0);
+        d.asks();
+        d.act(Act::Learn);
+        assert_eq!((d.waves(), d.asks()), (vec![], vec![Ask::Learn("Malx".into())]));
+        assert_eq!(d.text(), "malx pex\r\nMalx");
+        // Ya no se apunta a nada.
+        [Act::Learn, Act::Skip, Act::Fix("a".into())].into_iter().for_each(|a| d.act(a));
+        assert!(d.asks().is_empty() && d.text() == "malx pex\r\nMalx");
+    }
+
+    #[test]
+    fn si_mientras_cambia_el_texto_no_se_toca_nada() {
+        let mut d = speller("a.txt", "una malx");
+        right(&mut d, 5.5, 0.0);
+        d.n.suggested("malx", vec!["mal".into()]);
+        d.write("y");
+        assert_eq!(labels(&d.n.menu(Menu::Text)), [""; 0]);
+        [Act::Fix("mal".into()), Act::Learn, Act::Skip].into_iter().for_each(|a| d.act(a));
+        assert_eq!(d.text(), "una maylx");
+        // Tampoco en otro documento.
+        d.act(Act::Undo);
+        right(&mut d, 5.5, 0.0);
+        d.open("b.txt", "una malx");
+        d.asks();
+        d.act(Act::Fix("mal".into()));
+        d.act(Act::Learn);
+        assert_eq!((d.text().as_str(), d.asks()), ("una malx", vec![]));
+        assert!(!d.n.is_thinking());
+    }
+
+    #[test]
+    fn sin_diccionario_se_dice_donde_se_ponen() {
+        let mut d = speller("a.txt", "una malx");
+        let item = |d: &Desk| d.n.menu(Menu::View).into_iter().find(|i| i.text.contains("ortográfic")).unwrap();
+        assert_eq!(item(&d).does, Does::Switch(true, Act::Spell));
+        d.act(Act::Spell);
+        assert_eq!(item(&d).does, Does::Switch(false, Act::Spell));
+        d.act(Act::Spell);
+        d.wait(1.0);
+        d.n.spell.lose();
+        d.asks();
+        d.wait(1.0);
+        assert!(d.asks().is_empty() && d.waves().is_empty() && !d.n.is_spelled());
+        assert_eq!(item(&d).does, Does::Act(Act::Tongues));
+        d.act(Act::Tongues);
+        assert_eq!(d.asks(), [Ask::Tongues]);
+        // Ya hay uno.
+        d.n.spell.forget(d.now);
+        d.wait(1.0);
+        assert_eq!((d.check(), d.waves()), (vec!["una malx".to_string()], vec!["malx".to_string()]));
     }
 
     #[test]

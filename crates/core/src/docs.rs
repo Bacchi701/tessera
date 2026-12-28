@@ -173,6 +173,8 @@ pub struct Doc {
     /// Se guardará en cuanto se haya leído.
     saves: bool,
     pub notice: Option<Notice>,
+    /// Si se corrige, cuando se ha elegido solo para él.
+    pub spell: Option<bool>,
     aside: Option<Aside>,
     /// Mientras no se ha leído, cómo se llama si no tiene archivo y dónde estaba el cursor.
     label: String,
@@ -257,6 +259,9 @@ fn is_same(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+/// Los archivos que son para que los lea alguien.
+const PROSE: [&str; 8] = ["txt", "text", "md", "markdown", "srt", "ass", "lrc", "lic"];
+
 /// La carpeta de un archivo y su nombre.
 fn split(path: &str) -> (&str, &str) {
     path.rsplit_once(['\\', '/']).unwrap_or(("", path))
@@ -290,6 +295,7 @@ impl Doc {
             errand: Errand::default(),
             saves: false,
             notice: None,
+            spell: None,
             aside: None,
             label: String::new(),
             place: (0, 0),
@@ -303,6 +309,12 @@ impl Doc {
             None if self.is_ready() => words(self.pad.writer.text(), &[]),
             None => self.label.clone(),
         }
+    }
+
+    /// Es para que lo lea alguien, y no un programa. Lo que aún no tiene nombre, también.
+    pub fn is_prose(&self) -> bool {
+        let name = self.path.as_ref().map_or("", |path| split(path).1);
+        name.rsplit_once('.').is_none_or(|(_, kind)| PROSE.contains(&&*kind.to_lowercase()))
     }
 
     /// Ya se puede leer y escribir en él.
@@ -2219,6 +2231,24 @@ mod tests {
         w.close(2);
         w.answer(Answer::Discard);
         assert!(w.d.can_reopen(), "la última, siempre");
+    }
+
+    #[test]
+    fn que_documentos_son_para_leer() {
+        let mut d = Doc::new(1);
+        assert!(d.is_prose(), "aún no tiene nombre");
+        let mut is = |path: &str| {
+            d.path = Some(path.into());
+            d.is_prose()
+        };
+        for path in
+            [r"C:\a.txt", r"C:\con.puntos\LEEME", r"C:\a.b.TXT", r"C:\a.md", r"\\casa\subs.srt", "C:/a/nota.markdown"]
+        {
+            assert!(is(path), "{path}");
+        }
+        for path in [r"C:\a.rs", r"C:\a.txt.json", r"C:\a.log", r"C:\.gitignore", r"C:\a.INI", r"C:\a.txt\b.py"] {
+            assert!(!is(path), "{path}");
+        }
     }
 
     #[test]

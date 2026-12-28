@@ -121,6 +121,12 @@ impl Writer {
         self.open = false;
     }
 
+    /// Lo mismo en otra parte que no está elegida.
+    pub fn put_in(&mut self, r: Range<usize>, new: &str) {
+        self.edit(r, self.fit(new), false);
+        self.open = false;
+    }
+
     /// Borra una parte.
     pub fn erase(&mut self, r: Range<usize>) {
         let goes_on = match self.steps.last() {

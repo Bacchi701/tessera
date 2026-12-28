@@ -372,7 +372,8 @@ pub fn draw(n: &mut Notes, kit: &Kit) -> (Scene, Vec<Act>) {
     if n.doc().is_ready() {
         let caret = lit.filter(|_| n.seek.focus.is_none());
         let found = n.seek.finder().map(|f| (f, k.accent.faded(0.22)));
-        let ink = Ink { font: &page, text: k.text, picked, caret, found, wrong: None };
+        let wrong = Some((&n.spell, k.danger));
+        let ink = Ink { font: &page, text: k.text, picked, caret, found, wrong };
         n.docs.now().pad.draw(&mut v.s, (p.sheet.x, p.sheet.y), &ink, kit.page);
     } else if n.is_slow(kit.now) {
         let name = short(&n.doc().name());
@@ -726,7 +727,7 @@ pub(crate) mod tests {
                     assert!(l.is_none_or(|l| ok(&l.clip)), "{l:?} en {room:?}");
                     within = *l;
                 }
-                Op::Rect { rect, .. } | Op::Edge { rect, .. } | Op::Text { rect, .. } => {
+                Op::Rect { rect, .. } | Op::Edge { rect, .. } | Op::Text { rect, .. } | Op::Wave { rect, .. } => {
                     assert!(within.is_some() || ok(rect), "{o:?} en {room:?}")
                 }
                 _ => panic!("{o:?}"),

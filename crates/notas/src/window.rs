@@ -5,6 +5,7 @@ use crate::dialogs::{self, Answer, Face};
 use crate::disk::Disk;
 use crate::nest::{Door, Nest};
 use crate::print::Job;
+use crate::spell::{self, Speller};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
@@ -53,6 +54,10 @@ const LAST: Duration = Duration::from_secs(4);
 /// Los segundos que puede tardar en salir una ventana de Windows. Mientras tanto no se atiende al teclado:
 /// lo que se teclee es para ella.
 const COMING: f64 = 2.0;
+/// Lo que puede tardar en salir el menú de una palabra mal escrita por esperar a sus sugerencias.
+const IDEAS: Duration = Duration::from_millis(300);
+/// Donde se ponen los idiomas de Windows, que traen los diccionarios.
+const TONGUES: &str = "ms-settings:regionlanguage";
 
 /// Cómo está la ventana en este instante.
 #[derive(Clone, Copy, Default)]
@@ -74,6 +79,7 @@ struct Errand {
 pub struct Desk {
     n: Notes,
     disk: Disk,
+    speller: Speller,
     /// Hasta que se vea la ventana, nadie más decide si abre otra.
     door: Option<Door>,
     /// Ya se ha esperado a lo primero que se ve.
@@ -236,6 +242,7 @@ impl Desk {
         Some(Self {
             n,
             disk,
+            speller: Speller::new(region::tongues(), spell::REST),
             door,
             begun: false,
             m: Moment::default(),
@@ -265,6 +272,7 @@ impl Desk {
     /// Desde ahora hay ventana, y quien acabe algo la despierta.
     pub fn begin(mut self, waker: Waker) -> Self {
         self.disk.tell(move || waker.wake());
+        self.speller.tell(move || waker.wake());
         self.waker = Some(waker);
         self
     }
@@ -322,6 +330,14 @@ impl Desk {
             Ask::Folder(path) => {
                 if programs::open_as(programs::How::Folder, &path).is_err() {
                     log::line("bloc de notas: no se pudo enseñar un archivo en su carpeta");
+                }
+            }
+            Ask::Check(all) => self.speller.ask(spell::Task::Check(all)),
+            Ask::Suggest(word) => self.speller.ask(spell::Task::Suggest(word)),
+            Ask::Learn(word) => self.speller.ask(spell::Task::Learn(word)),
+            Ask::Tongues => {
+                if let Err(e) = programs::open(TONGUES) {
+                    log::line(&format!("bloc de notas: {e}"));
                 }
             }
             Ask::Prefs => self.save_at = self.save_at.or(Some(w.now() + PAUSE)),
@@ -412,16 +428,38 @@ impl Desk {
         items
     }
 
+    /// Lo que se ha sabido de cómo están escritas las palabras. Si no hay nada, espera un poco a que lo
+    /// haya. Devuelve si había algo.
+    fn listen(&mut self, most: Duration) -> bool {
+        let all = self.speller.done(most);
+        let is_any = !all.is_empty();
+        for d in all {
+            match d {
+                spell::Done::Checked(Some(all)) => self.n.spell.answer(all),
+                spell::Done::Checked(None) => self.n.spell.lose(),
+                spell::Done::Suggested(word, ideas) => self.n.suggested(&word, ideas),
+            }
+        }
+        is_any
+    }
+
+    /// Lo que lleva el menú del botón derecho. Casi siempre se sabe ya: se pregunta al apretarlo.
+    fn items_there(&mut self, m: Menu, w: &mut Window) -> Vec<Item<usize>> {
+        self.serve(w);
+        let end = Instant::now() + IDEAS;
+        while self.n.is_thinking() && Instant::now() < end {
+            self.is_new |= self.listen(end.saturating_duration_since(Instant::now()));
+        }
+        self.items_of(m)
+    }
+
     /// El que saca la tecla del menú: junto al cursor o, si no se ve, donde empieza la hoja.
     fn menu_here(&mut self, w: &mut Window) {
-        if self.n.asked().is_some() {
-            return;
-        }
-        let m = if self.n.seek.focus.is_some() { Menu::Field } else { Menu::Text };
+        let Some(m) = self.with(w, Notes::aim_here) else { return };
         let sheet = self.acts.iter().position(|a| *a == Act::Sheet).and_then(|n| w.place_of(&Command::Pick(n)));
         let caret = self.with(w, |n, kit| n.caret(kit)).map(|r| pixels(r, w));
         let Some(r) = caret.or(sheet.map(|s| Rect::new(s.x, s.y, 0, 0))) else { return };
-        let items = self.items_of(m);
+        let items = self.items_there(m, w);
         w.menu_by(items, r, false);
     }
 
@@ -576,7 +614,7 @@ impl Program for Desk {
             }
             Input::Menu(at) => match self.aimed.take() {
                 Some(Some(m)) => {
-                    let items = self.items_of(m);
+                    let items = self.items_there(m, w);
                     w.menu(items, at);
                 }
                 Some(None) => {}
@@ -625,6 +663,10 @@ impl Program for Desk {
                 if on {
                     self.reload();
                     self.disk.look(&self.n);
+                    // Puede que se vuelva de poner un idioma.
+                    if self.speller.speak(region::tongues()) || self.n.spell.is_lost() {
+                        self.n.spell.forget(w.now());
+                    }
                 } else {
                     self.save_prefs(w.now());
                     if self.n.docs.unkept().is_some() {
@@ -660,7 +702,13 @@ impl Program for Desk {
         }
         // El botón derecho se ha soltado en otro sitio, y no ha salido ningún menú.
         self.aimed = self.aimed.filter(|_| self.pressed);
-        self.is_new |= self.disk.take(&mut self.n, now, Duration::ZERO);
+        let was = self.n.is_thinking();
+        self.is_new |= self.disk.take(&mut self.n, now, Duration::ZERO) | self.listen(Duration::ZERO);
+        // El menú de una palabra salió sin sus sugerencias, y ya están.
+        if was && !self.n.is_thinking() && w.has_menu() && self.open == Some(Menu::Text) {
+            let items = self.items_of(Menu::Text);
+            w.change_menu(items);
+        }
         self.hear(w);
         self.serve(w);
         let moved = self.moved;
@@ -735,7 +783,7 @@ impl Program for Desk {
             "tool": n.seek.tool.map(|t| format!("{t:?}")),
             "question": n.asked().map(|(q, i)| json!({"doubt": format!("{:?}", q.doubt), "mark": i})),
             "zoom": n.prefs.zoom, "wrap": n.prefs.wrap, "recent": n.prefs.recent, "front": n.front,
-            "paper": n.prefs.paper,
+            "paper": n.prefs.paper, "spelled": n.is_spelled(), "wrong": n.spell.all(),
             "caret": self.caret.map(|r| pixels(r, w)), "menu_of": self.open.map(|m| format!("{m:?}")),
             "errands": self.errands.len(), "closing": self.disk.is_closing(), "going": self.going,
             "buttons": self.acts.iter().enumerate().map(button).collect::<Vec<_>>(),

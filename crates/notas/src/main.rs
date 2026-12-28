@@ -17,6 +17,8 @@ mod pages;
 #[cfg(windows)]
 mod print;
 #[cfg(windows)]
+mod spell;
+#[cfg(windows)]
 mod window;
 
 #[cfg(windows)]
@@ -34,7 +36,7 @@ fn main() {
         }
         if let Some(how) = programs::How::parse(&order) {
             if let Err(e) = programs::open_here(how, &target) {
-                log::line(&format!("no se pudo abrir la carpeta: {}", e.message()));
+                log::line(&format!("bloc de notas: no se pudo abrir una carpeta o un ajuste: {}", e.message()));
             }
             return;
         }

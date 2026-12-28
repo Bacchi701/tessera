@@ -6,7 +6,7 @@
 use crate::anim::Track;
 use crate::find::Finder;
 use crate::page::{Move, Page, Shape, Spot, Typist, View};
-use crate::spell::Spell;
+use crate::spell::{Mark, Spell};
 use crate::text::{Eol, Text, is_over};
 use crate::ui::{Color, Flow, Font, Op, RectF, Scene, Scroll};
 use crate::writer::Writer;
@@ -83,6 +83,15 @@ pub struct Pad {
     /// Lo que ha subido la lista en la que se pinta, en píxeles: así cada renglón sigue en su sitio de
     /// ella y al desplazarse no hay que volver a pintarlo.
     by: i32,
+}
+
+/// Lo marcado en un trozo, contando desde el principio del texto.
+fn marks(spell: &Spell, text: &Text, piece: &Range<usize>) -> Vec<Mark> {
+    let mut all = spell.marks(&text.read(piece.clone()));
+    for m in &mut all {
+        m.at = piece.start + m.at.start..piece.start + m.at.end;
+    }
+    all
 }
 
 impl Pad {
@@ -190,6 +199,12 @@ impl Pad {
 
     pub fn put(&mut self, new: &str, t: &dyn Typist) {
         self.writer.put(new);
+        self.edited(t);
+    }
+
+    /// Cambia una parte y deja el cursor detrás. Al deshacerlo vuelve a donde estaba.
+    pub fn put_in(&mut self, r: Range<usize>, new: &str, t: &dyn Typist) {
+        self.writer.put_in(r, new);
         self.edited(t);
     }
 
@@ -489,6 +504,24 @@ impl Pad {
         seen.into_iter().map(|s| self.writer.text().read(s.piece.at)).collect()
     }
 
+    /// La palabra marcada que se toca en un punto o, sin él, en la que está el cursor. Con algo elegido,
+    /// solo si es ella o una parte.
+    pub fn flaw(&mut self, spell: &Spell, at: Option<(f32, f32)>, t: &dyn Typist) -> Option<Mark> {
+        // Donde no se toca ninguna letra no hay palabra.
+        let letter = match at.map(|at| self.hit(at, t)) {
+            Some((_, _, false)) => return None,
+            hit => hit.map(|h| h.1),
+        };
+        let picked = self.writer.picked();
+        let is_it = |m: &Mark| {
+            let is_there = letter.is_none_or(|l| m.at.contains(&l));
+            is_there && m.at.start <= picked.start && picked.end <= m.at.end
+        };
+        let seen = self.view(t).seen();
+        let text = self.writer.text();
+        seen.into_iter().flat_map(|s| marks(spell, text, &s.piece.at)).find(is_it)
+    }
+
     /// Pinta lo que se ve con la esquina en ese sitio.
     pub fn draw(&mut self, on: &mut Scene, at: (f32, f32), ink: &Ink, t: &dyn Typist) {
         let Shape { wide, letter, high, row, scale, wrap, .. } = self.shape;
@@ -540,9 +573,9 @@ impl Pad {
             let going = self.writer.is_typing().then(|| self.writer.head());
             for s in &seen {
                 let start = s.piece.at.start;
-                let mut marks = spell.marks(&text.read(s.piece.at.clone()));
-                marks.retain(|m| !going.is_some_and(|at| (start + m.at.start..=start + m.at.end).contains(&at)));
-                for (n, x, w) in marks.into_iter().flat_map(|m| s.laid.boxes(m.at)) {
+                let mut marks = marks(spell, text, &s.piece.at);
+                marks.retain(|m| !going.is_some_and(|at| (m.at.start..=m.at.end).contains(&at)));
+                for (n, x, w) in marks.into_iter().flat_map(|m| s.laid.boxes(m.at.start - start..m.at.end - start)) {
                     let row = place(x, s.y + n as i32 * row, w, 1);
                     on.ops.push(Op::Wave { rect: RectF::new(row.x, row.bottom() - high, w, high), color });
                 }
@@ -1098,6 +1131,53 @@ mod tests {
         p.fit(Shape { scale: 1.5, ..shape() });
         let r = waves(&mut p, 29.0)[0];
         assert_eq!((r.h * 1.5, r.bottom()), (9.0, 40.0 + 20.0 / 1.5));
+    }
+
+    #[test]
+    fn la_palabra_marcada_a_la_que_se_apunta() {
+        let mut p = pad("bien malx, otro\r\nla la fin pex");
+        let mut spell = Spell::default();
+        spell.see(&p.pieces(T), 0.0);
+        let all = spell.ask(1.0);
+        spell.answer(all.into_iter().map(|t| (t.clone(), check(&t))).collect());
+        let said = |p: &Pad, m: Option<Mark>| {
+            m.map(|m| p.writer.text().read(m.at).into_owned() + if m.twice { "²" } else { "" }).unwrap_or_default()
+        };
+        // Con el ratón, la que se toca: en el hueco de al lado no hay ninguna, aunque el cursor quede pegado.
+        let row = |p: &mut Pad, n: usize| -> Vec<String> {
+            let one = |x| {
+                let at = (x as f32 * 10.0 + 8.0, n as f32 * 20.0 + 5.0);
+                p.aim(at, T);
+                let m = p.flaw(&spell, Some(at), T);
+                said(p, m)
+            };
+            (0..18).map(one).collect()
+        };
+        let times = |t: &str, n| vec![t.to_string(); n];
+        assert_eq!(row(&mut p, 0), [times("", 5), times("malx", 4), times("", 9)].concat());
+        assert_eq!(
+            row(&mut p, 1),
+            [times("", 3), times("la²", 2), times("", 5), times("pex", 3), times("", 5)].concat()
+        );
+        assert_eq!(row(&mut p, 2), times("", 18));
+        // Con el teclado, en la que está el cursor, también en sus orillas.
+        let keys = |p: &mut Pad| {
+            let m = p.flaw(&spell, None, T);
+            said(p, m)
+        };
+        for (at, word) in [(4, ""), (5, "malx"), (7, "malx"), (9, "malx"), (10, ""), (19, ""), (20, "la²"), (30, "pex")]
+        {
+            p.pick(at..at, T);
+            assert_eq!(keys(&mut p), word, "{at}");
+        }
+        // Lo elegido es para otra cosa, salvo que sea ella o una parte.
+        for (r, word) in [(5..9, "malx"), (6..8, "malx"), (5..10, ""), (0..9, ""), (0..30, "")] {
+            p.pick(r.clone(), T);
+            let at = (68.0, 5.0);
+            p.aim(at, T);
+            let m = p.flaw(&spell, Some(at), T);
+            assert_eq!([said(&p, m), keys(&mut p)], [word, word], "{r:?}");
+        }
     }
 
     #[test]
