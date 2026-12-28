@@ -182,6 +182,10 @@ puede necesitar décimas de segundo para decir su brillo.
   exactamente como se espera no se toca, y el botón abre su página de Configuración.
 - **Si ese proceso se cae** se arranca otro, una vez. A la segunda, las notificaciones las enseña Windows,
   y el centro de control sigue con lo que sabe Tessera.
+- **Límites comprobados** (`crates/app/tests/consumo_paneles.rs`): cada panel se abre y se cierra cuatro
+  veces al lado del de Windows, en la misma máquina y con las mismas notificaciones. Entre Tessera, ese otro
+  proceso y los servicios de Windows que trabajan para ellos tienen que gastar menos procesador que los de
+  Windows; abiertos, ocupar menos de 6 MB, y al cerrarlos, dejar menos de uno.
 
 ## Administrador de tareas
 

@@ -186,9 +186,9 @@ guárdalo antes de borrar esa carpeta.
 Tessera es un único proceso. El Administrador de tareas, la calculadora, el bloc de notas, el visor de
 fotos y el mapa del disco son otros, solo mientras estén abiertos. El que busca tus archivos está solo
 mientras buscas en el inicio, y el que le pregunta a Windows por el equipo y las notificaciones, solo con
-uno de sus dos paneles abierto y un instante después de llegar una. Si Tessera se cierra de forma
-inesperada, Windows lo nota y devuelve las ventanas y la barra por sí solo: de eso se ocupa una tarea del
-Programador de tareas, sin horario ni permisos de administrador, que Tessera crea la primera vez que se
+uno de sus dos paneles abierto o, un instante, para saber si queda alguna sin ver. Si Tessera se cierra de
+forma inesperada, Windows lo nota y devuelve las ventanas y la barra por sí solo: de eso se ocupa una tarea
+del Programador de tareas, sin horario ni permisos de administrador, que Tessera crea la primera vez que se
 abre.
 
 ## Documentación
