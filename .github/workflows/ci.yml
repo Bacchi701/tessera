@@ -26,6 +26,7 @@ jobs:
       fotos: ${{ steps.toca.outputs.fotos }}
       disco: ${{ steps.toca.outputs.disco }}
       calculadora: ${{ steps.toca.outputs.calculadora }}
+      notas: ${{ steps.toca.outputs.notas }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,23 +43,25 @@ jobs:
           ANTES: ${{ github.event.before }}
           AHORA: ${{ github.event.after }}
         run: |
-          tessera=si tareas=si fotos=si disco=si calculadora=si
+          partes='tessera tareas fotos disco calculadora notas'
+          tocan=$partes
           if [ "$BORRADOR" = true ] && cambios=$(git diff --name-only "$ANTES" "$AHORA"); then
             codigo=$(grep -vE '^(docs/|README\.md$|LICENCIAS\.txt$)' <<< "$cambios" || true)
             solo() { ! grep -qvE "^crates/($1)" <<< "$codigo"; }
-            if [ -z "$codigo" ]; then tessera=no tareas=no fotos=no disco=no calculadora=no
-            elif solo 'tareas/|core/src/(tasks|tasks_view|table|services|usage|startup)\.rs$'; then
-              tessera=no fotos=no disco=no calculadora=no
-            elif solo 'fotos/|core/src/(photo|photo_view)\.rs$'; then tessera=no tareas=no disco=no calculadora=no
-            elif solo 'disco/|core/src/(disk|disk_view|treemap)\.rs$'; then
-              tessera=no tareas=no fotos=no calculadora=no
+            if [ -z "$codigo" ]; then tocan=
+            elif solo 'tareas/|core/src/(tasks|tasks_view|table|services|usage|startup)\.rs$'; then tocan=tareas
+            elif solo 'fotos/|core/src/(photo|photo_view)\.rs$'; then tocan=fotos
+            elif solo 'disco/|core/src/(disk|disk_view|treemap)\.rs$'; then tocan=disco
             # Las cuentas en sí (`calc.rs` y lo que usa) las hace también el inicio.
-            elif solo 'calculadora/|core/src/(calculator|calc_view|almanac|units|graph)\.rs$'; then
-              tessera=no tareas=no fotos=no disco=no
+            elif solo 'calculadora/|core/src/(calculator|calc_view|almanac|units|graph)\.rs$'; then tocan=calculadora
+            # `page.rs` y `shelf.rs` los usan las letras de todos.
+            elif solo 'notas/|core/src/(notes\w*|pad|text|writer|find|seek|strip|docs|codec|paper|spell)\.rs$'; then
+              tocan=notas
             fi
           fi
-          printf '%s=%s\n' tessera $tessera tareas $tareas fotos $fotos disco $disco calculadora $calculadora |
-            tee -a "$GITHUB_OUTPUT"
+          for parte in $partes; do
+            case " $tocan " in *" $parte "*) echo "$parte=si" ;; *) echo "$parte=no" ;; esac
+          done | tee -a "$GITHUB_OUTPUT"
 
   windows:
     name: Windows
@@ -96,6 +99,11 @@ jobs:
         run: cargo test --locked --release -p tessera-calculadora --no-fail-fast -- --nocapture
         env:
           RUST_BACKTRACE: 1
+      - name: Pruebas del bloc de notas
+        if: ${{ !cancelled() && steps.compilar.outcome == 'success' && needs.nucleo.outputs.notas == 'si' }}
+        run: cargo test --locked --release -p tessera-notas --no-fail-fast -- --nocapture
+        env:
+          RUST_BACKTRACE: 1
       - name: Pruebas en el escritorio
         if: ${{ !cancelled() && steps.compilar.outcome == 'success' && needs.nucleo.outputs.tessera == 'si' }}
         run: cargo test --locked --release -p tessera --no-fail-fast -- --nocapture
@@ -114,4 +122,5 @@ jobs:
             target/release/tessera-fotos.exe
             target/release/tessera-disco.exe
             target/release/tessera-calculadora.exe
+            target/release/tessera-notas.exe
           if-no-files-found: warn
