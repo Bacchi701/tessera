@@ -172,6 +172,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-explorador"
+version = "0.13.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tessera",
+ "tessera-core",
+ "windows",
+ "winresource",
+]
+
+[[package]]
 name = "tessera-fotos"
 version = "0.13.0"
 dependencies = [

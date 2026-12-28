@@ -1,0 +1,639 @@
+//! La ventana del explorador: le pasa a [`Browse`] lo que se teclea y lo que hace el ratón, dibuja lo que haya
+//! cambiado y les pide a Windows y a otros programas lo que haga falta.
+
+use crate::errands::{Done, Errands};
+use crate::here;
+use crate::reader::{News, Reader};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
+use tessera_app::copies::{self, Door, NEW};
+use tessera_app::frame::{self, Input, Mods, Pointer, Program, Waker, Window};
+use tessera_app::surface::Renderer;
+use tessera_app::{clipboard, log, paths, region, win};
+use tessera_core::browse::{Art, Ask, Browse, Focus, Here, Kit, Picture, Piece};
+use tessera_core::browse_hand::Hover;
+use tessera_core::browse_menu::{Act, Menu};
+use tessera_core::browse_prefs::{COLUMNS, Prefs};
+use tessera_core::browse_view;
+use tessera_core::command::Command;
+use tessera_core::folder::Clock;
+use tessera_core::geom::Rect;
+use tessera_core::menu::{self, Item};
+use tessera_core::panels::Look;
+use tessera_core::tab::{Place, Tab};
+use tessera_core::ui::{RectF, Scene};
+use tessera_core::visit::{self, Visit};
+use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, PCWSTR, w};
+
+pub const CLASS: PCWSTR = w!("TesseraExplorador");
+/// Lo que se le pide a la que ya está abierta cuando se abre el programa sin decirle qué.
+const BLANK: usize = 1;
+/// Lo que se elige una vez y se recuerda, que es lo mismo para todas las ventanas.
+const PREFS: &str = "explorador-ajustes.json";
+/// Los segundos que pasan hasta guardarlo, que suelen cambiarse varias cosas seguidas. Si no se puede, los
+/// que pasan hasta volver a intentarlo.
+const PAUSE: f64 = 0.5;
+const AGAIN: f64 = 10.0;
+/// Lo más que se espera a lo que se va a ver antes de enseñar la ventana.
+const FIRST: Duration = Duration::from_millis(100);
+/// Lo más largo que se pega en un campo.
+const LONGEST: usize = 1 << 16;
+
+/// Cómo está la ventana en este instante.
+#[derive(Clone, Copy, Default)]
+struct Moment {
+    scale: f32,
+    now: f64,
+    moves: bool,
+    /// Por qué día empieza la semana. Domingo es 0.
+    monday: u32,
+}
+
+/// Aún no hay imágenes.
+struct Bare;
+
+impl Art for Bare {
+    fn of(&self, _: &Piece) -> Option<Picture> {
+        None
+    }
+}
+
+pub struct Desk {
+    b: Browse,
+    reader: Reader,
+    errands: Errands,
+    /// Hasta que se vea la ventana, nadie más decide si abre otra.
+    door: Option<Door>,
+    /// Con qué se empieza. Después, nada.
+    first: Option<Vec<Visit>>,
+    /// Con qué número se ha pedido el inicio, si es lo que se ve, y si ya se sabe qué unidades hay.
+    home: Option<u64>,
+    has_drives: bool,
+    m: Moment,
+    /// Lo que hace cada cosa que se puede pulsar, como se dibujó, y lo del menú abierto.
+    acts: Vec<Act>,
+    items: Vec<Act>,
+    open: Option<Menu>,
+    /// Qué se ha pulsado, para poner su menú al lado.
+    clicked: Option<usize>,
+    /// Qué menú sale al soltar el botón derecho, si se ha apretado sobre algo.
+    aimed: Option<Option<Menu>>,
+    /// Por dónde va el puntero, en píxeles de la ventana, y si falta tenerlo en cuenta.
+    at: Option<(i32, i32)>,
+    moved: bool,
+    /// Hay un botón apretado, y si lo que se ha pulsado se arrastra.
+    pressed: bool,
+    grabbed: bool,
+    /// Se está escribiendo, y el puntero estorba.
+    hidden: bool,
+    /// Hay que volver a dibujar.
+    is_new: bool,
+    /// Lo último que se sabe de lo que cambia solo: si algo se mueve, si el cursor está encendido y cuándo hay
+    /// que volver a mirar.
+    going: bool,
+    lit: bool,
+    due: Option<f64>,
+    /// Dónde está el cursor, en puntos.
+    caret: Option<RectF>,
+    /// Se ha estado en otra ventana, y desde entonces pueden haber cambiado cosas.
+    away: bool,
+    /// Cuándo hay que guardar los ajustes, y cuándo se guardaron los que se están usando.
+    save_at: Option<f64>,
+    saved: Option<SystemTime>,
+}
+
+/// Cuándo se guardaron los ajustes.
+fn saved() -> Option<SystemTime> {
+    std::fs::metadata(paths::state_dir().join(PREFS)).and_then(|m| m.modified()).ok()
+}
+
+/// Hace algo sabiendo con qué se mide, cómo se escriben las fechas y qué hora es.
+fn with<T>(
+    b: &mut Browse,
+    m: Moment,
+    room: (f32, f32),
+    look: &Look,
+    r: &Renderer,
+    f: impl FnOnce(&mut Browse, &Kit) -> T,
+) -> T {
+    let font = browse_view::field_font(look);
+    let field = r.setter(&font, m.scale);
+    let local = |at| region::local(at).unwrap_or_default();
+    let date = |at, day: bool| match region::at(at) {
+        Some([hour, date]) if day => format!("{date} {hour}"),
+        Some([hour, _]) => hour,
+        None => String::new(),
+    };
+    let kit = Kit {
+        field: &field,
+        measure: r,
+        look,
+        art: &Bare,
+        clock: Clock { today: region::today(), monday: m.monday, local: &local },
+        date: &date,
+        scale: m.scale,
+        room,
+        now: m.now,
+        moves: m.moves,
+    };
+    f(b, &kit)
+}
+
+/// Un sitio de la ventana, en puntos.
+fn points(at: (i32, i32), w: &Window) -> (f32, f32) {
+    (at.0 as f32 / w.scale(), at.1 as f32 / w.scale())
+}
+
+/// Al revés, y en la pantalla.
+fn pixels(r: RectF, w: &Window) -> Rect {
+    let ((x, y), px) = (w.origin(), |v: f32| (v * w.scale()).round() as i32);
+    Rect::new(x + px(r.x), y + px(r.y), px(r.w), px(r.h))
+}
+
+/// Windows quita de en medio el puntero mientras se escribe, salvo que se le diga que no.
+fn hides_pointer() -> bool {
+    let mut on = BOOL(0);
+    let to = Some(&raw mut on as _);
+    unsafe { SystemParametersInfoW(SPI_GETMOUSEVANISH, 0, to, Default::default()) }.is_ok() && on.as_bool()
+}
+
+impl Desk {
+    /// Lo que se va a ver, que se empieza a leer antes de que haya ventana. Con `fresh`, en una nueva. Si ya hay
+    /// otra y se encarga ella, nada.
+    pub fn new(paths: Vec<String>, fresh: bool) -> Option<Self> {
+        let door = if fresh { None } else { Door::take("explorador", &paths::state_dir()) };
+        let files: Vec<_> = paths.iter().map(PathBuf::from).collect();
+        let pass = |h| if files.is_empty() { frame::summon(h, BLANK) } else { frame::hand(h, &files) };
+        if !fresh && copies::other(CLASS).is_some_and(pass) {
+            return None;
+        }
+        let first = visit::visits(&paths);
+        let spanish = frame::settings().spanish;
+        let (usual, blink) = (here::usual(spanish), unsafe { GetCaretBlinkTime() });
+        let here = Here {
+            spanish,
+            group: region::marks().group,
+            double: f64::from(unsafe { GetDoubleClickTime() }) / 1000.0,
+            blink: (blink != 0 && blink != INFINITE).then_some(f64::from(blink) / 1000.0),
+            show: here::show(),
+            pins: usual.iter().map(|u| u.path.clone()).collect(),
+            usual,
+            cloud: here::cloud(),
+            var: here::var,
+        };
+        let places = first.iter().map(|v| v.place.clone()).collect();
+        let mut d = Self {
+            b: Browse::new(paths::load::<Prefs>(PREFS).unwrap_or_default(), here, places, 0.0),
+            reader: Reader::new(),
+            errands: Errands::new(),
+            door,
+            first: Some(first),
+            home: None,
+            has_drives: false,
+            m: Moment { monday: region::first_day(), ..Moment::default() },
+            acts: vec![],
+            items: vec![],
+            open: None,
+            clicked: None,
+            aimed: None,
+            at: None,
+            moved: false,
+            pressed: false,
+            grabbed: false,
+            hidden: false,
+            is_new: true,
+            going: false,
+            lit: false,
+            due: None,
+            caret: None,
+            away: false,
+            save_at: None,
+            saved: saved(),
+        };
+        // Las unidades salen siempre en el panel de al lado.
+        d.reader.drives(spanish);
+        for a in std::mem::take(&mut d.b.asks) {
+            if let Ask::Read { turn, place, fresh } = a {
+                d.look(turn, &place, fresh);
+            }
+        }
+        Some(d)
+    }
+
+    /// Desde ahora hay ventana, y quien acabe algo la despierta.
+    pub fn begin(mut self, waker: Waker) -> Self {
+        self.reader.tell(move || waker.wake());
+        self.errands.tell(waker);
+        self
+    }
+
+    fn with<T>(&mut self, w: &Window, f: impl FnOnce(&mut Browse, &Kit) -> T) -> T {
+        self.m = Moment { scale: w.scale(), now: w.now(), moves: w.settings().animations.enabled, ..self.m };
+        with(&mut self.b, self.m, w.room(), w.look(), w.renderer(), f)
+    }
+
+    fn act_of(&self, on: &Command) -> Option<Act> {
+        if let Command::Pick(n) = on { self.acts.get(*n).cloned() } else { None }
+    }
+
+    fn act(&mut self, a: Act, w: &Window) {
+        self.with(w, |b, kit| b.act(a, kit));
+    }
+
+    // ---------------------------------------------------------------- leer
+
+    /// Empieza a leer un sitio. El inicio no está en ningún disco: es de [`Desk::fill_home`].
+    fn look(&mut self, turn: u64, place: &Place, fresh: bool) {
+        match place.path() {
+            Some(path) => {
+                self.home = None;
+                self.reader.look(turn, path, fresh, self.b.here.spanish);
+            }
+            None => {
+                self.home = Some(turn);
+                self.reader.leave();
+                self.reader.drives(self.b.here.spanish);
+            }
+        }
+    }
+
+    /// Lo que hay en el inicio, si es lo que se ve. Hasta que se sabe qué unidades hay no se enseña.
+    fn fill_home(&mut self, w: &Window) {
+        let Some(turn) = self.home.filter(|_| self.has_drives) else { return };
+        let (names, spanish) = (self.reader.names(), self.b.here.spanish);
+        let all = self.b.home(&[], &names.folder(spanish), |ext| names.kind(ext, spanish));
+        self.with(w, |b, kit| b.read(turn, Ok(all), kit));
+    }
+
+    /// Lo que cuentan los demás, esperando como mucho `most` a que haya algo de lo que se lee.
+    fn hear(&mut self, w: &Window, most: Duration) {
+        for n in self.reader.news(most) {
+            self.is_new = true;
+            match n {
+                News::Read(turn, got) => self.with(w, |b, kit| b.read(turn, got, kit)),
+                News::Found(turn, paths) => self.b.completed(turn, paths),
+                News::Drives(all) => {
+                    self.b.set_drives(all);
+                    self.has_drives = true;
+                    self.fill_home(w);
+                }
+            }
+        }
+        while let Some(done) = self.errands.done() {
+            self.is_new = true;
+            match done {
+                Done::Folders(from, all) => {
+                    let t = self.b.tab();
+                    let is_there = from == (t.id, t.place.clone());
+                    for (i, folder) in all.into_iter().enumerate() {
+                        let place = Place::Folder(folder);
+                        // Se sigue en la misma pestaña, si no se ha ido ya a otro sitio.
+                        self.act(if i == 0 && is_there { Act::To(place) } else { Act::Beside(place) }, w);
+                    }
+                }
+                Done::Failed(es, en, why) => {
+                    let text = format!("{}: {}", self.b.say(es, en), why.trim());
+                    self.b.tell(text, None, w.now());
+                }
+            }
+        }
+    }
+
+    /// Espera un poco a que esté lo que se va a ver, para no enseñar antes una ventana en blanco.
+    fn wait_for_first(&mut self, w: &mut Window) {
+        for v in self.first.take().unwrap_or_default() {
+            if !v.names.is_empty() {
+                self.with(w, |b, kit| b.open(v.place, v.names, kit));
+            }
+        }
+        let end = Instant::now() + FIRST;
+        loop {
+            self.serve(w);
+            let left = end.saturating_duration_since(Instant::now());
+            if !self.b.tab().is_stale() || left.is_zero() {
+                return;
+            }
+            self.hear(w, left);
+        }
+    }
+
+    /// Lo que puede haber cambiado mientras se estaba en otra ventana.
+    fn look_around(&mut self, w: &Window) {
+        let when = saved();
+        let own = if self.save_at.is_none() && when != self.saved { paths::load(PREFS) } else { None };
+        self.saved = when;
+        self.b.here.usual = here::usual(self.b.here.spanish);
+        self.b.here.pins = self.b.here.usual.iter().map(|u| u.path.clone()).collect();
+        self.m.monday = region::first_day();
+        let show = here::show();
+        if std::mem::replace(&mut self.b.here.show, show) != show || own.is_some() {
+            let prefs = own.unwrap_or_else(|| self.b.prefs.clone());
+            self.with(w, |b, kit| b.adjust(prefs, kit));
+        }
+        self.reader.drives(self.b.here.spanish);
+        self.reader.front();
+    }
+
+    fn save_prefs(&mut self, now: f64) {
+        if self.save_at.take().is_none() {
+            return;
+        }
+        if let Err(e) = paths::save(PREFS, &self.b.prefs) {
+            log::line(&format!("explorador: {e}"));
+            self.save_at = Some(now + AGAIN);
+        }
+        self.saved = saved();
+    }
+
+    // ---------------------------------------------------------------- lo que se pide
+
+    /// Hace lo que se haya pedido, hasta que no se pide nada más.
+    fn serve(&mut self, w: &mut Window) {
+        loop {
+            let asks = std::mem::take(&mut self.b.asks);
+            if asks.is_empty() {
+                return;
+            }
+            asks.into_iter().for_each(|a| self.ask(a, w));
+        }
+    }
+
+    fn ask(&mut self, a: Ask, w: &mut Window) {
+        match a {
+            Ask::Read { turn, place, fresh } => {
+                self.look(turn, &place, fresh);
+                self.fill_home(w);
+            }
+            Ask::Complete { turn, folder, start } => self.reader.complete(turn, &folder, &start),
+            Ask::Open(files) => {
+                let t = self.b.tab();
+                self.errands.open(files, (t.id, t.place.clone()));
+            }
+            Ask::Window(place) => copies::again([NEW.into()].into_iter().chain(place.path().map(String::from))),
+            Ask::Console { kind, folder } => self.errands.console(kind, folder),
+            Ask::Windows(what) => self.errands.windows(&what),
+            Ask::Weigh(folder) => self.errands.weigh(folder),
+            Ask::Text(text) => {
+                clipboard::copy(w.hwnd(), &text);
+            }
+            // Lo que no se ha podido copiar no se borra.
+            Ask::CutText(text) => {
+                if clipboard::copy(w.hwnd(), &text) {
+                    self.with(w, Browse::cut);
+                }
+            }
+            Ask::PasteText => {
+                let text = clipboard::paste(w.hwnd(), LONGEST);
+                self.with(w, |b, kit| b.paste(&text, kit));
+            }
+            Ask::Menu(m) => self.menu(m, w),
+            Ask::Prefs => self.save_at = self.save_at.or(Some(w.now() + PAUSE)),
+            Ask::Full => w.set_full(!w.is_full()),
+            Ask::Close => self.close(w),
+            _ => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- menús
+
+    /// Abre un menú al lado de su botón o, si no se ve, de donde se esté.
+    fn menu(&mut self, m: Menu, w: &mut Window) {
+        let own = Act::Menu(m.clone());
+        let is_its = |n: &usize| self.acts.get(*n) == Some(&own);
+        let button = self.clicked.filter(is_its).or_else(|| (0..self.acts.len()).find(is_its));
+        let Some(r) = button.and_then(|n| w.place_of(&Command::Pick(n))) else { return self.menu_at_focus(m, w) };
+        // Los de abajo salen hacia arriba, para no tapar otras ventanas.
+        let is_low = r.center().1 > w.origin().1 + w.size().1 / 2;
+        let items = self.items_of(m);
+        w.menu_by(items, r, is_low);
+    }
+
+    fn menu_at_focus(&mut self, m: Menu, w: &mut Window) {
+        let r = pixels(self.with(w, browse_view::focused), w);
+        let items = self.items_of(m);
+        w.menu_by(items, r, false);
+    }
+
+    fn items_of(&mut self, m: Menu) -> Vec<Item<usize>> {
+        let (items, acts) = menu::numbered(self.b.menu(&m));
+        (self.items, self.open) = (acts, Some(m));
+        items
+    }
+
+    // ---------------------------------------------------------------- el puntero
+
+    /// El que toca, según por dónde vaya.
+    fn point(&mut self, w: &Window) {
+        let Some(at) = self.at else { return w.pointer(Pointer::Arrow) };
+        let on = w.at(at).and_then(|c| self.act_of(c));
+        let hover = self.with(w, |b, kit| b.hover(on.as_ref(), points(at, w), kit));
+        w.pointer(match hover {
+            _ if self.hidden => Pointer::Hidden,
+            Hover::Text => Pointer::Text,
+            Hover::Sides => Pointer::Sides,
+            Hover::Arrow => Pointer::Arrow,
+        });
+    }
+
+    /// Lo que haya hecho con el botón apretado desde la última vez.
+    fn drag(&mut self, w: &Window) {
+        if std::mem::take(&mut self.moved)
+            && self.grabbed
+            && let Some(at) = self.at
+        {
+            self.with(w, |b, kit| b.moved(points(at, w), kit));
+            self.is_new = true;
+        }
+    }
+}
+
+impl Program for Desk {
+    fn draw(&mut self, room: (f32, f32), _: f32, look: &Look, r: &Renderer) -> Scene {
+        let (scene, acts) = with(&mut self.b, self.m, room, look, r, browse_view::draw);
+        self.acts = acts;
+        scene
+    }
+
+    fn has_own_f10(&self) -> bool {
+        true
+    }
+
+    fn on(&mut self, e: Input, w: &mut Window) {
+        self.is_new |= !matches!(e, Input::Pointer(_) | Input::Woken);
+        match e {
+            Input::Pointer(at) => {
+                self.hidden &= at == self.at;
+                self.moved |= at != self.at;
+                self.at = at;
+                return;
+            }
+            Input::Press { on, right } => {
+                self.pressed = true;
+                let on = on.and_then(|c| self.act_of(&c)).zip(self.at.map(|at| points(at, w)));
+                match on {
+                    Some((a, at)) if right => self.aimed = Some(self.with(w, |b, kit| b.aim(&a, at, kit))),
+                    None if right => self.aimed = Some(None),
+                    Some((a, at)) => {
+                        let m = Mods::held();
+                        if self.with(w, |b, kit| b.press(&a, at, m.ctrl, m.shift, kit)) {
+                            self.grabbed = true;
+                            w.grab();
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Input::Release => {
+                self.drag(w);
+                (self.pressed, self.grabbed) = (false, false);
+                self.with(w, |b, kit| b.release(Mods::held().ctrl, kit));
+            }
+            Input::Click(on) => {
+                self.clicked = if let Command::Pick(n) = on { Some(n) } else { None };
+                if let Some(a) = self.act_of(&on) {
+                    self.act(a, w);
+                }
+            }
+            Input::Middle(on) => {
+                if let Some(a) = self.act_of(&on) {
+                    self.with(w, |b, kit| b.middle(&a, kit));
+                }
+            }
+            Input::Menu(at) => match self.aimed.take() {
+                Some(Some(m)) => {
+                    let items = self.items_of(m);
+                    w.menu(items, at);
+                }
+                Some(None) => {}
+                None => {
+                    if let Some(m) = self.b.aim_here() {
+                        self.menu_at_focus(m, w);
+                    }
+                }
+            },
+            Input::Chosen(n) => {
+                if let Some(a) = self.items.get(n).cloned() {
+                    self.act(a, w);
+                }
+            }
+            Input::Key(k, m) => {
+                self.clicked = None;
+                self.with(w, |b, kit| b.key(k.0, m.ctrl, m.shift, m.alt, kit));
+            }
+            Input::Text(text) => {
+                self.hidden = matches!(self.b.focus, Focus::Field(_)) && hides_pointer();
+                self.with(w, |b, kit| b.write(&text, kit));
+            }
+            Input::Wheel { turns, at, mods } => {
+                self.moved = true;
+                let (at, lines) = (points(at, w), win::wheel_lines());
+                self.with(w, |b, kit| b.wheel(turns, lines, mods.ctrl, at, kit));
+            }
+            Input::Seen(on) => {
+                self.b.here.spanish = w.settings().spanish;
+                match self.first.is_some() {
+                    true => self.wait_for_first(w),
+                    false if on => self.reader.front(),
+                    false => self.reader.rest(),
+                }
+            }
+            Input::Front(on) => {
+                self.b.here.spanish = w.settings().spanish;
+                self.b.front = on;
+                match std::mem::replace(&mut self.away, !on) {
+                    _ if !on => self.save_prefs(w.now()),
+                    true => self.look_around(w),
+                    false => {}
+                }
+            }
+            Input::Drives => self.reader.drives(self.b.here.spanish),
+            // Lo que se ha pedido abrir con otra copia del programa.
+            Input::Dropped(files) => {
+                let paths: Vec<_> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+                for v in visit::visits(&paths) {
+                    self.with(w, |b, kit| b.open(v.place, v.names, kit));
+                }
+            }
+            Input::Asked(BLANK) => self.with(w, |b, kit| b.open(Place::Home, vec![], kit)),
+            // Cuando no se ve no hay cuadros, y lo que llegue se atiende aquí.
+            Input::Woken if !w.is_seen() => {
+                let now = w.now();
+                self.step(w, now);
+            }
+            _ => {}
+        }
+        self.serve(w);
+    }
+
+    /// Lo que pide el puntero se hace una vez por cuadro, aunque el ratón avise más veces.
+    fn step(&mut self, w: &mut Window, now: f64) -> bool {
+        if self.door.is_some() && unsafe { IsWindowVisible(w.hwnd()) }.as_bool() {
+            self.door = None;
+        }
+        // El botón derecho se ha soltado en otro sitio, y no ha salido ningún menú.
+        self.aimed = self.aimed.take().filter(|_| self.pressed);
+        self.hear(w, Duration::ZERO);
+        self.serve(w);
+        let moved = self.moved;
+        self.drag(w);
+        let going = self.with(w, |b, kit| b.step(kit));
+        self.serve(w);
+        let lit = self.b.is_lit(now);
+        self.is_new |= going || self.going || lit != self.lit || self.due.is_some_and(|t| now >= t);
+        (self.going, self.lit, self.due) = (going, lit, self.b.due(now));
+        if self.is_new || moved {
+            self.point(w);
+        }
+        if std::mem::take(&mut self.is_new) {
+            w.set_title(&self.b.title());
+            self.caret = self.with(w, browse_view::caret);
+            w.caret(self.caret);
+            w.refresh();
+        }
+        if self.save_at.is_some_and(|t| now >= t) {
+            self.save_prefs(now);
+        }
+        if let Some(t) = self.due.into_iter().chain(self.save_at).min_by(f64::total_cmp) {
+            w.wake_in(((t - now) * 1000.0).ceil().max(1.0) as u32);
+        }
+        going || moved
+    }
+
+    fn close(&mut self, w: &mut Window) {
+        self.save_prefs(w.now());
+        w.close();
+    }
+
+    fn ending(&mut self, w: &mut Window) -> Option<String> {
+        self.save_prefs(w.now());
+        None
+    }
+
+    fn keep(&self) -> Value {
+        Value::Null
+    }
+
+    fn describe(&self, w: &Window) -> Value {
+        let (b, t) = (&self.b, self.b.tab());
+        let button = |(i, a): (usize, &Act)| json!({"act": format!("{a:?}"), "rect": w.place_of(&Command::Pick(i))});
+        let tab = |t: &Tab| json!({"id": t.id, "name": b.called(&t.place), "path": t.place.path()});
+        // De una carpeta enorme basta con el principio.
+        let names: Vec<_> = (0..t.shown.all.len().min(200)).map(|i| t.name(i)).collect();
+        let field = |f| b.pad(f).map(|p| p.writer.text()).map(|t| t.read(0..t.len()).into_owned());
+        let focus = if let Focus::Field(f) = b.focus { field(f) } else { None };
+        json!({
+            "title": b.title(), "at": b.at(), "tabs": b.tabs().iter().map(tab).collect::<Vec<_>>(),
+            "path": t.place.path(), "reading": t.is_stale(), "trouble": t.trouble.as_ref().map(|t| format!("{t:?}")),
+            "many": t.shown.all.len(), "names": names, "picked": t.pick.all().map(|i| t.name(i)).collect::<Vec<_>>(),
+            "groups": t.shown.groups.iter().map(|g| g.title.as_str()).collect::<Vec<_>>(),
+            "form": format!("{:?}", t.form), "focus": format!("{:?}", b.focus), "field": focus, "front": b.front,
+            "caret": self.caret.map(|r| pixels(r, w)), "menu_of": self.open.as_ref().map(|m| format!("{m:?}")),
+            "columns": COLUMNS.map(|by| b.prefs.columns.get(by).map(|c| c.wide)), "going": self.going,
+            "buttons": self.acts.iter().enumerate().map(button).collect::<Vec<_>>(),
+        })
+    }
+}

@@ -261,6 +261,7 @@ pub const FOTOS: &str = "TesseraFotos";
 pub const DISCO: &str = "TesseraDisco";
 pub const CALCULADORA: &str = "TesseraCalculadora";
 pub const NOTAS: &str = "TesseraNotas";
+pub const EXPLORADOR: &str = "TesseraExplorador";
 
 impl Aparte {
     /// El visor de fotos. Sin ninguna, se abre vacío.
@@ -277,6 +278,10 @@ impl Aparte {
     /// El bloc de notas. Sin ningún archivo, con lo que hubiera la última vez.
     pub fn notas(config: &str, file: Option<&Path>) -> Self {
         Self::start("notas", NOTAS, config, file)
+    }
+    /// El explorador de archivos. Sin ninguna carpeta, en el inicio.
+    pub fn explorador(config: &str, folder: Option<&Path>) -> Self {
+        Self::start("explorador", EXPLORADOR, config, folder)
     }
     fn start(name: &'static str, class: &str, config: &str, target: Option<&Path>) -> Self {
         let (dir, own) = place(config);
