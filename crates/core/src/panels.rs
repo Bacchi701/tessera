@@ -6,7 +6,7 @@ use crate::center::{Dial, Do, Tell};
 use crate::command::{Command, Media};
 use crate::dates::days_in;
 use crate::menu::Item;
-use crate::reach::{Hand, Key};
+use crate::reach::{Hand, Key, under};
 use crate::roll::Roll;
 use crate::template::Time;
 use crate::ui::{Align, Color, Font, Measure, Op, RectF, Scene};
@@ -244,15 +244,45 @@ pub trait Board {
         self.list().drag(s, at, now);
     }
 
-    /// Se suelta el botón. Devuelve si se estaba arrastrando algo: entonces no es un clic.
-    fn release(&mut self, _now: f64) -> bool {
-        self.list().release()
+    /// Se suelta el botón.
+    fn release(&mut self, _now: f64) {
+        self.list().release();
+    }
+
+    /// El botón del ratón baja ahí.
+    fn down(&mut self, s: &Scene, at: (f32, f32), now: f64, moves: bool) {
+        self.hand().leave();
+        self.hand().pressed = under(s, at);
+        self.grab(s, at, now, moves);
+    }
+
+    /// Y sube. Es un clic si es en lo mismo.
+    fn up(&mut self, s: &Scene, at: (f32, f32), now: f64) -> Vec<Do> {
+        self.release(now);
+        match self.hand().pressed.take().filter(|d| under(s, at) == Some(*d)) {
+            Some(d) => self.click(d, now),
+            None => vec![],
+        }
+    }
+
+    /// Windows se lleva el ratón a medias.
+    fn lost(&mut self, now: f64) {
+        self.hand().pressed = None;
+        self.release(now);
+    }
+
+    /// El puntero está en ese punto de la pantalla. Devuelve si hay que volver a dibujar.
+    fn moved(&mut self, to: (i32, i32)) -> bool {
+        self.hand().moved(to)
     }
 
     /// Un cuadro.
     fn step(&mut self, _now: f64) -> Vec<Do> {
         vec![]
     }
+
+    /// La lista se mueve: [`Board::roll`] tiene algo que decir.
+    fn rolls(&self) -> bool;
 
     /// Por dónde va la lista, si se está moviendo, y si aún le queda. Para esto no hace falta volver
     /// a dibujar.
@@ -793,11 +823,26 @@ pub(crate) mod tests {
             does
         }
 
+        /// El botón del ratón baja y sube.
+        pub fn down(&mut self, at: (f32, f32)) {
+            self.c.down(&self.s, at, self.now, self.moves);
+        }
+
+        pub fn up(&mut self, at: (f32, f32)) -> Vec<Do> {
+            self.c.up(&self.s, at, self.now)
+        }
+
         pub fn wait(&mut self, seconds: f64) {
             self.now += seconds;
-            if let Some((by, _)) = self.c.roll(self.now, 1.0) {
+            if let Some((by, _)) = self.roll() {
                 self.s.scroll(by);
             }
+        }
+
+        pub fn roll(&mut self) -> Option<(f32, bool)> {
+            let (rolls, by) = (self.c.rolls(), self.c.roll(self.now, 1.0));
+            assert_eq!(rolls, by.is_some());
+            by
         }
 
         /// El anillo que marca lo elegido, y lo que tiene debajo.

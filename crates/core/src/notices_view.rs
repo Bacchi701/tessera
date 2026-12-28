@@ -866,15 +866,15 @@ mod tests {
         d.room = 700.0;
         d.draw();
         assert_eq!(d.wheel(-1.0, open(1)), []);
-        assert_eq!(d.c.roll(d.now, 1.0), Some((102.0, false)));
+        assert_eq!(d.roll(), Some((102.0, false)));
         // En la cabecera, también la lista.
         d.wheel(1.0, Dial::Note(Note::Settings));
-        assert_eq!(d.c.roll(d.now, 1.0), Some((0.0, false)));
+        assert_eq!(d.roll(), Some((0.0, false)));
         let today = Dial::Note(Note::Today);
         d.wheel(-1.0, today);
         d.draw();
         assert!(says(&d.s, "enero de 2027"));
-        assert_eq!(d.c.roll(d.now, 1.0), None);
+        assert_eq!(d.roll(), None);
         d.wheel(2.0, today);
         d.draw();
         assert!(says(&d.s, "noviembre de 2026"));
@@ -910,11 +910,13 @@ mod tests {
         let mut d = desk(many(60));
         let bar = d.s.hits.iter().find(|h| h.command == Command::Scrollbar).unwrap().rect;
         assert!(d.c.grab(&d.s, (bar.x + 2.0, bar.bottom() - 1.0), d.now, false));
-        let end = d.c.roll(d.now, 1.0).unwrap();
+        let end = d.roll().unwrap();
         assert!(end.0 > 1000.0);
         d.c.drag(&d.s, (0.0, bar.y), d.now);
-        assert_eq!(d.c.roll(d.now, 1.0), Some((0.0, false)));
-        assert!(d.c.release(d.now) && !d.c.release(d.now));
+        assert_eq!(d.roll(), Some((0.0, false)));
+        d.c.release(d.now);
+        d.c.drag(&d.s, (0.0, bar.bottom()), d.now);
+        assert_eq!(d.roll(), None);
         let r = place(&d.s, open(1));
         assert!(!d.c.grab(&d.s, (r.x + 5.0, r.y + 5.0), d.now, false));
     }

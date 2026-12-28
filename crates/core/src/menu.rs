@@ -167,30 +167,31 @@ pub fn draw<A>(items: &[Item<A>], selected: Option<usize>, k: &Look, m: &dyn Mea
     ((w, h), s)
 }
 
-/// Cambia lo que hace cada elemento, también los de los submenús, por un número, y dice qué era
-/// cada uno.
-pub fn numbered<A>(items: Vec<Item<A>>) -> (Vec<Item<usize>>, Vec<A>) {
-    fn walk<A>(items: Vec<Item<A>>, acts: &mut Vec<A>) -> Vec<Item<usize>> {
-        let mut out = Vec::with_capacity(items.len());
-        for Item { icon, text, swatch, keys, danger, does } in items {
-            let mut number = |a| {
-                acts.push(a);
-                acts.len() - 1
-            };
-            let does = match does {
-                Does::Act(a) => Does::Act(number(a)),
-                Does::Switch(on, a) => Does::Switch(on, number(a)),
-                Does::More(v) => Does::More(walk(v, acts)),
-                Does::Nothing => Does::Nothing,
-                Does::Title => Does::Title,
-                Does::Line => Does::Line,
-            };
-            out.push(Item { icon, text, swatch, keys, danger, does });
-        }
-        out
+/// El mismo menú con otra forma de decir lo que hace cada elemento, también los de los submenús.
+pub fn map<A, B>(items: Vec<Item<A>>, to: &mut impl FnMut(A) -> B) -> Vec<Item<B>> {
+    let mut out = Vec::with_capacity(items.len());
+    for Item { icon, text, swatch, keys, danger, does } in items {
+        let does = match does {
+            Does::Act(a) => Does::Act(to(a)),
+            Does::Switch(on, a) => Does::Switch(on, to(a)),
+            Does::More(v) => Does::More(map(v, to)),
+            Does::Nothing => Does::Nothing,
+            Does::Title => Does::Title,
+            Does::Line => Does::Line,
+        };
+        out.push(Item { icon, text, swatch, keys, danger, does });
     }
+    out
+}
+
+/// Cambia lo que hace cada elemento por un número, y dice qué era cada uno.
+pub fn numbered<A>(items: Vec<Item<A>>) -> (Vec<Item<usize>>, Vec<A>) {
     let mut acts = vec![];
-    (walk(items, &mut acts), acts)
+    let items = map(items, &mut |a| {
+        acts.push(a);
+        acts.len() - 1
+    });
+    (items, acts)
 }
 
 /// Dónde está un elemento dentro del menú: su altura desde arriba.
@@ -317,6 +318,13 @@ mod tests {
         assert_eq!(items[4].does, Does::Nothing);
         assert!(matches!(&items[5].does, Does::More(v) if v[0].does == Does::Act(2)), "{:?}", items[5]);
         assert_eq!(items[6].does, Does::Act(3));
+    }
+
+    #[test]
+    fn el_mismo_menu_con_otra_forma_de_decir_lo_que_hace() {
+        let ten = map(sample(), &mut |n| u32::from(n) * 10);
+        let (items, acts) = numbered(sample());
+        assert_eq!(numbered(ten), (items, acts.into_iter().map(|n| u32::from(n) * 10).collect()));
     }
 
     #[test]

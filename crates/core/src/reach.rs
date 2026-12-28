@@ -33,15 +33,37 @@ struct Spot {
     clip: Option<RectF>,
 }
 
-/// Lo que tiene marcado el teclado, y todo lo que puede marcar según el último dibujo.
+/// Lo que tiene marcado el teclado, y todo lo que puede marcar según el último dibujo. También, lo que se
+/// está pulsando con el ratón.
 #[derive(Default)]
 pub struct Hand {
     pub on: Option<Dial>,
+    pub(crate) pressed: Option<Dial>,
+    /// Dónde estaba el puntero, en la pantalla.
+    pointer: Option<(i32, i32)>,
     spots: Vec<Spot>,
     walk: Walk,
 }
 
+/// Lo que hay en un punto de un dibujo.
+pub(crate) fn under(s: &Scene, at: (f32, f32)) -> Option<Dial> {
+    s.hits[s.at(at.0, at.1)?].dial()
+}
+
 impl Hand {
+    /// Lo que se marca y lo que se pulsa siguen siendo lo mismo aunque cambie de nombre.
+    pub(crate) fn follow(&mut self, to: impl Fn(Dial) -> Option<Dial>) {
+        self.on = self.on.and_then(&to);
+        self.pressed = self.pressed.and_then(to);
+    }
+
+    /// El puntero está ahí. Devuelve si por eso deja de verse la marca: Windows también lo cuenta cuando
+    /// no se ha movido.
+    pub(crate) fn moved(&mut self, to: (i32, i32)) -> bool {
+        let was = self.pointer.replace(to);
+        was.is_some_and(|w| w != to) && self.leave()
+    }
+
     /// Lo que hay para marcar en un dibujo.
     pub fn learn(&mut self, s: &Scene) {
         let spot = |(h, rect): (&Hit, RectF)| Some(Spot { dial: h.dial()?, rect, clip: h.within.map(|l| l.clip) });

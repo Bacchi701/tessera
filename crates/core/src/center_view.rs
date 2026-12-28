@@ -507,6 +507,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn un_clic_empieza_y_acaba_en_lo_mismo() {
+        let mut d = Desk::new(whole());
+        let at = |d: &Desk<Center>, on| {
+            let r = place(&d.s, on);
+            (r.x + 5.0, r.y + r.h / 2.0)
+        };
+        let dark = at(&d, Dial::Tile(Tile::Dark));
+        let tiling = at(&d, Dial::Tile(Tile::Tiling));
+        let does = [Do::Run(Command::DarkMode)];
+        // Al bajar el botón aún no pasa nada.
+        d.down(dark);
+        assert_eq!(d.up(dark), does);
+        // Al soltarlo en otro sitio, fuera o sin haberlo pulsado, tampoco.
+        for (from, to) in [(dark, tiling), (dark, (-50.0, 9.0)), (dark, (2.0, 2.0)), ((2.0, 2.0), dark)] {
+            d.down(from);
+            assert_eq!(d.up(to), [], "{from:?} {to:?}");
+            assert_eq!(d.up(dark), []);
+        }
+        // Se puede salir y volver.
+        d.down(dark);
+        d.c.drag(&d.s, tiling, d.now);
+        assert_eq!(d.up(dark), does);
+        // Si Windows se lleva el ratón a medias, no es un clic.
+        d.down(dark);
+        d.c.lost(d.now);
+        assert_eq!(d.up(dark), []);
+        // Arrastrar una barra tampoco, aunque se suelte donde se cogió.
+        let volume = at(&d, Dial::Volume);
+        d.down(volume);
+        assert!(d.c.held());
+        assert_eq!((d.up(volume), d.c.held()), (vec![], false));
+        d.down(volume);
+        d.c.lost(d.now);
+        assert!(!d.c.held());
+    }
+
+    #[test]
+    fn si_lo_que_se_pulsa_cambia_de_sitio_no_se_hace_con_otro() {
+        let mut d = Desk::new(whole());
+        d.c.click(Dial::Mixer, d.now);
+        d.draw();
+        let r = place(&d.s, Dial::Hush(1));
+        let at = (r.x + 5.0, r.y + 5.0);
+        d.down(at);
+        // El de encima deja de sonar: en ese sitio está ahora el siguiente.
+        let mut s = noisy();
+        s.voices.remove(0);
+        d.c.hear(Tell::Sound(s), d.now);
+        d.draw();
+        assert_eq!(place(&d.s, Dial::Hush(1)), r);
+        assert_eq!(d.up(at), []);
+        d.down(at);
+        assert_eq!(d.up(at), [Do::Ask(Ask::Hush(Who::Voice("tres".into()), true))]);
+    }
+
+    #[test]
+    fn la_marca_se_va_al_mover_el_raton_de_verdad() {
+        let mut d = Desk::new(whole());
+        // Donde estaba al abrirse el panel no es moverlo, ni lo son los avisos que manda Windows cuando
+        // cambia lo que hay debajo.
+        assert!(!d.c.moved((5, 5)));
+        d.key(Key::Next);
+        assert!(!d.c.moved((5, 5)) && d.c.hand.on.is_some());
+        assert!(d.c.moved((6, 5)) && d.c.hand.on.is_none());
+        assert!(!d.c.moved((7, 5)), "ya no había");
+        d.key(Key::Next);
+        assert!(!d.c.moved((7, 5)) && d.c.moved((7, 4)));
+        // Al pulsar también.
+        d.key(Key::Next);
+        d.down((2.0, 2.0));
+        assert_eq!(d.c.hand.on, None);
+    }
+
+    #[test]
     fn la_pagina_principal_ensena_todo() {
         let mut c = whole();
         let (size, s) = draw(&mut c);
@@ -931,10 +1005,10 @@ pub(crate) mod tests {
         d.draw();
         d.key(Key::End);
         d.key(Key::Previous);
-        assert!(d.c.roll(d.now, 1.0).is_some_and(|r| r.0 > 100.0));
+        assert!(d.roll().is_some_and(|r| r.0 > 100.0));
         d.c.hand.on = Some(Dial::Output(1));
         d.key(Key::Go(Dir::Up));
-        assert_eq!((d.c.hand.on, d.c.roll(d.now, 1.0)), (Some(Dial::Output(0)), Some((0.0, false))));
+        assert_eq!((d.c.hand.on, d.roll()), (Some(Dial::Output(0)), Some((0.0, false))));
     }
 
     #[test]
@@ -992,14 +1066,14 @@ pub(crate) mod tests {
         d.draw();
         // Sobre los botones, los mueve; sobre el volumen, no.
         assert_eq!(d.wheel(-1.0, Dial::Tile(Tile::Network)), []);
-        assert_eq!(d.c.roll(d.now, 1.0), Some((102.0, false)));
-        assert_eq!(d.c.roll(d.now, 1.0), None, "ya está dicho");
+        assert_eq!(d.roll(), Some((102.0, false)));
+        assert_eq!(d.roll(), None, "ya está dicho");
         assert_eq!(d.wheel(-1.0, Dial::Volume), [Do::Volume(38.0)]);
         // Donde entre dos botones no hay nada tampoco cambia el volumen.
         d.draw();
         let list = d.s.hits.iter().find_map(|h| h.within).unwrap().clip;
         assert_eq!(d.c.wheel(1.0, 3.0, &d.s, (list.x + 1.0, list.y + 1.0), d.now, false), []);
-        assert_eq!(d.c.roll(d.now, 1.0), Some((0.0, false)));
+        assert_eq!(d.roll(), Some((0.0, false)));
         // En la página de sonido, siempre la lista, y no lo que haya debajo del puntero.
         d.c.click(Dial::Mixer, d.now);
         d.draw();
@@ -1008,7 +1082,7 @@ pub(crate) mod tests {
         d.moves = true;
         assert_eq!(d.wheel(-1.0, Dial::Back), []);
         d.wait(0.05);
-        let some = d.c.roll(d.now, 1.0).unwrap();
+        let some = d.roll().unwrap();
         assert!(some.1 && some.0 > 102.0, "{some:?}");
     }
 
@@ -1022,7 +1096,7 @@ pub(crate) mod tests {
         // Se puede salir de la barra sin soltarla.
         d.c.drag(&d.s, (r.x + r.w * 0.5, 0.0), d.now);
         assert_eq!(d.c.step(d.now), [Do::Volume(50.0)]);
-        assert!(d.c.release(d.now) && !d.c.release(d.now));
+        d.c.release(d.now);
         d.c.drag(&d.s, (r.x, 0.0), d.now);
         assert_eq!(d.c.step(d.now), []);
         for on in [Dial::Mute, Dial::Tile(Tile::Dark)] {
@@ -1036,12 +1110,12 @@ pub(crate) mod tests {
         let bar = d.s.hits.iter().find(|h| h.command == Command::Scrollbar).unwrap().rect;
         assert!(d.c.grab(&d.s, (bar.x + 2.0, bar.bottom() - 1.0), d.now, false));
         let most = d.c.stage.sound.most();
-        assert_eq!(d.c.roll(d.now, 1.0), Some((most.round(), false)));
+        assert_eq!(d.roll(), Some((most.round(), false)));
         d.c.drag(&d.s, (0.0, bar.y), d.now);
-        assert_eq!(d.c.roll(d.now, 1.0), Some((0.0, false)));
-        assert!(d.c.release(d.now));
+        assert_eq!(d.roll(), Some((0.0, false)));
+        d.c.release(d.now);
         d.c.drag(&d.s, (0.0, bar.bottom()), d.now);
-        assert_eq!(d.c.roll(d.now, 1.0), None);
+        assert_eq!(d.roll(), None);
     }
 
     // -------------------------------------------------------------- animaciones

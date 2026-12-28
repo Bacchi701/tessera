@@ -399,16 +399,29 @@ pub enum Tell {
     Failed(Ask),
 }
 
-/// Lo último que se supo del equipo.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Lo último que se supo del equipo. Se guarda lo que casi nunca cambia, y nada de lo que hace quien lo
+/// usa.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Known {
+    #[serde(skip)]
     pub net: Option<Net>,
     pub radios: Radios,
     pub energy: Option<Energy>,
     pub night: Option<bool>,
     pub light: Option<f32>,
+    #[serde(skip)]
     pub sound: Sound,
+    #[serde(skip)]
     pub playing: Option<Playing>,
+}
+
+impl Known {
+    /// Lo que sirve para la próxima vez que se abra el panel, hasta que se sepa cómo está todo.
+    pub fn kept(&self) -> Known {
+        let playing = self.playing.clone().filter(|p| p.on);
+        Known { net: self.net.clone(), playing, sound: Sound::default(), ..*self }
+    }
 }
 
 /// Lo que sabe Tessera por su cuenta.
@@ -418,8 +431,8 @@ pub struct Own {
     pub dark: bool,
     /// Cómo coloca las ventanas. Ninguno si está en pausa.
     pub tiling: Option<Layout>,
-    /// La barra de Windows está a la vista.
-    pub taskbar: bool,
+    /// La barra de Windows está a la vista. Ninguno si Tessera no la esconde.
+    pub taskbar: Option<bool>,
     pub battery: Option<f32>,
     /// Falta hasta que pasa el tiempo de la primera medida.
     pub cpu: Option<f32>,
@@ -529,8 +542,8 @@ fn chosen(all: &[Device], wish: Option<String>) -> Vec<Device> {
     all
 }
 
-/// El mismo renglón en otra lista, si sigue estando.
-fn follow(d: Dial, was: &Sound, is: &Sound) -> Option<Dial> {
+/// Lo mismo cuando cambia lo que suena, si sigue estando.
+pub fn follow(d: Dial, was: &Sound, is: &Sound) -> Option<Dial> {
     let device =
         |was: &[Device], is: &[Device], i: usize| is.iter().position(|d| Some(&d.id) == was.get(i).map(|d| &d.id));
     let voice = |i: usize| is.voices.iter().position(|v| Some(&v.key) == was.voices.get(i).map(|v| &v.key));
@@ -765,7 +778,7 @@ impl Center {
                 Some(false) => (self.say("Apagada", "Off"), false),
                 None => nothing,
             },
-            Tile::Taskbar => (String::new(), self.own.taskbar),
+            Tile::Taskbar => (String::new(), self.own.taskbar?),
             _ => nothing,
         };
         let failed = self.failed.as_ref().filter(|(_, at)| now - at < PATIENCE);
@@ -911,7 +924,7 @@ impl Board for Center {
                 // Los del sistema no son de ningún programa.
                 let name = self.say("Sonidos del sistema", "System sounds");
                 s.voices.iter_mut().filter(|v| v.key.is_empty()).for_each(|v| v.name.clone_from(&name));
-                self.hand.on = self.hand.on.and_then(|d| follow(d, &self.known.sound, &s));
+                self.hand.follow(|d| follow(d, &self.known.sound, &s));
                 self.known.sound = s;
             }
             Tell::Playing(p) => self.known.playing = p,
@@ -1158,9 +1171,10 @@ impl Board for Center {
         self.list().drag(s, at, now);
     }
 
-    fn release(&mut self, now: f64) -> bool {
-        let listed = self.stage.tiles.release() | self.stage.sound.release();
-        let Some(b) = self.held.take() else { return listed };
+    fn release(&mut self, now: f64) {
+        self.stage.tiles.release();
+        self.stage.sound.release();
+        let Some(b) = self.held.take() else { return };
         // Desde ahora cuenta lo que tarda en hacerse caso a lo que llega.
         for (a, at) in &mut self.wishes {
             let same = match a {
@@ -1172,7 +1186,6 @@ impl Board for Center {
                 *at = now;
             }
         }
-        true
     }
 
     /// Lo que se arrastra se pide una vez en cada cuadro y no con cada aviso del ratón, que con
@@ -1186,6 +1199,13 @@ impl Board for Center {
 
     fn stirs(&self) -> bool {
         self.pulled.is_some() || self.stage.moving
+    }
+
+    fn rolls(&self) -> bool {
+        match self.page {
+            Page::Main => self.stage.tiles.slides(),
+            Page::Sound => self.stage.sound.slides(),
+        }
     }
 }
 
@@ -1222,6 +1242,7 @@ pub(crate) mod tests {
             volume: Some(Level { at: 40.0, muted: false }),
             dark: true,
             tiling: Some(Layout::Grid),
+            taskbar: Some(false),
             ..Default::default()
         };
         c.hear(Tell::Net(Net { link: Link::Wifi, name: "Casa".into(), internet: true }), 0.0);
@@ -1310,10 +1331,11 @@ pub(crate) mod tests {
     fn lo_que_este_equipo_no_tiene_no_sale() {
         let c = center();
         let tiles: Vec<Tile> = c.buttons(0.0).iter().map(|b| b.tile).collect();
-        for gone in [Tile::Wifi, Tile::Bluetooth, Tile::Airplane, Tile::Energy] {
+        // El de la barra de Windows solo está si Tessera la esconde: si no, no haría nada.
+        for gone in [Tile::Wifi, Tile::Bluetooth, Tile::Airplane, Tile::Energy, Tile::Taskbar] {
             assert!(!tiles.contains(&gone), "{gone:?}");
         }
-        assert_eq!(tiles.len(), Tile::ALL.len() - 4);
+        assert_eq!(tiles.len(), Tile::ALL.len() - 5);
         // En el orden de cada uno.
         let all = full().buttons(0.0);
         assert_eq!(all.iter().map(|b| b.tile).collect::<Vec<_>>(), Tile::ALL);
@@ -1324,6 +1346,26 @@ pub(crate) mod tests {
         c.hear(Tell::Radios(Radios { bluetooth: Some(false), ..Default::default() }), 0.0);
         assert!(button(&c, Tile::Airplane).on && !button(&c, Tile::Bluetooth).on);
         assert!(!c.buttons(0.0).iter().any(|b| b.tile == Tile::Wifi));
+    }
+
+    #[test]
+    fn de_una_vez_a_otra_se_recuerda_lo_que_tiene_el_equipo() {
+        let mut c = loaded();
+        let song = |on| Playing { title: "Una canción".into(), on, ..Default::default() };
+        c.hear(Tell::Playing(Some(song(true))), 0.0);
+        // Con lo que ya se sabía, el panel sale con todo en su sitio desde el principio. Lo que suena, solo
+        // si sonaba; y quién usa el sonido no hace falta hasta que se mira.
+        let kept = c.known.kept();
+        assert_eq!(kept, Known { sound: Sound::default(), ..c.known.clone() });
+        c.hear(Tell::Playing(Some(song(false))), 0.0);
+        assert_eq!(c.known.kept(), Known { playing: None, ..kept.clone() });
+        // En el disco no queda nada de lo que suena ni de a qué red se conecta.
+        let text = toml::to_string(&c.known).unwrap();
+        let back: Known = toml::from_str(&text).unwrap();
+        assert_eq!(back, Known { net: None, playing: None, ..kept });
+        assert!(!text.contains("Casa") && !text.contains("canción") && !text.contains("Programa"), "{text}");
+        // De un archivo roto o de otra versión, lo que se entienda.
+        assert_eq!(toml::from_str::<Known>("otra = 1\nlight = 30.0").unwrap().light, Some(30.0));
     }
 
     #[test]

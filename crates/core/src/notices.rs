@@ -325,6 +325,10 @@ impl Board for Notices {
         self.stage.moving
     }
 
+    fn rolls(&self) -> bool {
+        self.stage.list.slides()
+    }
+
     fn hear(&mut self, t: Tell, now: f64) {
         let list = match t {
             Tell::Notices(list) => list,

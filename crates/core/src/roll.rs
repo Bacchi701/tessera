@@ -45,6 +45,11 @@ impl Roll {
         self.by.moves(now)
     }
 
+    /// [`Roll::step`] aún tiene algo que decir.
+    pub fn slides(&self) -> bool {
+        self.sliding
+    }
+
     pub fn go(&mut self, to: f32, now: f64, seconds: f32) {
         self.by.go(to.clamp(0.0, self.most()), now, seconds);
         self.sliding = true;
@@ -94,8 +99,8 @@ impl Roll {
     }
 
     /// Se suelta. Devuelve si se estaba arrastrando.
-    pub fn release(&mut self) -> bool {
-        std::mem::take(&mut self.gripped)
+    pub fn release(&mut self) {
+        self.gripped = false;
     }
 }
 
@@ -132,6 +137,17 @@ mod tests {
         // Un panel táctil manda trozos pequeños, que llegan antes.
         r.wheel(-0.1, 3.0, 11.0, true);
         assert!(r.moves(11.0 + GLIDE as f64 / 5.0) && !r.moves(11.0 + GLIDE as f64 / 3.0));
+    }
+
+    #[test]
+    fn se_sabe_que_se_mueve_hasta_decir_que_ha_llegado() {
+        let mut r = roll(1000.0, 300.0);
+        assert!(!r.slides());
+        r.wheel(-1.0, 3.0, 0.0, true);
+        // Aunque haya pasado el tiempo: aún hay que enseñar el final.
+        assert!(r.slides() && !r.moves(5.0));
+        assert_eq!((r.step(0.05, 1.0).map(|s| s.1), r.slides()), (Some(true), true));
+        assert_eq!((r.step(5.0, 1.0), r.slides()), (Some((102.0, false)), false));
     }
 
     #[test]
@@ -189,11 +205,11 @@ mod tests {
         assert_eq!(r.at(f64::from(GLIDE), 1.0), 200.0);
         r.drag(&s, (500.0, mark.y - 50.0), 1.0);
         assert_eq!(r.at(1.0, 1.0), 0.0);
-        assert!(r.release() && !r.release());
+        r.release();
         r.drag(&s, (0.0, mark.bottom()), 1.0);
         assert_eq!(r.at(1.0, 1.0), 0.0, "ya no se arrastra");
         // En otro sitio no hay nada que arrastrar. Sin animaciones, de golpe.
-        assert!(!r.grab(&s, (10.0, 60.0), 2.0, true) && !r.release());
+        assert!(!r.grab(&s, (10.0, 60.0), 2.0, true));
         r.grab(&s, (mark.x + 1.0, mark.bottom() - 1.0), 2.0, false);
         assert_eq!((r.at(2.0, 1.0), r.moves(2.0)), (200.0, false));
     }
