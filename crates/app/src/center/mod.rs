@@ -30,7 +30,7 @@ pub const ORDER: &str = "--centro";
 const GATHER: Duration = Duration::from_millis(30);
 /// Lo que se espera tras hacer algo. De una barra que se arrastra llega una cosa tras otra.
 const SETTLE: Duration = Duration::from_millis(60);
-/// Lo que se descansa después de mirar algo sin que nadie avise: las veces lo que se ha tardado, y como mucho.
+/// Lo que se descansa después de mirar algo sin que nadie avise: las veces lo que se tarda, y como mucho.
 const REST: (u32, Duration) = (1000, Duration::from_secs(30));
 /// Lo que se da, al acabar, a lo que esté a medias.
 const LAST: Duration = Duration::from_secs(3);
@@ -74,7 +74,10 @@ fn every(all: impl Iterator<Item = Result<()>>) -> Result<()> {
 /// Lo que hace un hilo: mira, lo cuenta, y espera a que algo cambie o a que se le pida algo.
 fn work<P: Part>(mut part: P, words: &Receiver<Word>, mut say: impl FnMut(&Tell)) {
     let mut told: Vec<Tell> = vec![];
-    let mut look = |part: &mut P, say: &mut dyn FnMut(&Tell)| {
+    // Lo que se ha tardado las dos últimas veces que se ha mirado sin que nadie avisara. Cuenta la menor: una vez
+    // puede tardar más porque Windows esté cargando algo, o porque de verdad haya algo nuevo.
+    let mut took = [Duration::ZERO; 2];
+    let mut look = |part: &mut P, say: &mut dyn FnMut(&Tell), called: bool| {
         let start = Instant::now();
         part.look(&mut |t| {
             if !told.contains(&t) {
@@ -83,10 +86,15 @@ fn work<P: Part>(mut part: P, words: &Receiver<Word>, mut say: impl FnMut(&Tell)
                 told.push(t);
             }
         });
-        P::EVERY.map(|e| Instant::now() + e.max(REST.1.min(start.elapsed() * REST.0)))
+        if !called {
+            took = [took[1], start.elapsed()];
+        }
+        P::EVERY.map(|e| Instant::now() + e.max(REST.1.min(took[0].min(took[1]) * REST.0)))
     };
     // Antes de hacer nada hay que saber cómo está todo.
-    let mut due = look(&mut part, &mut say);
+    let mut due = look(&mut part, &mut say, true);
+    // Si lo siguiente que se mire es porque algo ha cambiado.
+    let mut called = false;
     loop {
         let word = match due {
             Some(at) => words.recv_timeout(at.saturating_duration_since(Instant::now())),
@@ -96,7 +104,7 @@ fn work<P: Part>(mut part: P, words: &Receiver<Word>, mut say: impl FnMut(&Tell)
             Ok(word) => word,
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {
-                due = look(&mut part, &mut say);
+                due = look(&mut part, &mut say, std::mem::take(&mut called));
                 continue;
             }
         };
@@ -104,7 +112,10 @@ fn work<P: Part>(mut part: P, words: &Receiver<Word>, mut say: impl FnMut(&Tell)
         for word in std::iter::once(word).chain(words.try_iter()) {
             match word {
                 Word::Ask(a) => asks.push(a),
-                Word::Stir => due = Some(due.unwrap_or(Instant::now() + GATHER).min(Instant::now() + GATHER)),
+                Word::Stir => {
+                    let soon = Instant::now() + GATHER;
+                    (due, called) = (Some(due.map_or(soon, |d| d.min(soon))), true);
+                }
                 Word::Bye => bye = true,
             }
         }
@@ -114,7 +125,7 @@ fn work<P: Part>(mut part: P, words: &Receiver<Word>, mut say: impl FnMut(&Tell)
                     say(&Tell::Failed(a));
                 }
             }
-            due = Some(Instant::now() + SETTLE);
+            (due, called) = (Some(Instant::now() + SETTLE), true);
         }
         if bye {
             return;
@@ -253,8 +264,8 @@ mod tests {
     #[derive(Default)]
     struct Shelf {
         light: f32,
-        /// Lo que se tarda en mirar.
-        slow: Duration,
+        /// Cuántas de las próximas veces se tarda en mirar, y cuánto.
+        slow: (usize, Duration),
         looks: usize,
         did: Vec<Ask>,
     }
@@ -268,7 +279,10 @@ mod tests {
         fn look(&mut self, say: &mut dyn FnMut(Tell)) {
             let mut s = self.0.lock().unwrap();
             s.looks += 1;
-            std::thread::sleep(s.slow);
+            if s.slow.0 > 0 {
+                s.slow.0 -= 1;
+                std::thread::sleep(s.slow.1);
+            }
             say(Tell::Night(Some(true)));
             say(Tell::Light(Some(s.light)));
         }
@@ -297,7 +311,11 @@ mod tests {
     impl Bench {
         /// `first`, lo que ya se le ha pedido antes de que empiece.
         fn new<const EVERY: u64>(first: Vec<Word>) -> Self {
-            let shelf = Arc::new(Mutex::new(Shelf { light: 50.0, ..Default::default() }));
+            Self::slow::<EVERY>(first, Default::default())
+        }
+
+        fn slow<const EVERY: u64>(first: Vec<Word>, slow: (usize, Duration)) -> Self {
+            let shelf = Arc::new(Mutex::new(Shelf { light: 50.0, slow, ..Default::default() }));
             let ((send, words), (tell, said)) = (mpsc::channel(), mpsc::channel());
             first.into_iter().for_each(|w| send.send(w).unwrap());
             let toy = Toy::<EVERY>(shelf.clone());
@@ -375,15 +393,36 @@ mod tests {
 
     #[test]
     fn lo_que_cuesta_mirar_se_mira_menos() {
-        let b = Bench::new::<20>(vec![]).ready();
-        b.shelf.lock().unwrap().slow = Duration::from_millis(10);
+        let b = Bench::new::<100>(vec![]).ready();
+        b.shelf.lock().unwrap().slow = (usize::MAX, Duration::from_millis(10));
         std::thread::sleep(Duration::from_millis(1000));
-        assert_eq!(b.looks(), 2);
+        assert_eq!(b.looks(), 3, "a la segunda ya se sabe lo que cuesta");
         // Si algo avisa, al momento.
         let before = b.looks();
         b.post.stir();
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(b.looks(), before + 1);
+    }
+
+    /// La primera vez hay que cargar medio Windows, y cuando algo cambia hay más que mirar.
+    #[test]
+    fn que_una_vez_tarde_no_cuenta() {
+        let slow = Duration::from_millis(40);
+        let b = Bench::slow::<100>(vec![], (1, slow)).ready();
+        let more = |why: &str| {
+            let before = b.looks();
+            std::thread::sleep(Duration::from_millis(1000));
+            assert!(b.looks() - before > 3, "{why}: {}", b.looks() - before);
+        };
+        more("la primera");
+        b.shelf.lock().unwrap().slow.0 = 1;
+        more("una sin que nadie avise");
+        b.shelf.lock().unwrap().slow.0 = 4;
+        for _ in 0..4 {
+            b.post.stir();
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        more("varias porque algo avisa");
     }
 
     #[test]
