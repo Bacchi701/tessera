@@ -60,6 +60,6 @@ fn cumple_las_metas() {
     wait(3000);
     let away = cost(&pid, quiet(10));
     println!("minimizado: {away}");
-    assert!(still.own <= 0.1 && still.ram <= 18.0, "{still:?}");
-    assert!(away.own <= 0.1 && away.ram <= 18.0, "{away:?}");
+    assert!(still.own <= 0.03 && still.ram <= 18.0, "{still:?}");
+    assert!(away.own <= 0.03 && away.ram <= 18.0, "{away:?}");
 }

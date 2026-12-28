@@ -127,7 +127,7 @@ fn cumple_las_metas() {
         assert!(still.ram < theirs.ram, "{still:?} {theirs:?}");
         assert!(best < fastest, "{best} ms frente a {fastest} ms");
     }
-    assert!(still.own <= 0.1 && still.ram <= 8.0, "{still:?}");
-    assert!(away.own <= 0.1 && away.ram <= 8.0, "{away:?}");
+    assert!(still.own <= 0.03 && still.ram <= 8.0, "{still:?}");
+    assert!(away.own <= 0.03 && away.ram <= 8.0, "{away:?}");
     assert!(best < 1000, "{best} ms");
 }

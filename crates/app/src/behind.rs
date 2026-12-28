@@ -190,7 +190,7 @@ impl View {
         let nobody = panes.is_empty();
         drop(panes);
         if !nobody {
-            return self.refresh();
+            return self.refresh().map(|_| ());
         }
         // Que Windows no tenga que hacer ninguna imagen, menos aún en un juego.
         win::set_visible(self.owner, false);
@@ -199,11 +199,11 @@ impl View {
         self.commit()
     }
 
-    /// Pone al día qué ventanas hay detrás de los vidrios y dónde. Falla si el compositor de
-    /// Windows se ha reiniciado, que olvida las imágenes: hay que hacer otro vidrio.
-    pub fn refresh(&self) -> Result<()> {
+    /// Pone al día qué ventanas hay detrás de los vidrios y dónde. Devuelve si algo ha cambiado. Falla si
+    /// el compositor de Windows se ha reiniciado, que olvida las imágenes: hay que hacer otro vidrio.
+    pub fn refresh(&self) -> Result<bool> {
         if !self.is_seen() {
-            return Ok(());
+            return Ok(false);
         }
         let mut old = self.shots.take();
         if let Some(s) = old.last()
@@ -235,19 +235,25 @@ impl View {
         }
         self.shots.replace(shots);
         // Las que sobran se sueltan al volver, cuando ya no se ven.
-        if same { Ok(()) } else { self.commit() }
+        if !same {
+            self.commit()?;
+        }
+        Ok(!same)
     }
 
     /// Se abre o cambia la vista general, o se cierra.
     pub fn stage(&self, scene: Option<Scene>) -> Result<()> {
         self.scene.replace(scene);
-        self.refresh()
+        self.refresh().map(|_| ())
     }
 
     /// Una ventana se ha movido o cambia de tamaño.
     pub fn moved(&self, h: HWND) -> Result<()> {
         let Some(at) = win::visible_rect(h).filter(|_| self.is_seen()) else { return Ok(()) };
-        if self.scene.borrow().is_some() { self.refresh() } else { self.follow(win::id(h), at) }
+        if self.scene.borrow().is_none() {
+            return self.follow(win::id(h), at);
+        }
+        self.refresh().map(|_| ())
     }
 
     /// La vista general lleva una ventana agarrada con el ratón.
@@ -276,7 +282,7 @@ impl View {
             _ => {}
         }
         drop(shots);
-        self.refresh()
+        self.refresh().map(|_| ())
     }
 
     /// Las ventanas que se ven a través de algún vidrio, de la de más arriba a la de más abajo.
@@ -292,12 +298,12 @@ impl View {
         for h in win::top_level() {
             if let Some((_, area)) = panes.iter().find(|(p, _)| *p == win::id(h)) {
                 through.pane(*area);
+            } else if !unsafe { IsWindowVisible(h) }.as_bool() {
+                // Hay cientos, y esto se mira a cada rato: ni una pregunta más.
             } else if let Some(s) = scene.as_ref().filter(|s| s.stage == win::id(h)) {
-                if unsafe { IsWindowVisible(h) }.as_bool() {
-                    let shown = s.windows.iter().filter(|(_, at)| through.window(*at, Some(*at)));
-                    out.extend(shown.map(|&(window, at)| Sight { window, at, alpha: 255 }));
-                    hidden = Some(s.area);
-                }
+                let shown = s.windows.iter().filter(|(_, at)| through.window(*at, Some(*at)));
+                out.extend(shown.map(|&(window, at)| Sight { window, at, alpha: 255 }));
+                hidden = Some(s.area);
             } else if h != desktop
                 && !own(h)
                 && let Some((w, solid)) = sight(h)

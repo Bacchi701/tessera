@@ -1701,8 +1701,8 @@ impl App {
         self.stop_timer(T_GLASS);
         self.glass_due = false;
         match self.glazier.look() {
-            Ok(false) => {}
-            Ok(true) => self.timer(T_GLASS, 1000),
+            Ok(g) if g.soon => self.timer(T_GLASS, 1000),
+            Ok(_) => {}
             Err(e) => {
                 log::line(&format!("vidrio: {e}"));
                 self.refresh_glass();

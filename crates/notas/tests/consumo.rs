@@ -214,7 +214,7 @@ fn cumple_las_metas() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
     for (c, most) in [(&ours.still, 6.0), (&ours.hidden, 6.0), (&heavy.2, 50.0)] {
-        assert!(c.own <= 0.05 && c.ram <= most, "{c:?}");
+        assert!(c.own <= 0.03 && c.ram <= most, "{c:?}");
     }
     assert!(best < 1000, "{best} ms");
 }
