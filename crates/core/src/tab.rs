@@ -8,6 +8,7 @@ use crate::pick::Pick;
 use crate::roll::Roll;
 use crate::route;
 use crate::spread::Spread;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Lo que miden una fila, el título de un grupo y una tarjeta del inicio, en puntos.
@@ -57,7 +58,7 @@ impl Place {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum View {
     /// En filas, con sus detalles.
     #[default]
@@ -67,7 +68,7 @@ pub enum View {
 }
 
 /// Cómo se ve una carpeta.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Form {
     pub view: View,
     pub order: Order,

@@ -7,6 +7,7 @@ use crate::dates::Date;
 use crate::route;
 use crate::search::fold;
 use crate::template::Time;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Lo que apunta Windows de cada archivo.
@@ -76,7 +77,7 @@ pub struct Draft {
     exts: HashMap<String, u32>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum By {
     #[default]
     Name,
@@ -86,7 +87,7 @@ pub enum By {
     Made,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Order {
     pub by: By,
     /// De la A a la Z, y de menos a más.

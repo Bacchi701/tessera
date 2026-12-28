@@ -9,6 +9,7 @@ pub mod almanac;
 pub mod anim;
 pub mod bits;
 pub mod bridge;
+pub mod browse_prefs;
 pub mod calc;
 pub mod calc_view;
 pub mod calculator;
