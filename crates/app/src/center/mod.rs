@@ -338,7 +338,10 @@ mod tests {
     fn muchos_avisos_seguidos_son_uno() {
         let b = Bench::new::<0>(vec![]);
         b.says(100);
-        (0..50).for_each(|_| b.post.stir());
+        for _ in 0..6 {
+            b.post.stir();
+            std::thread::sleep(Duration::from_millis(3));
+        }
         b.says(200);
         assert_eq!(b.looks(), 2);
         // Pero si no paran, no lo deja para el final.
