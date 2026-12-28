@@ -99,3 +99,100 @@ impl<'a, A> Brush<'a, A> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::tests::{Mono, paints};
+    use crate::ui::{Flow, Op};
+
+    const HERE: RectF = RectF { x: 10.0, y: 20.0, w: 100.0, h: 30.0 };
+
+    fn rect(rect: RectF, radius: f32, color: Color) -> Op {
+        Op::Rect { rect, radius, color }
+    }
+
+    /// Un sitio que se pulsa: dónde, con qué esquinas, si brilla y lo que hace.
+    type Spot = (RectF, f32, bool, &'static str);
+
+    /// Lo que pinta algo, sin el fondo, y lo que se puede pulsar.
+    fn draws(paint: impl FnOnce(&mut Brush<&'static str>)) -> (Vec<Op>, Vec<Spot>) {
+        let k = paints();
+        let mut b = Brush::new(&k, &Mono, (300.0, 200.0));
+        assert_eq!(b.s.ops, [rect(RectF::new(0.0, 0.0, 300.0, 200.0), 0.0, k.background)]);
+        paint(&mut b);
+        let spots = b.s.hits.iter().zip(&b.acts).enumerate().map(|(n, (h, act))| {
+            assert_eq!(h.command, Command::Pick(n));
+            (h.rect, h.radius, h.glows, *act)
+        });
+        let spots: Vec<_> = spots.collect();
+        assert_eq!((spots.len(), b.s.hits.len()), (b.acts.len(), b.acts.len()));
+        (b.s.ops.split_off(1), spots)
+    }
+
+    #[test]
+    fn cada_cosa_sabe_lo_que_hace() {
+        let other = RectF { y: 60.0, ..HERE };
+        let (ops, spots) = draws(|b| {
+            b.click(HERE, "una");
+            b.area(other, "otra");
+        });
+        assert!(ops.is_empty());
+        assert_eq!(spots, [(HERE, ROUND, true, "una"), (other, 0.0, false, "otra")]);
+    }
+
+    #[test]
+    fn un_boton_se_ve_puesto_o_sin_poner() {
+        let k = paints();
+        let word = |text: &str, font, color| {
+            let (text, flow) = (text.to_string(), Flow::Line(Align::Center));
+            Op::Text { rect: HERE, text, font, color, flow }
+        };
+        let cap = |face, on| {
+            let (ops, spots) = draws(|b| b.cap(HERE, face, "una", on));
+            assert_eq!(spots, [(HERE, ROUND, true, "una")]);
+            ops
+        };
+        let (letters, signs) = (k.font(13.0, 400), k.symbols(12.0));
+        let off = rect(HERE, ROUND, k.text.faded(0.055));
+        assert_eq!(cap(Face::Text("Hola"), false), [off, word("Hola", letters.clone(), k.text)]);
+        let on = || rect(HERE, ROUND, k.accent.faded(0.28));
+        assert_eq!(cap(Face::Text("Hola"), true), [on(), word("Hola", letters, k.ink())]);
+        // Un símbolo suelto no lleva fondo hasta que está puesto.
+        assert_eq!(cap(Face::Symbol("add"), false), [word(&glyph("add"), signs.clone(), k.text)]);
+        assert_eq!(cap(Face::Symbol("add"), true), [on(), word(&glyph("add"), signs, k.ink())]);
+    }
+
+    #[test]
+    fn el_campo_y_las_rayas() {
+        let k = paints();
+        let (inner, round) = (HERE.inset(1.0), ROUND - 1.0);
+        for (on, edge) in [(true, k.accent.faded(0.9)), (false, k.text.faded(0.12))] {
+            let (ops, _) = draws(|b| b.field(HERE, on));
+            assert_eq!(ops, [rect(HERE, ROUND, edge), rect(inner, round, k.background), rect(inner, round, k.card)]);
+        }
+        let (ops, _) = draws(|b| b.line(HERE));
+        assert_eq!(ops, [rect(HERE, 0.0, k.text.faded(0.08))]);
+    }
+
+    /// Se pulsa en toda ella, y se ve solo la marca, de puntas redondas.
+    #[test]
+    fn una_barra() {
+        let k = paints();
+        let all = RectF::new(280.0, 0.0, 12.0, 200.0);
+        let (mark, seen) = (RectF::new(280.0, 10.0, 12.0, 50.0), RectF::new(284.0, 10.0, 4.0, 50.0));
+        let (ops, spots) = draws(|b| b.bar(all, mark, seen, "una"));
+        assert_eq!(ops, [rect(seen, 2.0, k.text.faded(0.25))]);
+        assert_eq!(spots, [(all, 0.0, false, "una")]);
+        // Cuando todo cabe no hay barra.
+        let (ops, spots) = draws(|b| b.bar(all, RectF { h: 0.0, ..mark }, seen, "una"));
+        assert!(ops.is_empty() && spots.is_empty());
+    }
+
+    #[test]
+    fn lo_que_mide_un_texto_es_entero() {
+        let k = paints();
+        let b = Brush::<&str>::new(&k, &Mono, (300.0, 200.0));
+        assert_eq!((b.wide("abc", 13.0), b.wide("abcd", 13.0)), (20.0, 26.0));
+    }
+}

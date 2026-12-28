@@ -482,9 +482,19 @@ impl Browse {
         self.arrange(kit);
     }
 
-    /// No se ha podido cambiar un nombre, o crear algo.
-    pub fn refused(&mut self, why: String, now: f64) {
-        (self.renamed, self.born) = (vec![], None);
+    /// No se ha podido cambiar ese nombre, o crear eso.
+    pub fn refused(&mut self, what: &Ask, why: String, now: f64) {
+        self.born = None;
+        if let Ask::Rename { path, name } = what {
+            // Se sigue llamando como antes de pedirlo, que puede no ser como se lee en la lista.
+            let is_there =
+                |t: &&Tab| t.place.path().zip(route::parent(path)).is_some_and(|(a, b)| route::is_same(a, b));
+            let tabs: Vec<_> = self.tabs.iter().filter(is_there).map(|t| t.id).collect();
+            for r in self.renamed.iter_mut().filter(|r| r.2 == *name && tabs.contains(&r.0)) {
+                r.2 = route::name(path).into();
+            }
+            self.renamed.retain(|r| r.1 != r.2);
+        }
         self.tab_mut().choose();
         self.tell(why, None, now);
     }
@@ -585,20 +595,25 @@ impl Browse {
     }
 
     /// Enseña otra. Se ve como estaba, y se vuelve a leer.
-    pub(crate) fn turn_to(&mut self, i: usize, kit: &Kit) {
+    fn turn_to(&mut self, i: usize, kit: &Kit) {
         if i != self.at && i < self.tabs.len() {
-            self.leave(kit);
-            self.let_go(kit);
-            (self.at, self.focus, self.born) = (i, Focus::List, None);
-            self.tabs[i].wait(kit.now);
-            self.load(false);
-            self.sync(kit);
+            self.at = i;
+            self.begin(kit);
         }
+    }
+
+    /// Se está en otro sitio: hay que leerlo, y las teclas son para su lista.
+    fn begin(&mut self, kit: &Kit) {
+        (self.focus, self.born) = (Focus::List, None);
+        self.tab_mut().wait(kit.now);
+        self.load(false);
+        self.sync(kit);
     }
 
     /// Abre un sitio que piden desde fuera, con esos elegidos. Si ya hay una pestaña en él, la enseña.
     pub fn open(&mut self, place: Place, names: Vec<String>, kit: &Kit) {
         self.leave(kit);
+        self.let_go(kit);
         match self.tabs.iter().position(|t| t.place.is(&place)) {
             Some(i) => self.turn_to(i, kit),
             None => {
@@ -634,7 +649,6 @@ impl Browse {
         if gone.len() == self.tabs.len() {
             return self.asks.push(Ask::Close);
         }
-        self.let_go(kit);
         for i in gone.into_iter().rev() {
             let mut t = self.tabs.remove(i);
             t.sleep(kit.now);
@@ -646,12 +660,7 @@ impl Browse {
         self.closed.drain(..more);
         match self.place_of(shown) {
             Some(i) => self.at = i,
-            None => {
-                (self.focus, self.born) = (Focus::List, None);
-                self.tab_mut().wait(kit.now);
-                self.load(false);
-                self.sync(kit);
-            }
+            None => self.begin(kit),
         }
     }
 
@@ -681,30 +690,21 @@ impl Browse {
     /// Va a un sitio en la pestaña que se ve.
     pub(crate) fn go(&mut self, place: Place, kit: &Kit) {
         self.leave(kit);
-        self.let_go(kit);
         let form = self.prefs.form(&place, &self.here.usual);
         if self.tab_mut().go(place, form, kit.now) {
-            self.moved_on(kit);
+            self.begin(kit);
         } else if self.tab().trouble.is_some() {
             self.load(true);
         }
     }
 
     fn back(&mut self, on: bool, times: usize, kit: &Kit) {
-        self.leave(kit);
-        self.let_go(kit);
         let (prefs, usual) = (&self.prefs, &self.here.usual);
         let t = &mut self.tabs[self.at];
         let went = (0..times).filter(|_| t.back(on, |p| prefs.form(p, usual), kit.now)).count();
         if went > 0 {
-            self.moved_on(kit);
+            self.begin(kit);
         }
-    }
-
-    fn moved_on(&mut self, kit: &Kit) {
-        self.born = None;
-        self.load(false);
-        self.sync(kit);
     }
 
     /// Lo que se ha leído, o por qué no se ha podido.
@@ -720,7 +720,9 @@ impl Browse {
         let sight = self.sight(kit);
         let t = &mut self.tabs[i];
         self.renamed.retain(|r| r.0 != t.id);
-        match t.read(got, &sight, kit.now) {
+        let next = t.read(got, &sight, kit.now);
+        let is_there = next == Next::Nothing;
+        match next {
             Next::Nothing => {}
             Next::Fall(place) => {
                 let form = self.prefs.form(&place, &self.here.usual);
@@ -736,13 +738,10 @@ impl Browse {
                 } else {
                     self.asks.push(Ask::Open(vec![path]));
                 }
-                if i == self.at {
-                    self.load(false);
-                }
             }
         }
         if i == self.at {
-            if self.tab().turn == turn && self.tab().is_stale() {
+            if !is_there {
                 self.load(false);
             }
             self.arrived(kit);
@@ -752,15 +751,12 @@ impl Browse {
     /// La lista que se ve es otra.
     fn arrived(&mut self, kit: &Kit) {
         self.sync(kit);
-        if self.tab().is_stale() {
+        let is_stale = self.tab().is_stale();
+        if is_stale {
             // La que se veía ya no está, y se va a otra: lo que se fuera a nombrar era de aquella.
             self.born = None;
-            if self.naming.take().is_some() {
-                self.focus = Focus::List;
-            }
-            return;
         }
-        if self.naming.as_ref().is_some_and(|n| self.find(&n.name).is_none()) {
+        if self.naming.as_ref().is_some_and(|n| is_stale || self.find(&n.name).is_none()) {
             (self.naming, self.focus) = (None, Focus::List);
         }
         // Si mientras tanto se ha ido a escribir a otra parte, no se le quita de allí.
@@ -861,8 +857,8 @@ impl Browse {
             Act::Twin(id) => {
                 if let Some(i) = self.place_of(id) {
                     self.add(i + 1, self.tabs[i].place.clone(), kit.now);
-                    self.at += usize::from(self.at > i);
-                    self.turn_to(i + 1, kit);
+                    self.at = i + 1;
+                    self.begin(kit);
                 }
             }
             Act::Reopen => {
@@ -909,7 +905,6 @@ impl Browse {
             Act::OpenApart => self.open_picked(How::Apart, kit),
             Act::Address => self.write_address(kit),
             Act::Seek => {
-                self.leave(kit);
                 self.focus = Focus::Field(Field::Seek);
                 self.seek.all();
             }
@@ -1047,7 +1042,7 @@ impl Browse {
         if odd.is_some_and(|i| self.refuses(i, now)) {
             return None;
         }
-        Some(self.picked()).filter(|all| !all.is_empty())
+        Some(self.picked())
     }
 
     /// Pide algo para lo elegido.
@@ -1281,7 +1276,6 @@ impl Browse {
 
     /// Una letra más del nombre al que se quiere ir.
     fn letter(&mut self, text: &str, kit: &Kit) {
-        self.awake = kit.now;
         if let Focus::Side(at) = self.focus {
             let all = self.spots();
             let to = self.letters.typed(text, kit.now, Some(at), all.len(), |i| &all[i].name);
@@ -1333,7 +1327,6 @@ impl Browse {
         if self.focus == Focus::Field(Field::Address) {
             return self.edit(kit, |p, _| p.all());
         }
-        self.leave(kit);
         let mut pad = blank();
         load(&mut pad, self.tab().place.path().unwrap_or_default(), true, kit.field);
         self.going = Some(Going { pad, hints: vec![], mark: None, own: String::new(), turn: 0 });
@@ -1386,7 +1379,6 @@ impl Browse {
         g.mark = at.checked_sub(1);
         let text = g.mark.map_or(&g.own, |m| &g.hints[m]).clone();
         load(&mut g.pad, &text, false, kit.field);
-        self.awake = kit.now;
     }
 
     /// Pone la que está marcada, o la primera, y ofrece las que tenga dentro.
@@ -1396,7 +1388,6 @@ impl Browse {
         if let Some(path) = g.hints.get(g.mark.unwrap_or(0)) {
             let text = route::join(path, "");
             load(&mut g.pad, &text, false, kit.field);
-            self.awake = kit.now;
             self.guess();
         }
     }
@@ -1405,6 +1396,7 @@ impl Browse {
     fn travel(&mut self, kit: &Kit) {
         let Some(g) = self.going.take() else { return };
         self.focus = Focus::List;
+        self.let_go(kit);
         let here = self.tab().place.path().map(String::from);
         match route::typed(&said(&g.pad), here.as_deref(), self.here.var) {
             Some(Typed::Path(path)) if here.as_ref().is_some_and(|h| route::is_same(h, &path)) => self.load(true),
@@ -1516,23 +1508,19 @@ impl Browse {
 
     // ---------------------------------------------------------------- el teclado
 
-    /// Se pulsa una tecla. Devuelve si servía para algo: las letras llegan después, en [`Browse::write`].
-    pub fn key(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool, kit: &Kit) -> bool {
-        self.awake = kit.now;
-        let own = if alt {
-            None
-        } else {
-            match self.focus {
+    /// Se pulsa una tecla. Las letras llegan después, en [`Browse::write`].
+    pub fn key(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool, kit: &Kit) {
+        let is_own = !alt
+            && match self.focus {
                 Focus::Field(field) => self.key_in_field(field, vk, ctrl, shift, kit),
                 Focus::Side(at) => self.key_in_side(at, vk, ctrl, shift, kit),
                 Focus::List => self.key_in_list(vk, ctrl, shift, kit),
-            }
-        };
-        if let Some(done) = own {
-            return done;
+            };
+        if is_own {
+            return;
         }
         let chord = browse_menu::chord(vk, ctrl, shift, alt);
-        let Some(act) = self.keys.iter().find(|k| k.0 == chord).map(|k| k.1.clone()) else { return false };
+        let Some(act) = self.keys.iter().find(|k| k.0 == chord).map(|k| k.1.clone()) else { return };
         // Lo de los archivos, solo si se está en ellos.
         let is_away = match self.focus {
             Focus::List => false,
@@ -1542,14 +1530,13 @@ impl Browse {
         if !is_away {
             self.act(act, kit);
         }
-        true
     }
 
-    /// Ninguna si no es para el campo.
-    fn key_in_field(&mut self, field: Field, vk: u16, ctrl: bool, shift: bool, kit: &Kit) -> Option<bool> {
+    /// Falso si no es para el campo.
+    fn key_in_field(&mut self, field: Field, vk: u16, ctrl: bool, shift: bool, kit: &Kit) -> bool {
         let erase = |alone, with_ctrl| if ctrl { with_ctrl } else { alone };
         match (field, vk) {
-            (_, TAB) if ctrl => return None,
+            (_, TAB) if ctrl => return false,
             (_, ESC) if self.grip != Grip::None => self.cancel(kit),
             (Field::Address, ESC) => (self.going, self.focus) = (None, Focus::List),
             (Field::Name, ESC) => (self.naming, self.focus) = (None, Focus::List),
@@ -1564,14 +1551,14 @@ impl Browse {
             (_, DELETE) if shift && !ctrl => self.act(Act::Cut, kit),
             (_, DELETE) => self.edit(kit, |p, t| p.erase(erase(Move::Right, Move::WordRight), t)),
             _ => {
-                let m = motion(vk, ctrl)?;
+                let Some(m) = motion(vk, ctrl) else { return false };
                 self.edit(kit, |p, t| p.go(m, shift, t));
             }
         }
-        Some(true)
+        true
     }
 
-    fn key_in_side(&mut self, at: usize, vk: u16, ctrl: bool, shift: bool, kit: &Kit) -> Option<bool> {
+    fn key_in_side(&mut self, at: usize, vk: u16, ctrl: bool, shift: bool, kit: &Kit) -> bool {
         let all = self.spots();
         let last = all.len() - 1;
         let to = match vk {
@@ -1587,21 +1574,21 @@ impl Browse {
                     act => act,
                 };
                 self.act(act, kit);
-                return Some(true);
+                return true;
             }
-            TAB if ctrl => return None,
+            TAB if ctrl => return false,
             TAB | F6 | ESC => {
                 self.focus = Focus::List;
-                return Some(true);
+                return true;
             }
-            _ => return None,
+            _ => return false,
         };
         self.focus = Focus::Side(to.min(last));
         browse_view::reveal_spot(self, to.min(last), kit);
-        Some(true)
+        true
     }
 
-    fn key_in_list(&mut self, vk: u16, ctrl: bool, shift: bool, kit: &Kit) -> Option<bool> {
+    fn key_in_list(&mut self, vk: u16, ctrl: bool, shift: bool, kit: &Kit) -> bool {
         let high = self.fit(kit).list.h;
         let step = match vk {
             UP => Step::Up,
@@ -1615,17 +1602,20 @@ impl Browse {
             PAGE_DOWN if !ctrl => Step::PageDown(high),
             SPACE if self.letters.going(kit.now) && !ctrl => {
                 self.letter(" ", kit);
-                return Some(true);
+                return true;
             }
             SPACE => {
                 self.point(ctrl, shift);
-                return Some(true);
+                return true;
             }
             BACK if !ctrl => {
                 self.act(Act::Back, kit);
-                return Some(true);
+                return true;
             }
-            ESC => return Some(self.escape(kit)),
+            ESC => {
+                self.escape(kit);
+                return true;
+            }
             TAB | F6 if !ctrl => {
                 if self.fit(kit).side.w > 0.0 {
                     let place = Act::To(self.tab().place.clone());
@@ -1633,12 +1623,12 @@ impl Browse {
                     self.focus = Focus::Side(at);
                     browse_view::reveal_spot(self, at, kit);
                 }
-                return Some(true);
+                return true;
             }
-            _ => return None,
+            _ => return false,
         };
         let t = self.tab();
-        let Some(last) = t.shown.all.len().checked_sub(1).filter(|_| !t.is_stale()) else { return Some(true) };
+        let Some(last) = t.shown.all.len().checked_sub(1).filter(|_| !t.is_stale()) else { return true };
         let to = match t.pick.focus() {
             Some(from) => t.spread.step(from, step),
             None if step == Step::End => last,
@@ -1651,7 +1641,7 @@ impl Browse {
             pick.go(to, ctrl, shift)
         }
         self.tab_mut().reveal(to, kit.now, kit.moves);
-        Some(true)
+        true
     }
 
     /// Elige al que se ha ido con las flechas o, con Ctrl, le cambia si lo está.
@@ -1664,17 +1654,14 @@ impl Browse {
     }
 
     /// Deja lo que haya a medias, de lo más nuevo a lo más viejo.
-    fn escape(&mut self, kit: &Kit) -> bool {
+    fn escape(&mut self, kit: &Kit) {
         if self.grip != Grip::None {
             self.cancel(kit);
         } else if self.note.is_some() {
             self.note = None;
         } else if !self.tab().filter.is_empty() {
             self.act(Act::Unseek, kit);
-        } else {
-            return false;
         }
-        true
     }
 }
 
@@ -1756,6 +1743,8 @@ pub(crate) mod tests {
         pub slow: bool,
         /// Lo que se pida cambiar no se hace.
         pub frozen: bool,
+        /// Windows no deja cambiar el próximo nombre ni crear lo próximo, y se dice.
+        pub refuses: bool,
         /// Lo último que se ha pedido leer.
         pub watched: Option<(u64, Place)>,
         reads: Vec<String>,
@@ -1791,6 +1780,7 @@ pub(crate) mod tests {
                 recent: vec![],
                 slow: false,
                 frozen: false,
+                refuses: false,
                 watched: None,
                 reads: vec![],
                 done: vec![],
@@ -1930,6 +1920,10 @@ pub(crate) mod tests {
                     let all = self.files.iter().filter(is_it).map(|f| f.0.clone()).collect();
                     self.b.completed(turn, all);
                 }
+                Ask::Rename { .. } | Ask::Make { .. } if self.refuses => {
+                    self.refuses = false;
+                    self.b.refused(&a, "No hay permiso".into(), self.now);
+                }
                 _ if self.frozen => {}
                 Ask::Rename { path, name } => {
                     let new = route::join(route::parent(&path).unwrap(), &name);
@@ -1983,28 +1977,26 @@ pub(crate) mod tests {
             self.act(Act::To(at(path)));
         }
 
-        /// Pulsa una tecla. Devuelve si ha servido para algo.
-        pub fn key(&mut self, name: &str) -> bool {
+        /// Pulsa una tecla.
+        pub fn key(&mut self, name: &str) {
             let has = |m: &str| name.split('+').any(|p| p == m);
             let c = keys::parse(&format!("ctrl+{}", name.replace("ctrl+", ""))).unwrap();
-            let done = self.b.key(c.vk as u16, has("ctrl"), has("shift"), has("alt"), &self.kit());
+            self.b.key(c.vk as u16, has("ctrl"), has("shift"), has("alt"), &self.kit());
             if c.vk as u16 == SPACE && !has("ctrl") && !has("alt") {
                 // Windows manda también la letra, haya servido la tecla o no.
                 self.b.write(" ", &self.kit());
             }
             self.serve();
-            done
         }
 
         pub fn keys(&mut self, names: &str) {
-            names.split(' ').for_each(|name| _ = self.key(name));
+            names.split(' ').for_each(|name| self.key(name));
         }
 
         /// Una tecla de las que no tienen nombre.
-        pub fn vk(&mut self, vk: u16) -> bool {
-            let done = self.b.key(vk, false, false, false, &self.kit());
+        pub fn vk(&mut self, vk: u16) {
+            self.b.key(vk, false, false, false, &self.kit());
             self.serve();
-            done
         }
 
         pub fn write(&mut self, t: &str) {
@@ -2273,6 +2265,83 @@ pub(crate) mod tests {
         assert_eq!((d.says(), d.b.tab().form), ("".into(), tab::Form::default()));
     }
 
+    /// Lo que se espera se cuenta desde que se enseña, y no desde que se pidió.
+    #[test]
+    fn una_que_se_ensena_acaba_de_empezar() {
+        for key in ["ctrl+tab", "ctrl+w"] {
+            let mut d = Desk::new(r"C:\uno", "dos/ a");
+            d.b.middle(&Act::Item(0), &d.kit());
+            d.slow = true;
+            d.wait(5.0);
+            d.key(key);
+            let (t, now) = (d.b.tab(), d.now);
+            assert_eq!((d.path(), t.is_slow(now), t.is_slow(now + 0.5)), (r"C:\uno\dos".into(), false, true), "{key}");
+        }
+    }
+
+    /// Lo que no se ha empezado a leer, si ya se está en otra parte, no se lee.
+    #[test]
+    fn solo_se_lee_lo_ultimo() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.reads();
+        for act in [Act::Again, Act::To(at(r"D:\")), Act::To(at(r"C:\uno"))] {
+            d.b.act(act, &d.kit());
+        }
+        d.serve();
+        assert_eq!(d.reads(), all(&[r"C:\uno"]));
+    }
+
+    #[test]
+    fn varios_sitios_de_una_vez() {
+        let mut d = Desk::new(r"C:\uno\dos\tres\cuatro", "a");
+        (0..3).for_each(|_| d.key("alt+up"));
+        d.act(Act::Past(false, 1));
+        assert_eq!(d.path(), r"C:\uno\dos\tres");
+        d.key("alt+right");
+        assert_eq!(d.path(), r"C:\uno\dos");
+        d.key("alt+left");
+        d.act(Act::Past(true, 1));
+        assert_eq!((d.path(), d.b.can(&Act::Forth)), (r"C:\uno".into(), false));
+    }
+
+    /// Se vaya como se vaya, las teclas pasan a ser para la lista del sitio al que se va.
+    #[test]
+    fn al_ir_a_otro_sitio_se_esta_en_su_lista() {
+        for from in ["ctrl+f", "tab"] {
+            for key in ["alt+left", "alt+up", "ctrl+tab", "ctrl+t", "ctrl+w"] {
+                let mut d = Desk::with(Prefs::default(), &[(r"C:\uno", "a")], &[r"D:\", r"D:\"]);
+                d.go(r"C:\uno");
+                d.key(from);
+                assert_ne!(d.b.focus, Focus::List);
+                d.key(key);
+                assert_eq!((d.b.focus, d.path() == r"C:\uno"), (Focus::List, false), "{from} {key}");
+            }
+        }
+    }
+
+    /// Windows llama a algunas carpetas de otra manera, y se sabe al leerlas.
+    #[test]
+    fn las_que_windows_llama_de_otra_manera() {
+        let mut d = Desk::new(r"C:\Users", "yo/");
+        let (turn, given) = (d.b.tab().turn, vec![(r"c:\users".into(), "Usuarios".into())]);
+        d.b.read(turn, Ok(Contents { given, ..Contents::default() }), &d.kit());
+        assert_eq!((d.names(), d.b.title()), ("[Usuarios]".into(), "Usuarios - Explorador de archivos".into()));
+    }
+
+    /// Cuando la pide otra ventana, lo que se tuviera cogido con el ratón se suelta.
+    #[test]
+    fn si_la_piden_desde_fuera_se_suelta_lo_cogido() {
+        let mut d = Desk::with(Prefs::default(), &[(r"C:\uno", "a b c")], &[r"C:\uno", r"D:\"]);
+        for place in [r"C:\uno", r"D:\"] {
+            let r = d.find(&Act::Item(2)).unwrap();
+            d.down((r.x + 200.0, r.bottom() + 20.0), false, false);
+            assert_ne!(d.b.grip, Grip::None);
+            d.b.open(at(place), vec![], &d.kit());
+            assert_eq!(d.b.grip, Grip::None, "{place}");
+            d.serve();
+        }
+    }
+
     // ---------------------------------------------------------------- pestañas
 
     /// Cuatro pestañas, cada una en una carpeta con un archivo.
@@ -2363,9 +2432,9 @@ pub(crate) mod tests {
         let files: Vec<_> = files.iter().map(|f| (f.as_str(), "")).collect();
         let places: Vec<_> = files.iter().map(|f| f.0).collect();
         let mut d = Desk::with(Prefs::default(), &files, &places);
-        (0..24).for_each(|_| _ = d.key("ctrl+w"));
+        (0..24).for_each(|_| d.key("ctrl+w"));
         assert_eq!(d.names(), "[c24]");
-        (0..30).for_each(|_| _ = d.key("ctrl+shift+t"));
+        (0..30).for_each(|_| d.key("ctrl+shift+t"));
         assert_eq!(d.names(), format!("[c4] {}", (5..25).map(|i| format!("c{i}")).collect::<Vec<_>>().join(" ")));
     }
 
@@ -2384,6 +2453,35 @@ pub(crate) mod tests {
         d.act(Act::Apart(at(r"C:\d")));
         d.act(Act::Beside(at(r"C:\d")));
         assert_eq!((d.names(), d.asks()), ("[a] d a b b c c d".into(), vec![Ask::Window(at(r"C:\d"))]));
+    }
+
+    #[test]
+    fn duplicar_una_que_no_se_ve() {
+        let mut d = four();
+        d.key("ctrl+tab");
+        let (first, shown) = (d.id(0), d.path());
+        d.reads();
+        let was = d.names();
+        d.act(Act::Twin(first));
+        let first = d.b.called(&d.b.tabs()[0].place);
+        assert_eq!(d.names(), format!("{first} [{first}] {}", was.split_once(' ').unwrap().1.replace(['[', ']'], "")));
+        assert_eq!((d.reads().len(), d.path() == shown), (1, false));
+    }
+
+    /// Una pestaña cerrada no ocupa lo que ocupaba, y al recuperarla está como se dejó.
+    #[test]
+    fn la_que_se_recupera_queda_como_estaba() {
+        let mut d = Desk::new(r"C:\uno", "");
+        (0..200).for_each(|i| d.put(&format!(r"C:\uno\a{i}"), Thing::default()));
+        d.arrive();
+        d.keys("end up ctrl+up");
+        let at = |d: &Desk| (d.b.tab().roll.goal(), d.b.tab().pick.focus(), d.b.tab().pick.many());
+        let was = at(&d);
+        assert_eq!((was.0 > 1000.0, was.1, was.2), (true, Some(197), 1));
+        d.keys("ctrl+t ctrl+tab ctrl+w");
+        assert_eq!((d.names(), d.b.closed[0].1.list.len()), ("[Inicio]".into(), 0));
+        d.key("ctrl+shift+t");
+        assert_eq!((d.path(), at(&d)), (r"C:\uno".into(), was));
     }
 
     #[test]
@@ -2453,7 +2551,7 @@ pub(crate) mod tests {
             ("shift+pageup", "[a*] [b] [c] [d] [e]"),
         ];
         for (key, then) in moves {
-            assert!(d.key(key));
+            d.key(key);
             assert_eq!(d.says(), then, "{key}");
         }
         d.act(Act::Unpick);
@@ -2469,7 +2567,7 @@ pub(crate) mod tests {
         assert_eq!(d.says(), "a b [c*]");
         // En una vacía no hay a dónde ir.
         let mut d = Desk::new(r"C:\uno", "");
-        assert!(d.key("down") && d.key("end") && d.key("space") && d.key("enter"));
+        d.keys("down end space enter");
         assert_eq!((d.says(), d.asks()), ("".into(), vec![]));
     }
 
@@ -2803,6 +2901,47 @@ pub(crate) mod tests {
         assert_eq!(d.hints().len(), 0);
     }
 
+    #[test]
+    fn se_escribe_desde_el_inicio() {
+        let mut d = Desk::home();
+        d.add(r"C:\uno", "a");
+        d.key("ctrl+l");
+        d.write(r"C:\uno");
+        d.key("enter");
+        assert_eq!((d.path(), d.says()), (r"C:\uno".into(), "a".into()));
+        // Tampoco desde aquí se le pregunta a otro equipo por un nombre a medio escribir.
+        d.go("");
+        d.key("ctrl+l");
+        d.asks();
+        d.write(r"\\equipo\car");
+        assert_eq!(d.asks(), []);
+    }
+
+    /// Sin nada que ofrecer, las flechas no hacen nada.
+    #[test]
+    fn las_flechas_sin_carpetas_que_ofrecer() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.key("ctrl+l");
+        d.write("zz");
+        d.keys("home down up tab");
+        assert!(d.hints().is_empty());
+        d.write("X");
+        assert_eq!(d.field(Field::Address), "Xzz");
+    }
+
+    /// Se va con Intro mientras se elige el texto con el ratón: el ratón ya no tiene nada cogido.
+    #[test]
+    fn al_irse_se_suelta_el_texto() {
+        let mut d = Desk::new(r"C:\uno", "dos/ a");
+        d.key("ctrl+l");
+        d.write("dos");
+        let on = d.place(&Act::Field(Field::Address));
+        d.down(on, false, false);
+        assert_ne!(d.b.grip, Grip::None);
+        d.key("enter");
+        assert_eq!((d.path(), &d.b.grip), (r"C:\uno\dos".into(), &Grip::None));
+    }
+
     // ---------------------------------------------------------------- buscar
 
     #[test]
@@ -2882,6 +3021,20 @@ pub(crate) mod tests {
         assert_eq!((d.says(), d.field(Field::Seek)), ("monte".into(), "mo".into()));
     }
 
+    /// Mientras se busca se puede haber bajado la lista con la rueda.
+    #[test]
+    fn de_buscar_se_pasa_a_lo_primero_que_hay() {
+        let mut d = Desk::new(r"C:\uno", "");
+        (0..200).for_each(|i| d.put(&format!(r"C:\uno\a{i}"), Thing::default()));
+        d.arrive();
+        d.key("ctrl+f");
+        d.write("a");
+        d.b.wheel(-20.0, 3.0, false, (500.0, 300.0), &d.kit());
+        assert!(d.b.tab().roll.goal() > 1000.0);
+        d.key("enter");
+        assert_eq!((d.b.tab().pick.focus(), d.b.tab().roll.goal()), (Some(0), 0.0));
+    }
+
     // ---------------------------------------------------------------- nombres
 
     fn renamed(from: &str, to: &str) -> Ask {
@@ -2946,7 +3099,7 @@ pub(crate) mod tests {
         d.key("enter");
         // Windows aún no lo ha hecho.
         assert_eq!((d.b.label(0), d.b.label(1), d.says().as_str()), ("z", "b", "[a*] b c"));
-        d.b.refused("No se puede".into(), d.now);
+        d.b.refused(&renamed(r"C:\uno\a", "z"), "No se puede".into(), d.now);
         assert_eq!((d.b.label(0), d.note()), ("a", "No se puede"));
         // Ni se elige si acaba saliendo uno con ese nombre.
         d.key("down");
@@ -3026,8 +3179,10 @@ pub(crate) mod tests {
     fn los_nombres_que_no_valen() {
         let mut d = Desk::new(r"C:\uno", "a.txt b.txt");
         d.keys("down f2 ctrl+a");
+        d.write("b");
+        assert_eq!((d.field(Field::Name), d.note()), ("b".into(), ""));
         // Los signos que Windows no admite no se llegan a escribir.
-        d.write("b:");
+        d.write(":");
         assert_eq!(d.field(Field::Name), "b");
         assert_eq!(d.note(), "Un nombre no puede llevar \\ / : * ? \" < > |");
         d.b.paste("?.t<x>t\n", &d.kit());
@@ -3059,10 +3214,10 @@ pub(crate) mod tests {
     #[test]
     fn irse_a_otra_parte_lo_da_por_bueno() {
         let ways: [fn(&mut Desk); 8] = [
-            |d| _ = d.key("ctrl+l"),
-            |d| _ = d.key("ctrl+f"),
-            |d| _ = d.key("ctrl+t"),
-            |d| _ = d.key("f10"),
+            |d| d.key("ctrl+l"),
+            |d| d.key("ctrl+f"),
+            |d| d.key("ctrl+t"),
+            |d| d.key("f10"),
             |d| d.go(r"C:\"),
             |d| d.click(Act::Item(1)),
             |d| d.b.wheel(-1.0, 3.0, false, (500.0, 300.0), &d.kit()),
@@ -3119,6 +3274,45 @@ pub(crate) mod tests {
         d.write("z");
         d.key("tab");
         assert_eq!((d.field(Field::Name), d.says()), ("[b]".into(), "[b*] c z".into()));
+    }
+
+    /// Con varios cambiados sin que se hayan vuelto a leer, los demás siguen contando.
+    #[test]
+    fn dos_no_se_llaman_igual_aunque_otro_haya_cambiado() {
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        d.slow = true;
+        d.keys("home f2");
+        d.write("z");
+        d.keys("enter down f2");
+        d.write("c");
+        d.key("enter");
+        assert_eq!((d.asks(), d.note()), (vec![renamed(r"C:\uno\a", "z")], "Aquí ya hay uno que se llama «c»"));
+    }
+
+    #[test]
+    fn con_tab_en_el_ultimo_se_acaba() {
+        let mut d = Desk::new(r"C:\uno", "a b");
+        d.keys("end f2");
+        d.write("c");
+        d.key("tab");
+        assert_eq!((d.asks(), d.field(Field::Name)), (vec![renamed(r"C:\uno\b", "c")], "-".into()));
+        assert_eq!((d.says(), d.b.focus), ("a [c*]".into(), Focus::List));
+    }
+
+    /// En iconos se ve entero, y no solo el renglón en el que se escribe.
+    #[test]
+    fn el_que_se_nombra_se_ve_entero() {
+        let mut d = Desk::new(r"C:\uno", "");
+        (0..200).for_each(|i| d.put(&format!(r"C:\uno\a{i}"), Thing::default()));
+        d.arrive();
+        d.keys("ctrl+shift+1 home");
+        d.b.wheel(-1.0, 3.0, false, (500.0, 300.0), &d.kit());
+        assert!(d.b.tab().roll.goal() > 0.0);
+        d.moves = true;
+        d.key("f2");
+        // De una vez: ya se está escribiendo en él.
+        let roll = &d.b.tab().roll;
+        assert_eq!((roll.goal(), roll.moves(d.now)), (0.0, false));
     }
 
     #[test]
@@ -3183,13 +3377,36 @@ pub(crate) mod tests {
         assert_eq!((d.field(Field::Name), d.field(Field::Seek)), ("[Nueva carpeta (3)]".into(), "".into()));
     }
 
+    /// El que Windows no deja cambiar se sigue llamando como antes de pedirlo, y los demás, como estén.
+    #[test]
+    fn el_que_no_se_puede_cambiar_sigue_como_estaba() {
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        d.slow = true;
+        let call = |d: &mut Desk, key: &str, name: &str| {
+            d.keys(&format!("{key} f2"));
+            d.write(name);
+            d.key("enter");
+            (0..3).map(|i| d.b.label(i).to_string()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(call(&mut d, "home", "x"), "x b c");
+        assert_eq!(call(&mut d, "down", "y"), "x y c");
+        d.refuses = true;
+        assert_eq!((call(&mut d, "home", "z"), d.note()), ("x y c".into(), "No hay permiso"));
+        d.refuses = true;
+        assert_eq!(call(&mut d, "end", "z"), "x y c");
+        d.asks();
+        d.keys("ctrl+a ctrl+c");
+        assert_eq!(d.asks(), [Ask::Files { paths: all(&[r"C:\uno\x", r"C:\uno\y", r"C:\uno\c"]), cut: false }]);
+    }
+
     #[test]
     fn si_no_se_puede_crear() {
         let mut d = Desk::new(r"C:\uno", "a b");
         d.frozen = true;
         d.keys("down ctrl+shift+n");
         assert_eq!((d.says(), d.field(Field::Name)), ("[a*] b".into(), "-".into()));
-        d.b.refused("No hay permiso".into(), d.now);
+        let made = d.asks().pop().unwrap();
+        d.b.refused(&made, "No hay permiso".into(), d.now);
         d.add(r"C:\uno", "");
         d.put(r"C:\uno\Nueva carpeta", Thing { is_folder: true, ..Thing::default() });
         d.arrive();
@@ -3221,6 +3438,64 @@ pub(crate) mod tests {
         d.put(r"C:\uno\Nueva carpeta (3)", Thing { is_folder: true, ..Thing::default() });
         d.key("ctrl+w");
         assert_eq!((d.path(), d.field(Field::Name)), (r"C:\uno".into(), "-".into()));
+    }
+
+    /// Lo que se crea puede tardar en verse. Mientras, no se le cambia el nombre a otro.
+    #[test]
+    fn lo_creado_se_espera() {
+        let mut d = Desk::new(r"C:\uno", "a b");
+        let new = |d: &mut Desk| d.put(r"C:\uno\Nueva carpeta", Thing { is_folder: true, ..Thing::default() });
+        d.frozen = true;
+        d.keys("home ctrl+shift+n");
+        d.add(r"C:\uno", "c");
+        d.arrive();
+        assert_eq!((d.says(), d.field(Field::Name)), ("[a*] b c".into(), "-".into()));
+        new(&mut d);
+        d.arrive();
+        assert_eq!(d.field(Field::Name), "[Nueva carpeta]");
+        // Si mientras se elige otra cosa, ya no, aunque después se elija.
+        d.key("esc");
+        d.drop(r"C:\uno\Nueva carpeta");
+        d.arrive();
+        d.keys("ctrl+shift+n end");
+        new(&mut d);
+        d.arrive();
+        d.key("home");
+        d.add(r"C:\uno", "d");
+        d.arrive();
+        assert_eq!((d.says(), d.field(Field::Name)), ("[Nueva carpeta*] a b c d".into(), "-".into()));
+    }
+
+    /// Ni a la que se llama igual en otra parte.
+    #[test]
+    fn lo_creado_es_de_su_carpeta() {
+        let mut d = Desk::new(r"C:\uno\Nueva carpeta", "a");
+        d.slow = true;
+        d.keys("ctrl+shift+n alt+up");
+        d.arrive();
+        assert_eq!((d.says(), d.field(Field::Name)), ("[Nueva carpeta*]".into(), "-".into()));
+        // Ni aunque desaparezca, y en la de encima haya otra que se llame como la que se iba a crear.
+        let mut d = Desk::new(r"C:\uno\dos", "a");
+        d.put(r"C:\uno\Nueva carpeta", Thing { is_folder: true, ..Thing::default() });
+        (d.slow, d.frozen) = (true, true);
+        d.key("ctrl+shift+n");
+        d.take(r"C:\uno\dos");
+        d.act(Act::Again);
+        (0..3).for_each(|_| d.arrive());
+        assert_eq!((d.path(), d.says()), (r"C:\uno".into(), "Nueva carpeta".into()));
+        d.b.open(at(r"C:\uno"), vec!["Nueva carpeta".into()], &d.kit());
+        d.arrive();
+        assert_eq!((d.says(), d.field(Field::Name)), ("[Nueva carpeta*]".into(), "-".into()));
+    }
+
+    #[test]
+    fn se_crea_y_se_nombra_desde_cualquier_parte() {
+        for from in ["ctrl+f", "ctrl+l", "tab"] {
+            let mut d = Desk::new(r"C:\uno", "a");
+            d.keys(from);
+            d.key("ctrl+shift+n");
+            assert_eq!(d.field(Field::Name), "[Nueva carpeta]", "{from}");
+        }
     }
 
     // ---------------------------------------------------------------- lo que ya no está
@@ -3260,6 +3535,21 @@ pub(crate) mod tests {
         assert_eq!((d.asks(), d.path(), d.says()), (vec![], r"C:\uno".into(), "[a.txt*] b.txt".into()));
         let d = Desk::with(Prefs::default(), &[(r"C:\uno", "a.txt b.txt")], &[r"C:\uno\b.txt"]);
         assert_eq!((d.path(), d.says()), (r"C:\uno".into(), "a.txt [b.txt*]".into()));
+    }
+
+    /// Tras abrir un archivo desde la dirección, se sigue pendiente de la carpeta en la que se está.
+    #[test]
+    fn despues_de_abrir_un_archivo_todo_sigue() {
+        let mut d = Desk::new(r"C:\uno", "a.txt b");
+        d.key("ctrl+f");
+        d.write("a");
+        d.key("ctrl+l");
+        d.write("a.txt");
+        d.key("enter");
+        assert_eq!((d.path(), d.says(), d.field(Field::Seek)), (r"C:\uno".into(), "a.txt".into(), "a".into()));
+        d.add(r"C:\uno", "ala");
+        d.arrive();
+        assert_eq!((d.path(), d.says()), (r"C:\uno".into(), "a.txt ala".into()));
     }
 
     // ---------------------------------------------------------------- cómo se ve
@@ -3370,6 +3660,13 @@ pub(crate) mod tests {
         assert_eq!(d.asks(), [Ask::Full]);
     }
 
+    #[test]
+    fn todas_las_carpetas_asi_se_guarda() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.act(Act::Same);
+        assert_eq!(d.asks(), [Ask::Prefs]);
+    }
+
     // ---------------------------------------------------------------- el panel de al lado
 
     #[test]
@@ -3474,9 +3771,49 @@ pub(crate) mod tests {
         d.keys(keys);
         assert_eq!((d.asks(), d.says()), (vec![], "[a.txt] [b.txt]".into()));
         assert!(matches!(d.b.focus, Focus::Side(_)));
+        // Ni las letras.
+        d.write("b");
+        assert_eq!(d.says(), "[a.txt] [b.txt]");
         // Lo demás, sí.
         d.key("ctrl+t");
         assert_eq!(d.names(), "uno [Inicio]");
+    }
+
+    /// Un lector de tarjetas vacío no mide nada.
+    #[test]
+    fn una_unidad_que_no_mide_nada() {
+        let mut d = Desk::home();
+        let drive = |total| Drive { path: r"E:\".into(), name: "E".into(), used: 0, total };
+        d.b.set_drives(vec![drive(0), drive(1)]);
+        let used: Vec<_> = d.b.spots().iter().filter(|s| s.name == "E").map(|s| s.used).collect();
+        assert_eq!(used, [None, Some(0.0)]);
+    }
+
+    /// En un panel que no cabe, el sitio al que se va con las teclas siempre se ve.
+    #[test]
+    fn el_panel_corre_hasta_donde_se_esta() {
+        let mut d = Desk::new(r"D:\", "a");
+        d.room.1 = 320.0;
+        d.step();
+        let is_seen = |d: &mut Desk| {
+            let Focus::Side(at) = d.b.focus else { panic!("{:?}", d.b.focus) };
+            let act = d.b.spots()[at].act.clone();
+            d.find(&act).is_some_and(|r| r.h > 29.0)
+        };
+        for key in ["tab", "home", "end", "up", "pageup", "end"] {
+            d.key(key);
+            assert!(is_seen(&mut d), "{key}");
+        }
+    }
+
+    /// Dos teclas pueden llegar juntas, antes de que se vuelva a colocar nada.
+    #[test]
+    fn a_un_panel_que_no_esta_no_se_va() {
+        let mut d = Desk::new(r"C:\uno", "a b");
+        d.key("ctrl+shift+b");
+        d.b.key(TAB, false, false, false, &d.kit());
+        d.b.key(DOWN, false, false, false, &d.kit());
+        assert_eq!(d.says(), "[a*] b");
     }
 
     // ---------------------------------------------------------------- el inicio
@@ -3757,6 +4094,70 @@ pub(crate) mod tests {
         assert_eq!((d.b.is_lit(now + 0.6), d.b.due(now)), (true, None));
     }
 
+    /// Se haga lo que se haga para ponerse a escribir, el cursor empieza encendido.
+    #[test]
+    fn el_cursor_empieza_encendido() {
+        let ways: [fn(&mut Desk); 5] = [
+            |d| d.key("ctrl+l"),
+            |d| d.act(Act::Rename),
+            |d| d.act(Act::Seek),
+            |d| d.click(Act::Blank),
+            |d| {
+                let at = d.place(&Act::Field(Field::Seek));
+                d.b.press(&Act::Field(Field::Seek), at, false, false, &d.kit());
+            },
+        ];
+        for (n, way) in ways.into_iter().enumerate() {
+            let mut d = Desk::new(r"C:\uno", "a");
+            d.key("home");
+            d.now = 10.7;
+            way(&mut d);
+            let lit = [0.0, 0.4, 0.6, 1.1, 4.6, 5.0].map(|long| d.b.is_lit(10.7 + long));
+            assert_eq!(lit, [true, true, false, true, false, true], "{n}");
+            // Lo que se escribe o se pega lo vuelve a encender.
+            d.now += 0.7;
+            d.b.write("x", &d.kit());
+            assert!(d.b.is_lit(d.now), "{n}");
+        }
+    }
+
+    #[test]
+    fn mayusculas_y_suprimir_corta() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.key("ctrl+f");
+        d.write("uno dos");
+        d.keys("ctrl+shift+left shift+delete");
+        assert_eq!((d.asks(), d.field(Field::Seek)), (vec![Ask::CutText("dos".into())], "uno [dos]".into()));
+        // Con Ctrl también, borra hasta el final de la palabra.
+        d.keys("home ctrl+shift+delete");
+        assert_eq!((d.asks(), d.field(Field::Seek)), (vec![], "dos".into()));
+    }
+
+    /// Sin animaciones, todo está ya donde va a estar.
+    #[test]
+    fn lo_que_se_mueve_y_lo_que_no() {
+        for moves in [false, true] {
+            let mut d = Desk::new(r"C:\uno", "");
+            (0..200).for_each(|i| d.put(&format!(r"C:\uno\a{i}"), Thing::default()));
+            d.arrive();
+            d.room.1 = 320.0;
+            d.wait(2.0);
+            d.moves = moves;
+            assert_eq!(d.kit().seconds(0.3), if moves { 0.3 } else { 0.0 });
+            assert!(!d.step());
+            for x in [500.0, 50.0] {
+                d.b.wheel(-1.0, 3.0, false, (x, 200.0), &d.kit());
+                let mut frames = 0;
+                while d.step() {
+                    d.now += 0.01;
+                    frames += 1;
+                }
+                let is_fine = if moves { (10..40).contains(&frames) } else { frames < 2 };
+                assert!(is_fine, "{moves} {x}: {frames}");
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- los avisos
 
     #[test]
@@ -3764,9 +4165,12 @@ pub(crate) mod tests {
         let mut d = Desk::new(r"C:\uno", "a b");
         d.b.tell("Hecho".into(), None, d.now);
         assert_eq!((d.note(), d.b.due(d.now)), ("Hecho", Some(NOTE)));
+        d.act(Act::Unpick);
         d.wait(5.9);
         assert_eq!(d.note(), "Hecho");
-        d.wait(0.2);
+        // En cuanto llega su hora: si no, se volvería a mirar sin parar.
+        d.now = NOTE;
+        d.step();
         assert_eq!((d.note(), d.b.due(d.now)), ("", None));
         // Se quita con Esc, antes que lo que se busca, o pulsándolo.
         d.key("ctrl+f");
@@ -4048,7 +4452,10 @@ pub(crate) mod tests {
                     self.d.serve();
                 }
                 _ => match self.dice.below(3) {
-                    0 => self.d.b.refused("No se ha podido".into(), self.d.now),
+                    0 => {
+                        self.log.push("lo próximo no se podrá".into());
+                        self.d.refuses = true;
+                    }
                     1 => {
                         let paths = self.d.b.tab().picked();
                         self.d.b.set_copied(&paths, true);

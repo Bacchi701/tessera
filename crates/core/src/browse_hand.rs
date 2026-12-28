@@ -121,7 +121,6 @@ impl Browse {
         match *on {
             Act::Item(i) => self.hold(i, at, (ctrl, shift), many, &p, kit),
             Act::List => {
-                self.focus = Focus::List;
                 if !self.tab().is_stale() {
                     if !ctrl && !shift {
                         self.choose().none();
@@ -173,7 +172,6 @@ impl Browse {
 
     /// Se aprieta en uno de la lista.
     fn hold(&mut self, i: usize, at: (f32, f32), keys: (bool, bool), many: u8, p: &Parts, kit: &Kit) {
-        self.focus = Focus::List;
         let ((ctrl, shift), t) = (keys, self.tab());
         // Lo que se ve mientras se va a otra carpeta ya no es de donde se está.
         if t.is_stale() || i >= t.shown.all.len() {
@@ -286,7 +284,6 @@ impl Browse {
 
     /// Se suelta. Con `copy`, el texto que se llevaba se queda también donde estaba.
     pub fn release(&mut self, copy: bool, kit: &Kit) {
-        self.awake = kit.now;
         match self.grip.clone() {
             Grip::Item { i, later: true, ctrl, .. } => {
                 let pick = self.choose();
@@ -348,7 +345,6 @@ impl Browse {
 
     /// El botón derecho. Lo que esté debajo queda elegido. Devuelve qué menú sale.
     pub fn aim(&mut self, on: &Act, at: (f32, f32), kit: &Kit) -> Option<Menu> {
-        self.awake = kit.now;
         self.let_go(kit);
         if let Act::Field(field) = *on {
             if self.focus != Focus::Field(field) {
@@ -364,14 +360,12 @@ impl Browse {
         Some(match on {
             Act::Item(_) | Act::List if self.tab().is_stale() => return None,
             Act::Item(i) => {
-                self.focus = Focus::List;
                 if !self.tab().pick.has(*i) {
                     self.choose().go(*i, false, false);
                 }
                 Menu::Items
             }
             Act::List => {
-                self.focus = Focus::List;
                 self.choose().none();
                 Menu::Folder
             }
@@ -546,6 +540,13 @@ mod tests {
         assert_eq!(twice(0.1, (3.0, 3.0), false, false), []);
         assert_eq!(twice(0.1, (0.0, 0.0), true, false), []);
         assert_eq!(twice(0.1, (0.0, 0.0), false, true), []);
+        // Con el primero se han podido dejar otros elegidos: se abre solo ese.
+        d.keys("end");
+        d.now += 1.0;
+        d.click_at(on, true, false);
+        assert_eq!(d.says(), "dos [a*] [b]");
+        d.click_at(on, false, false);
+        assert_eq!(d.asks(), std::slice::from_ref(&open));
         // El tercero vuelve a ser el primero.
         d.now += 1.0;
         (0..3).for_each(|_| d.click_at(on, false, false));
@@ -579,6 +580,16 @@ mod tests {
         assert_eq!((d.asks(), d.says()), (vec![], "[0*] a b".into()));
         d.click_at(on, false, false);
         assert_eq!(d.asks(), [Ask::Open(all(&[r"C:\uno\0"]))]);
+    }
+
+    /// Lo que se pulsa es de la última vez que se dibujó, y la lista puede ser ya otra.
+    #[test]
+    fn se_pulsa_en_uno_que_ya_no_esta() {
+        let mut d = Desk::new(r"C:\uno", "a b");
+        for i in [2, 9] {
+            d.b.press(&Act::Item(i), (400.0, 200.0), false, false, &d.kit());
+            assert_eq!((d.says(), &d.b.grip), ("a b".into(), &Grip::None), "{i}");
+        }
     }
 
     #[test]
@@ -679,7 +690,7 @@ mod tests {
     #[test]
     fn el_recuadro_se_suelta_al_hacer_otra_cosa() {
         let others: [fn(&mut Desk); 4] = [
-            |d| _ = d.key("ctrl+f"),
+            |d| d.key("ctrl+f"),
             |d| d.act(Act::Sort(By::Size)),
             |d| d.act(Act::View(View::Icons(48))),
             |d| d.b.adjust(Prefs::default(), &d.kit()),
@@ -703,24 +714,31 @@ mod tests {
         let p = parts(&d.b, &d.kit());
         let on = rest(&mut d, 2);
         press(&mut d, on);
-        d.to((on.0 - 20.0, p.list.bottom() + 10.0));
-        let at = |d: &Desk| d.b.tab().roll.goal();
+        let past = |by: f32| (on.0 - 20.0, p.list.bottom() + by);
+        d.to(past(10.0));
+        let at = |d: &Desk| d.b.tab().roll.at(d.now, 1.0);
         assert_eq!(at(&d), 0.0);
         // Doce por punto y segundo.
         d.wait(1.0);
         assert!((at(&d) - 120.0).abs() < 1.0, "{}", at(&d));
         assert!(d.step());
-        d.to((on.0 - 20.0, p.list.bottom() - 1.0));
+        d.to(past(-1.0));
         d.wait(1.0);
-        assert!((at(&d) - 120.0).abs() < 8.0, "dentro de la lista se para: {}", at(&d));
+        let was = at(&d);
+        assert!((was - 120.0).abs() < 8.0, "dentro de la lista se para: {was}");
         assert!(!d.step());
-        d.to((on.0 - 20.0, p.list.bottom() + 100.0));
+        d.to(past(10.0));
+        assert_eq!(at(&d), was, "vuelve a empezar poco a poco");
+        d.to(past(100.0));
         d.wait(3.0);
         assert_eq!((at(&d), d.b.tab().pick.many()), (d.b.tab().roll.most(), 38));
         assert!(!d.step(), "ya no le queda");
         d.to((on.0 - 20.0, -50.0));
+        d.wait(0.1);
+        assert!(d.step());
         d.wait(3.0);
         assert_eq!((at(&d), d.b.tab().pick.many()), (0.0, 3));
+        assert!(!d.step(), "ya no le queda");
         d.up();
         // Con la rueda también.
         d.act(Act::Unpick);
@@ -730,6 +748,22 @@ mod tests {
         assert_eq!(d.b.tab().pick.many(), 2);
         d.b.wheel(-1.0, 3.0, false, on, &d.kit());
         assert_eq!(d.b.tab().pick.many(), 5);
+        d.up();
+    }
+
+    #[test]
+    fn el_recuadro_en_iconos() {
+        let mut d = many(40);
+        d.key("ctrl+shift+2");
+        let r: Vec<_> = (0..14).map(|i| d.find(&Act::Item(i)).unwrap()).collect();
+        let row = r.iter().take_while(|o| o.y == r[0].y).count();
+        assert!((3..8).contains(&row));
+        // Del hueco que hay entre el tercero y el cuarto a en medio del segundo de la fila de abajo.
+        press(&mut d, (r[2].right() + 2.0, r[2].y + 50.0));
+        d.to((r[1].x + 50.0, r[row].y + 50.0));
+        assert_eq!(d.b.tab().pick.all().collect::<Vec<_>>(), [1, 2, row + 1, row + 2]);
+        d.to((r[4].x + 1.0, r[2].y + 60.0));
+        assert_eq!(d.b.tab().pick.all().collect::<Vec<_>>(), [3, 4]);
         d.up();
     }
 
@@ -828,8 +862,9 @@ mod tests {
         assert_eq!(list, 2.0 * down);
         assert!(side > 0.0);
         assert_eq!(wheel(5.0, false, p.list), (0.0, side));
-        // Con Ctrl, el tamaño, aunque la muesca llegue a trozos.
-        wheel(0.5, true, p.list);
+        // Con Ctrl, el tamaño, aunque la muesca llegue a trozos. La lista no corre.
+        assert_eq!(wheel(-0.5, true, p.list).0, 0.0);
+        wheel(1.0, true, p.list);
         assert_eq!(d.b.tab().form.view, View::Rows);
         d.b.wheel(0.5, 3.0, true, (500.0, 300.0), &d.kit());
         assert_eq!(d.b.tab().form.view, View::Icons(48));
@@ -837,6 +872,46 @@ mod tests {
         assert_eq!(d.b.tab().form.view, View::Icons(96));
         d.b.wheel(-9.0, 3.0, true, (500.0, 300.0), &d.kit());
         assert_eq!(d.b.tab().form.view, View::Rows);
+    }
+
+    #[test]
+    fn la_rueda_en_las_pestanas() {
+        let mut d = Desk::with(Prefs::default(), &[(r"C:\uno", "a")], &[r"C:\uno"; 15]);
+        let p = parts(&d.b, &d.kit());
+        let on = (p.strip.x + 50.0, p.strip.y + 5.0);
+        let first = |d: &Desk| d.b.strip.places(d.now)[0].1;
+        let was = first(&d);
+        for (turns, by) in [(-1.0, -80.0), (-0.5, -120.0), (1.0, -40.0)] {
+            d.b.wheel(turns, 3.0, false, on, &d.kit());
+            d.step();
+            assert_eq!(first(&d) - was, by, "{turns}");
+        }
+        assert_eq!(d.b.tab().roll.goal(), 0.0);
+        // Con el panel táctil llega a trozos muy seguidos, y cada uno va más deprisa.
+        d.moves = true;
+        for (turns, long) in [(-1.0, GLIDE), (-0.5, GLIDE / 4.0)] {
+            d.b.wheel(turns, 3.0, false, on, &d.kit());
+            d.now += f64::from(long) - 0.01;
+            assert!(d.step(), "{turns}");
+            d.now += 0.02;
+            assert!(!d.step(), "{turns}");
+        }
+    }
+
+    /// Un nombre que no vale se deja, y no se queda en un sitio en el que ya no se ve.
+    #[test]
+    fn la_rueda_con_un_nombre_a_medias() {
+        for (name, then) in [("con", None), ("x", Some("x"))] {
+            let mut d = many(60);
+            d.keys("home f2");
+            d.write(name);
+            d.asks();
+            d.b.wheel(-1.0, 3.0, false, (500.0, 300.0), &d.kit());
+            assert_eq!((d.field(Field::Name), d.b.focus), ("-".into(), Focus::List));
+            d.serve();
+            let want = then.map(|n| Ask::Rename { path: r"C:\uno\a0".into(), name: n.into() });
+            assert_eq!(d.asks(), Vec::from_iter(want), "{name}");
+        }
     }
 
     /// Girarla con algo cogido no lo suelta.
@@ -873,11 +948,18 @@ mod tests {
         let on = d.place(&Act::Tab(uno));
         press(&mut d, on);
         assert_eq!(d.names(), "Inicio [uno] Datos (D:)");
+        d.to(on);
+        assert_eq!(d.place(&Act::Tab(uno)), on);
         d.to((on.0 + 60.0, on.1));
         assert_eq!(d.names(), "Inicio [uno] Datos (D:)");
         d.to((on.0 + 300.0, on.1));
         assert_eq!(d.names(), "Inicio Datos (D:) [uno]");
         d.to((0.0, 300.0));
+        assert_eq!(d.names(), "[uno] Inicio Datos (D:)");
+        // Pueden llegar varios movimientos antes de volver a colocar nada.
+        for x in [300.0, 300.0, 0.0, 0.0] {
+            d.b.moved((x, 20.0), &d.kit());
+        }
         assert_eq!(d.names(), "[uno] Inicio Datos (D:)");
         d.up();
         d.to((900.0, 20.0));
@@ -977,6 +1059,14 @@ mod tests {
             assert_eq!((d.b.prefs.side_wide, d.asks()), (then, vec![Ask::Prefs]), "{by}");
         }
         assert_eq!(parts(&d.b, &d.kit()).side.w, 480.0);
+        // Se coja por donde se coja, va con el ratón.
+        let on = d.place(&Act::SideEdge);
+        press(&mut d, (on.0 + 2.0, on.1));
+        assert_eq!(d.b.prefs.side_wide, 480.0);
+        d.to((on.0 - 78.0, on.1));
+        assert_eq!(d.b.prefs.side_wide, 400.0);
+        d.to((on.0 + 2.0, on.1));
+        d.up();
         // A la lista siempre le queda algo.
         d.room.0 = 600.0;
         assert_eq!(parts(&d.b, &d.kit()).side.w, 300.0);
@@ -1009,6 +1099,11 @@ mod tests {
         d.now += 1.0;
         (0..2).for_each(|_| d.click_at(on(5.0), false, false));
         assert_eq!(d.field(Field::Seek), "uno [dos]");
+        // Con tres, todo, y el cuarto vuelve a ser el primero.
+        d.click_at(on(5.0), false, false);
+        assert_eq!(d.field(Field::Seek), "[uno dos]");
+        d.click_at(on(5.0), false, false);
+        assert_eq!(d.field(Field::Seek), "uno dos");
         d.now += 1.0;
         d.click_at(on(1.0), false, false);
         d.click_at(on(3.0), false, true);
@@ -1116,6 +1211,35 @@ mod tests {
         assert_eq!(d.b.aim_here(), Some(Menu::Folder));
         d.keys("home");
         assert_eq!(d.b.aim_here(), Some(Menu::Items));
+    }
+
+    /// Acaba lo que se estuviera haciendo, con el ratón o escribiendo.
+    #[test]
+    fn el_boton_derecho_con_algo_a_medias() {
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        let r = d.find(&Act::Item(2)).unwrap();
+        press(&mut d, (r.x + 200.0, r.bottom() + 20.0));
+        d.to((r.x + 180.0, r.y + 5.0));
+        assert_eq!(d.b.aim(&Act::Item(2), (r.x + 180.0, r.y + 5.0), &d.kit()), Some(Menu::Items));
+        d.to((r.x + 180.0, r.y - 100.0));
+        assert_eq!((d.says(), &d.b.grip), ("a b [c*]".into(), &Grip::None));
+        d.keys("home f2");
+        d.write("x");
+        let on = d.place(&Act::Field(Field::Seek));
+        assert_eq!(d.b.aim(&Act::Field(Field::Seek), on, &d.kit()), Some(Menu::Field(Field::Seek)));
+        d.serve();
+        assert_eq!((d.field(Field::Name), d.b.focus), ("-".into(), Focus::Field(Field::Seek)));
+        assert_eq!(d.asks(), [Ask::Rename { path: r"C:\uno\a".into(), name: "x".into() }]);
+        for on in [Act::Item(1), Act::List] {
+            let mut d = Desk::new(r"C:\uno", "a b c");
+            d.keys("home f2");
+            d.write("x");
+            let at = d.place(&on);
+            assert!(d.b.aim(&on, at, &d.kit()).is_some());
+            d.serve();
+            assert_eq!(d.asks(), [Ask::Rename { path: r"C:\uno\a".into(), name: "x".into() }], "{on:?}");
+            assert_eq!((d.field(Field::Name), d.b.focus), ("-".into(), Focus::List), "{on:?}");
+        }
     }
 
     #[test]

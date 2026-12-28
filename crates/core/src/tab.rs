@@ -408,8 +408,7 @@ impl Tab {
             (View::Rows, _) => Spread::rows(many, (wide, ROW), &firsts, HEAD),
             (View::Icons(side), _) => Spread::grid(many, wide, cell(side), GAP, &firsts, HEAD),
         };
-        let long = self.spread.long();
-        self.roll.fit(if long > 0.0 { long + END } else { 0.0 }, self.room.1);
+        self.roll.fit(self.spread.long() + END, self.room.1);
     }
 
     /// Lo primero que se ve, y lo que le falta por arriba. Ninguno si la lista está arriba del todo.
@@ -612,6 +611,12 @@ pub(crate) mod tests {
         assert_eq!(read(t, names), Next::Nothing);
     }
 
+    /// Por dónde va la lista. Aquí nada se desliza: ya está ahí.
+    fn top(t: &Tab) -> f32 {
+        assert_eq!(t.roll.at(0.0, 1.0), t.roll.goal().round());
+        t.roll.goal()
+    }
+
     /// Todos, con los elegidos entre corchetes y el borde con un asterisco.
     pub fn says(t: &Tab) -> String {
         let one = |i: usize| {
@@ -631,7 +636,7 @@ pub(crate) mod tests {
         t.choose().turn(7);
         t.roll.go(100.0, 0.0, 0.0);
         go(&mut t, r"C:\dos", "b0 b1");
-        assert_eq!((says(&t).as_str(), t.roll.goal(), t.can(false), t.can(true)), ("b0 b1", 0.0, true, false));
+        assert_eq!((says(&t).as_str(), top(&t), t.can(false), t.can(true)), ("b0 b1", 0.0, true, false));
         t.choose().go(1, false, false);
 
         let back = |t: &mut Tab, on, names| {
@@ -640,13 +645,13 @@ pub(crate) mod tests {
         };
         back(&mut t, false, TEN);
         assert_eq!(says(&t), "a0 a1 a2 a3 a4 [a5] a6 [a7*] a8 a9");
-        assert_eq!((&t.place, t.roll.goal(), t.can(false), t.can(true)), (&at(r"C:\uno"), 100.0, false, true));
+        assert_eq!((&t.place, top(&t), t.can(false), t.can(true)), (&at(r"C:\uno"), 100.0, false, true));
         assert!(!t.back(false, |_| Form::default(), 0.0));
         back(&mut t, true, "b0 b1");
         assert_eq!((says(&t).as_str(), t.can(false), t.can(true)), ("b0 [b1*]", true, false));
         // Lo que ya no está no sale, y si se va a otro sitio no hay a dónde ir hacia delante.
         back(&mut t, false, "a0 a7");
-        assert_eq!((says(&t).as_str(), t.roll.goal()), ("a0 [a7*]", 0.0));
+        assert_eq!((says(&t).as_str(), top(&t)), ("a0 [a7*]", 0.0));
         go(&mut t, r"C:\tres", "");
         assert!(!t.can(true) && t.can(false));
         assert_eq!(t.past(false).collect::<Vec<_>>(), [&at(r"C:\uno")]);
@@ -677,8 +682,8 @@ pub(crate) mod tests {
         assert_eq!(says(&t), "a b c d e [uno*] z");
         // Y se ve.
         let row = t.spread.place(5);
-        assert!(t.roll.goal() > 0.0 && t.roll.goal() <= row.y && row.bottom() <= t.roll.goal() + ROOM.1);
-        assert_eq!(t.roll.at(0.0, 1.0), t.roll.goal(), "sin deslizarse");
+        assert!(top(&t) > 0.0 && top(&t) <= row.y && row.bottom() <= top(&t) + ROOM.1);
+        assert_eq!(t.roll.at(0.0, 1.0), top(&t), "sin deslizarse");
         assert_eq!(at(r"C:\uno").up(), Some(at(r"C:\")));
         assert_eq!((at(r"C:\").up(), Place::Home.up()), (Some(Place::Home), None));
         // En el inicio, la unidad.
@@ -744,20 +749,20 @@ pub(crate) mod tests {
         // Arriba está a3, a medias.
         assert_eq!(t.spread.place(3).y, 90.0);
         read(&mut t, &format!("a a00 {TEN}"));
-        assert_eq!((says(&t).as_str(), t.roll.goal()), ("a a0 a00 a1 a2 a3 [a4*] a5 a6 a7 a8 a9", 160.0));
+        assert_eq!((says(&t).as_str(), top(&t)), ("a a0 a00 a1 a2 a3 [a4*] a5 a6 a7 a8 a9", 160.0));
         read(&mut t, TEN);
-        assert_eq!(t.roll.goal(), 100.0);
+        assert_eq!(top(&t), 100.0);
         // Si el de arriba ya no está, el siguiente.
         read(&mut t, "a0 a1 a2 a4 a5 a6 a7 a8 a9");
-        assert_eq!((says(&t).as_str(), t.roll.goal()), ("a0 a1 a2 [a4*] a5 a6 a7 a8 a9", 100.0));
+        assert_eq!((says(&t).as_str(), top(&t)), ("a0 a1 a2 [a4*] a5 a6 a7 a8 a9", 100.0));
         // Al final no queda un hueco.
         t.roll.go(1000.0, 0.0, 0.0);
         read(&mut t, "a0 a1 a2 a4 a5");
-        assert_eq!(t.roll.goal(), t.roll.most());
+        assert_eq!(top(&t), t.roll.most());
         // Arriba del todo, lo nuevo se ve.
         t.roll.go(0.0, 0.0, 0.0);
         read(&mut t, "A a0 a1 a2 a4 a5");
-        assert_eq!(t.roll.goal(), 0.0);
+        assert_eq!(top(&t), 0.0);
         assert_eq!(says(&t), "A a0 a1 a2 [a4*] a5");
     }
 
@@ -869,7 +874,44 @@ pub(crate) mod tests {
         let mut t = open(r"C:\uno\dos", TEN);
         t.roll.go(100.0, 0.0, 0.0);
         go(&mut t, r"C:\uno", TEN);
-        assert_eq!((says(&t).as_str(), t.roll.goal()), (TEN, 0.0));
+        assert_eq!((says(&t).as_str(), top(&t)), (TEN, 0.0));
+    }
+
+    #[test]
+    fn un_sitio_nuevo_se_ve_desde_el_principio() {
+        let mut t = open(r"C:\uno\dos", TEN);
+        assert_eq!(top(&t), 0.0);
+        t.roll.go(100.0, 0.0, 0.0);
+        go(&mut t, r"C:\otra", TEN);
+        assert_eq!(top(&t), 0.0);
+        // Aunque sea porque la de antes ya no está, o porque se busca antes de que llegue.
+        t.roll.go(100.0, 0.0, 0.0);
+        t.fall(at(r"C:\"), Form::default(), 0.0);
+        read(&mut t, TEN);
+        assert_eq!(top(&t), 0.0);
+        t.roll.go(100.0, 0.0, 0.0);
+        go(&mut t, r"C:\uno", "a");
+        assert!(t.back(false, |_| Form::default(), 0.0));
+        t.sift("a", &sight(), 0.0);
+        read(&mut t, TEN);
+        assert_eq!((says(&t).as_str(), top(&t)), (TEN, 0.0));
+    }
+
+    /// El primero de un grupo se ve con su título, si caben los dos.
+    #[test]
+    fn se_ve_con_su_titulo() {
+        let mut t = open(r"C:\uno", TEN);
+        t.fit((ROOM.0, HEAD + ROW + END), 0.0);
+        t.sort(Order { group: Some(By::Name), ..UP }, &sight(), 0.0);
+        let mut to = |room: f32| {
+            t.fit((ROOM.0, room), 0.0);
+            t.reveal(9, 0.0, false);
+            t.reveal(0, 0.0, false);
+            top(&t)
+        };
+        assert_eq!(to(HEAD + ROW + END), 0.0);
+        let less = to(HEAD + ROW + END - 1.0);
+        assert!(less > 0.0 && less <= HEAD, "{less}");
     }
 
     #[test]
@@ -912,26 +954,26 @@ pub(crate) mod tests {
         assert_eq!(says(&t), "a9 a8 a7 a6 a5 a4 a3 [a2*] a1 a0");
         // Lo elegido se sigue viendo.
         let row = t.spread.place(7);
-        assert!(t.roll.goal() <= row.y && row.bottom() <= t.roll.goal() + ROOM.1, "{}", t.roll.goal());
+        assert!(top(&t) <= row.y && row.bottom() <= top(&t) + ROOM.1, "{}", top(&t));
         assert!(!t.form.order.up);
         // Si no hay nada elegido, se empieza por arriba.
         t.choose().none();
         t.sort(UP, &sight(), 0.0);
-        assert_eq!((says(&t).as_str(), t.roll.goal()), ("a0 a1 a2* a3 a4 a5 a6 a7 a8 a9", 0.0));
+        assert_eq!((says(&t).as_str(), top(&t)), ("a0 a1 a2* a3 a4 a5 a6 a7 a8 a9", 0.0));
 
         t.choose().go(8, false, false);
         t.choose().turn(3);
         t.roll.go(200.0, 0.0, 0.0);
         t.sift("8", &sight(), 0.0);
-        assert_eq!((says(&t).as_str(), t.roll.goal(), t.filter.as_str()), ("[a8*]", 0.0, "8"));
+        assert_eq!((says(&t).as_str(), top(&t), t.filter.as_str()), ("[a8*]", 0.0, "8"));
         // Lo que se busca se ve desde el principio, esté donde esté lo elegido.
         t.sift("a", &sight(), 0.0);
-        assert_eq!((says(&t).as_str(), t.roll.goal()), ("a0 a1 a2 a3 a4 a5 a6 a7 [a8*] a9", 0.0));
+        assert_eq!((says(&t).as_str(), top(&t)), ("a0 a1 a2 a3 a4 a5 a6 a7 [a8*] a9", 0.0));
         // Al quitarlo se vuelve a donde está lo elegido.
         t.sift("", &sight(), 0.0);
         assert_eq!(says(&t), "a0 a1 a2 a3 a4 a5 a6 a7 [a8*] a9");
         let row = t.spread.place(8);
-        assert!(t.roll.goal() <= row.y && row.bottom() <= t.roll.goal() + ROOM.1, "{}", t.roll.goal());
+        assert!(top(&t) <= row.y && row.bottom() <= top(&t) + ROOM.1, "{}", top(&t));
         // Con otras opciones, cada cosa en su sitio.
         let bits = |name, bits| Raw { bits, ..file(name) };
         let all = [bits("a", 0), bits("b", HIDDEN), bits("c", 0), bits("d", 0), bits("e", 0), bits("f", 0)];
@@ -942,9 +984,9 @@ pub(crate) mod tests {
         t.roll.go(70.0, 0.0, 0.0);
         let less = Sight { show: Show { hidden: false, ..ALL }, ..sight() };
         t.arrange(&less, 0.0);
-        assert_eq!((says(&t).as_str(), t.roll.goal()), ("a c [d*] e f", 40.0));
+        assert_eq!((says(&t).as_str(), top(&t)), ("a c [d*] e f", 40.0));
         t.arrange(&sight(), 0.0);
-        assert_eq!((says(&t).as_str(), t.roll.goal()), ("a b c [d*] e f", 70.0));
+        assert_eq!((says(&t).as_str(), top(&t)), ("a b c [d*] e f", 70.0));
     }
 
     #[test]
@@ -956,11 +998,11 @@ pub(crate) mod tests {
         t.look(View::Icons(48), 0.0);
         assert_eq!(t.form.view, View::Icons(48));
         let many = (0..10).filter(|i| t.spread.place(*i).y == t.spread.place(0).y).count();
-        assert_eq!((many, t.spread.at(t.spread.place(4).x + 1.0, t.roll.goal() + 5.0)), (3, Some(4)));
+        assert_eq!((many, t.spread.at(t.spread.place(4).x + 1.0, top(&t) + 5.0)), (3, Some(4)));
         // Más ancho caben más en cada fila.
         t.fit((600.0, 90.0), 0.0);
         let many = (0..10).filter(|i| t.spread.place(*i).y == t.spread.place(0).y).count();
-        assert!(many == 6 && t.spread.place(4).y == 0.0 + t.spread.place(0).y && t.roll.goal() < 5.0, "{many}");
+        assert!(many == 6 && t.spread.place(4).y == 0.0 + t.spread.place(0).y && top(&t) < 5.0, "{many}");
         // Los grandes ocupan más.
         let small = t.spread.place(0);
         t.look(View::Icons(256), 0.0);
@@ -981,7 +1023,7 @@ pub(crate) mod tests {
         t.want(vec!["a8".into()], 0.0);
         assert_eq!(says(&t), "a0 a1 a2 a3 a4 a5 a6 a7 [a8*] a9", "ya estaba");
         let row = t.spread.place(8);
-        assert!(row.bottom() <= t.roll.goal() + ROOM.1);
+        assert!(row.bottom() <= top(&t) + ROOM.1);
         t.want(vec!["n1".into(), "n2".into()], 0.0);
         read(&mut t, &format!("{TEN} n1"));
         assert_eq!(says(&t), "a0 a1 a2 a3 a4 a5 a6 a7 [a8*] a9 n1", "falta uno");
@@ -1030,7 +1072,7 @@ pub(crate) mod tests {
         t.sleep(0.0);
         assert_eq!((t.list.len(), t.shown.all.len(), t.is_stale()), (0, 0, true));
         read(&mut t, TEN);
-        assert_eq!((says(&t).as_str(), t.roll.goal()), ("a0 a1 a2 a3 a4 a5 [a6*] a7 a8 a9", 100.0));
+        assert_eq!((says(&t).as_str(), top(&t)), ("a0 a1 a2 a3 a4 a5 [a6*] a7 a8 a9", 100.0));
     }
 
     /// Mil paseos al azar: volver y seguir hacen lo que haría una lista de sitios con un dedo puesto.
@@ -1085,7 +1127,7 @@ pub(crate) mod tests {
                     }
                     t.reveal(i, 0.0, false);
                     let row = t.spread.place(i);
-                    let (top, high) = (t.roll.goal(), t.room.1);
+                    let (top, high) = (top(&t), t.room.1);
                     assert!(
                         row.y >= top - 0.01 && (row.bottom() <= top + high + 0.01 || row.h > high - 20.0),
                         "{seed}"
@@ -1094,7 +1136,7 @@ pub(crate) mod tests {
                 assert_eq!(t.place, all[here], "{seed}");
                 assert_eq!((t.can(false), t.can(true)), (here > 0, here + 1 < all.len()), "{seed}");
                 assert!(t.pick.all().all(|i| i < len) && t.pick.focus().is_none_or(|i| i < len), "{seed}");
-                assert!((0.0..=t.roll.most()).contains(&t.roll.goal()), "{seed}");
+                assert!((0.0..=t.roll.most()).contains(&top(&t)), "{seed}");
                 assert_eq!(t.spread.long() == 0.0, len == 0, "{seed}");
             }
         }

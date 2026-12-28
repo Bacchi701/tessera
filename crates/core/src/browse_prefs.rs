@@ -378,10 +378,10 @@ pub(crate) mod tests {
         p.bring(0, 2, &first);
         p.bring(2, 0, &first);
         assert_eq!(p.pins(&first), [r"C:\x", &first[1]]);
-        // Quitarlas todas no es volver a las de Windows.
+        // Quitarlas todas no es volver a las de Windows, tampoco al leerlo otra vez.
         p.pin(r"C:\x", false, &first);
         p.pin(&first[1], false, &first);
-        assert_eq!(p.pins(&first), [""; 0]);
+        assert_eq!((p.pins(&first), p.clone().tidy().pins(&first)), (&[][..], &[][..]));
         let mut p = Prefs::default();
         p.bring(1, 0, &first);
         assert_eq!(p.pins(&first), [&*first[1], &*first[0]]);

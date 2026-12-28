@@ -594,6 +594,10 @@ mod tests {
         for (key, then) in [("ctrl+a", Act::All), ("ctrl+e", Act::All), ("ctrl+f", Act::Seek), ("ctrl+b", Act::Seek)] {
             assert_eq!(act(parse(key).unwrap()), Some(then), "{key}");
         }
+        // Los botones del ratón y los teclados que las traen.
+        for (vk, then) in [(0xA6, Act::Back), (0xA7, Act::Forth), (0xA8, Act::Again), (0xAA, Act::Seek)] {
+            assert_eq!(act(chord(vk, false, false, false)), Some(then), "{vk:x}");
+        }
         // Las del teclado numérico, solo con Ctrl.
         assert_eq!(act(chord(0x6B, true, false, false)), Some(Act::Zoom(1)));
         assert_eq!(act(chord(0x6D, true, false, false)), Some(Act::Zoom(-1)));

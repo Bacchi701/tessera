@@ -998,6 +998,12 @@ mod tests {
         d.draw().0.ops.iter().filter_map(edge).collect()
     }
 
+    /// Si ahí hay una caja que no deja ver lo de debajo, con su borde.
+    fn is_above(d: &mut Desk, r: RectF) -> bool {
+        let k = d.look;
+        boxes(d, k.background).contains(&r) && boxes(d, k.card).contains(&r) && edges(d, k.text.faded(0.16)) == [r]
+    }
+
     /// Lo que se puede pulsar en un sitio, sin lo que esté debajo de otra cosa.
     fn acts(d: &mut Desk, r: RectF) -> Vec<Act> {
         let (s, acts) = d.draw();
@@ -1215,6 +1221,12 @@ mod tests {
             let (at, own) = (word(&mut d, text).at, all[n].1);
             assert!(at.x >= own.x && at.right() <= own.right(), "{text}: {at:?} {own:?}");
         }
+        // El título de los tamaños, a la derecha como ellos. Si es el que manda, le deja sitio a la flecha.
+        let ends = |d: &mut Desk, text: &str| word(d, text).at.right() + GAP;
+        assert_eq!((ends(&mut d, "Tamaño"), ends(&mut d, "48 KB")), (all[3].1.right(), all[3].1.right()));
+        d.act(Act::Sort(By::Size));
+        assert_eq!(ends(&mut d, "Tamaño"), all[3].1.right() - 16.0);
+        d.act(Act::Sort(By::Name));
         // Sin extensiones, menos las de los tipos que no se conocen, y en otra lengua.
         d.act(Act::Exts);
         d.b.here.spanish = false;
@@ -1266,6 +1278,13 @@ mod tests {
         let mut d = full();
         d.act(Act::Hidden);
         let k = d.look;
+        // Las carpetas se distinguen de lejos.
+        let mut sign = |i| {
+            let (r, all) = (d.find(&Act::Item(i)).unwrap(), read(&d.draw().0).1);
+            all.into_iter().find(|w| r.contains(w.at.x + 1.0, w.at.y + 1.0)).map(|w| (w.text, w.color)).unwrap()
+        };
+        let own = [("folder", k.accent), ("file", k.dim), ("file", k.dim.faded(0.5))];
+        assert_eq!([0, 2, 5].map(&mut sign), own.map(|(name, color)| (name.to_string(), color)));
         assert_eq!(word(&mut d, "acta.docx").color, k.text);
         assert_eq!(word(&mut d, "oculto.txt").color, k.text.faded(0.5));
         d.b.set_copied(&[format!(r"{TREE}\acta.docx")], true);
@@ -1445,11 +1464,25 @@ mod tests {
             let all = words(d).into_iter().filter(|w| own.iter().any(|r| r.contains(w.at.x + 1.0, w.at.y + 1.0)));
             all.map(|w| w.text).collect::<Vec<_>>()
         };
+        // Una raya entre las ancladas, el resto de los sitios y los que son de Windows.
+        let rules = |d: &mut Desk| {
+            let own = boxes(d, k.text.faded(0.08)).into_iter().filter(|r| r.h == 1.0 && p.side.contains(r.x, r.y));
+            own.map(|r| r.y).collect::<Vec<_>>()
+        };
+        let top = |d: &mut Desk, text: &str| word(d, text).at.y;
+        let [first, second] = rules(&mut d)[..] else { panic!("{:?}", rules(&mut d)) };
+        assert!(top(&mut d, "Documentos") < first && first < top(&mut d, "OneDrive"));
+        assert!(top(&mut d, "Datos (D:)") < second && second < top(&mut d, "Red"));
         assert_eq!(here(&mut d), Vec::<String>::new());
         for (path, name) in [(r"C:\Users\yo\Documents", "Documentos"), ("", "Inicio"), (r"d:\", "Datos (D:)")] {
             d.go(path);
             assert_eq!(here(&mut d), [name]);
         }
+        // Sin nube, la suya es una más.
+        assert_eq!(icon(&d.b, &at(r"C:\Users\yo\OneDrive")), "cloud");
+        let cloud = d.b.here.cloud.take();
+        assert_eq!(icon(&d.b, &at(r"C:\Users\yo\OneDrive")), "folder");
+        d.b.here.cloud = cloud;
         // Las barras de las unidades.
         let bars = |d: &mut Desk, c| boxes(d, c).into_iter().filter(|r| r.h == 3.0).count();
         assert_eq!((bars(&mut d, k.accent), bars(&mut d, k.danger)), (1, 1));
@@ -1490,6 +1523,11 @@ mod tests {
         let to = |p: &str| Act::To(at(p));
         let own = |d: &mut Desk| path(d).1.into_iter().filter(|a| *a != Act::Blank).collect::<Vec<_>>();
         assert_eq!(path(&mut d).0, "Windows (C:) | Users | yo | Documentos | Trabajo");
+        let marks = |d: &mut Desk| {
+            let r = whole(d).path;
+            signs(d, r).join(" ")
+        };
+        assert_eq!(marks(&mut d), "home forward forward forward forward forward");
         // A todas se puede ir, menos a la que se ve.
         let all = [to(""), to(r"C:\"), to(r"C:\Users"), to(r"C:\Users\yo"), to(r"C:\Users\yo\Documents")];
         assert_eq!(own(&mut d), all);
@@ -1497,6 +1535,7 @@ mod tests {
         d.room.0 = 680.0;
         assert_eq!(path(&mut d).0, "yo | Documentos | Trabajo");
         assert_eq!(own(&mut d), [to(""), Act::Menu(Menu::Path), to(r"C:\Users\yo"), to(r"C:\Users\yo\Documents")]);
+        assert_eq!(marks(&mut d), "home forward more forward forward forward");
         d.room.0 = 420.0;
         assert_eq!((path(&mut d).0, own(&mut d)), ("Trabajo".into(), vec![to(""), Act::Menu(Menu::Path)]));
         d.room.0 = 1000.0;
@@ -1520,7 +1559,14 @@ mod tests {
         let (strip, k) = (whole(&d).strip, d.look);
         assert_eq!(lines(&mut d, strip), ["Trabajo | Inicio"]);
         assert_eq!(signs(&mut d, strip), ["folder", "close", "home", "close", "add"]);
-        assert_eq!((word(&mut d, "Trabajo").color, k.dim), (k.dim, k.dim));
+        // La que se ve, más viva que las demás.
+        let name = |d: &mut Desk, text: &str| {
+            let own = words(d).into_iter().find(|w| w.text == text && strip.contains(w.at.x, w.at.y + 1.0));
+            own.unwrap().color
+        };
+        assert_eq!((name(&mut d, "Trabajo"), name(&mut d, "Inicio")), (k.dim, k.text));
+        let colors: Vec<_> = read(&d.draw().0).1.into_iter().filter(|w| strip.contains(w.at.x, w.at.y + 1.0)).collect();
+        assert_eq!((colors[0].color, colors[2].color), (k.dim, k.ink()));
         let (first, second) = (d.id(0), d.id(1));
         let r = d.find(&Act::Tab(second)).unwrap();
         let own = boxes(&mut d, k.text.faded(0.1)).into_iter().filter(|r| strip.contains(r.x, r.y));
@@ -1562,7 +1608,12 @@ mod tests {
         d.down((on.0 - 20.0, on.1), false, false);
         d.to((on.0 + 10.0, on.1));
         assert_eq!(last(&mut d), "a");
+        // Y no deja ver la que tapa.
+        let (r, k) = (d.find(&Act::Tab(d.id(0))).unwrap(), d.look);
+        let is_solid = |d: &mut Desk| boxes(d, k.background).contains(&r);
+        assert!(is_solid(&mut d));
         d.up();
+        assert!(!is_solid(&mut d));
         assert_eq!(last(&mut d), "c");
     }
 
@@ -1594,6 +1645,18 @@ mod tests {
         ];
         assert_eq!(own, all);
         assert_eq!(lines(&mut d, p.tools), ["Nuevo | Ordenar | Ver"]);
+        // Con una raya a cada lado de los de los archivos.
+        let k = d.look;
+        let own = boxes(&mut d, k.text.faded(0.08)).into_iter().filter(|r| r.w == 1.0 && p.tools.contains(r.x, r.y));
+        let rules: Vec<_> = own.map(|r| r.x).collect();
+        let at = |d: &mut Desk, name: &str| {
+            let own =
+                read(&d.draw().0).1.into_iter().find(|w| w.text == name && p.tools.contains(w.at.x, w.at.y + 1.0));
+            own.unwrap().at.x
+        };
+        let [first, second] = rules[..] else { panic!("{rules:?}") };
+        assert!(word(&mut d, "Nuevo").at.right() < first && first < at(&mut d, "cut"), "{rules:?}");
+        assert!(at(&mut d, "delete") < second && second < at(&mut d, "swap"), "{rules:?}");
         // Si no cabe lo que dicen, queda el dibujo.
         d.room.0 = 420.0;
         let p = whole(&d);
@@ -1611,6 +1674,49 @@ mod tests {
         assert!(find.contains(d.find(&Act::Unseek).unwrap().x, find.y + 1.0));
         d.click(Act::Unseek);
         assert_eq!(lines(&mut d, find), ["Buscar aquí"]);
+    }
+
+    /// El cursor y lo elegido, solo en el que se escribe.
+    #[test]
+    fn en_que_campo_se_escribe() {
+        let mut d = full();
+        let (p, k) = (whole(&d), d.look);
+        // El que está en uso, el cursor y lo elegido en él.
+        let on = |d: &mut Desk| {
+            let caret = boxes(d, k.text).into_iter().filter(|r| r.w < 3.0).collect::<Vec<_>>();
+            (boxes(d, k.accent.faded(0.9)), caret.len(), boxes(d, k.accent.faded(0.38)).len(), caret)
+        };
+        let is_within = |all: &(Vec<RectF>, usize, usize, Vec<RectF>)| {
+            all.3.iter().all(|c| all.0[0].contains(c.x, c.y) && all.0[0].contains(c.x, c.bottom()))
+        };
+        assert_eq!(on(&mut d), (vec![], 0, 0, vec![]));
+        let still = boxes(&mut d, k.text.faded(0.12));
+        assert!(still.contains(&p.path) && still.contains(&p.find));
+        d.key("ctrl+f");
+        d.write("a");
+        let own = on(&mut d);
+        assert_eq!((&own.0, own.1, own.2), (&vec![p.find], 1, 0));
+        assert!(is_within(&own));
+        // Al elegir lo escrito se ve elegido, y al salir ya no, aunque lo siga estando.
+        d.key("ctrl+a");
+        assert_eq!(on(&mut d).2, 1);
+        d.key("tab");
+        assert_eq!(on(&mut d), (vec![], 0, 0, vec![]));
+        assert_eq!(lines(&mut d, p.find), ["a"]);
+        d.key("ctrl+l");
+        let own = on(&mut d);
+        // Se entra con toda la dirección elegida.
+        assert_eq!((&own.0, own.1, own.2), (&vec![p.path], 1, 1));
+        assert!(is_within(&own));
+        d.keys("esc home f2");
+        let line = name_line(&d.b, &whole(&d), &d.kit()).unwrap();
+        let own = on(&mut d);
+        let r = RectF::new(line.x - 6.0, line.y - 3.0, line.w + 12.0, line.h + 6.0);
+        assert_eq!((&own.0, own.1, own.2), (&vec![r], 1, 1));
+        assert!(is_within(&own));
+        // El cursor parpadea.
+        d.wait(0.5);
+        assert_eq!(on(&mut d).1, 0);
     }
 
     // ---------------------------------------------------------------- lo que se dice
@@ -1648,6 +1754,16 @@ mod tests {
         // Cómo se ve, con un clic.
         let r = whole(&d).status;
         assert_eq!(acts(&mut d, r), [Act::View(View::Icons(96)), Act::View(View::Rows)]);
+        // Con el de ahora, puesto.
+        let k = d.look;
+        for (view, name) in [(View::Icons(96), "layout"), (View::Rows, "details")] {
+            d.click(Act::View(view));
+            let own = d.find(&Act::View(view)).unwrap();
+            assert_eq!(boxes(&mut d, k.text.faded(0.1)).into_iter().filter(|b| r.meets(b)).collect::<Vec<_>>(), [own]);
+            let all = read(&d.draw().0).1.into_iter().filter(|w| r.contains(w.at.x, w.at.y));
+            let on: Vec<_> = all.filter(|w| w.color == k.ink()).map(|w| w.text).collect();
+            assert_eq!(on, [name]);
+        }
         d.slow = true;
         d.go(r"C:\Users\yo");
         assert_eq!(status(&mut d), "");
@@ -1723,6 +1839,7 @@ mod tests {
         d.b.set_deeds([Some("x".into()), None]);
         let (r, says) = over(&mut d).unwrap();
         assert_eq!(says, ["Está en la Papelera | Deshacer"]);
+        assert!(is_above(&mut d, r));
         let list = whole(&d).list;
         assert!(list.contains(r.x, r.y) && list.contains(r.right(), r.bottom()));
         assert!((r.x + r.w / 2.0 - list.x - list.w / 2.0).abs() < 1.0);
@@ -1757,8 +1874,12 @@ mod tests {
         let r = d.find(&Act::Hint(0)).unwrap();
         let accent = d.look.accent.faded(0.28);
         assert_eq!((boxes(&mut d, accent), word(&mut d, "d0").at.y), (vec![r], r.y));
-        // Tapan lo de debajo: ahí no se pulsa otra cosa.
+        // Tapan lo de debajo: ahí no se pulsa otra cosa, tampoco en su borde.
         assert_eq!(d.on((r.x + 100.0, r.y + 5.0)), Some(Act::Hint(0)));
+        let own = RectF::new(p.path.x, p.path.bottom() + 4.0, p.path.w, HINTS as f32 * CAP + 8.0);
+        assert!(is_above(&mut d, own));
+        assert_eq!(d.on((own.x + 1.0, own.y + 1.0)), Some(Act::Hush));
+        assert_eq!(d.on((own.right() - 1.0, own.bottom() - 1.0)), Some(Act::Hush));
         d.key("esc");
         assert_eq!(hints(&mut d), []);
     }
