@@ -257,6 +257,7 @@ pub struct Aparte {
 pub const FOTOS: &str = "TesseraFotos";
 pub const DISCO: &str = "TesseraDisco";
 pub const CALCULADORA: &str = "TesseraCalculadora";
+pub const NOTAS: &str = "TesseraNotas";
 
 impl Aparte {
     /// El visor de fotos. Sin ninguna, se abre vacío.
@@ -269,6 +270,10 @@ impl Aparte {
     }
     pub fn calculadora(config: &str) -> Self {
         Self::start("calculadora", CALCULADORA, config, None)
+    }
+    /// El bloc de notas. Sin ningún archivo, con lo que hubiera la última vez.
+    pub fn notas(config: &str, file: Option<&Path>) -> Self {
+        Self::start("notas", NOTAS, config, file)
     }
     fn start(name: &'static str, class: &str, config: &str, target: Option<&Path>) -> Self {
         let (dir, own) = place(config);
