@@ -1,6 +1,7 @@
 use crate::catalog::Group;
 use crate::geom::Dir;
 use crate::layout::Layout;
+use serde::{Deserialize, Serialize};
 
 pub const WORKSPACES: u8 = 9;
 
@@ -86,7 +87,8 @@ pub enum Power {
     SignOut,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Media {
     PlayPause,
     Next,
