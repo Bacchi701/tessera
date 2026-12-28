@@ -161,11 +161,22 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             push(Event::Message(h, msg, 0, 0));
             return LRESULT(0);
         }
-        _ if win::presses(msg) => push(Event::Message(h, WM_MOUSEMOVE, wp.0, lp.0)),
         _ => {}
     }
-    push(Event::Message(h, msg, wp.0, lp.0));
+    if msg == WM_MOUSEMOVE || win::presses(msg) {
+        push(Event::Message(h, WM_MOUSEMOVE, unsafe { GetMessagePos() } as usize, lp.0));
+    }
+    if msg != WM_MOUSEMOVE {
+        push(Event::Message(h, msg, wp.0, lp.0));
+    }
     unsafe { DefWindowProcW(h, msg, wp, lp) }
+}
+
+/// Dónde de la pantalla estaba el puntero al hacer un movimiento, por el `wp` que le pone `wndproc`. Windows también
+/// dice que se mueve cuando está quieto y lo que se mueve, o sale, es la ventana que tiene debajo; y si se le
+/// pregunta al atenderlo, el puntero puede estar ya en otro sitio.
+fn moved_to(wp: usize) -> (i32, i32) {
+    (wp as i16 as i32, (wp >> 16) as i16 as i32)
 }
 
 unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, event: u32, h: HWND, object: i32, child: i32, _: u32, _: u32) {
@@ -2259,4 +2270,45 @@ fn memory() -> (f32, f32, f32) {
 
 fn a_ms(a: &config::Animations) -> u32 {
     if a.enabled { a.duration_ms } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cada_movimiento_lleva_el_punto_en_que_se_hizo() {
+        let class = w!("TesseraPruebaMovimientos");
+        unsafe {
+            let of = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wndproc),
+                hInstance: win::instance(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassExW(&of), 0);
+            let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+            let (x, y) = (100, 100);
+            let h = CreateWindowExW(ex, class, None, WS_POPUP, x, y, 300, 300, None, None, None, None).unwrap();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            // El movimiento se saca con el puntero en un sitio y se atiende con el puntero en otro.
+            let mut m = MSG::default();
+            let start = Instant::now();
+            while (m.lParam.0 as i16, (m.lParam.0 >> 16) as i16) != (20, 30) {
+                assert!(start.elapsed() < Duration::from_secs(10), "no llega el movimiento");
+                SetCursorPos(x + 20, y + 30).unwrap();
+                let _ = PeekMessageW(&mut m, Some(h), WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE);
+            }
+            SetCursorPos(x + 200, y + 200).unwrap();
+            assert_eq!(win::pointer(), (x + 200, y + 200));
+            EVENTS.take();
+            DispatchMessageW(&m);
+            let heard: Vec<_> = EVENTS.take().into();
+            DestroyWindow(h).unwrap();
+            let [Event::Message(_, WM_MOUSEMOVE, wp, _)] = heard[..] else { panic!("{} mensajes", heard.len()) };
+            assert_eq!(moved_to(wp), (x + 20, y + 30));
+        }
+        assert_eq!(moved_to(0xFFFB_0007), (7, -5), "en una pantalla de encima");
+    }
 }

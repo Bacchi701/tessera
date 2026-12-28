@@ -4,7 +4,7 @@
 
 use super::bars::{PATIENCE, What};
 use super::panel::View;
-use super::{App, NoGlass, T_MENU};
+use super::{App, NoGlass, T_MENU, moved_to};
 use crate::programs::How;
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, Screen, id};
@@ -1237,12 +1237,10 @@ impl App {
     pub(super) fn on_menu(&mut self, h: HWND, msg: u32, wp: usize, lp: isize) {
         let Some(m) = self.menu.as_mut().filter(|m| m.closing.is_none()) else { return };
         let Some(level) = m.level(h) else { return };
-        // Windows también lo dice cuando no se mueve y le sale algo debajo: eso no elige nada.
-        if msg == WM_MOUSEMOVE {
-            let to = win::pointer();
-            if std::mem::replace(&mut m.pointer, to) == to {
-                return;
-            }
+        // Un puntero quieto no elige nada, aunque le salga algo debajo.
+        let to = moved_to(wp);
+        if msg == WM_MOUSEMOVE && std::mem::replace(&mut m.pointer, to) == to {
+            return;
         }
         let Some(m) = &self.menu else { return };
         let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);

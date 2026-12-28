@@ -4,7 +4,7 @@
 
 use super::menu::{one, tool};
 use super::panel::{Open, View};
-use super::{App, T_PANEL, WM_CENTER, memory};
+use super::{App, T_PANEL, WM_CENTER, memory, moved_to};
 use crate::center::ORDER;
 use crate::index::Index;
 use crate::programs::{How, LISTED};
@@ -419,7 +419,7 @@ impl App {
             WM_MOUSEMOVE => {
                 d.board_mut().drag(&surface.scene, point(x, y), now);
                 // Lo que se arrastra se dibuja una vez por cuadro.
-                if !d.board_mut().moved(win::pointer()) {
+                if !d.board_mut().moved(moved_to(wp)) {
                     return;
                 }
                 vec![]
