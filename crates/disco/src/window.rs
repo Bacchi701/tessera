@@ -69,6 +69,26 @@ struct Pass {
     t: Track,
 }
 
+/// Una lista. Con el puntero encima no cambia de orden, aunque se siga leyendo: se pulsa lo que se ve.
+#[derive(Default)]
+struct Rows {
+    seen: Vec<Row>,
+    /// En su orden, si se ven en otro.
+    sorted: Option<Vec<Row>>,
+}
+
+impl Rows {
+    fn set(&mut self, rows: Vec<Row>, steady: bool) {
+        self.sorted = steady.then(|| rows.clone());
+        self.seen = if steady { disk_view::in_place(&self.seen, rows) } else { rows };
+    }
+
+    /// Las pone en su orden. Devuelve si no lo estaban.
+    fn sort(&mut self) -> bool {
+        self.sorted.take().map(|rows| self.seen = rows).is_some()
+    }
+}
+
 /// Lo que cuentan los que trabajan para la ventana.
 enum News {
     Disks(Vec<Disk>),
@@ -116,8 +136,8 @@ pub struct Browser {
     live: u32,
     chain: Vec<(Id, String)>,
     head: (u64, u32),
-    here: Vec<Row>,
-    largest: Vec<Row>,
+    here: Rows,
+    largest: Rows,
     /// Cuándo volver a mirar cuáles son los más grandes.
     largest_at: Option<f64>,
     /// La que se quiere ver, y desde cuándo.
@@ -205,8 +225,8 @@ impl Browser {
             live: 1,
             chain: vec![(ROOT, crumb(&root))],
             head: (0, 0),
-            here: vec![],
-            largest: vec![],
+            here: Rows::default(),
+            largest: Rows::default(),
             largest_at: None,
             to: ROOT,
             since: 0.0,
@@ -258,7 +278,7 @@ impl Browser {
     }
 
     fn rows(&self) -> &[Row] {
-        if self.tab == Tab::Here { &self.here } else { &self.largest }
+        if self.tab == Tab::Here { &self.here.seen } else { &self.largest.seen }
     }
 
     fn chosen_at(&self) -> Option<usize> {
@@ -295,7 +315,7 @@ impl Browser {
         self.walk(root, vec![], now);
         (self.at, self.to, self.live, self.since) = (ROOT, ROOT, self.turn, now);
         (self.chain, self.head) = (vec![(ROOT, crumb(root))], (0, 0));
-        (self.here, self.largest) = (vec![], vec![]);
+        (self.here, self.largest) = (Rows::default(), Rows::default());
         (self.chosen, self.then) = (None, None);
         // El mapa que había se va.
         self.end_pass(w);
@@ -369,7 +389,7 @@ impl Browser {
             w.top();
         }
         if let Some((name, folder)) = self.then.take() {
-            let found = self.here.iter().find(|r| r.item.name == name && folder_of(r).is_some() == folder);
+            let found = self.here.seen.iter().find(|r| r.item.name == name && folder_of(r).is_some() == folder);
             match found.cloned() {
                 Some(row) if self.tab == Tab::Here => self.choose(row, w),
                 // Aún puede salir: su carpeta puede estar por leer.
@@ -414,7 +434,7 @@ impl Browser {
         };
         let rows = s.largest.sorted().into_iter().map(row).collect();
         drop(s);
-        self.largest = rows;
+        self.largest.set(rows, self.is_over_rows(w));
         self.largest_at = None;
         w.refresh();
     }
@@ -548,7 +568,8 @@ impl Browser {
         t.go(1.0, now, if way == Way::Fade { FADE } else { PASS } * self.pace);
         self.pass = Some(Pass { old, way, t });
         let moved = !self.is_live() || self.at != ask.id;
-        (self.at, self.live, self.chain, self.head, self.here) = (ask.id, ask.turn, names, head, rows);
+        self.here.set(rows, !moved && self.is_over_rows(w));
+        (self.at, self.live, self.chain, self.head) = (ask.id, ask.turn, names, head);
         self.seen = Some(Sheet { page, ask, chain, cells, size: picture.size });
         (self.made_at, self.slow) = (now, false);
         if self.stage == Stage::Reading {
@@ -619,6 +640,12 @@ impl Browser {
         let s = self.seen.as_ref().filter(|s| self.is_live() && s.ask.room == (hole.w, hole.h))?;
         let still = |p: &Pass| p.old.as_ref().is_some_and(|o| o.ask == s.ask);
         self.pass.as_ref().is_none_or(still).then_some(s)
+    }
+
+    /// El puntero está en la lista.
+    fn is_over_rows(&self, w: &Window) -> bool {
+        let list = spots(w.room()).list.zip(self.pointer);
+        list.is_some_and(|(l, (x, y))| l.contains(x as f32 / w.scale(), y as f32 / w.scale()))
     }
 
     /// La caja que hay bajo el puntero.
@@ -702,7 +729,7 @@ impl Browser {
         let listed = |rows: &[Row]| rows.iter().any(|r| r.is(&row));
         match row.item.what {
             What::Folder(id) => self.go(id, None, w, now),
-            What::File(_) if self.tab == Tab::Largest && listed(&self.largest) => self.choose(row, w),
+            What::File(_) if self.tab == Tab::Largest && listed(&self.largest.seen) => self.choose(row, w),
             What::File(_) => self.show_file(&row, w, now),
             What::Rest | What::Hidden => {}
         }
@@ -839,6 +866,10 @@ impl Browser {
         let under = if w.has_menu() { self.under } else { self.aim(w) };
         if under != self.under {
             self.under = under;
+            w.refresh();
+        }
+        let is_used = self.held || w.has_menu() || self.is_over_rows(w);
+        if !is_used && self.here.sort() | self.largest.sort() {
             w.refresh();
         }
     }
@@ -985,7 +1016,7 @@ impl Program for Browser {
             "read": v.read, "used": v.used, "denied": v.denied, "hidden": self.hidden,
             "tab": format!("{:?}", v.tab), "rows": v.rows.iter().enumerate().map(row).collect::<Vec<_>>(),
             "chosen": v.chosen.map(|n| title(&v.rows[n].item)), "under": v.under.as_ref().map(|u| title(&u.1.item)),
-            "marked": v.marked.map(screen), "note": v.note,
+            "marked": v.marked.map(screen), "note": v.note, "steady": self.is_over_rows(w),
             "cells": sheet.map_or(vec![], |s| s.cells.iter().map(cell).collect()),
             "map": screen(hole), "moves": self.pass.is_some(),
             "image": sheet.map(|s| {

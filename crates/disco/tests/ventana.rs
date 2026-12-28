@@ -351,8 +351,10 @@ fn borrar(m: &Mapa, dir: &Place, root: &str) {
     assert_eq!((binned(), &v["files"]), (before + 1, &json!(7)));
     println!("aviso: {}", v["note"]);
     assert!(v["note"].as_str().unwrap().contains("todo.zip"), "{v:#}");
-    let v = m.at(root);
-    assert_eq!(names(&v), ["vídeos", "suelto.bin", "notas", "copias", "vacía"]);
+    m.at(root);
+    // El puntero se quedó donde estaba el menú, y puede ser encima de la lista.
+    glide(rect(&m.view()["map"]).center());
+    m.when("de más a menos", |v| names(v) == ["vídeos", "suelto.bin", "notas", "copias", "vacía"]);
     wait(300);
     capture("d-borrado");
 
@@ -404,13 +406,25 @@ fn el_disco_entero() {
     assert_eq!((&v["letter"], &v["chain"][0]), (&json!("C"), &json!("C:")));
     assert!(v["used"].as_u64().unwrap() > 1 << 30);
     m.when("la carpeta de Windows", |v| names(v).iter().any(|n| n == "Windows"));
-    let shown = m.view();
+    // Con el puntero encima, las filas no cambian de sitio mientras se lee: se pulsa lo que se ve.
+    let on = |name| rect(&m.row(name)["rect"]).center();
+    glide(on("Windows"));
+    let shown = m.when("el puntero en la lista", |v| v["steady"] == true);
     if shown["stage"] == "Reading" {
         assert!(shown["folders"].as_u64().unwrap() > 1);
+        let was = names(&m.view());
         wait(1500);
         capture("d-leyendo");
+        assert_eq!(names(&m.view())[..was.len()], was);
     }
-    let (x, y) = rect(&m.row("Windows")["rect"]).center();
+    // Y al apartarlo van de más a menos.
+    glide(rect(&m.view()["map"]).center());
+    m.when("en su orden", |v| {
+        v["steady"] == false && v["rows"].as_array().unwrap().is_sorted_by_key(|r| !r["size"].as_u64().unwrap())
+    });
+    glide(on("Windows"));
+    m.when("otra vez en la lista", |v| v["steady"] == true);
+    let (x, y) = on("Windows");
     glide((x, y));
     click(x, y);
     m.when("dentro de Windows", |v| v["chain"] == json!(["C:", "Windows"]));
@@ -422,6 +436,9 @@ fn el_disco_entero() {
     let v = m.when("el menú", |v| !v["menu"].is_null());
     assert!(!can_delete(&v), "{v:#}");
     tap(VK_ESCAPE);
+    // La ventana se va enseguida. Al proceso puede quedarle algo a medias con el disco, y Windows no lo
+    // quita hasta que el disco contesta.
     close(m.0.hwnd);
-    until_ms(1500, "proceso fuera", || m.0.child.try_wait().unwrap().is_some());
+    until_ms(1500, "ventana fuera", || !visible(m.0.hwnd));
+    until_ms(10_000, "proceso fuera", || m.0.child.try_wait().unwrap().is_some());
 }
