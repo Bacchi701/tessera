@@ -291,7 +291,7 @@ fn short(name: &str) -> String {
 }
 
 /// Un número con sus miles separados.
-fn grouped(n: usize, group: Option<char>) -> String {
+pub(crate) fn grouped(n: usize, group: Option<char>) -> String {
     let all = n.to_string();
     let mut out = String::new();
     for (i, c) in all.chars().enumerate() {

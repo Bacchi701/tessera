@@ -36,7 +36,7 @@ impl Pick {
         self.many
     }
 
-    pub fn all(&self) -> impl Iterator<Item = usize> {
+    pub fn all(&self) -> impl Iterator<Item = usize> + Clone {
         (0..self.on.len()).filter(|i| self.on[*i])
     }
 

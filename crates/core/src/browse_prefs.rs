@@ -11,7 +11,7 @@ pub const SIZES: [u16; 6] = [48, 64, 96, 128, 192, 256];
 /// Las columnas que puede haber además del nombre, en su orden.
 pub const COLUMNS: [By; 4] = [By::Changed, By::Kind, By::Size, By::Made];
 /// Lo que puede medir una de ellas, y el panel de al lado.
-const WIDE: (f32, f32) = (60.0, 800.0);
+pub const WIDE: (f32, f32) = (60.0, 800.0);
 const SIDE: (f32, f32) = (140.0, 480.0);
 /// Las carpetas de las que se recuerda cómo se ven.
 const OWN: usize = 300;

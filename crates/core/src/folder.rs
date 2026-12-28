@@ -111,6 +111,7 @@ pub struct Show {
 }
 
 /// Qué día es, y cómo se pasa a la hora de aquí la de un archivo.
+#[derive(Clone, Copy)]
 pub struct Clock<'a> {
     pub today: Date,
     /// El primer día de la semana. Domingo es 0.
@@ -236,11 +237,16 @@ impl Listing {
         self.given.get(&i).map_or_else(|| self.name(i), String::as_str)
     }
 
+    /// No se le ve la extensión.
+    pub fn hides(&self, i: u32, show: Show) -> bool {
+        let kind = self.kind(i);
+        NEVER.contains(&kind.ext.as_str()) || kind.known && !show.exts
+    }
+
     /// El que se lee.
     pub fn label(&self, i: u32, show: Show) -> &str {
-        let (title, kind) = (self.title(i), self.kind(i));
-        let hides = NEVER.contains(&kind.ext.as_str()) || kind.known && !show.exts;
-        if hides { &title[..route::stem(title)] } else { title }
+        let title = self.title(i);
+        if self.hides(i, show) { &title[..route::stem(title)] } else { title }
     }
 
     pub fn kind(&self, i: u32) -> &Kind {

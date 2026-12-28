@@ -45,6 +45,14 @@ pub fn is_root(path: &str) -> bool {
     root(path) == path.len()
 }
 
+/// Están en la misma unidad, o en la misma carpeta de un equipo de la red.
+pub fn is_same_root(a: &str, b: &str) -> bool {
+    fn own(path: &str) -> &str {
+        path[..root(path)].trim_end_matches('\\')
+    }
+    is_same(own(a), own(b))
+}
+
 /// De la unidad a la carpeta, las dos incluidas.
 pub fn crumbs(path: &str) -> Vec<Crumb> {
     let start = root(path);
@@ -210,6 +218,11 @@ pub fn tidy(name: &str) -> &str {
     bare(name).trim_start()
 }
 
+/// No puede estar en ningún nombre.
+pub fn is_sign(c: char) -> bool {
+    c < ' ' || r#"\/:*?"<>|"#.contains(c)
+}
+
 pub fn wrong(name: &str) -> Option<Wrong> {
     let own = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
     let port = |rest: &str| {
@@ -219,7 +232,7 @@ pub fn wrong(name: &str) -> Option<Wrong> {
         || ["COM", "LPT"].iter().any(|p| own.strip_prefix(p).is_some_and(port));
     if name.is_empty() {
         Some(Wrong::Empty)
-    } else if name.contains(|c: char| c < ' ' || r#"\/:*?"<>|"#.contains(c)) {
+    } else if name.contains(is_sign) {
         Some(Wrong::Sign)
     } else if taken {
         Some(Wrong::Taken)
@@ -274,6 +287,19 @@ mod tests {
             if let Some(up) = up {
                 assert_eq!(join(up, own), path);
             }
+        }
+    }
+
+    #[test]
+    fn la_misma_unidad() {
+        for (a, b, yes) in [
+            (r"C:\a\b", r"c:\", true),
+            (r"C:\a", r"D:\a", false),
+            (r"\\e\f\g", r"\\E\f", true),
+            (r"\\e\f\g", r"\\e\g", false),
+            (r"\\e\f", r"C:\", false),
+        ] {
+            assert_eq!((is_same_root(a, b), is_same_root(b, a)), (yes, yes), "{a} {b}");
         }
     }
 

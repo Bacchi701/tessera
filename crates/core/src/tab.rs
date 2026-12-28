@@ -80,11 +80,13 @@ pub struct Contents {
     pub list: Listing,
     /// Si ya viene en su orden y en sus grupos: el inicio.
     pub parts: Vec<Group>,
+    /// Las carpetas del camino hasta ella que Windows llama de otra manera, y cómo.
+    pub given: Vec<(String, String)>,
 }
 
 impl From<Listing> for Contents {
     fn from(list: Listing) -> Self {
-        Self { list, parts: vec![] }
+        Self { list, ..Self::default() }
     }
 }
 
@@ -297,9 +299,21 @@ impl Tab {
 
     // ------------------------------------------------------------------- lo que se lee
 
+    /// Se empieza a leer ahora, aunque se pidiera antes.
+    pub fn wait(&mut self, now: f64) {
+        if let Some(c) = &mut self.coming {
+            c.since = now;
+        }
+    }
+
     /// Lo que se ve no es de donde se está: aún se está leyendo.
     pub fn is_stale(&self) -> bool {
         self.coming.is_some()
+    }
+
+    /// De dónde es lo que se ve.
+    pub fn source(&self) -> &Place {
+        self.seen.as_ref().unwrap_or(&self.place)
     }
 
     /// Ya no se enseña ni lo de antes.
@@ -330,7 +344,8 @@ impl Tab {
         if !is_new {
             let shown = arranged(&got.list, &got.parts, &self.form, &self.filter, sight);
             let new: HashMap<_, usize> = shown.all.iter().zip(0..).map(|(i, n)| (got.key(*i), n)).collect();
-            let old = Contents { list: std::mem::take(&mut self.list), parts: std::mem::take(&mut self.parts) };
+            let (list, parts) = (std::mem::take(&mut self.list), std::mem::take(&mut self.parts));
+            let old = Contents { list, parts, ..Contents::default() };
             let to: Vec<_> = self.shown.all.iter().map(|i| new.get(&old.key(*i)).copied()).collect();
             (self.list, self.parts) = (got.list, got.parts);
             self.change(shown, &to, now);
@@ -386,8 +401,8 @@ impl Tab {
     fn lay(&mut self) {
         let firsts: Vec<usize> = self.shown.groups.iter().map(|g| g.from).collect();
         let (many, wide) = (self.shown.all.len(), self.room.0);
-        self.spread = match (self.form.view, &self.place) {
-            _ if !self.parts.is_empty() => Spread::grid(many, wide, CARD, 2.0 * GAP, &firsts, HEAD),
+        self.spread = match (self.form.view, self.source()) {
+            (_, Place::Home) => Spread::grid(many, wide, CARD, 2.0 * GAP, &firsts, HEAD),
             (View::Rows, _) => Spread::rows(many, (wide, ROW), &firsts, HEAD),
             (View::Icons(side), _) => Spread::grid(many, wide, cell(side), GAP, &firsts, HEAD),
         };
@@ -454,8 +469,18 @@ impl Tab {
         }
     }
 
+    /// Lo que se busca en el sitio en el que se está, aunque aún no se vea.
+    pub fn sought(&self) -> &str {
+        self.coming.as_ref().map_or(&self.filter, |c| &c.stay.filter)
+    }
+
     /// Enseña solo lo que lleve eso en el nombre, desde el principio. Sin nada, todo, por donde lo elegido.
     pub fn sift(&mut self, filter: &str, sight: &Sight, now: f64) {
+        if let Some(c) = &mut self.coming {
+            // Es para lo que está por llegar.
+            (c.stay.filter, c.stay.by) = (filter.into(), Some(0.0));
+            return;
+        }
         self.filter = filter.into();
         self.sort(self.form.order, sight, now);
         if !filter.is_empty() {
@@ -527,7 +552,7 @@ impl Tab {
 
     pub fn path(&self, i: usize) -> Option<String> {
         let name = self.list.name(*self.shown.all.get(i)?);
-        Some(self.place.path().map_or_else(|| name.into(), |folder| route::join(folder, name)))
+        Some(self.source().path().map_or_else(|| name.into(), |folder| route::join(folder, name)))
     }
 
     /// Las rutas de lo elegido.
@@ -667,7 +692,8 @@ pub(crate) mod tests {
         let all = [folder(r"C:\z"), disk(r"C:\", "Windows (C:)"), disk(r"D:\", "Datos (D:)"), file(r"C:\z\a.txt")];
         all.iter().for_each(|r| d.add(*r));
         let part = |title: &str, from| Group { title: title.into(), from };
-        Contents { list: d.as_is(named), parts: vec![part("Ancladas", 0), part("Unidades", 1), part("Recientes", 3)] }
+        let parts = vec![part("Ancladas", 0), part("Unidades", 1), part("Recientes", 3)];
+        Contents { list: d.as_is(named), parts, given: vec![] }
     }
 
     #[test]
@@ -691,7 +717,7 @@ pub(crate) mod tests {
             (0..1 + pin).for_each(|_| d.add(folder(r"D:\")));
             let mut parts = vec![part("Ancladas", 0), part("Unidades", pin)];
             parts.drain(..1 - pin);
-            Ok(Contents { list: d.as_is(named), parts })
+            Ok(Contents { list: d.as_is(named), parts, given: vec![] })
         };
         t.sift("", &sight(), 0.0);
         t.read(twice(true), &sight(), 0.0);
@@ -742,10 +768,17 @@ pub(crate) mod tests {
         t.read(Ok(contents("a b")), &sight(), 6.0);
         assert!(!t.is_stale() && !t.is_blank(6.0) && !t.is_slow(9.0));
         assert_eq!(t.due(6.0), None);
+        // Una que se abre detrás no empieza a leerse hasta que se enseña.
+        let mut behind = Tab::new(2, at(r"C:\dos"), Form::default(), 5.0);
+        behind.wait(9.0);
+        assert!(behind.is_blank(9.0) && !behind.is_slow(9.39) && behind.is_slow(9.4));
+        t.wait(9.0);
+        assert!(!t.is_stale());
         // Al ir a otra, lo de antes se ve un momento.
         let icons = Form { view: View::Icons(96), ..Form::default() };
         assert!(t.go(at(r"C:\dos"), icons, 7.0));
         assert_eq!((says(&t).as_str(), t.form.view, &t.place), ("a b", View::Rows, &at(r"C:\dos")));
+        assert_eq!((t.source(), t.path(0).as_deref()), (&at(r"C:\uno"), Some(r"C:\uno\a")));
         assert!(t.is_stale() && !t.is_blank(7.05) && t.is_blank(7.1) && !t.is_slow(7.3) && t.is_slow(7.4));
         assert_eq!([7.0, 7.2, 7.4].map(|now| t.due(now)), [Some(7.1), Some(7.4), None]);
         t.read(Ok(contents("c")), &sight(), 7.5);
