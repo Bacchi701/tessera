@@ -11,13 +11,13 @@ use crate::tab::Place;
 use crate::ui::RectF;
 
 /// Lo que puede moverse el ratón sin que deje de ser un clic, en puntos.
-const NEAR: f32 = 4.0;
+pub(crate) const NEAR: f32 = 4.0;
 /// Lo que corre la tira de pestañas con cada muesca de la rueda, en puntos.
 const NOTCH: f32 = 80.0;
 /// Con el recuadro fuera de la lista, lo que corre en un segundo por cada punto que se ha pasado. Y lo más que
 /// se cuenta de una vez, en segundos.
 const PULL: f32 = 12.0;
-const LATE: f64 = 0.1;
+pub(crate) const LATE: f64 = 0.1;
 
 /// Lo que se tiene cogido.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -35,6 +35,8 @@ pub(crate) enum Grip {
         ctrl: bool,
         before: Pick,
     },
+    /// Lo elegido, cogido con el botón derecho y sin haberlo movido aún.
+    Right((f32, f32)),
     /// El recuadro: desde qué punto de la lista, cómo estaba todo, por dónde va el ratón y cuándo se movió la
     /// lista por última vez.
     Sweep {
@@ -111,6 +113,7 @@ impl Browse {
     pub fn press(&mut self, on: &Act, at: (f32, f32), ctrl: bool, shift: bool, kit: &Kit) -> bool {
         let many = self.tap(on, at, kit.now);
         self.awake = kit.now;
+        self.forget();
         match on {
             Act::Field(field) if self.focus == Focus::Field(*field) => {}
             Act::Hint(_) => {}
@@ -189,9 +192,7 @@ impl Browse {
         }
         let t = self.tab();
         let before = t.pick.clone();
-        let is_on = before.has(i);
-        let (x, y) = self.inside(at, p, kit);
-        let drags = is_on || browse_view::name_place(self, i, p, kit).contains(x, y);
+        let (is_on, drags) = (before.has(i), self.is_held_by_name(i, at, p, kit));
         match (ctrl, shift) {
             (_, true) => self.choose().go(i, ctrl, true),
             _ if is_on => {}
@@ -201,13 +202,19 @@ impl Browse {
         self.grip = Grip::Item { i, at, drags, later: is_on && !shift, ctrl, before };
     }
 
+    /// Desde ahí se lo puede llevar: es su nombre, o ya estaba elegido.
+    fn is_held_by_name(&self, i: usize, at: (f32, f32), p: &Parts, kit: &Kit) -> bool {
+        let (x, y) = self.inside(at, p, kit);
+        self.tab().pick.has(i) || browse_view::name_place(self, i, p, kit).contains(x, y)
+    }
+
     /// Se mueve el ratón con el botón apretado.
     pub fn moved(&mut self, at: (f32, f32), kit: &Kit) {
         let p = self.fit(kit);
         match self.grip.clone() {
             Grip::None => {}
-            Grip::Item { at: from, .. } if (at.0 - from.0).hypot(at.1 - from.1) <= NEAR => {}
-            Grip::Item { drags: true, .. } => {
+            Grip::Item { at: from, .. } | Grip::Right(from) if (at.0 - from.0).hypot(at.1 - from.1) <= NEAR => {}
+            Grip::Item { drags: true, .. } | Grip::Right(_) => {
                 self.let_go(kit);
                 if self.can(&Act::Copy)
                     && let Some(paths) = self.usable(kit.now)
@@ -307,6 +314,11 @@ impl Browse {
             }
             _ => {}
         }
+        self.catch_up(kit);
+    }
+
+    /// Atiende lo que haya llegado mientras la lista no podía cambiar.
+    pub(crate) fn catch_up(&mut self, kit: &Kit) {
         if let Some((turn, got)) = self.held.take() {
             self.read(turn, got, kit);
         }
@@ -343,9 +355,11 @@ impl Browse {
         }
     }
 
-    /// El botón derecho. Lo que esté debajo queda elegido. Devuelve qué menú sale.
+    /// Se aprieta el botón derecho. Lo que esté debajo queda elegido, y se lo puede llevar con [`Browse::moved`].
+    /// Devuelve qué menú sale si se suelta sin haberlo movido.
     pub fn aim(&mut self, on: &Act, at: (f32, f32), kit: &Kit) -> Option<Menu> {
         self.let_go(kit);
+        self.forget();
         if let Act::Field(field) = *on {
             if self.focus != Focus::Field(field) {
                 self.leave(kit);
@@ -360,8 +374,13 @@ impl Browse {
         Some(match on {
             Act::Item(_) | Act::List if self.tab().is_stale() => return None,
             Act::Item(i) => {
+                let p = self.fit(kit);
+                let drags = self.is_held_by_name(*i, at, &p, kit);
                 if !self.tab().pick.has(*i) {
                     self.choose().go(*i, false, false);
+                }
+                if drags {
+                    self.grip = Grip::Right(at);
                 }
                 Menu::Items
             }
@@ -541,12 +560,14 @@ mod tests {
         assert_eq!(twice(0.1, (0.0, 0.0), true, false), []);
         assert_eq!(twice(0.1, (0.0, 0.0), false, true), []);
         // Con el primero se han podido dejar otros elegidos: se abre solo ese.
-        d.keys("end");
-        d.now += 1.0;
-        d.click_at(on, true, false);
-        assert_eq!(d.says(), "dos [a*] [b]");
-        d.click_at(on, false, false);
-        assert_eq!(d.asks(), std::slice::from_ref(&open));
+        for (ctrl, shift) in [(true, false), (false, true)] {
+            d.keys("end");
+            d.now += 1.0;
+            d.click_at(on, ctrl, shift);
+            assert_eq!(d.says(), "dos [a*] [b]");
+            d.click_at(on, false, false);
+            assert_eq!(d.asks(), std::slice::from_ref(&open));
+        }
         // El tercero vuelve a ser el primero.
         d.now += 1.0;
         (0..3).for_each(|_| d.click_at(on, false, false));
@@ -618,6 +639,40 @@ mod tests {
         press(&mut d, (r.x + 2.0, r.y + 2.0));
         d.to((r.x + 10.0, r.y + 2.0));
         assert_eq!(d.asks(), [drag(&[r"C:\uno\c"])]);
+    }
+
+    /// Con el botón derecho se llevan igual, y al soltarlos se pregunta. Si el ratón no se mueve, sale su menú.
+    #[test]
+    fn se_llevan_con_el_boton_derecho() {
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        let aim = |d: &mut Desk, i, at| d.b.aim(&Act::Item(i), at, &d.kit());
+        let on = name(&mut d, 1);
+        assert_eq!(aim(&mut d, 1, on), Some(Menu::Items));
+        d.to((on.0 + 4.0, on.1));
+        assert_eq!((d.says(), d.asks()), ("a [b*] c".into(), vec![]));
+        d.to((on.0 + 3.0, on.1 + 3.0));
+        assert_eq!(d.asks(), [drag(&[r"C:\uno\b"])]);
+        d.to((on.0 + 50.0, on.1 + 50.0));
+        d.up();
+        assert_eq!((d.says(), d.asks()), ("a [b*] c".into(), vec![]));
+        // Los que estén elegidos, de cualquier sitio de su fila.
+        d.keys("home shift+down");
+        let on = rest(&mut d, 0);
+        aim(&mut d, 0, on);
+        d.to((on.0 - 5.0, on.1));
+        assert_eq!((d.asks(), d.says()), (vec![drag(&[r"C:\uno\a", r"C:\uno\b"])], "[a] [b*] c".into()));
+        // De lo que sobra de la fila de otro no se lleva nada, y tampoco sale un recuadro.
+        let on = rest(&mut d, 2);
+        assert_eq!(aim(&mut d, 2, on), Some(Menu::Items));
+        d.to((on.0 - 5.0, on.1 - 60.0));
+        d.up();
+        assert_eq!((d.says(), d.asks()), ("a b [c*]".into(), vec![]));
+        // Una vez suelto, el ratón ya no lleva nada.
+        let on = name(&mut d, 0);
+        aim(&mut d, 0, on);
+        d.up();
+        d.to((on.0 + 50.0, on.1));
+        assert_eq!(d.asks(), []);
     }
 
     #[test]
@@ -1221,6 +1276,8 @@ mod tests {
         press(&mut d, (r.x + 200.0, r.bottom() + 20.0));
         d.to((r.x + 180.0, r.y + 5.0));
         assert_eq!(d.b.aim(&Act::Item(2), (r.x + 180.0, r.y + 5.0), &d.kit()), Some(Menu::Items));
+        assert!(matches!(d.b.grip, Grip::Right(_)), "{:?}", d.b.grip);
+        d.up();
         d.to((r.x + 180.0, r.y - 100.0));
         assert_eq!((d.says(), &d.b.grip), ("a b [c*]".into(), &Grip::None));
         d.keys("home f2");

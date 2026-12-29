@@ -78,6 +78,8 @@ pub enum Act {
     Console(Option<String>),
     Weigh(Option<String>),
     Pin(String, bool),
+    /// Lo que se ha soltado con el botón derecho: moverlo, copiarlo o dejarlo estar.
+    Land(Option<bool>),
 
     // Elegir.
     All,
@@ -146,6 +148,8 @@ pub enum Menu {
     Folder,
     Columns,
     Field(Field),
+    /// Qué hacer con lo que se ha soltado.
+    Land,
 }
 
 /// Las teclas que se pueden decir con palabras.
@@ -377,6 +381,12 @@ impl Browse {
                 self.item("more", self.say("Más opciones", "More options"), Act::More),
             ],
             Menu::Field(field) => self.edits(*field),
+            Menu::Land => vec![
+                self.item("copy", self.say("Copiar aquí", "Copy here"), Act::Land(Some(false))),
+                self.item("", self.say("Mover aquí", "Move here"), Act::Land(Some(true))),
+                line(),
+                self.item("", self.say("Cancelar", "Cancel"), Act::Land(None)),
+            ],
         }
     }
 

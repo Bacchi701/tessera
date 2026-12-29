@@ -42,6 +42,8 @@ const APART: f32 = 11.0;
 /// Los títulos de las columnas, y lo mínimo que mide la del nombre.
 const HEADS: f32 = 30.0;
 pub(crate) const NAME: f32 = 180.0;
+/// Lo más ancho que es el nombre de lo que se lleva con el ratón.
+const NAMED: f32 = 220.0;
 const STATUS: f32 = 28.0;
 const BAR: f32 = 12.0;
 const GAP: f32 = 8.0;
@@ -454,6 +456,9 @@ fn list(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
         }
     }
     v.s.end_list(k.dim);
+    if b.is_aimed_here() {
+        v.s.edge(p.list.inset(1.0), ROUND, 1.0, [k.accent.faded(0.7); 4]);
+    }
     if let Some((text, cap)) = nothing(b, kit) {
         let wide = (p.list.w - 2.0 * GAP).min(SAYS);
         let mut y = p.list.y + (p.list.h * 0.3).round();
@@ -469,6 +474,15 @@ fn list(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
     bar(v, p.down, mark(&t.roll, &p.down, kit), Act::Bar);
 }
 
+/// Si es donde caería lo que lleva el ratón, se ve.
+fn aim(v: &mut Brush<Act>, b: &Browse, a: &Act, r: RectF) {
+    if b.is_aimed(a, &r) {
+        let accent = v.look.accent;
+        v.s.rect(r, ROUND, accent.faded(0.28));
+        v.s.edge(r, ROUND, 1.0, [accent.faded(0.7); 4]);
+    }
+}
+
 /// De qué es la imagen de uno.
 fn what(b: &Browse, i: usize) -> What {
     let t = b.tab();
@@ -478,6 +492,24 @@ fn what(b: &Browse, i: usize) -> What {
     let path = t.source().path().map_or_else(|| t.name(i).into(), |folder| route::join(folder, t.name(i)));
     let disk = || b.drives.iter().find(|d| route::is_same(&d.path, &path)).map(|d| What::Disk(d.disk));
     b.known(&path).map(What::Known).or_else(disk).unwrap_or(What::Folder)
+}
+
+/// El icono de uno, el que se pide con ese lado, puesto en un hueco.
+fn face(v: &mut Brush<Act>, b: &Browse, i: usize, side: f32, r: RectF, faint: f32, kit: &Kit) {
+    let (t, k) = (b.tab(), kit.look);
+    let n = t.shown.all[i];
+    let (item, kind, is_folder) = (t.list.at(n), t.list.kind(n), t.list.is_folder(n));
+    let own = Piece { folder: t.source().path(), name: t.name(i), what: what(b, i), item, kind, side };
+    if let Some(a) = kit.art.of(&own) {
+        return picture(v, &r, &a, faint, kit);
+    }
+    let name = match is_folder {
+        true if route::is_root(t.name(i)) => "disk",
+        true => "folder",
+        false => "file",
+    };
+    let color = if is_folder { k.accent } else { k.dim };
+    v.symbol(r, name, (r.w * 0.88).round(), color.faded(faint));
 }
 
 /// La imagen de uno, en píxeles enteros para que no se vea borrosa.
@@ -509,27 +541,14 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
     } else if is_home {
         v.s.rect(c.whole, ROUND, k.card);
     }
+    aim(v, b, &Act::Item(i), c.whole);
     v.click(c.whole, Act::Item(i));
     if is_lively && t.pick.focus() == Some(i) && !(t.pick.has(i) && t.pick.many() == 1) {
         v.s.edge(c.whole, ROUND, 1.0, [k.text.faded(0.4); 4]);
     }
     // Lo cortado y lo oculto, más apagados.
     let faint = if b.is_cut(i) || t.list.is_hidden(n) { 0.5 } else { 1.0 };
-    let own = Piece { folder: t.source().path(), name: t.name(i), what: what(b, i), item, kind, side: c.icon.w };
-    match kit.art.of(&own) {
-        Some(a) => picture(v, &c.icon, &a, faint, kit),
-        None => {
-            let name = if route::is_root(t.name(i)) && is_home {
-                "disk"
-            } else if is_folder {
-                "folder"
-            } else {
-                "file"
-            };
-            let color = if is_folder { k.accent } else { k.dim };
-            v.symbol(c.icon, name, (c.icon.w * 0.88).round(), color.faded(faint));
-        }
-    }
+    face(v, b, i, c.icon.w, c.icon, faint, kit);
     let (text, dim) = (k.text.faded(faint), k.dim.faded(faint));
     let mut name = c.name;
     let is_away = item.bits & AWAY != 0;
@@ -598,6 +617,34 @@ fn used(v: &mut Brush<Act>, r: RectF, part: f32) {
     v.s.rect(RectF { w: (r.w * part).clamp(r.h.min(r.w), r.w), ..r }, r.h / 2.0, color);
 }
 
+/// Lo que va junto al puntero mientras se llevan los elegidos: el icono y el nombre de uno de ellos y, si son más,
+/// cuántos. Devuelve también lo que mide, en puntos.
+pub fn parcel(b: &Browse, many: usize, kit: &Kit) -> (Scene, (f32, f32)) {
+    let (k, pick) = (kit.look, &b.tab().pick);
+    let mut v = Brush { look: k, measure: kit.measure, s: Scene::default(), acts: vec![] };
+    let Some(i) = pick.focus().filter(|i| pick.has(*i)).or_else(|| pick.all().next()) else { return (v.s, (0.0, 0.0)) };
+    // Con el que ya se tiene. A la mitad justa se ve bien.
+    let own = cell(b, i, 0.0).icon.w;
+    let side = if own > 48.0 { (own / 2.0).min(64.0) } else { own };
+    let (label, high) = (b.label(i), (side + 12.0).max(32.0));
+    let name = RectF::new(GAP + side + GAP, 0.0, v.wide(label, 13.0).min(NAMED), high);
+    let count = (many > 1).then(|| grouped(many, b.here.group));
+    let badge = count.as_ref().map(|t| {
+        let wide = (v.wide(t, 12.0) + 12.0).max(20.0);
+        RectF::new(name.right() + GAP, (high - 20.0) / 2.0, wide, 20.0)
+    });
+    let whole = RectF::new(0.0, 0.0, badge.map_or(name.right(), |r| r.right()) + GAP, high);
+    v.s.rect(whole, ROUND, k.background);
+    v.s.edge(whole, ROUND, 1.0, [k.text.faded(0.16); 4]);
+    face(&mut v, b, i, own, RectF::new(GAP, (high - side) / 2.0, side, side), 1.0, kit);
+    v.text(name, label, 13.0, k.text, Align::Left);
+    if let (Some(count), Some(r)) = (count, badge) {
+        v.s.rect(r, r.h / 2.0, k.accent.faded(0.28));
+        v.text(r, &count, 12.0, k.text, Align::Center);
+    }
+    (v.s, (whole.w, whole.h))
+}
+
 /// Los títulos de las columnas.
 fn heads(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
     if p.heads.h == 0.0 {
@@ -638,6 +685,7 @@ fn side(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
         if is_here {
             v.s.rect(r, ROUND, k.text.faded(0.1));
         }
+        aim(v, b, &spot.act, r);
         v.click(r, spot.act.clone());
         if b.front && b.focus == Focus::Side(n) {
             v.s.edge(r, ROUND, 1.0, [k.text.faded(0.4); 4]);
@@ -673,6 +721,7 @@ fn head(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
         if is_shown {
             v.s.rect(r, ROUND, k.text.faded(0.1));
         }
+        aim(v, b, &Act::Tab(id), r);
         v.click(r, Act::Tab(id));
         let room = r.w - TAB;
         // Mientras se abre o se cierra no cabe nada.
@@ -784,6 +833,7 @@ fn trail(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
     for (place, name, wide) in all.into_iter().skip(gone) {
         next(v, &mut x);
         let own = RectF::new(x, r.y, wide, r.h);
+        aim(v, b, &Act::To(place.clone()), own);
         v.click(own, Act::To(place));
         v.text(own, &name, 13.0, k.text, Align::Center);
         x = own.right();
@@ -1519,6 +1569,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Junto al puntero van el icono y el nombre de uno de ellos y, si son más, cuántos son.
+    #[test]
+    fn lo_que_se_lleva_el_raton() {
+        let mut d = full();
+        d.art = &All;
+        /// Lo que se lee, dónde va la imagen, cuál es, y lo que mide todo.
+        fn see(d: &Desk, many: usize) -> (Vec<String>, RectF, u64, (f32, f32)) {
+            let (s, size) = parcel(&d.b, many, &d.kit());
+            let whole = RectF::new(0.0, 0.0, size.0, size.1);
+            // No se sale nada, ni se puede pulsar.
+            let is_in = |r: RectF| r.common(&whole) == Some(r);
+            let spare = |o: &Op| if matches!(o, Op::Text { .. }) { 4.0 } else { 1.0 };
+            assert!(s.ops.iter().all(|o| is_in(o.bounds().inset(spare(o)))) && s.hits.is_empty(), "{:?}", s.ops);
+            assert!(matches!(&s.ops[0], Op::Rect { rect, color, .. } if *rect == whole && *color == d.look.background));
+            let image = |o: &Op| if let Op::Image { rect, image, .. } = o { Some((*rect, *image)) } else { None };
+            let (at, image) = s.ops.iter().find_map(image).unwrap();
+            let words = read(&s).0;
+            // Uno detrás de otro, sin tocarse.
+            let places: Vec<_> = [at].into_iter().chain(words.iter().map(|w| w.at)).collect();
+            assert!(places.windows(2).all(|w| w[0].right() + 4.0 <= w[1].x), "{places:?}");
+            (words.into_iter().map(|w| w.text).collect(), at, image, size)
+        }
+        d.click(Act::Item(2));
+        let (words, at, image, size) = see(&d, 1);
+        assert_eq!((words.as_slice(), image, size.1), (&["acta.docx".to_string()][..], 31_016_009, 32.0));
+        assert_eq!(at, RectF::new(GAP, 8.0, SMALL, SMALL));
+        // Con más de uno, cuántos.
+        d.key("ctrl+a");
+        let (words, _, _, more) = see(&d, 12_345);
+        assert_eq!(words, ["acta.docx", "12.345"]);
+        assert!(more.0 > size.0 && more.1 == size.1);
+        // Si en el que se está no va, el primero.
+        d.click(Act::Item(0));
+        d.keys("ctrl+down ctrl+down");
+        assert_eq!(see(&d, 1).0, ["Facturas"]);
+        // Un nombre largo se corta.
+        d.click(Act::Item(5));
+        let (words, _, _, (wide, _)) = see(&d, 3);
+        assert!(words[0].starts_with("un nombre") && (NAMED..NAMED + 100.0).contains(&wide), "{wide}");
+        // Las grandes, a la mitad o menos, y no más de lo que hace falta para reconocerlas.
+        for (side, own) in [(48, 48.0), (96, 48.0), (128, 64.0), (256, 64.0)] {
+            d.act(Act::View(View::Icons(side)));
+            let (_, at, image, size) = see(&d, 2);
+            assert_eq!((at, size.1), (RectF::new(GAP, 6.0, own, own), own + 12.0), "{side}");
+            assert_eq!(image / 1000 % 1000, side as u64, "la que ya se tiene");
+        }
+        // En el inicio.
+        d.go("");
+        d.click(Act::Item(0));
+        assert_eq!(see(&d, 1).1.w, LARGE);
+        // Sin ninguno no hay nada que enseñar.
+        d.b.choose().none();
+        assert_eq!(parcel(&d.b, 1, &d.kit()).0.ops.len(), 0);
     }
 
     /// Por muchos que haya, cuesta lo mismo.

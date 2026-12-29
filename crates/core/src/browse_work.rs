@@ -19,13 +19,15 @@ pub enum No {
 
 /// Un encargo que se está haciendo.
 pub(crate) struct Work {
-    id: u64,
+    pub id: u64,
     /// La pestaña en la que se ha pedido, y las veces que se había elegido algo en ella.
     tab: u64,
     picks: u64,
     /// Lo que se lleva de donde está, y lo que crea.
     away: HashSet<String>,
     makes: Option<String>,
+    /// Si es de algo que se ha soltado, el número que se le ha dado.
+    pub land: Option<u64>,
 }
 
 /// Un nombre que se ha cambiado, mientras no se vuelva a leer la carpeta.
@@ -49,7 +51,7 @@ impl Browse {
 
     fn run(&mut self, id: u64, job: Job) {
         let t = self.tab();
-        let mut work = Work { id, tab: t.id, picks: t.picks, away: HashSet::new(), makes: None };
+        let mut work = Work { id, tab: t.id, picks: t.picks, away: HashSet::new(), makes: None, land: None };
         match &job {
             Job::Bin(paths) | Job::Erase(paths) | Job::Move { paths, .. } => {
                 work.away = paths.iter().map(|p| route::key(p)).collect();
@@ -70,9 +72,14 @@ impl Browse {
 
     /// Manda lo elegido a la Papelera o, con `erase`, lo borra para siempre.
     pub(crate) fn toss(&mut self, erase: bool, kit: &Kit) {
-        let Some(mut paths) = self.usable(kit.now) else { return };
+        if let Some(paths) = self.usable(kit.now) {
+            self.throw(paths, erase, kit.now);
+        }
+    }
+
+    pub(crate) fn throw(&mut self, mut paths: Vec<String>, erase: bool, now: f64) -> Option<u64> {
         paths.retain(|p| !self.is_going(p));
-        self.start(if erase { Job::Erase(paths) } else { Job::Bin(paths) }, kit.now);
+        self.start(if erase { Job::Erase(paths) } else { Job::Bin(paths) }, now)
     }
 
     /// Lleva unos archivos a una carpeta: los que se pegan y los que se sueltan en ella. Devuelve el número del

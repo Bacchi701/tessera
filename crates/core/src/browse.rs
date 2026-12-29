@@ -3,6 +3,7 @@
 //! [`Browse::asks`].
 
 use crate::album::{Disk, What};
+use crate::browse_drag::{Landed, Over};
 use crate::browse_hand::{Grip, Taps};
 use crate::browse_menu::{self, Act, Field, Menu};
 use crate::browse_prefs::{Known, Prefs, Usual, zoom};
@@ -37,6 +38,8 @@ const NOTE: f64 = 6.0;
 const REST: f64 = 5.0;
 /// Lo que tarda una pestaña en llegar a su sitio, en segundos.
 pub(crate) const SLIDE: f32 = 0.2;
+/// Como llama Windows a la Papelera.
+pub(crate) const BIN: &str = "shell:RecycleBinFolder";
 
 /// Algo de lo que hace falta una imagen.
 #[derive(Clone, Copy)]
@@ -259,6 +262,10 @@ pub struct Browse {
     letters: Letters,
     pub(crate) grip: Grip,
     pub(crate) taps: Taps,
+    /// Lo que otro programa, o este mismo, lleva por encima de la ventana.
+    pub(crate) over: Option<Over>,
+    /// Lo que se acaba de soltar, si hay que preguntar qué se hace con ello.
+    pub(crate) landed: Option<Landed>,
     /// Lo que ha girado la rueda con Ctrl sin llegar a un paso.
     pub(crate) turned: f32,
     /// El último número que se ha dado.
@@ -278,7 +285,7 @@ pub struct Browse {
     pub(crate) born: Option<String>,
     /// Los nombres que se han cambiado y aún no se han vuelto a leer.
     pub(crate) renamed: Vec<Renamed>,
-    /// Lo que ha llegado mientras el ratón tenía algo cogido.
+    /// Lo que ha llegado mientras el ratón tenía algo cogido o llevaba algo.
     pub(crate) held: Option<(u64, Result<Contents, Trouble>)>,
     /// Cuándo se hizo algo por última vez.
     pub(crate) awake: f64,
@@ -395,6 +402,8 @@ impl Browse {
             letters: Letters::default(),
             grip: Grip::None,
             taps: Taps::default(),
+            over: None,
+            landed: None,
             turned: 0.0,
             last: 0,
             drives: vec![],
@@ -452,7 +461,7 @@ impl Browse {
         self.prefs.show(self.here.show)
     }
 
-    fn number(&mut self) -> u64 {
+    pub(crate) fn number(&mut self) -> u64 {
         self.last += 1;
         self.last
     }
@@ -560,7 +569,7 @@ impl Browse {
         let windows = |icon, es, en, what: &str| spot(icon, self.say(es, en).into(), Act::Windows(what.into()));
         all.extend([
             windows("network", "Red", "Network", "shell:NetworkPlacesFolder"),
-            windows("delete", "Papelera", "Recycle Bin", "shell:RecycleBinFolder"),
+            windows("delete", "Papelera", "Recycle Bin", BIN),
         ]);
         [first, second].iter().for_each(|i| all[*i].line = true);
         all
@@ -713,8 +722,8 @@ impl Browse {
     /// Lo que se ha leído, o por qué no se ha podido.
     pub fn read(&mut self, turn: u64, got: Result<Contents, Trouble>, kit: &Kit) {
         let Some(i) = self.tabs.iter().position(|t| t.turn == turn) else { return };
-        if self.grip.holds_list() && i == self.at {
-            // Mientras se eligen o se cogen con el ratón, no se mueven de su sitio.
+        if (self.grip.holds_list() || self.over.is_some() && !self.tab().is_stale()) && i == self.at {
+            // Mientras se eligen o se llevan con el ratón, no se mueven de su sitio.
             return self.held = Some((turn, got));
         }
         if let Ok(got) = &got {
@@ -841,12 +850,16 @@ impl Browse {
             All | Unpick | Invert => is_ready,
             View(_) | Zoom(_) | Sort(_) | Rising(_) | Group(_) | Same => inside,
             Column(_) => is_folder,
+            Land(Some(moves)) => self.landed.as_ref().is_some_and(|l| l.can(*moves)),
             _ => true,
         }
     }
 
     pub fn act(&mut self, a: Act, kit: &Kit) {
         self.awake = kit.now;
+        if !matches!(a, Act::Land(_)) {
+            self.forget();
+        }
         match (self.focus, &a) {
             (Focus::Field(_), a) if is_of_text(a) => return self.act_on_text(a, kit),
             // Lo que se acaba de pedir se puede deshacer aunque no haya acabado.
@@ -1024,6 +1037,7 @@ impl Browse {
 
             Act::Menu(m) => self.asks.push(Ask::Menu(m)),
             Act::Hush => self.note = None,
+            Act::Land(how) => self.settle_landed(how, kit),
             Act::Hint(i) => {
                 let hint = self.going.as_ref().and_then(|g| g.hints.get(i).cloned());
                 if let Some(path) = hint {
@@ -1176,8 +1190,9 @@ impl Browse {
     /// Lo que se mueve en un cuadro. Devuelve si aún queda.
     pub fn step(&mut self, kit: &Kit) -> bool {
         self.go_back(kit.now);
+        self.spring(kit);
         let p = self.fit(kit);
-        let mut goes_on = self.stretch(&p, kit);
+        let mut goes_on = self.stretch(&p, kit) | self.drift(&p, kit);
         self.lay_tabs(&p, kit);
         let mut roll = |r: &mut Roll| goes_on |= r.step(kit.now, kit.scale).is_some_and(|s| s.1);
         roll(&mut self.side_roll);
@@ -1209,7 +1224,7 @@ impl Browse {
         let blinks = self.here.blink.filter(|_| self.has_caret() && long < REST);
         let blink = blinks.map(|b| self.awake + (((long / b).floor() + 1.0) * b).min(REST));
         let undo = self.deeds.due().filter(|t| *t > now);
-        let all = [blink, self.tab().due(now), self.note.as_ref().map(|n| n.until), undo];
+        let all = [blink, self.tab().due(now), self.note.as_ref().map(|n| n.until), undo, self.due_over(now)];
         all.into_iter().flatten().min_by(f64::total_cmp)
     }
 
@@ -1545,6 +1560,7 @@ impl Browse {
 
     /// Se pulsa una tecla. Las letras llegan después, en [`Browse::write`].
     pub fn key(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool, kit: &Kit) {
+        self.forget();
         let is_own = !alt
             && match self.focus {
                 Focus::Field(field) => self.key_in_field(field, vk, ctrl, shift, kit),
@@ -1706,6 +1722,7 @@ pub(crate) mod tests {
     use crate::browse_prefs::tests::known;
     use crate::command::Command;
     use crate::deeds::Outcome;
+    use crate::drag::{Held, Load};
     use crate::folder::tests::{clock, file, key, named};
     use crate::folder::{HIDDEN, SYSTEM};
     use crate::keys;
@@ -1997,7 +2014,7 @@ pub(crate) mod tests {
         }
 
         /// Hace uno de los encargos que esperan o, con `why`, dice que no se puede poner ese nombre.
-        fn end_one(&mut self, which: usize, why: Option<No>) {
+        pub fn end_one(&mut self, which: usize, why: Option<No>) {
             let (id, job) = self.pending.remove(which).unwrap();
             let refuses = std::mem::take(&mut self.refuses) || why.is_some();
             let why = why.or(Some(No::Name)).filter(|_| refuses && job.new_name().is_some());
@@ -3325,6 +3342,23 @@ pub(crate) mod tests {
         assert_eq!(d.says(), "b c [y*] z");
     }
 
+    /// Se le está cambiando otra vez cuando llega la lista con los nombres nuevos: se le sigue a él, y no a otro.
+    #[test]
+    fn a_cada_uno_se_le_sigue_por_su_nombre() {
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        d.slow = true;
+        d.keys("home f2");
+        d.write("x");
+        d.keys("enter down f2");
+        d.write("y");
+        d.keys("enter f2");
+        assert_eq!(d.field(Field::Name), "[y]");
+        d.arrive();
+        assert_eq!((d.field(Field::Name), d.says()), ("[y]".into(), "c x [y*]".into()));
+        d.key("tab");
+        assert_eq!((d.field(Field::Name), d.b.focus), ("-".into(), Focus::List));
+    }
+
     /// Mientras no se vuelve a leer la carpeta, lo que se pida de él va con el nombre nuevo.
     #[test]
     fn lo_que_se_pide_de_uno_recien_cambiado() {
@@ -4455,6 +4489,8 @@ pub(crate) mod tests {
         held: bool,
         /// Cómo se llamaba lo que se ha cambiado de nombre. En otra pestaña puede seguir con el de antes.
         old: Vec<String>,
+        /// Los números de lo que se ha soltado.
+        landed: Vec<u64>,
         /// Lo que se ha ido haciendo, para contarlo si algo falla.
         log: Vec<String>,
     }
@@ -4485,7 +4521,8 @@ pub(crate) mod tests {
             d.recent = vec![r"C:\a\1.txt".into(), r"C:\a\b\3.jpg".into()];
             d.moves = seed.is_multiple_of(3);
             d.arrive();
-            Self { d, dice: Dice::new(seed), held: false, old: vec![], log: vec![format!("vuelta {seed}")] }
+            let log = vec![format!("vuelta {seed}")];
+            Self { d, dice: Dice::new(seed), held: false, old: vec![], landed: vec![], log }
         }
 
         fn of<T: Clone>(&mut self, all: &[T]) -> T {
@@ -4598,7 +4635,7 @@ pub(crate) mod tests {
                 "ctrl+backspace",
                 "ctrl+shift+c",
             ];
-            match self.dice.below(100) {
+            match self.dice.below(110) {
                 0..28 => {
                     let key = self.of(&KEYS);
                     self.log.push(format!("tecla {key}"));
@@ -4613,9 +4650,17 @@ pub(crate) mod tests {
                 66..74 => {
                     let at = self.point();
                     let Some(on) = self.d.on(at) else { return };
-                    let menu = if self.is(4) { self.d.b.aim_here() } else { self.d.b.aim(&on, at, &self.d.kit()) };
+                    let is_key = self.is(4);
+                    let menu = if is_key { self.d.b.aim_here() } else { self.d.b.aim(&on, at, &self.d.kit()) };
                     self.log.push(format!("botón derecho en {on:?}: {menu:?}"));
                     self.d.serve();
+                    if !is_key {
+                        if self.is(3) {
+                            self.log.push("no suelta".into());
+                            return self.held = true;
+                        }
+                        self.d.up();
+                    }
                     self.choose(menu);
                 }
                 74..78 => {
@@ -4668,6 +4713,7 @@ pub(crate) mod tests {
                     self.d.b.set_drives(all);
                     self.d.serve();
                 }
+                100.. => self.carry(),
                 _ => match self.dice.below(3) {
                     0 => {
                         self.log.push("lo próximo no se podrá".into());
@@ -4727,6 +4773,44 @@ pub(crate) mod tests {
                     None => self.d.up(),
                 }
             }
+        }
+
+        /// Trae unos archivos o, si ya los trae, pasa con ellos por la ventana, los suelta o se va.
+        fn carry(&mut self) {
+            let own: Vec<_> = self.d.files.keys().cloned().collect();
+            let Some(carried) = self.d.b.over.as_ref().map(|o| o.load.paths.clone()) else {
+                let paths = (0..1 + self.dice.below(3)).map(|_| self.of(&own)).collect();
+                let load = Load { paths, copies: !self.is(6), moves: !self.is(6), asks: self.is(3) };
+                return self.bring(load);
+            };
+            let at = self.point();
+            let (on, held) = (self.d.on(at), Held { ctrl: self.is(4), shift: self.is(4), alt: self.is(8) });
+            match self.dice.below(8) {
+                0 => {
+                    self.log.push("se van sin soltarlos".into());
+                    self.d.b.off(&self.d.kit());
+                }
+                1..4 => {
+                    // Al soltarlos pueden ser otros.
+                    let paths = if self.is(6) { vec![self.of(&own)] } else { carried };
+                    self.log.push(format!("suelta {paths:?} en {at:?}, {on:?}, con {held:?}"));
+                    let n = self.d.b.land(paths, on.as_ref(), at, held, &self.d.kit());
+                    self.landed.extend(n);
+                    if let Some(Ask::Do(_, Job::Move { paths, to } | Job::Copy { paths, to })) = self.d.b.asks.last() {
+                        assert!(!paths.iter().any(|p| route::is_in(to, p)), "{paths:?} en {to}");
+                    }
+                }
+                _ => {
+                    let fate = self.d.b.over(on.as_ref(), at, held, &self.d.kit());
+                    self.log.push(format!("los pasa por {at:?}, {on:?}, con {held:?}: {fate:?}"));
+                }
+            }
+            self.d.serve();
+        }
+
+        fn bring(&mut self, load: Load) {
+            self.log.push(format!("trae {load:?}"));
+            self.d.b.enter(load);
         }
 
         /// Elige una cosa de un menú, o de los que salen de él.
@@ -4810,6 +4894,8 @@ pub(crate) mod tests {
         fn calm(&mut self) {
             self.log.push("calma".into());
             self.d.up();
+            self.d.b.off(&self.d.kit());
+            self.d.b.forget();
             (self.held, self.d.slow, self.d.frozen) = (false, false, false);
             while !self.d.pending.is_empty() {
                 self.d.finish();
@@ -4822,6 +4908,7 @@ pub(crate) mod tests {
             assert_eq!(b.due(self.d.now), None);
             let t = b.tab();
             assert!(b.works.is_empty() && !b.renamed.iter().any(|r| r.tab == t.id || r.work.is_some()));
+            assert!(!self.landed.iter().any(|n| b.is_landing(*n)));
             assert!(!t.is_stale(), "{:?} y se ve {:?}", t.place, t.source());
             let Some(path) = t.place.path() else { return };
             let why = self.d.broken.iter().find(|b| route::is_same(b.0, path)).map(|b| b.1.clone());
@@ -4877,10 +4964,14 @@ pub(crate) mod tests {
                             m.d.b.cut(&m.d.kit());
                             m.d.serve();
                         }
-                        // Lo que se lleva con el ratón se suelta en otro programa.
-                        Ask::Drag { .. } => {
+                        // Lo que se lleva con el ratón puede no salir de la ventana.
+                        Ask::Drag { paths, moves } => {
                             m.held = false;
                             m.d.up();
+                            if m.is(2) {
+                                let asks = m.is(3);
+                                m.bring(Load { paths, copies: true, moves, asks });
+                            }
                         }
                         _ => {}
                     }
