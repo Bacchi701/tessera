@@ -699,6 +699,13 @@ impl Surface {
         }
     }
 
+    /// Se empieza a mover o a estirar con el ratón, o se suelta.
+    pub fn drag(&self, on: bool) {
+        if let Some(p) = &self.pane {
+            p.drag(on);
+        }
+    }
+
     /// Suelta el lienzo mientras no se ve.
     pub fn sleep(&mut self) {
         self.canvas = None;

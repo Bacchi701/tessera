@@ -900,10 +900,13 @@ impl Window {
 
     fn on_other(&mut self, event: u32, h: HWND) {
         match event {
-            EVENT_SYSTEM_MOVESIZESTART => {
-                self.dragged = Some(Hook::new(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, Some(h)));
+            EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND => {
+                let of = (event == EVENT_SYSTEM_MOVESIZESTART).then_some(h);
+                let hook = |h| Hook::new(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, Some(h));
+                self.dragged = of.map(hook);
+                // Si falla, se ve al mirar.
+                let _ = self.glazier.glass.as_ref().map(|g| g.drag(of));
             }
-            EVENT_SYSTEM_MOVESIZEEND => self.dragged = None,
             EVENT_OBJECT_LOCATIONCHANGE if self.glazier.glass.as_ref().is_none_or(|g| g.moved(h).is_ok()) => return,
             _ => {}
         }
@@ -960,7 +963,12 @@ impl Window {
         let now = self.now();
         let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
         match msg {
-            WM_WINDOWPOSCHANGED | WM_SHOWWINDOW | WM_SIZE | WM_EXITSIZEMOVE => self.settle(p),
+            WM_WINDOWPOSCHANGED | WM_SHOWWINDOW | WM_SIZE => self.settle(p),
+            WM_ENTERSIZEMOVE => self.surface.drag(true),
+            WM_EXITSIZEMOVE => {
+                self.settle(p);
+                self.surface.drag(false);
+            }
             WM_DPICHANGED => {
                 self.surface.scale = (wp & 0xFFFF) as f32 / 96.0;
                 set_min(&self.options, self.surface.scale);
@@ -1161,6 +1169,8 @@ impl Window {
                 v["glass"] = self.glazier.glass.as_ref().map(|g| format!("{:?}", g.style.kind)).into();
                 v["paints"] = self.paints.into();
                 v["glances"] = self.glances.into();
+                let (calm, asked) = self.glazier.glass.as_ref().map(|g| g.state()).unwrap_or_default();
+                (v["calm"], v["asked"]) = (calm.into(), asked.into());
                 // Los elementos de todos los niveles, seguidos.
                 let mut items = vec![];
                 for (level, l) in self.menu.iter().enumerate() {
@@ -1418,7 +1428,15 @@ impl Hook {
     fn new(first: u32, last: u32, of: Option<HWND>) -> Self {
         unsafe extern "system" fn on_event(_: HWINEVENTHOOK, e: u32, h: HWND, object: i32, child: i32, _: u32, _: u32) {
             if object == OBJID_WINDOW.0 && child == 0 && !h.is_invalid() {
-                QUEUE.with(|q| q.borrow_mut().push_back((0, WM_OTHER, e as usize, win::id(h))));
+                let is_move = |e: &Event| (e.1, e.2) == (WM_OTHER, EVENT_OBJECT_LOCATIONCHANGE as usize);
+                let e = (0, WM_OTHER, e as usize, win::id(h));
+                QUEUE.with(|q| {
+                    let mut q = q.borrow_mut();
+                    // Dónde está se mira al atenderlo: con el que ya espera basta.
+                    if !is_move(&e) || !q.iter().rev().take_while(|o| is_move(o)).any(|o| *o == e) {
+                        q.push_back(e);
+                    }
+                });
             }
         }
         let (mut pid, how) = (0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
