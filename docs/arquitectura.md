@@ -97,6 +97,9 @@ uno dormido, de menos de 1 MB.
     ventana lo hacía 55. Al soltarla se mira una vez y vuelve el claro. Por lo mismo ningún
     vidrio enseña el de otro programa: calcularía también los que ese tiene debajo. Lo
     comprueba `tests/vidrio_al_arrastrar.rs`.
+  - Un panel o un menú que se abre se desliza hasta su sitio, y desde el primer cuadro su vidrio
+    enseña lo que tendrá detrás al quedarse quieto. Si siguiera al panel, el compositor
+    tendría que calcular la lente entera en cada cuadro, justo cuando más trabajo hay.
   - Los programas propios (`frame.rs`) solo le piden a Windows que avise de la ventana que pasa
     delante y de la que se arrastra. De la que se abre por detrás o se cierra ella sola no se
     enteran, y por eso miran de vez en cuando: al segundo de un cambio y, mientras todo siga
@@ -131,6 +134,10 @@ uno dormido, de menos de 1 MB.
     pero sin degradados, que piden cargarlo entero.
   - A cambio, los lectores de pantalla no leen lo que se dibuja así. Es algo pendiente.
 - **Memoria.** Cada panel carga lo suyo al abrirse y lo suelta entero al cerrarse.
+- **Arrancar.** `tessera.exe` se arranca muchas veces, con cada programa que se abre y con el
+  centro de control. Por eso las bibliotecas de Windows se cargan la primera vez que se usan y no
+  todas al empezar, que costaba doce milésimas de segundo de procesador cada vez. La lista está en
+  `build.rs`, y `tests/bibliotecas.rs` falla si se queda alguna fuera.
 - **Juegos.** Con una ventana a pantalla completa se detienen temporizadores,
   dibujo y animaciones, y se oculta la barra de ese monitor con su vidrio. También con la
   sesión bloqueada o la pantalla apagada. El ahorro de batería quita las animaciones.
@@ -177,6 +184,8 @@ puede necesitar décimas de segundo para decir su brillo.
 - **Sin esperas.** El panel sale en el acto, con lo que se sabía la última vez, y lo que falta llega
   después. Lo que pides se ve hecho antes de que Windows conteste. Si Windows no quiere hacerlo, el panel
   lo dice; si en cinco segundos no contesta, vuelve a verse como estaba.
+- **El uso del procesador** no cuenta lo que cuesta abrir el panel (`core/cpu.rs`). Al principio se ve la
+  media desde la última vez que cambiaste de ventana, y lo que se lee en el primer medio segundo no se usa.
 - **Lo que Windows avisa no se vuelve a preguntar**: el sonido, la red, el Wi-Fi y el Bluetooth. Del modo
   de energía y de la luz nocturna no avisa, y se miran cada dos segundos, solo con el panel abierto.
 - **Lo que suena** (`center/media.rs`) avisa, pero también se mira cada dos segundos. Si se reinicia el
@@ -216,7 +225,13 @@ de Tessera solo con el reemplazo puesto.
   Windows reutiliza los números.
 - **Cifras.** El procesador, sobre todo el equipo, como el de Windows. El disco suma lo que
   cada proceso lee y escribe, también lo que sale de la memoria, y puede dar más que el de
-  Windows. En la tarjeta gráfica cuenta su motor más ocupado.
+  Windows. En la tarjeta gráfica cuenta su motor más ocupado. La lista sale enseguida, con
+  una raya en lo que aún no se ha medido: lo que se lee en el primer medio segundo no se
+  usa, porque contaría lo que cuesta abrir la ventana.
+- **Nombres.** Cómo se llama un programa lo dice su archivo, y abrir uno por uno los de todos
+  los procesos era la cuarta parte de lo que costaba abrir la ventana. Se recuerdan de una
+  vez para otra en `nombres.json`, con el tamaño y la fecha de cada archivo: si algo de eso
+  cambia, se vuelve a leer. La ruta se le pregunta a Windows sin abrir el proceso.
 - **De quién es cada proceso** (`owners.rs`). Se le pregunta una sola vez. Sin permisos de
   administrador algunos no contestan: entonces lo dice el servicio que corre en él o, en los
   de Windows que usan siempre la misma cuenta, su nombre. Si no se sabe, sale una raya.
@@ -401,11 +416,14 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
   confirmación. El puente está en la misma carpeta. Abierto como administrador solo abre el
   programa de Windows: no pregunta a Tessera ni lee nada que otro programa pueda cambiar.
 - **DLL solo del sistema.** El ejecutable no busca bibliotecas en su propia carpeta,
-  así que un archivo dejado en Descargas no puede colarse.
+  así que un archivo dejado en Descargas no puede colarse. Para las que se cargan más tarde lo
+  dice la primera línea del programa, y `tests/bibliotecas.rs` lo prueba en una carpeta llena de
+  archivos que se llaman como ellas.
 - **Sin red.** No se conecta a internet ni envía datos: buscar en la web abre tu
   navegador. El registro local no guarda títulos de ventanas. Cuántas veces abres cada
   programa se anota solo en tu equipo, en `usos.json`, para ordenar el inicio; lo que
-  apunta Windows se lee al abrirlo y no se guarda.
+  apunta Windows se lee al abrirlo y no se guarda. También se queda en tu equipo
+  `nombres.json`: qué programas ha visto en marcha el Administrador de tareas y cómo se llaman.
 - **Lo que buscas.** Se pregunta al índice de Windows, en el mismo equipo. Va al proceso que
   busca por su entrada y no por la línea de órdenes, que cualquier programa puede leer, y no se
   escribe en ningún sitio. Si algo no se puede abrir, el registro dice qué clase de archivo era
