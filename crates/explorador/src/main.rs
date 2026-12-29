@@ -2,6 +2,8 @@
 //! archivos no salen del equipo ni quedan en el registro, y mirar una carpeta no hace nada con lo que hay en ella.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+#[cfg(all(windows, test))]
+mod bag;
 #[cfg(windows)]
 mod doer;
 #[cfg(windows)]
@@ -15,6 +17,8 @@ mod items;
 #[cfg(windows)]
 mod links;
 #[cfg(windows)]
+mod loose;
+#[cfg(windows)]
 mod names;
 #[cfg(windows)]
 mod pictures;
@@ -26,6 +30,8 @@ mod portraits;
 mod quick;
 #[cfg(windows)]
 mod reader;
+#[cfg(windows)]
+mod shell;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
@@ -44,6 +50,7 @@ fn main() {
     match args.first().map(String::as_str) {
         Some(portraits::ORDER) => return portraits::serve(),
         Some(doer::ORDER) => return doer::serve(),
+        Some(shell::ORDER) => return shell::serve(),
         _ => {}
     }
     if let Some((order, files)) = args.split_first()

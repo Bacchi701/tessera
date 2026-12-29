@@ -499,6 +499,29 @@ pub fn owner() -> windows::core::Result<HWND> {
     }
 }
 
+/// Atiende un momento las ventanas de este hilo, para uno de esos procesos que esperan a que Windows acabe. Devuelve
+/// si se ha pulsado alguna tecla.
+pub fn attend(ms: u32) -> bool {
+    let mut typed = false;
+    unsafe {
+        MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        let mut m = MSG::default();
+        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            typed |= m.message == WM_KEYDOWN && m.lParam.0 & (1 << 30) == 0;
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    typed
+}
+
+/// Este proceso enseña una ventana con su barra de título: un asistente, o algo que pregunta.
+pub fn is_open() -> bool {
+    let me = std::process::id();
+    let shown = |h| unsafe { IsWindowVisible(h) }.as_bool() && win::style(h).0.contains(WS_CAPTION);
+    win::top_level().into_iter().any(|h| win::pid(h) == me && shown(h))
+}
+
 /// Sigue delante hasta que lo abierto enseñe su ventana y se lo cede. Si terminara antes,
 /// Windows activaría lo que hubiera debajo y lo nuevo podría salir sin el teclado.
 fn hand_over(owner: HWND, program: u32) {

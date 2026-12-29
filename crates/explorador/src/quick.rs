@@ -37,7 +37,7 @@ pub fn run(job: Job, cloud: Option<&str>) -> Quick {
             Job::Put(all).tidy()
         }
         Job::Make { path, is_folder } => (!hand.make(&path, is_folder)).then_some(Job::Make { path, is_folder }),
-        Job::Copy { .. } | Job::Bin(_) | Job::Erase(_) => Some(job),
+        Job::Copy { .. } | Job::Bin(_) | Job::Erase(_) | Job::Take { .. } => Some(job),
     };
     leave_bin(&hand.out.steps);
     Quick { out: hand.out, rest, why: hand.why }
@@ -387,8 +387,10 @@ mod tests {
             assert_eq!(run(job, Some(&nube)), want, "{from} a {to}");
         }
         // Al llevar a otra parte una página o la carpeta de sus imágenes, la otra va con ella.
-        for name in [r"a\página.html", r"a\página_archivos"] {
-            let job = Job::Move { paths: p.all(&[name]), to: p.at("b") };
+        let page = |name| Job::Move { paths: p.all(&[name]), to: p.at("b") };
+        // Y lo que aún no es un archivo hay que pedírselo a quien lo trae, que puede tardar.
+        let loose = Job::Take { to: p.at("b"), moves: false, clip: None };
+        for job in [page(r"a\página.html"), page(r"a\página_archivos"), loose] {
             assert_eq!(run(job.clone(), None), Quick { out: Outcome::default(), rest: Some(job), why: None });
         }
         assert_eq!(p.tree(), before);

@@ -158,11 +158,16 @@ impl Question {
             found = all.find(|h| kinds.contains(&win::class(*h).as_str()) && win::title(*h) == title).map(id);
             found.is_some_and(|h| front() == h)
         });
+        Self::of(found.unwrap())
+    }
+
+    /// La que hay en esa ventana.
+    pub fn of(window: isize) -> Self {
         let uia = unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap()
         };
-        Self { window: found.unwrap(), uia }
+        Self { window, uia }
     }
 
     /// Lo que se lee en ella, y dónde.

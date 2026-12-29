@@ -109,10 +109,11 @@ impl Over {
     /// Si ahí se puede copiar, y si se puede mover.
     fn ways(&self, goal: &Goal) -> (bool, bool) {
         let (l, a) = (&self.load, &self.about);
-        if l.paths.is_empty() || a.has_root {
-            return (false, false);
-        }
         match goal {
+            Goal::Bin if l.is_loose => (false, false),
+            // Quien los trae no se los quita después: solo se mueven si no hay otra manera.
+            _ if l.is_loose => (l.copies, l.moves && !l.copies),
+            _ if l.paths.is_empty() || a.has_root => (false, false),
             Goal::Bin => (false, l.moves && !a.has_binned),
             Goal::Here(to) | Goal::There(to) if a.holds(to) => (false, false),
             Goal::Here(to) | Goal::There(to) => (l.copies, l.moves && !self.is_there(to)),
@@ -296,7 +297,7 @@ impl Browse {
     pub fn land(&mut self, paths: Vec<String>, on: Option<&Act>, at: (f32, f32), held: Held, kit: &Kit) -> Option<u64> {
         let o = self.over.as_mut()?;
         if o.load.paths != paths {
-            (o.about, o.load.paths) = (About::new(&paths), paths);
+            (o.about, o.load.paths, o.load.is_loose) = (About::new(&paths), paths, false);
         }
         let fate = self.over(on, at, held, kit);
         let o = self.over.take()?;
@@ -313,13 +314,14 @@ impl Browse {
 
     /// Lleva lo que se ha soltado, si hay algo que llevar.
     fn send(&mut self, l: Landed, moves: bool, kit: &Kit) -> bool {
-        let (goal, paths) = (l.own.goal, l.own.load.paths);
+        let (goal, Load { paths, is_loose, .. }) = (l.own.goal, l.own.load);
         if matches!(goal, Some(Goal::Here(_))) {
             // Es como pulsar en la lista.
             self.leave(kit);
         }
         let work = match goal {
             Some(Goal::Bin) => self.throw(paths, false, kit.now),
+            Some(Goal::Here(to) | Goal::There(to)) if is_loose => self.bring_in(to, moves, None, kit),
             Some(Goal::Here(to) | Goal::There(to)) => self.drop_in(to, paths, moves, kit),
             None => None,
         };
@@ -393,7 +395,13 @@ mod tests {
     use crate::ui::{Op, RectF};
 
     fn load(paths: &[&str]) -> Load {
-        Load { paths: all(paths), copies: true, moves: true, asks: false }
+        Load { paths: all(paths), copies: true, moves: true, ..Load::default() }
+    }
+
+    /// Trae eso, que aún no son archivos: una imagen de una página, algo de dentro de un comprimido.
+    fn loose(d: &mut Desk, names: &[&str], copies: bool, moves: bool) {
+        d.loose = all(names);
+        d.b.enter(Load { is_loose: true, copies, moves, ..Load::default() });
     }
 
     fn held(keys: &str) -> Held {
@@ -656,6 +664,138 @@ mod tests {
         assert_eq!(drop_on(&mut d, &[r"C:\uno\dos\a.txt"], &Act::Item(0)), None);
         with(&mut d, &[r"C:\Temp\7z1"], &Act::Item(0), "");
         assert_eq!((drop_on(&mut d, &[], &Act::Item(0)), jobs(&mut d)), (None, vec![]));
+    }
+
+    // ---------------------------------------------------------------- lo que aún no es un archivo
+
+    #[test]
+    fn lo_que_aun_no_es_un_archivo() {
+        let mut d = Desk::new(r"C:\uno", "dos/ a.txt");
+        let cases = [
+            // Mejor copiarlo: quien lo trae no siempre lo da más de una vez.
+            ((true, true), ["Copiar en dos", "Copiar en dos", "no"]),
+            ((true, false), ["Copiar en dos", "Copiar en dos", "no"]),
+            // La Papelera de Windows solo deja sacarlo.
+            ((false, true), ["Mover a dos", "no", "Mover a dos"]),
+            ((false, false), ["no", "no", "no"]),
+        ];
+        for ((copies, moves), says) in cases {
+            loose(&mut d, &["foto.png"], copies, moves);
+            assert_eq!(["", "ctrl", "shift"].map(|k| on(&mut d, &Act::Item(0), k)), says, "{copies} {moves}");
+            assert_eq!(["alt", "ctrl+shift"].map(|k| on(&mut d, &Act::Item(0), k)), ["no"; 2]);
+            assert_eq!(on(&mut d, &trash(), ""), "no");
+        }
+        // Se llega a otra carpeta como con los demás.
+        loose(&mut d, &["foto.png"], true, false);
+        on(&mut d, &Act::Item(0), "");
+        d.wait(1.1);
+        assert_eq!((d.path(), over(&mut d, BELOW, "")), (r"C:\uno\dos".into(), "Copiar en dos".into()));
+        d.asks();
+        assert!(drop(&mut d, &[], BELOW, "").is_some());
+        let take = |to: &str, moves| Job::Take { to: to.into(), moves, clip: None };
+        assert_eq!(jobs(&mut d), [take(r"C:\uno\dos", false)]);
+        // Lo que ha llegado queda elegido, y se puede quitar.
+        assert_eq!((d.says(), d.told()), ("[foto.png*]".into(), "".into()));
+        d.key("ctrl+z");
+        assert_eq!((d.says(), d.told()), ("".into(), "Deshecho: copiar «foto.png» | Rehacer".into()));
+        d.key("ctrl+y");
+        assert_eq!(d.says(), "[foto.png*]");
+        // En otra se dice.
+        d.go(r"C:\uno");
+        loose(&mut d, &["b", "a.txt", "foto.png"], true, true);
+        on(&mut d, &Act::Item(0), "");
+        assert!(drop_on(&mut d, &[], &Act::Item(0)).is_some());
+        assert_eq!(d.told(), "Se han copiado 3 elementos en «dos» | Deshacer");
+        d.wait(7.0);
+        // Encima de uno que ya estaba no se puede volver atrás. Se deja de buscar, para que se vea.
+        d.key("ctrl+f");
+        d.write("dos");
+        assert_eq!(d.says(), "[dos*]");
+        loose(&mut d, &["a.txt"], true, true);
+        over(&mut d, BELOW, "");
+        assert!(drop(&mut d, &[], BELOW, "").is_some());
+        assert_eq!((d.says(), d.told(), d.b.tab().sought()), ("dos [a.txt*]".into(), "".into(), ""));
+        d.key("ctrl+z");
+        assert_eq!(d.told(), "Deshecho: copiar 3 elementos | Rehacer");
+    }
+
+    /// De la Papelera de Windows sale con su nombre, y al deshacerlo vuelve a ella.
+    #[test]
+    fn lo_que_sale_de_la_papelera_de_windows() {
+        let mut d = Desk::new(r"C:\uno", "dos/");
+        loose(&mut d, &["tres.txt"], false, true);
+        over(&mut d, BELOW, "");
+        assert!(drop(&mut d, &[], BELOW, "").is_some());
+        assert_eq!(d.says(), "dos [tres.txt*]");
+        d.asks();
+        d.key("ctrl+z");
+        assert_eq!(jobs(&mut d), [Job::Bin(all(&[r"C:\uno\tres.txt"]))]);
+        assert_eq!((d.says(), d.told()), ("dos*".into(), "Deshecho: mover «tres.txt» | Rehacer".into()));
+    }
+
+    /// Quien lo trae puede no darlo.
+    #[test]
+    fn lo_que_no_se_llega_a_traer() {
+        let mut d = Desk::new(r"C:\uno", "a.txt");
+        loose(&mut d, &["foto.png"], true, false);
+        over(&mut d, BELOW, "");
+        d.refuses = true;
+        assert!(drop(&mut d, &[], BELOW, "").is_some());
+        assert_eq!((d.says(), d.told()), ("a.txt".into(), "No se ha podido copiar «foto.png»".into()));
+        assert!(!d.b.can(&Act::Undo));
+        // Al final puede traer archivos de verdad.
+        d.add(r"C:\otra", "x");
+        loose(&mut d, &["foto.png"], true, false);
+        over(&mut d, BELOW, "");
+        d.asks();
+        drop(&mut d, &[r"C:\otra\x"], BELOW, "");
+        assert_eq!(jobs(&mut d), [Job::Copy { paths: all(&[r"C:\otra\x"]), to: r"C:\uno".into() }]);
+        // O al revés, y entonces no hay nada que traer.
+        d.b.enter(load(&[r"C:\otra\x"]));
+        over(&mut d, BELOW, "");
+        assert_eq!((drop(&mut d, &[], BELOW, ""), jobs(&mut d)), (None, vec![]));
+    }
+
+    #[test]
+    fn lo_que_aun_no_es_un_archivo_con_el_boton_derecho() {
+        let mut d = Desk::new(r"C:\uno", "a.txt");
+        for (moves, says) in [(false, "Copiar en uno"), (true, "Mover a uno")] {
+            loose(&mut d, &["foto.png"], !moves, moves);
+            d.b.over.as_mut().unwrap().load.asks = true;
+            assert_eq!(over(&mut d, BELOW, "alt"), says);
+            d.asks();
+            let n = drop(&mut d, &[], BELOW, "").unwrap();
+            assert_eq!(d.asks(), [Ask::Menu(Menu::Land)]);
+            let can = [Some(false), Some(true), None].map(|how| d.b.can(&Act::Land(how)));
+            assert_eq!(can, [!moves, moves, true]);
+            assert!(d.b.is_landing(n));
+            d.act(Act::Land(Some(moves)));
+            assert_eq!(jobs(&mut d), [Job::Take { to: r"C:\uno".into(), moves, clip: None }]);
+            assert_eq!((d.says(), d.b.is_landing(n)), ("a.txt [foto.png*]".into(), false));
+            d.key("ctrl+z");
+        }
+    }
+
+    /// En cuanto está todo en el disco, quien lo ha traído puede seguir con lo suyo aunque Windows aún pregunte.
+    #[test]
+    fn a_quien_lo_trae_se_le_suelta_antes() {
+        let mut d = Desk::new(r"C:\uno", "a.txt");
+        d.frozen = true;
+        let bring = |d: &mut Desk| {
+            loose(d, &["foto.png"], true, false);
+            over(d, BELOW, "");
+            drop(d, &[], BELOW, "").unwrap()
+        };
+        let both = [bring(&mut d), bring(&mut d)];
+        let lands = |d: &Desk| both.map(|n| d.b.is_landing(n));
+        let first = d.b.works[0].id;
+        d.b.taken(first);
+        assert_eq!(lands(&d), [false, true]);
+        d.b.taken(first + 99);
+        assert_eq!(lands(&d), [false, true]);
+        d.finish();
+        d.finish();
+        assert_eq!((lands(&d), d.says()), ([false; 2], "a.txt [foto.png*]".into()));
     }
 
     #[test]

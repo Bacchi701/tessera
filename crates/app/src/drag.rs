@@ -4,6 +4,9 @@
 //! Lo que llega pasa por los métodos de [`Program`](crate::frame::Program) que empiezan en
 //! [`enter`](crate::frame::Program::enter). Si es para moverlo lo mueve el programa: a quien lo trae nunca se le
 //! dice que lo borre. Y al revés: diga lo que diga quien lo reciba, aquí no se borra nada.
+//!
+//! Puede que aún no sean archivos: la imagen de una página, algo de un comprimido, algo de la Papelera. Entonces no
+//! hay rutas, y al soltarlo llega un [`Loose`].
 
 use crate::board::Picture;
 use crate::clipboard::{self, Block};
@@ -12,9 +15,11 @@ use std::cell::{OnceCell, RefCell};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+use tessera_core::deeds::is_binned;
 use tessera_core::drag::{Fate, Held, Load};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::System::Com::Marshal::CoMarshalInterface;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Ole::*;
@@ -42,13 +47,20 @@ static READERS: AtomicUsize = AtomicUsize::new(0);
 
 // -------------------------------------------------------------------- lo que se lleva
 
-fn shape(kind: u16) -> FORMATETC {
+/// Cómo se pide una de las clases de cosas que se pueden llevar, para tenerla en memoria.
+pub fn shape(kind: u16) -> FORMATETC {
     let (aspect, tymed) = (DVASPECT_CONTENT.0, TYMED_HGLOBAL.0 as u32);
     FORMATETC { cfFormat: kind, ptd: std::ptr::null_mut(), dwAspect: aspect, lindex: -1, tymed }
 }
 
-fn kind(name: PCWSTR) -> u16 {
+/// El número de una de esas clases, que las hay con nombre.
+pub fn kind(name: PCWSTR) -> u16 {
     unsafe { RegisterClipboardFormatW(name) as u16 }
+}
+
+/// Dice que lo lleva, aunque puede que aún no lo dé.
+pub fn has(data: &IDataObject, kind: u16) -> bool {
+    unsafe { data.QueryGetData(&shape(kind)) == S_OK }
 }
 
 /// Con esto a uno, quien lo trae pide que no se lea nada junto al puntero.
@@ -56,13 +68,18 @@ fn mute() -> u16 {
     kind(w!("DisableDragText"))
 }
 
-/// Un número que tenga apuntado.
-fn number(data: &IDataObject, kind: u16) -> Option<u32> {
+/// Lo que da de una clase, si está todo en memoria.
+pub fn block(data: &IDataObject, kind: u16) -> Option<Vec<u8>> {
     let mut m = unsafe { data.GetData(&shape(kind)) }.ok()?;
     let is_block = m.tymed == TYMED_HGLOBAL.0 as u32;
-    let n = is_block.then(|| clipboard::number_in(unsafe { m.u.hGlobal })).flatten();
+    let all = is_block.then(|| clipboard::bytes_in(unsafe { m.u.hGlobal }));
     unsafe { ReleaseStgMedium(&mut m) };
-    n
+    all
+}
+
+/// Un número que tenga apuntado.
+pub fn number(data: &IDataObject, kind: u16) -> Option<u32> {
+    block(data, kind)?.first_chunk().map(|n| u32::from_le_bytes(*n))
 }
 
 /// Le apunta algo. Dice si se ha podido, que hay quien no lo admite.
@@ -76,12 +93,24 @@ fn put(data: &IDataObject, kind: u16, bytes: &[u8]) -> bool {
 }
 
 /// Los archivos que lleva. Si es otra cosa, ninguno.
-fn files(data: &IDataObject) -> Vec<String> {
+pub fn files(data: &IDataObject) -> Vec<String> {
     let Ok(mut m) = (unsafe { data.GetData(&shape(CF_HDROP.0)) }) else { return vec![] };
     let is_list = m.tymed == TYMED_HGLOBAL.0 as u32;
     let all = if is_list { clipboard::files_of(HDROP(unsafe { m.u.hGlobal }.0)) } else { vec![] };
     unsafe { ReleaseStgMedium(&mut m) };
     all.into_iter().map(|p| copies::long(p).to_string_lossy().into_owned()).collect()
+}
+
+/// Los archivos que lleva, y si lo que lleva hay que sacarlo de donde está para que sea alguno.
+fn gist(data: &IDataObject) -> (Vec<String>, bool) {
+    let (paths, is_item) = (files(data), || has(data, kind(CFSTR_SHELLIDLIST)));
+    let is_loose = match paths.is_empty() {
+        // Los navegadores no dicen la ruta de lo que se descarga hasta que se ha descargado.
+        true => has(data, kind(CFSTR_FILEDESCRIPTORW)) || has(data, CF_HDROP.0) || is_item(),
+        // En la Papelera cada cosa está con otro nombre, y solo Windows sabe devolverle el suyo.
+        false => paths.iter().any(|p| is_binned(p)) && is_item(),
+    };
+    (if is_loose { vec![] } else { paths }, is_loose)
 }
 
 /// Cambia lo que se lee junto al puntero. Quien no lo admite se queda con el puntero de siempre.
@@ -117,11 +146,32 @@ struct Guest {
     data: IDataObject,
     /// Lo que se le va a contar al programa en cuanto pueda atenderlo.
     load: Option<Load>,
+    is_loose: bool,
     /// Lo que pasaría si se soltara donde está. Es lo que se lee junto al puntero.
     fate: Option<Fate>,
     /// Venía pidiendo que no se leyera nada. El Explorador de Windows lo pide para cuando se pasa por encima de él, y
     /// se va así a las demás ventanas.
     is_mute: bool,
+}
+
+/// Lo que se ha soltado y aún no es ningún archivo.
+pub struct Loose(pub IDataObject);
+
+impl Loose {
+    /// Para dárselo a otro proceso, que lo abre con `CoUnmarshalInterface`: puede tardar lo que tarde en descargarse.
+    pub fn pack(&self) -> Option<Vec<u8>> {
+        let own = unsafe { SHCreateMemStream(None) }?;
+        let (near, once) = (MSHCTX_LOCAL.0 as u32, MSHLFLAGS_NORMAL.0 as u32);
+        let mut long = 0;
+        unsafe {
+            CoMarshalInterface(&own, &IDataObject::IID, &self.0, near, None, once).ok()?;
+            own.Seek(0, STREAM_SEEK_CUR, Some(&mut long)).ok()?;
+            own.Seek(0, STREAM_SEEK_SET, None).ok()?;
+            let mut out = vec![0; long as usize];
+            own.Read(out.as_mut_ptr().cast(), long as u32, None).ok().ok()?;
+            Some(out)
+        }
+    }
 }
 
 /// Lo que se soltó, mientras se lleva a su sitio. Quien lo trajo lo tiene que conservar hasta que se le diga.
@@ -213,14 +263,14 @@ impl IDropTarget_Impl for Target_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         let (data, may) = (data.ok()?.clone(), unsafe { *effect });
-        let paths = OWN.with_borrow(Clone::clone).unwrap_or_else(|| files(&data));
+        let (paths, is_loose) = OWN.with_borrow(Clone::clone).map_or_else(|| gist(&data), |own| (own, false));
         let (copies, moves) = (may.contains(DROPEFFECT_COPY), may.contains(DROPEFFECT_MOVE));
-        let load = Some(Load { paths, copies, moves, asks: keys.contains(MK_RBUTTON) });
+        let load = Some(Load { paths, is_loose, copies, moves, asks: keys.contains(MK_RBUTTON) });
         let is_mute = number(&data, mute()).is_some_and(|n| n != 0);
         if is_mute {
             put(&data, mute(), &0u32.to_le_bytes());
         }
-        GUEST.set(Some(Guest { data: data.clone(), load, fate: None, is_mute }));
+        GUEST.set(Some(Guest { data: data.clone(), load, is_loose, fate: None, is_mute }));
         let does = Target::look(keys, at);
         helper(|h| unsafe { h.DragEnter(win::hwnd(self.0), &data, &POINT { x: at.x, y: at.y }, does) });
         unsafe { *effect = does };
@@ -256,13 +306,19 @@ impl IDropTarget_Impl for Target_Impl {
     ) -> Result<()> {
         let does = Target::look(keys, at);
         let (data, own) = (data.ok()?.clone(), OWN.with_borrow(Clone::clone));
-        GUEST.take();
+        let is_loose = GUEST.take().is_some_and(|g| g.is_loose);
         helper(|h| unsafe { h.Drop(&data, &POINT { x: at.x, y: at.y }, does) });
-        // Quien los saca de un archivo comprimido no los tiene hasta ahora, y antes daba otra ruta.
-        let (is_own, paths) = (own.is_some(), own.unwrap_or_else(|| files(&data)));
+        let is_own = own.is_some();
+        let (paths, loose) = match own {
+            Some(paths) => (paths, None),
+            // Para pedírselo aquí habría que esperar a que lo tenga.
+            None if is_loose => (vec![], Some(Loose(data.clone()))),
+            // Quien los saca de un archivo comprimido no los tiene hasta ahora, y antes daba otra ruta.
+            None => (files(&data), None),
+        };
         let n = frame::with_program(|p, w| {
             w.to_front();
-            p.land(paths, inside(at, w), held(keys), w)
+            p.land(paths, loose, inside(at, w), held(keys), w)
         });
         let n = n.flatten();
         // Lo que se mueve lo mueve el programa: a quien lo trajo se le dice que no queda nada por hacer.

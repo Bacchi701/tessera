@@ -4,6 +4,8 @@
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Load {
     pub paths: Vec<String>,
+    /// Aún no son archivos: quien los trae los da cuando se sueltan. Rutas no hay ninguna.
+    pub is_loose: bool,
     /// Quien los trae deja que se copien, y que se muevan.
     pub copies: bool,
     pub moves: bool,

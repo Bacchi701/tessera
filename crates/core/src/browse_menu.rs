@@ -8,6 +8,7 @@ use crate::keys::{Chord, MOD_ALT, MOD_CTRL, MOD_SHIFT, parse};
 use crate::menu::{Does, Item};
 use crate::route;
 use crate::tab::{Place, Tab, View};
+use serde::{Deserialize, Serialize};
 
 /// Donde no se dice de qué, es de lo elegido.
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +73,8 @@ pub enum Act {
     /// De eso, de lo elegido o, sin nada elegido, de la carpeta.
     Properties(Option<String>),
     OpenWith,
+    /// Mandárselos a otra persona, a otro equipo o a otro programa.
+    Share,
     /// El menú de Windows, con lo que añaden otros programas.
     More,
     /// Una consola ahí, y lo que ocupa.
@@ -150,6 +153,58 @@ pub enum Menu {
     Field(Field),
     /// Qué hacer con lo que se ha soltado.
     Land,
+}
+
+/// Lo que hay en el menú de Windows y hace también el explorador. Lo hace él, y así se ve como siempre y se deshace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Verb {
+    Open,
+    Beside,
+    Apart,
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Bin,
+    Erase,
+    Share,
+}
+
+impl Verb {
+    /// Lo que Windows llama así. `folders` dice, de cada cosa elegida, si es una carpeta.
+    pub fn of(name: &str, folders: &[bool], shift: bool) -> Option<Verb> {
+        let only_folders = !folders.is_empty() && folders.iter().all(|f| *f);
+        let all = [
+            (Verb::Open, "open", only_folders),
+            (Verb::Beside, "explore", only_folders),
+            (Verb::Beside, "opennewtab", only_folders),
+            (Verb::Apart, "opennewwindow", only_folders),
+            (Verb::Apart, "opennewprocess", only_folders),
+            (Verb::Cut, "cut", !folders.is_empty()),
+            (Verb::Copy, "copy", !folders.is_empty()),
+            (Verb::Paste, "paste", matches!(folders, [] | [true])),
+            (Verb::Rename, "rename", !folders.is_empty()),
+            (if shift { Verb::Erase } else { Verb::Bin }, "delete", !folders.is_empty()),
+            (Verb::Share, "Windows.ModernShare", !folders.is_empty() && !folders.contains(&true)),
+        ];
+        all.into_iter().find(|(_, own, on)| *on && own.eq_ignore_ascii_case(name)).map(|v| v.0)
+    }
+
+    pub(crate) fn act(self, inside: bool) -> Act {
+        match self {
+            Verb::Open => Act::Open,
+            Verb::Beside => Act::OpenBeside,
+            Verb::Apart => Act::OpenApart,
+            Verb::Cut => Act::Cut,
+            Verb::Copy => Act::Copy,
+            Verb::Paste if inside => Act::PasteIn,
+            Verb::Paste => Act::Paste,
+            Verb::Rename => Act::Rename,
+            Verb::Bin => Act::Bin,
+            Verb::Erase => Act::Erase,
+            Verb::Share => Act::Share,
+        }
+    }
 }
 
 /// Las teclas que se pueden decir con palabras.
@@ -503,6 +558,9 @@ impl Browse {
             all.push(self.item("paste", self.say("Pegar dentro", "Paste into it"), Act::PasteIn));
         }
         all.extend([line(), self.item("", self.say("Copiar la ruta", "Copy path"), Act::CopyPaths)]);
+        if !has_folder {
+            all.push(self.item("send", self.say("Compartir…", "Share…"), Act::Share));
+        }
         if let Some((path, true)) = &one {
             // Lo demás de una carpeta sola, sin lo que ya está en este menú. Con un nombre que Windows no entiende
             // sería de otra.
@@ -629,7 +687,8 @@ mod tests {
         let mut d = Desk::new(r"C:\uno", "a.txt b.txt");
         d.key("home");
         let own = "Abrir [Intro]; Abrir con…; -; Cortar [Ctrl+X]; Copiar [Ctrl+C]; -; Copiar la ruta [Ctrl+Mayús+C]; \
-                   -; Cambiar el nombre [F2]; Borrar [Supr]; -; Propiedades [Alt+Intro]; Más opciones [Mayús+F10]";
+                   Compartir…; -; Cambiar el nombre [F2]; Borrar [Supr]; -; Propiedades [Alt+Intro]; \
+                   Más opciones [Mayús+F10]";
         assert_eq!(menu(&d, Menu::Items), own);
         // De varios, sin lo que es de uno.
         d.key("ctrl+a");
@@ -682,6 +741,43 @@ mod tests {
         assert!(own.contains("(Poner en el panel); (Abrir una consola en ella); (Ver qué ocupa)"), "{own}");
     }
 
+    /// En el menú de Windows hay cosas que también hace el explorador, y las hace él: así se pueden deshacer.
+    #[test]
+    fn lo_que_no_se_le_deja_a_windows() {
+        let all = ["open", "explore", "opennewtab", "opennewwindow", "opennewprocess"];
+        let of = |name: &str, paths: &[bool]| Verb::of(name, paths, false);
+        // De carpetas.
+        let open = [Verb::Open, Verb::Beside, Verb::Beside, Verb::Apart, Verb::Apart].map(Some);
+        assert_eq!(all.map(|v| of(v, &[true])), open);
+        assert_eq!(all.map(|v| of(v, &[true, true])), open);
+        // Un archivo puede tener otra manera de abrirse, y eso lo sabe Windows.
+        assert_eq!(all.map(|v| of(v, &[false])), [None; 5]);
+        assert_eq!(all.map(|v| of(v, &[true, false])), [None; 5]);
+        assert_eq!(all.map(|v| of(v, &[])), [None; 5]);
+        // De lo que sea.
+        let any = ["cut", "copy", "delete", "rename"];
+        let does = [Verb::Cut, Verb::Copy, Verb::Bin, Verb::Rename].map(Some);
+        for paths in [&[true][..], &[false], &[true, false]] {
+            assert_eq!(any.map(|v| of(v, paths)), does);
+        }
+        assert_eq!(any.map(|v| of(v, &[])), [None; 4]);
+        // Con Mayús, para siempre.
+        let shift = |name| Verb::of(name, &[false], true);
+        assert_eq!([shift("delete"), shift("cut")], [Some(Verb::Erase), Some(Verb::Cut)]);
+        // Se pega en la carpeta que se ve o en la elegida.
+        assert_eq!([&[][..], &[true]].map(|p| of("paste", p)), [Some(Verb::Paste); 2]);
+        assert_eq!([&[false][..], &[true, true]].map(|p| of("paste", p)), [None; 2]);
+        // Compartir solo le sale bien a su explorador. Las carpetas no se comparten.
+        let share = |paths: &[bool]| of("Windows.ModernShare", paths);
+        assert_eq!([&[false][..], &[false, false]].map(share), [Some(Verb::Share); 2]);
+        assert_eq!([&[][..], &[true], &[false, true]].map(share), [None; 3]);
+        // Windows no los escribe siempre igual, y los demás son suyos.
+        assert_eq!(of("Delete", &[false]), Some(Verb::Bin));
+        for other in ["", "properties", "link", "copyaspath", "runas", "pastelink", "print", "borrar"] {
+            assert_eq!(of(other, &[true]), None, "{other}");
+        }
+    }
+
     #[test]
     fn los_del_inicio() {
         let mut d = Desk::home();
@@ -704,7 +800,7 @@ mod tests {
         // Un archivo de los últimos.
         d.key("end");
         let own = "Abrir [Intro]; Abrir con…; Ver en su carpeta; -; (Cortar) [Ctrl+X]; Copiar [Ctrl+C]; -; \
-                   Copiar la ruta [Ctrl+Mayús+C]; ";
+                   Copiar la ruta [Ctrl+Mayús+C]; Compartir…; ";
         assert_eq!(menu(&d, Menu::Items), format!("{own}{end}"));
         d.add(r"C:\uno", "a.txt b.txt");
         choose(&mut d, Menu::Items, "Ver en su carpeta");

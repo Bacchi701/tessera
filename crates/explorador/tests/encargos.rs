@@ -7,6 +7,7 @@ mod comun;
 
 use ayudas::*;
 use comun::*;
+use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -23,7 +24,7 @@ impl Errand {
         let mut c = Command::new(exe("tessera-explorador.exe"));
         let mut child = c.arg("--hacer").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let _ = unsafe { AllowSetForegroundWindow(child.id()) };
-        let order = serde_json::json!({"owner": owner, "job": job}).to_string();
+        let order = serde_json::json!({"owner": owner, "job": job, "gift": null, "spanish": true}).to_string();
         child.stdin.take().unwrap().write_all(order.as_bytes()).unwrap();
         Self(child)
     }
@@ -44,7 +45,8 @@ impl Errand {
             panic!("no acaba: {what}");
         };
         assert!(self.0.wait().unwrap().success());
-        serde_json::from_str(&line.unwrap()).unwrap()
+        let mut said: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        serde_json::from_value(said["Over"].take()).unwrap()
     }
 }
 

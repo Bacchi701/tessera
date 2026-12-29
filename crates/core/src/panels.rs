@@ -145,6 +145,7 @@ pub fn symbol(name: &str) -> Option<char> {
         "narrator" => '\u{ED4D}',
         "hotspot" => '\u{E88A}',
         "share" => '\u{F3E2}',
+        "send" => '\u{E72D}',
         "vpn" => '\u{E705}',
         "mobile" => '\u{E870}',
         "offline" => '\u{F384}',

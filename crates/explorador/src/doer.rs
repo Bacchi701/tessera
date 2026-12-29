@@ -2,9 +2,10 @@
 //! preguntas o permisos. Cada encargo va en un proceso, que lo acaba aunque se cierre la ventana.
 
 use crate::items::{self, Items};
-use crate::{errands, quick};
+use crate::loose::{self, Haul, Nest};
+use crate::{errands, quick, shell};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::Path;
@@ -12,47 +13,65 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tessera_app::progress::{self, Follow};
 use tessera_app::{log, side, trash, win};
-use tessera_core::deeds::{End, Job, Outcome, Tally};
+use tessera_core::deeds::{End, Job, Outcome, Tally, is_binned};
 use tessera_core::route;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, IDataObject};
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
-use windows::core::{HRESULT, HSTRING, PCWSTR, Result};
+use windows::core::{Error, HRESULT, HSTRING, PCWSTR, Result};
 
 /// Lo que se le dice al programa para que solo haga esto.
 pub const ORDER: &str = "--hacer";
 
+/// Un encargo, con lo que le hace falta a otro proceso para hacerlo.
 #[derive(Serialize, Deserialize)]
-struct Order {
+pub struct Order {
+    pub job: Job,
+    /// Lo que se ha soltado, si aún no son archivos.
+    pub gift: Option<Vec<u8>>,
     /// La ventana delante de la que se pregunta.
-    owner: isize,
-    job: Job,
+    pub owner: isize,
+    /// En qué lengua se cuenta cómo va.
+    pub spanish: bool,
+}
+
+/// Lo que va contestando.
+#[derive(Serialize, Deserialize)]
+enum Said {
+    /// Lo que traía otro programa ya está en el disco, y no hace falta que lo conserve.
+    Taken,
+    Over(Outcome),
 }
 
 /// Un encargo que ya ha empezado otro proceso.
 pub struct Doing(Child);
 
 impl Doing {
-    pub fn start(owner: isize, job: Job) -> std::io::Result<Self> {
+    pub fn start(order: &Order) -> std::io::Result<Self> {
         let mut c = Command::new(std::env::current_exe()?);
         let mut child = c.arg(ORDER).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         // Lo que pregunte tiene que poder ponerse delante.
         errands::yields(child.id());
         let mut to = child.stdin.take().ok_or(ErrorKind::BrokenPipe)?;
-        to.write_all(&serde_json::to_vec(&Order { owner, job })?)?;
+        to.write_all(&serde_json::to_vec(order)?)?;
         Ok(Self(child))
     }
 
-    /// Espera a que acabe, y dice en qué ha quedado.
-    pub fn end(mut self) -> std::io::Result<Outcome> {
+    /// Espera a que acabe, y dice en qué ha quedado. A `taken` se la llama en cuanto quien haya traído algo ya no
+    /// tenga que conservarlo.
+    pub fn end(mut self, taken: impl Fn()) -> std::io::Result<Outcome> {
         let from = self.0.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
-        let mut line = String::new();
-        BufReader::new(from).read_line(&mut line)?;
-        Ok(serde_json::from_str(&line)?)
+        for line in BufReader::new(from).lines() {
+            match serde_json::from_str(&line?)? {
+                Said::Taken => taken(),
+                Said::Over(out) => return Ok(out),
+            }
+        }
+        Err(ErrorKind::UnexpectedEof.into())
     }
 }
 
@@ -60,18 +79,21 @@ impl Doing {
 
 /// Hace el encargo que le den.
 pub fn serve() {
-    let Ok(Order { owner, job }) = serde_json::from_reader(std::io::stdin().lock()) else { return };
+    let Ok(order) = serde_json::from_reader(std::io::stdin().lock()) else { return };
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
+    shell::follow_theme();
+    let taken = || _ = side::tell(&Said::Taken);
     if unsafe { OleInitialize(None) }.is_ok()
-        && let Ok(out) = obey(win::hwnd(owner), job)
+        && let Ok(out) = obey(order, &taken)
     {
-        let _ = side::tell(&out);
+        let _ = side::tell(&Said::Over(out));
     }
 }
 
 /// Con COM iniciado en este hilo.
-fn obey(owner: HWND, job: Job) -> Result<Outcome> {
-    let mut b = Boss { owner, items: Items::new()?, out: Outcome::default() };
+fn obey(order: Order, taken: &dyn Fn()) -> Result<Outcome> {
+    let Order { job, gift, owner, spanish } = order;
+    let mut b = Boss { owner: win::hwnd(owner), spanish, items: Items::new()?, out: Outcome::default() };
     match job {
         Job::Copy { paths, to } => b.send(paths, &to, true),
         Job::Move { paths, to } => b.send(paths, &to, false),
@@ -79,6 +101,7 @@ fn obey(owner: HWND, job: Job) -> Result<Outcome> {
         Job::Bin(paths) => b.bin(paths),
         Job::Erase(paths) => b.erase(paths),
         Job::Make { path, is_folder } => b.make(&path, is_folder),
+        Job::Take { to, moves, clip } => b.take(loose::open(gift.as_deref(), clip)?, &to, moves, taken),
     }?;
     quick::leave_bin(&b.out.steps);
     Ok(b.out)
@@ -89,6 +112,7 @@ const SENDS: FILEOPERATION_FLAGS = FILEOPERATION_FLAGS(FOF_ALLOWUNDO.0 | FOF_NOC
 
 struct Boss {
     owner: HWND,
+    spanish: bool,
     items: Items,
     out: Outcome,
 }
@@ -111,6 +135,13 @@ impl Batch {
         unsafe { op.SetOperationFlags(how) }?;
         Ok(Self { op, asked: vec![], names: HashMap::new(), copies: false, bins: false })
     }
+}
+
+/// Cómo llama Windows a una cosa. No todas están en un disco: a las de dentro de un archivo comprimido les pone delante
+/// la ruta de él.
+fn called(item: &IShellItem) -> String {
+    let other = || unsafe { item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) }.map(win::taken).ok();
+    progress::path(item).or_else(other).unwrap_or_default()
 }
 
 /// Hay algo en esa ruta, aunque no se deje mirar.
@@ -204,6 +235,82 @@ impl Boss {
             }
             self.perform(b)?;
         }
+        Ok(())
+    }
+
+    /// Lo que trae otro programa y aún no son archivos. Se llama a `taken` cuando ya no hace falta que lo conserve, si
+    /// es antes de acabar.
+    fn take(&mut self, data: IDataObject, to: &str, moves: bool, taken: &dyn Fn()) -> Result<()> {
+        let Some(folder) = self.folder(to) else { return Ok(()) };
+        // Con qué nombre llega cada cosa no se sabe hasta que ha llegado.
+        let names = fs::read_dir(route::long(to)).into_iter().flatten().flatten();
+        let was: HashSet<_> = names.map(|e| route::key(&e.file_name().to_string_lossy())).collect();
+        let items = loose::items(&data);
+        if !items.is_empty() {
+            self.pull(items, &folder, moves)?;
+        } else if loose::has_notes(&data) {
+            self.unload(data, &folder, to, taken)?;
+        } else {
+            let Haul { all, stopped, .. } = loose::files(&data, to, self.spanish);
+            if all.is_empty() && !stopped {
+                return Err(E_ABORT.into());
+            }
+            self.out.stopped = stopped;
+            self.send(all, to, !moves)?;
+        }
+        // Lo que se ha puesto encima de otro no se puede deshacer, y lo que se ha movido solo vuelve a la Papelera.
+        let is_new = |own: &str| {
+            let is_here = route::parent(own).is_some_and(|f| route::is_same(f, to));
+            !is_here || !was.contains(&route::key(route::name(own)))
+        };
+        let steps = std::mem::take(&mut self.out.steps).into_iter();
+        let (steps, over) = steps.partition(|(from, own)| is_new(own) && (!moves || is_binned(from)));
+        self.out.steps = steps;
+        self.out.over.extend(Vec::into_iter(over).map(|(_, own)| own));
+        Ok(())
+    }
+
+    /// Las que Windows sabe sacar de donde están.
+    fn pull(&mut self, items: Vec<IShellItem>, folder: &IShellItem, moves: bool) -> Result<()> {
+        let mut b = Batch { copies: !moves, ..Batch::new(SENDS)? };
+        // Con el que se ven, que en un móvil o en la Papelera no tiene nada que ver con su ruta.
+        let mut names = HashMap::new();
+        for item in items {
+            let done = unsafe {
+                match moves {
+                    true => b.op.MoveItem(&item, folder, None, None),
+                    false => b.op.CopyItem(&item, folder, None, None),
+                }
+            };
+            let (own, name) = (called(&item), unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }.map(win::taken));
+            names.insert(own.clone(), name.unwrap_or_default());
+            match done {
+                Ok(()) => {
+                    b.names.insert(route::key(&own), own.clone());
+                    b.asked.push(own);
+                }
+                Err(_) => self.out.left.push(own),
+            }
+        }
+        self.perform(b)?;
+        self.out.left.iter_mut().for_each(|p| *p = names.remove(p).unwrap_or_default());
+        Ok(())
+    }
+
+    /// Las demás: se leen en otra carpeta, y de ella van a la suya.
+    fn unload(&mut self, data: IDataObject, folder: &IShellItem, to: &str, taken: &dyn Fn()) -> Result<()> {
+        let nest = Nest::new().map_err(Error::from)?;
+        let haul = loose::read(&data, &nest.path(), to, self.spanish);
+        drop(data);
+        taken();
+        let mut b = Batch { copies: true, ..Batch::new(SENDS)? };
+        for p in haul.all {
+            self.add(&mut b, p, |op, item| unsafe { op.MoveItem(item, folder, None, None) });
+        }
+        self.perform(b)?;
+        // Si solo llega una parte, se ha quedado a medias.
+        self.out.stopped |= haul.stopped || !haul.left.is_empty() && !self.out.steps.is_empty();
+        self.out.left.extend(haul.left);
         Ok(())
     }
 
@@ -342,7 +449,7 @@ impl Story {
 impl Told {
     /// Como se ha pedido, o como la llama Windows si es de dentro de otra. Al crear algo aún no hay nada.
     fn name(&self, item: Option<&IShellItem>) -> String {
-        let path = item.and_then(progress::path).unwrap_or_default();
+        let path = item.map(called).unwrap_or_default();
         self.names.get(&route::key(&path)).cloned().unwrap_or(path)
     }
 }
@@ -386,9 +493,15 @@ impl Follow for Story {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bag::{Bag, How, Thing};
     use crate::place::{Com, Place, mark};
-    use std::time::Instant;
-    use tessera_core::deeds::is_binned;
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
+    use tessera_app::clipboard;
+    use tessera_app::drag::{self, Loose};
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, OleSetClipboard};
 
     /// Solo hay una Papelera, y se cuenta lo que hay en ella: de una en una, las que la usan.
     static BIN: Mutex<()> = Mutex::new(());
@@ -396,7 +509,11 @@ mod tests {
     /// Sin ninguna ventana. Si Windows preguntara algo, la prueba no acabaría.
     fn run(job: Job) -> Outcome {
         let _com = Com::new();
-        obey(HWND::default(), job).unwrap()
+        obey(order(job, None), &|| ()).unwrap()
+    }
+
+    fn order(job: Job, gift: Option<Vec<u8>>) -> Order {
+        Order { job, gift, owner: 0, spanish: true }
     }
 
     /// Lo que se puede hacer de las dos maneras acaba igual, y se cuenta igual.
@@ -599,5 +716,210 @@ mod tests {
             }
             assert_eq!(p.tree(), r"d\ | dos.html=p | imágenes\ | imágenes\i.png=i");
         }
+    }
+
+    /// Como si se soltara en esa carpeta. Con COM iniciado.
+    fn take(data: IDataObject, to: &str, moves: bool, taken: &dyn Fn()) -> Result<Outcome> {
+        let gift = Loose(data).pack().unwrap();
+        obey(order(Job::Take { to: to.into(), moves, clip: None }, Some(gift)), taken)
+    }
+
+    /// Cuántas carpetas de las de ir dejando cosas hay.
+    fn nests() -> usize {
+        let own = format!("tessera-{}-", std::process::id());
+        let all = fs::read_dir(std::env::temp_dir()).unwrap();
+        all.filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(&own)).count()
+    }
+
+    #[test]
+    fn se_trae_lo_que_aun_no_es_un_archivo() {
+        let _com = Com::new();
+        let p = Place::new("traer");
+        let to = p.folder("d");
+        let names = ["foto.png", "sub", r"sub\a.txt", r"sub\b.txt", "largo.bin", "no.txt"];
+        let how = [
+            How::Block(3),
+            How::Folder,
+            How::Parts(1, Duration::ZERO),
+            How::Block(0),
+            How::Parts(9, Duration::ZERO),
+            How::Never,
+        ];
+        let things: Vec<_> = names.iter().zip(how).map(|(name, how)| Thing::new(name, "abc", how)).collect();
+        for (many, left) in [(5, vec![]), (6, vec!["no.txt".to_string()])] {
+            let bag = Bag::of(&things[..many]);
+            let (is_free, times) = (bag.is_free.clone(), Cell::new(0));
+            // Se suelta en cuanto está todo leído, que su programa puede estar esperando.
+            let out = take(bag.into(), &to, false, &|| {
+                assert!(is_free.load(Relaxed) && p.tree() == r"d\");
+                times.set(times.get() + 1);
+            });
+            let out = out.unwrap();
+            let went: Vec<_> = out.steps.iter().map(|s| s.1.clone()).collect();
+            assert_eq!(went, p.all(&[r"d\foto.png", r"d\sub", r"d\largo.bin"]));
+            assert!(out.steps.iter().all(|s| !fs::exists(&s.0).unwrap()), "{out:?}");
+            assert_eq!((&out.left, out.stopped, times.get()), (&left, !left.is_empty(), 1));
+            let inside = r"d\sub\ | d\sub\a.txt=abc | d\sub\b.txt=abc";
+            assert_eq!(p.tree(), format!(r"d\ | d\foto.png=abc | d\largo.bin=abc | {inside}"));
+            fs::remove_dir_all(&to).unwrap();
+            p.folder("d");
+        }
+        // Si no llega nada, no se ha quedado a medias. Y si no trae nada, o su carpeta ya no está, no hay nada que hacer.
+        let out = take(Bag::of(&things[5..]).into(), &to, false, &|| ()).unwrap();
+        assert_eq!(out, Outcome { left: vec!["no.txt".into()], ..Outcome::default() });
+        assert!(take(Bag::default().into(), &to, false, &|| ()).is_err());
+        let out = take(Bag::of(&things).into(), &p.at("nada"), false, &|| ()).unwrap();
+        assert_eq!(out, Outcome { gone: p.all(&["nada"]), ..Outcome::default() });
+        assert_eq!((p.tree().as_str(), nests()), (r"d\", 0));
+    }
+
+    /// Lo que cae en una carpeta que ya estaba se junta con lo de ella, y de eso solo se puede quitar lo nuevo.
+    #[test]
+    fn se_junta_con_lo_que_habia() {
+        let _com = Com::new();
+        let p = Place::new("juntar");
+        p.file(r"d\Sub\viejo.txt", "v");
+        // Con el nombre de uno de los que llegan, pero no donde cae.
+        p.file(r"d\nuevo.txt", "v");
+        let things = [r"sub\nuevo.txt", "otro.txt"].map(|name| Thing::new(name, "n", How::Block(0)));
+        let out = take(Bag::of(&things).into(), &p.at("d"), false, &|| ()).unwrap();
+        println!("{out:?}");
+        let inside = r"d\Sub\ | d\Sub\nuevo.txt=n | d\Sub\viejo.txt=v";
+        assert_eq!(p.tree(), format!(r"d\ | d\nuevo.txt=v | d\otro.txt=n | {inside}"));
+        let keys = |all: Vec<String>| all.iter().map(|p| route::key(p)).collect::<Vec<_>>();
+        let went = out.steps.into_iter().map(|s| s.1).collect();
+        assert_eq!(keys(went), keys(p.all(&[r"d\sub\nuevo.txt", r"d\otro.txt"])));
+        assert_eq!(keys(out.over), keys(p.all(&[r"d\sub"])));
+    }
+
+    /// Windows no lleva a ninguna parte las rutas de más de 260 letras, y el nombre se corta para que quepa.
+    #[test]
+    fn se_traen_los_nombres_largos() {
+        let _com = Com::new();
+        let p = Place::new("largos");
+        let to = p.folder("d");
+        let name = format!("{}.png", "n".repeat(250));
+        let all = [Thing::new(&name, "a", How::Block(0)), Thing::new(&name, "b", How::Block(0))];
+        let out = take(Bag::of(&all).into(), &to, false, &|| ()).unwrap();
+        assert_eq!((out.steps.len(), &out.left, out.stopped), (2, &vec![], false));
+        for ((_, path), what) in out.steps.iter().zip(["a", "b"]) {
+            let long = route::name(path).len();
+            assert!((100..=240).contains(&long) && path.ends_with(".png"), "{path}");
+            assert_eq!(fs::read_to_string(route::long(path)).unwrap(), what);
+        }
+    }
+
+    /// Lo que hay en el portapapeles tiene que ser lo de cuando se pidió.
+    #[test]
+    fn se_pega_lo_que_habia() {
+        let _com = Com::new();
+        let p = Place::new("pegar");
+        let to = p.folder("d");
+        let bag: IDataObject = Bag::of(&[Thing::new("a.txt", "a", How::Block(0))]).into();
+        unsafe { OleSetClipboard(&bag) }.unwrap();
+        let number = clipboard::number();
+        let paste = |n| obey(order(Job::Take { to: to.clone(), moves: false, clip: Some(n) }, None), &|| ());
+        assert!(paste(number.wrapping_sub(1)).is_err() && p.tree() == r"d\");
+        assert_eq!(paste(number).unwrap().steps[0].1, p.at(r"d\a.txt"));
+        assert_eq!(p.tree(), r"d\ | d\a.txt=a");
+        // De lo de dentro de un comprimido, el Explorador solo dice si está cortado a quien se lo pregunta.
+        for (how, is_cut) in [(None, false), (Some(DROPEFFECT_MOVE), true), (Some(DROPEFFECT_COPY), false)] {
+            let mut bag = Bag::default().with(CFSTR_SHELLIDLIST, &[0; 4]);
+            bag.quiet.extend(how.map(|how| (drag::kind(CFSTR_PREFERREDDROPEFFECT), how.0.to_le_bytes().to_vec())));
+            let bag: IDataObject = bag.into();
+            unsafe { OleSetClipboard(&bag) }.unwrap();
+            assert_eq!(clipboard::paste_files(HWND::default()), Some((vec![], is_cut)), "{how:?}");
+        }
+        unsafe { OleSetClipboard(None) }.unwrap();
+    }
+
+    /// Lo que un navegador descarga después de soltarlo es de verdad un archivo, y se copia.
+    #[test]
+    fn se_trae_lo_que_se_descarga() {
+        let _com = Com::new();
+        let p = Place::new("descarga");
+        let mut bag = Bag::default();
+        bag.later = Some((Instant::now() + Duration::from_millis(200), vec![p.file("a.pdf", "a")]));
+        let out = take(bag.into(), &p.folder("d"), false, &|| ()).unwrap();
+        assert_eq!(out, Outcome { steps: p.pairs(&[("a.pdf", r"d\a.pdf")]), ..Outcome::default() });
+        assert_eq!(p.tree(), r"a.pdf=a | d\ | d\a.pdf=a");
+    }
+
+    /// Lo que enseña Windows en una carpeta de las suyas.
+    fn inside(folder: &IShellItem) -> Vec<IShellItem> {
+        let all: IEnumShellItems = unsafe { folder.BindToHandler(None, &BHID_EnumItems) }.unwrap();
+        std::iter::from_fn(|| {
+            let mut one = [None];
+            let _ = unsafe { all.Next(&mut one, None) };
+            one[0].take()
+        })
+        .collect()
+    }
+
+    /// Lo que lleva el Explorador de Windows al arrastrarlas o copiarlas.
+    fn carried(items: &[IShellItem]) -> IDataObject {
+        unsafe {
+            let ids: Vec<_> = items.iter().map(|i| SHGetIDListFromObject(i).unwrap().cast_const()).collect();
+            let data = SHCreateShellItemArrayFromIDLists(&ids).unwrap().BindToHandler(None, &BHID_DataObject).unwrap();
+            ids.iter().for_each(|i| CoTaskMemFree(Some(i.cast())));
+            data
+        }
+    }
+
+    #[test]
+    fn se_trae_lo_de_un_comprimido() {
+        let _com = Com::new();
+        let p = Place::new("zip");
+        p.file(r"o\b.txt", "b");
+        p.file(r"o\sub\c.txt", "c");
+        let (zip, from) = (p.at("cosas.zip"), p.at("o"));
+        let args = ["-a", "-cf", &zip, "-C", &from, "b.txt", "sub"];
+        assert!(Command::new(r"C:\Windows\System32\tar.exe").args(args).status().unwrap().success());
+        fs::remove_dir_all(&from).unwrap();
+        let own: IShellItem = unsafe { SHCreateItemFromParsingName(&HSTRING::from(&zip), None) }.unwrap();
+        let mut out = take(carried(&inside(&own)), &p.folder("d"), false, &|| ()).unwrap();
+        out.steps.sort();
+        let steps = p.pairs(&[(r"cosas.zip\b.txt", r"d\b.txt"), (r"cosas.zip\sub", r"d\sub")]);
+        assert_eq!(out, Outcome { steps, ..Outcome::default() });
+        let there = |d: &str| format!(r"{d}\ | {d}\b.txt=b | {d}\sub\ | {d}\sub\c.txt=c");
+        let tree = p.tree();
+        assert!(tree.ends_with(&there("d")), "{tree}");
+
+        // Lo que se corta ya no está en él, y no se puede volver a meter. De las carpetas deja el sitio, vacías.
+        let mut out = take(carried(&inside(&own)), &p.folder("e"), true, &|| ()).unwrap();
+        out.over.sort();
+        assert_eq!(out, Outcome { over: p.all(&[r"e\b.txt", r"e\sub"]), ..Outcome::default() });
+        let tree = p.tree();
+        let is_left = |i: &IShellItem| called(i) == p.at(r"cosas.zip\sub") && inside(i).is_empty();
+        assert!(tree.ends_with(&there("e")) && inside(&own).iter().all(is_left), "{tree}");
+    }
+
+    /// Lo que se saca de la Papelera de Windows recupera su nombre, y al deshacerlo vuelve a ella.
+    #[test]
+    fn se_saca_de_la_papelera_de_windows() {
+        let _alone = BIN.lock();
+        let _com = Com::new();
+        let p = Place::new("sacar");
+        p.file("a.txt", "a");
+        p.file(r"c\x.txt", "x");
+        let to = p.folder("d");
+        let many = binned(&p);
+        let kept: Vec<_> = run(Job::Bin(p.all(&["a.txt", "c"]))).steps.into_iter().map(|s| s.1).collect();
+        let bin: IShellItem =
+            unsafe { SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None) }.unwrap();
+        let at = |i: &IShellItem| kept.iter().position(|p| *p == called(i));
+        let mut own = inside(&bin);
+        own.retain(|i| at(i).is_some());
+        own.sort_by_key(at);
+        let out = take(carried(&own), &to, true, &|| ()).unwrap();
+        let steps: Vec<_> = kept.iter().cloned().zip(p.all(&[r"d\a.txt", r"d\c"])).collect();
+        assert_eq!(out, Outcome { steps, ..Outcome::default() });
+        assert_eq!((p.tree().as_str(), binned(&p)), (r"d\ | d\a.txt=a | d\c\ | d\c\x.txt=x", many));
+
+        let undo = Job::Move { paths: kept, to }.reverse(&out).unwrap();
+        let out = run(undo.clone());
+        assert_eq!((p.tree().as_str(), binned(&p)), (r"d\", many + 2));
+        quick::run(undo.reverse(&out).unwrap(), None);
+        assert_eq!(binned(&p), many);
     }
 }

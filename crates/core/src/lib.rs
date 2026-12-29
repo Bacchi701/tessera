@@ -46,6 +46,7 @@ pub mod layout;
 pub mod lens;
 pub mod link;
 pub mod live;
+pub mod loose;
 pub mod math;
 pub mod menu;
 pub mod news;

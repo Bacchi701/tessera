@@ -1,14 +1,16 @@
 //! El portapapeles de Windows, con texto y con archivos.
 
+use crate::drag;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::time::Duration;
+use tessera_core::deeds::is_binned;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
-use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
-use windows::Win32::UI::Shell::{CFSTR_PREFERREDDROPEFFECT, DROPFILES, DragQueryFileW, HDROP};
+use windows::Win32::System::Ole::*;
+use windows::Win32::UI::Shell::*;
 
 /// Lo más que se pega en un sitio en el que cabe un renglón, en letras.
 pub const LINE: usize = 4096;
@@ -128,30 +130,58 @@ fn preferred() -> u32 {
     unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) }
 }
 
-/// El número que haya en un trozo de memoria de los que se pasan los programas.
-pub fn number_in(m: HGLOBAL) -> Option<u32> {
+/// Lo que hay en un trozo de memoria de los que se pasan los programas.
+pub fn bytes_in(m: HGLOBAL) -> Vec<u8> {
     unsafe {
-        let at = GlobalLock(m) as *const u32;
-        let n = (!at.is_null() && GlobalSize(m) >= 4).then(|| at.read_unaligned());
+        let at = GlobalLock(m) as *const u8;
+        let all = if at.is_null() { vec![] } else { std::slice::from_raw_parts(at, GlobalSize(m)).to_vec() };
         let _ = GlobalUnlock(m);
-        n
+        all
     }
 }
 
+/// El número que haya en uno.
+fn number_in(m: HGLOBAL) -> Option<u32> {
+    bytes_in(m).first_chunk().map(|n| u32::from_le_bytes(*n))
+}
+
+fn has(kind: u32) -> bool {
+    unsafe { IsClipboardFormatAvailable(kind) }.is_ok()
+}
+
+/// Es algo que Windows sabe sacar de donde está.
+fn has_items() -> bool {
+    has(unsafe { RegisterClipboardFormatW(CFSTR_SHELLIDLIST) })
+}
+
+/// Hay algo que aún no es ningún archivo.
+fn has_loose() -> bool {
+    has_items() || has(unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) })
+}
+
+/// Hay archivos, o algo que lo será al pegarlo.
 pub fn has_files() -> bool {
-    unsafe { IsClipboardFormatAvailable(CF_HDROP.0.into()) }.is_ok()
+    has(CF_HDROP.0.into()) || has_loose()
 }
 
-/// Los archivos que haya, y si son para llevárselos.
+/// Los archivos que haya, y si son para llevárselos. Si aún no lo son, no hay ninguna ruta.
 pub fn paste_files(owner: HWND) -> Option<(Vec<PathBuf>, bool)> {
-    let _open = Open::new(owner)?;
-    unsafe {
-        let paths = files_of(HDROP(GetClipboardData(CF_HDROP.0.into()).ok()?.0));
-        let how = GetClipboardData(preferred()).ok().and_then(|h| number_in(HGLOBAL(h.0)));
-        // En la duda se copian, que no quita nada de donde está.
-        let is = |bit: u32| how.unwrap_or_default() & bit != 0;
-        Some((paths, is(DROPEFFECT_MOVE.0) && !is(DROPEFFECT_COPY.0)))
+    let open = Open::new(owner)?;
+    let how = unsafe { GetClipboardData(preferred()) }.ok().and_then(|h| number_in(HGLOBAL(h.0)));
+    let paths = unsafe { GetClipboardData(CF_HDROP.0.into()) }.map(|h| files_of(HDROP(h.0))).unwrap_or_default();
+    // En la duda se copian, que no quita nada de donde está.
+    let is_cut = |how: Option<u32>| how.is_some_and(|n| n & (DROPEFFECT_MOVE | DROPEFFECT_COPY).0 == DROPEFFECT_MOVE.0);
+    // En la Papelera cada cosa está con otro nombre, y solo Windows sabe devolverle el suyo.
+    let is_loose = paths.is_empty() || has_items() && paths.iter().any(|p| is_binned(&p.to_string_lossy()));
+    if !is_loose || !has_loose() {
+        return (!paths.is_empty()).then(|| (paths, is_cut(how)));
     }
+    // Con el portapapeles abierto, Windows no deja preguntar a quien lo ha llenado. El Explorador solo le dice a quien se
+    // lo pregunta que algo de un archivo comprimido está cortado.
+    drop(open);
+    let asked = || drag::number(&unsafe { OleGetClipboard() }.ok()?, preferred() as u16);
+    // Lo que no sabe sacar Windows no se puede quitar de donde está.
+    Some((vec![], has_items() && is_cut(how.or_else(asked))))
 }
 
 pub fn empty(owner: HWND) {
@@ -248,6 +278,28 @@ mod tests {
             assert!(fill(own, all));
             assert_eq!(paste_files(own).unwrap().1, how == Some(DROPEFFECT_MOVE.0), "{how:?}");
         }
+
+        // Lo que aún no es ningún archivo no tiene ruta, y solo se puede cortar lo que sabe sacar Windows.
+        let bytes = |b: &[u8]| Block::new(b.len(), b.iter().copied()).unwrap();
+        let named = |name| (unsafe { RegisterClipboardFormatW(name) }, bytes(&[0; 4]));
+        let (item, loose) = (|| named(CFSTR_SHELLIDLIST), || named(CFSTR_FILEDESCRIPTORW));
+        let cut = || (preferred(), bytes(&DROPEFFECT_MOVE.0.to_le_bytes()));
+        let binned = || (CF_HDROP.0.into(), bytes(&files_as(&[r"C:\$Recycle.Bin\S-1-5-21\$RABCDEF.txt"])));
+        for (all, is_cut) in [
+            (vec![loose()], false),
+            (vec![loose(), cut()], false),
+            (vec![loose(), item(), cut()], true),
+            (vec![item()], false),
+            (vec![binned(), item(), cut()], true),
+        ] {
+            assert!(fill(own, all) && has_files());
+            assert_eq!(paste_files(own), Some((vec![], is_cut)));
+        }
+        // Con las rutas basta, y con la de algo de la Papelera, si no hay nada mejor.
+        assert!(fill(own, vec![(CF_HDROP.0.into(), bytes(&list)), item(), loose()]));
+        assert_eq!(paste_files(own).unwrap().0.len(), files.len());
+        assert!(fill(own, vec![binned()]));
+        assert_eq!(paste_files(own).unwrap().0.len(), 1);
         empty(own);
         assert!(!has_files() && number() != was);
     }

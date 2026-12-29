@@ -5,7 +5,7 @@
 use crate::album::{Disk, What};
 use crate::browse_drag::{Landed, Over};
 use crate::browse_hand::{Grip, Taps};
-use crate::browse_menu::{self, Act, Field, Menu};
+use crate::browse_menu::{self, Act, Field, Menu, Verb};
 use crate::browse_prefs::{Known, Prefs, Usual, zoom};
 use crate::browse_view::{self, Parts};
 use crate::browse_work::{No, Renamed, Work};
@@ -167,6 +167,11 @@ pub enum Ask {
     /// Un encargo, para [`Browse::ended`]. Los que se pidan antes tienen que empezar antes.
     Do(u64, Job),
     Properties(Vec<String>),
+    /// La ventana de Windows con la que se comparten unos archivos, y cómo los llama.
+    Share {
+        paths: Vec<String>,
+        title: String,
+    },
     /// El menú de Windows: el de esos archivos o, si no hay ninguno, el de la carpeta.
     More {
         folder: String,
@@ -844,6 +849,7 @@ impl Browse {
             Undo | Redo => self.deeds.has(*a == Redo),
             Properties(None) => many > 0 || inside,
             OpenWith => one() == Some(false),
+            Share => many > 0 && !t.pick.all().any(|i| t.list.is_folder(t.shown.all[i])),
             // En el inicio cada cosa es de un sitio: el de Windows sale para una sola.
             More => inside || many == 1,
             Console(None) | Weigh(None) => inside,
@@ -972,6 +978,14 @@ impl Browse {
                 self.asks.extend(folder().map(|f| Ask::Properties(vec![f])));
             }
             Act::Properties(None) => self.with_picked(Ask::Properties, kit),
+            Act::Share => {
+                let many = self.say("archivos", "files");
+                let title = |paths: &[String]| match paths {
+                    [one] => route::name(one).into(),
+                    _ => format!("{} {many}", paths.len()),
+                };
+                self.with_picked(|paths| Ask::Share { title: title(&paths), paths }, kit);
+            }
             Act::OpenWith => {
                 if let Some([path]) = self.usable(kit.now).as_deref() {
                     self.asks.push(Ask::OpenWith(path.clone()));
@@ -1047,6 +1061,17 @@ impl Browse {
             Act::CloseOthers(_) => {}
             Act::List | Act::Item(_) | Act::Edge(_) | Act::SideEdge | Act::Bar | Act::SideBar => {}
             Act::Strip | Act::Blank | Act::Field(_) => {}
+        }
+    }
+
+    /// Hace lo que se ha elegido en el menú de Windows de [`Ask::More`]. Si ya no es lo que hay elegido, nada.
+    pub fn chosen(&mut self, v: Verb, folder: &str, paths: &[String], kit: &Kit) {
+        let is_same = match paths {
+            [] => self.tab().place.path().is_some_and(|own| route::is_same(own, folder)),
+            _ => self.picked() == paths,
+        };
+        if is_same {
+            self.act(v.act(!paths.is_empty()), kit);
         }
     }
 
@@ -1803,6 +1828,8 @@ pub(crate) mod tests {
         pub stops: bool,
         /// Los archivos que hay copiados, y si se han cortado.
         pub clip: Option<(Vec<String>, bool)>,
+        /// Lo que da otro programa sin que sean archivos: al soltarlo o, si no hay ninguno copiado, al pegarlo.
+        pub loose: Vec<String>,
         /// El encargo que se lleva los cortados.
         cut: Option<u64>,
         /// Lo que ha ido a la Papelera.
@@ -1846,6 +1873,7 @@ pub(crate) mod tests {
                 refuses: false,
                 stops: false,
                 clip: None,
+                loose: vec![],
                 cut: None,
                 binned: 0,
                 watched: None,
@@ -1994,6 +2022,8 @@ pub(crate) mod tests {
                         if cut && id.is_none() {
                             self.empty();
                         }
+                    } else if !self.loose.is_empty() {
+                        self.b.bring_in(to, false, Some(7), &self.kit());
                     }
                 }
                 _ => {}
@@ -2018,7 +2048,12 @@ pub(crate) mod tests {
             let (id, job) = self.pending.remove(which).unwrap();
             let refuses = std::mem::take(&mut self.refuses) || why.is_some();
             let why = why.or(Some(No::Name)).filter(|_| refuses && job.new_name().is_some());
-            let mut out = if refuses { job.nothing() } else { self.obey(&job, self.b.deeds.goes_back(id)) };
+            let mut out = match &job {
+                Job::Take { .. } if refuses => Outcome { left: self.loose.clone(), ..Outcome::default() },
+                Job::Take { to, moves, .. } => self.take_in(to, *moves),
+                _ if refuses => job.nothing(),
+                _ => self.obey(&job, self.b.deeds.goes_back(id)),
+            };
             out.stopped = std::mem::take(&mut self.stops);
             self.b.ended(id, &out, why, &self.kit());
             if self.cut == Some(id) && self.clip.as_ref().is_some_and(|c| c.1) {
@@ -2055,6 +2090,18 @@ pub(crate) mod tests {
             self.get(path).is_some_and(|t| t.is_folder)
         }
 
+        /// Lleva a una carpeta lo que da otro programa. Si solo se puede mover, estaba en la Papelera.
+        fn take_in(&mut self, to: &str, moves: bool) -> Outcome {
+            let from = if moves { r"C:\$Recycle.Bin\S-1" } else { r"C:\Temp\suelto" };
+            let paths: Vec<_> = self.loose.iter().map(|n| route::join(from, n)).collect();
+            paths.iter().for_each(|p| self.put(p, Thing::default()));
+            let to = to.to_string();
+            let job = if moves { Job::Move { paths, to } } else { Job::Copy { paths, to } };
+            let out = self.obey(&job, false);
+            self.take(r"C:\Temp\suelto");
+            out
+        }
+
         /// Como Windows, pero sin preguntar nada: lo que no se pueda hacer se queda como está.
         fn obey(&mut self, job: &Job, goes_back: bool) -> Outcome {
             let mut out = Outcome::default();
@@ -2077,6 +2124,7 @@ pub(crate) mod tests {
                 Job::Copy { .. } | Job::Move { .. } => return job.nothing(),
                 Job::Put(all) => all.clone(),
                 Job::Bin(paths) | Job::Erase(paths) => paths.iter().map(|p| (p.clone(), String::new())).collect(),
+                Job::Take { .. } => unreachable!(),
             };
             for (from, mut to) in all {
                 if from.is_empty() {
@@ -2873,6 +2921,58 @@ pub(crate) mod tests {
         d.key("ctrl+a");
         d.act(Act::OpenWith);
         assert_eq!((d.asks(), d.note()), (vec![], ""));
+    }
+
+    /// Lo que se elige en el menú de Windows es para lo que lo tenía abierto.
+    #[test]
+    fn lo_elegido_en_el_menu_de_windows() {
+        let new = |pick: &str| {
+            let mut d = Desk::new(r"C:\uno", "dos/ a.txt b.txt");
+            d.b.set_copied(&[], true);
+            d.frozen = true;
+            d.key(pick);
+            d
+        };
+        let ends = |mut d: Desk| {
+            d.serve();
+            (d.names(), d.path(), d.says(), d.b.focus, d.asks())
+        };
+        let nothing = |pick| ends(new(pick));
+        let with = |pick, a| {
+            let mut d = new(pick);
+            d.act(a);
+            ends(d)
+        };
+        let chosen = |pick, v, folder: &str, names: &[&str]| {
+            let (mut d, paths) = (new(pick), names.iter().map(|n| route::join(folder, n)).collect::<Vec<_>>());
+            d.b.chosen(v, folder, &paths, &d.kit());
+            ends(d)
+        };
+        let uno = r"C:\uno";
+        for (pick, name, v, a) in [
+            ("end", "b.txt", Verb::Cut, Act::Cut),
+            ("end", "b.txt", Verb::Copy, Act::Copy),
+            ("end", "b.txt", Verb::Rename, Act::Rename),
+            ("end", "b.txt", Verb::Bin, Act::Bin),
+            ("end", "b.txt", Verb::Erase, Act::Erase),
+            ("end", "b.txt", Verb::Share, Act::Share),
+            ("home", "dos", Verb::Open, Act::Open),
+            ("home", "dos", Verb::Beside, Act::OpenBeside),
+            ("home", "dos", Verb::Apart, Act::OpenApart),
+            ("home", "dos", Verb::Paste, Act::PasteIn),
+        ] {
+            let done = chosen(pick, v, uno, &[name]);
+            assert_eq!(done, with(pick, a), "{v:?}");
+            assert_ne!(done, nothing(pick), "{v:?}");
+            // Si entretanto ha cambiado lo elegido, nada.
+            assert_eq!(chosen(pick, v, uno, &["a.txt"]), nothing(pick), "{v:?}");
+            assert_eq!(chosen(pick, v, uno, &["a.txt", name]), nothing(pick), "{v:?}");
+        }
+        // Y en la carpeta, si es la misma.
+        let done = chosen("end", Verb::Paste, uno, &[]);
+        assert_eq!(done, with("end", Act::Paste));
+        assert_ne!(done, nothing("end"));
+        assert_eq!(chosen("end", Verb::Paste, r"C:\otra", &[]), nothing("end"));
     }
 
     #[test]
@@ -4183,6 +4283,12 @@ pub(crate) mod tests {
         assert_eq!(key("ctrl+z"), [], "no hay nada que deshacer");
         assert_eq!(key("ctrl+n"), [Ask::Window(at(r"C:\uno"))]);
         assert_eq!(key("f10"), [Ask::Menu(Menu::More)]);
+        for (spanish, title) in [(true, "2 archivos"), (false, "2 files")] {
+            d.b.here.spanish = spanish;
+            d.act(Act::Share);
+            assert_eq!(d.asks(), [Ask::Share { paths: two.clone(), title: title.into() }]);
+        }
+        d.b.here.spanish = true;
         d.clip = None;
         let mut key = |key: &str| {
             d.key(key);
@@ -4243,6 +4349,13 @@ pub(crate) mod tests {
             d.act(Act::PasteIn);
             assert_eq!(d.asks(), [], "{key}");
         }
+        // Con una carpeta de por medio no hay nada que compartir.
+        assert!(!d.b.can(&Act::Share));
+        d.key("home");
+        assert!(!d.b.can(&Act::Share));
+        d.key("end");
+        d.act(Act::Share);
+        assert_eq!(d.asks(), [Ask::Share { paths: all(&[r"C:\uno\c.txt"]), title: "c.txt".into() }]);
     }
 
     /// Un nombre corto no se toma por una unidad.
@@ -4780,6 +4893,12 @@ pub(crate) mod tests {
                         self.log.push("lo próximo no se podrá".into());
                         self.d.refuses = true;
                     }
+                    1 if self.is(3) => {
+                        self.d.loose = self.names();
+                        self.log.push(format!("en otro programa, copia {:?}, que no son archivos", self.d.loose));
+                        self.d.b.set_copied(&[], true);
+                        self.d.clip = None;
+                    }
                     1 => {
                         let own: Vec<_> = self.d.files.keys().filter(|p| !route::is_root(p)).cloned().collect();
                         let (paths, cut) = (vec![self.of(&own), self.of(&own)], self.is(2));
@@ -4841,8 +4960,12 @@ pub(crate) mod tests {
             let own: Vec<_> = self.d.files.keys().cloned().collect();
             let Some(carried) = self.d.b.over.as_ref().map(|o| o.load.paths.clone()) else {
                 let paths = (0..1 + self.dice.below(3)).map(|_| self.of(&own)).collect();
-                let load = Load { paths, copies: !self.is(6), moves: !self.is(6), asks: self.is(3) };
-                return self.bring(load);
+                let load = Load { copies: !self.is(6), moves: !self.is(6), asks: self.is(3), ..Load::default() };
+                let is_loose = self.is(4);
+                if is_loose {
+                    self.d.loose = self.names();
+                }
+                return self.bring(Load { is_loose, paths: if is_loose { vec![] } else { paths }, ..load });
             };
             let at = self.point();
             let (on, held) = (self.d.on(at), Held { ctrl: self.is(4), shift: self.is(4), alt: self.is(8) });
@@ -4867,6 +4990,11 @@ pub(crate) mod tests {
                 }
             }
             self.d.serve();
+        }
+
+        /// Lo que da otro programa sin que sean archivos.
+        fn names(&mut self) -> Vec<String> {
+            ["1.txt", "foto.png", "a"].iter().filter(|_| self.is(2)).map(|n| n.to_string()).collect()
         }
 
         fn bring(&mut self, load: Load) {
@@ -5031,7 +5159,7 @@ pub(crate) mod tests {
                             m.d.up();
                             if m.is(2) {
                                 let asks = m.is(3);
-                                m.bring(Load { paths, copies: true, moves, asks });
+                                m.bring(Load { paths, copies: true, moves, asks, ..Load::default() });
                             }
                         }
                         _ => {}

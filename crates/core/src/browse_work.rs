@@ -57,7 +57,7 @@ impl Browse {
                 work.away = paths.iter().map(|p| route::key(p)).collect();
             }
             Job::Make { path, .. } => work.makes = Some(path.clone()),
-            Job::Copy { .. } | Job::Put(_) => {}
+            Job::Copy { .. } | Job::Put(_) | Job::Take { .. } => {}
         }
         self.works.push(work);
         self.asks.push(Ask::Do(id, job));
@@ -89,12 +89,28 @@ impl Browse {
             paths.retain(|p| !self.is_going(p));
         }
         let is_here = self.is_here(&to);
-        let id = self.start(if moves { Job::Move { paths, to } } else { Job::Copy { paths, to } }, kit.now)?;
+        self.receive(if moves { Job::Move { paths, to } } else { Job::Copy { paths, to } }, is_here, kit)
+    }
+
+    /// Lleva a una carpeta lo que trae otro programa y aún no son archivos: lo que hay en el portapapeles con ese número
+    /// o, sin él, lo que se acaba de soltar.
+    pub fn bring_in(&mut self, to: String, moves: bool, clip: Option<u32>, kit: &Kit) -> Option<u64> {
+        let is_here = self.is_here(&to);
+        self.receive(Job::Take { to, moves, clip }, is_here, kit)
+    }
+
+    fn receive(&mut self, job: Job, is_here: bool, kit: &Kit) -> Option<u64> {
+        let id = self.start(job, kit.now)?;
         if is_here && !self.tab().sought().is_empty() {
-            // Con lo que se busca puede que no se vieran.
+            // Con lo que se busca puede que no se viera.
             self.act(Act::Unseek, kit);
         }
         Some(id)
+    }
+
+    /// Lo que lleva ese encargo ya está todo en el disco: a quien lo trajo no le hace falta esperar a que acabe.
+    pub fn taken(&mut self, id: u64) {
+        self.works.iter_mut().filter(|w| w.id == id).for_each(|w| w.land = None);
     }
 
     /// Es la carpeta que se ve.
@@ -105,6 +121,7 @@ impl Browse {
     /// Un encargo ha acabado. `why` es por qué no se ha podido poner un nombre, si se sabe. Después hay que volver a
     /// leer lo que se ve.
     pub fn ended(&mut self, id: u64, out: &Outcome, why: Option<No>, kit: &Kit) {
+        self.deeds.meet(id, out, self.here.spanish);
         let Some(Ended { deed, way, is_kept }) = self.deeds.end(id, out) else { return };
         // Lo que se haya leído antes ya no vale.
         self.held = None;

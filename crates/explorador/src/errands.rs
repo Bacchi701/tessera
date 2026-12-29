@@ -1,6 +1,7 @@
 //! Lo que la ventana encarga, sin esperar a que acabe: lo que se hace con los archivos y lo que hacen otros programas.
 
-use crate::doer::Doing;
+use crate::doer::{self, Doing};
+use crate::shell::{self, Order, Said, Task};
 use crate::{links, quick};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -9,8 +10,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use tessera_app::frame::Waker;
 use tessera_app::{log, programs, win};
+use tessera_core::browse_menu::Verb;
 use tessera_core::browse_work::No;
-use tessera_core::deeds::{Job, Outcome};
+use tessera_core::deeds::Outcome;
 use tessera_core::tab::Place;
 use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
@@ -24,10 +26,14 @@ const LAST: Duration = Duration::from_secs(5);
 /// Lo que se sabe después.
 #[derive(Debug, PartialEq)]
 pub enum Done {
+    /// Lo que traía otro programa para ese encargo ya está en el disco, y no hace falta que lo conserve.
+    Taken(u64),
     /// En qué ha quedado lo que se ha encargado con ese número y, si solo era un nombre, qué le pasa.
     Did(u64, Outcome, Option<No>),
     /// A qué carpetas llevaban los accesos directos que se han abierto, y desde qué pestaña y sitio.
     Folders((u64, Place), Vec<String>),
+    /// Lo que se ha elegido en el menú de Windows y hace el explorador, y de qué carpeta y archivos era el menú.
+    Chosen(Verb, String, Vec<String>),
     /// Qué no se ha podido hacer, en español y en inglés, y por qué.
     Failed(&'static str, &'static str, String),
 }
@@ -65,16 +71,14 @@ impl Errands {
         }
     }
 
-    /// Hace algo con los archivos. `owner` es la ventana delante de la que pregunta Windows, y `cloud`, la carpeta de la
-    /// nube.
-    pub fn carry(&mut self, id: u64, job: Job, owner: HWND, cloud: Option<String>) {
+    /// Hace algo con los archivos. `cloud` es la carpeta de la nube.
+    pub fn carry(&mut self, id: u64, order: doer::Order, cloud: Option<String>) {
         let (own, begun) = channel();
         let before = self.begun.replace(begun);
-        let owner = owner.0 as isize;
         self.run(move |say| {
             // Lo que se pide antes empieza antes: lo siguiente puede contar con ello.
             let _ = before.map(|b| b.recv());
-            carry(id, job, owner, cloud.as_deref(), own, say);
+            carry(id, order, cloud.as_deref(), own, say);
         });
     }
 
@@ -119,6 +123,19 @@ impl Errands {
         });
     }
 
+    /// Que Windows enseñe algo suyo, por delante de esa ventana.
+    pub fn shell(&self, task: Task, from: HWND) {
+        let order = Order { from: win::id(from), task };
+        self.run(move |say| match (shell::ask(&order), order.task) {
+            (Said::Chosen(v), Task::Menu { folder, paths, .. }) => say(Done::Chosen(v, folder, paths)),
+            (Said::Failed, _) => {
+                let (es, en) = ("Windows no ha podido abrirlo", "Windows could not open it");
+                say(Done::Failed(es, en, String::new()));
+            }
+            _ => {}
+        });
+    }
+
     /// Abre algo en el explorador de Windows.
     pub fn windows(&self, what: &str) {
         self.launch(explorer(what), "No se ha podido abrir", "It could not be opened");
@@ -142,23 +159,24 @@ impl Errands {
 }
 
 /// `begun` se suelta en cuanto pueda empezar lo siguiente.
-fn carry(id: u64, job: Job, owner: isize, cloud: Option<&str>, begun: Sender<()>, say: &dyn Fn(Done)) {
-    let is_name = job.new_name().is_some();
-    let quick::Quick { out, rest, why } = quick::run(job, cloud);
+fn carry(id: u64, mut order: doer::Order, cloud: Option<&str>, begun: Sender<()>, say: &dyn Fn(Done)) {
+    let is_name = order.job.new_name().is_some();
+    let quick::Quick { out, rest, why } = quick::run(order.job, cloud);
     let Some(rest) = rest else { return say(Done::Did(id, out, None)) };
     let nothing = rest.nothing();
     if is_name && why.is_some() {
         // A Windows le pasaría lo mismo, y preguntaría.
         return say(Done::Did(id, out.then(nothing), why));
     }
-    let doing = Doing::start(owner, rest);
+    order.job = rest;
+    let doing = Doing::start(&order);
     drop(begun);
-    match doing.and_then(Doing::end) {
+    match doing.and_then(|d| d.end(|| say(Done::Taken(id)))) {
         Ok(next) => say(Done::Did(id, out.then(next), None)),
         Err(e) => {
             log::line(&format!("explorador: no se sabe cómo ha acabado un encargo: {e}"));
             // Si se ha caído preguntando algo, la ventana se ha quedado apagada y detrás de otras.
-            let owner = win::hwnd(owner);
+            let owner = win::hwnd(order.owner);
             if unsafe { EnableWindow(owner, true) }.as_bool() {
                 win::to_front(owner);
             }
@@ -223,6 +241,11 @@ fn start(exe: &Path, args: &str, folder: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::place;
+    use tessera_core::deeds::Job;
+
+    fn order(job: Job) -> doer::Order {
+        doer::Order { job, gift: None, owner: 0, spanish: true }
+    }
 
     fn wait(e: &Errands) -> Done {
         e.heard.1.recv_timeout(Duration::from_secs(20)).unwrap()
@@ -235,7 +258,7 @@ mod tests {
         p.file("0", "x");
         let mut e = Errands::new();
         let step = |n: u64| p.pairs(&[(&n.to_string(), &(n + 1).to_string())]);
-        (0..200).for_each(|n| e.carry(n, Job::Put(step(n)), HWND::default(), None));
+        (0..200).for_each(|n| e.carry(n, order(Job::Put(step(n))), None));
         e.settle();
         assert_eq!(p.tree(), "200=x");
         for n in 0..200 {
@@ -257,7 +280,7 @@ mod tests {
             (rename("b?"), left(&["a"]), No::Name),
             (Job::Make { path: p.at("a"), is_folder: true }, left(&[]), No::There),
         ] {
-            e.carry(1, job, HWND::default(), None);
+            e.carry(1, order(job), None);
             assert_eq!(wait(&e), Done::Did(1, out, Some(why)));
         }
         assert_eq!(p.tree(), "a=a | b=b");
@@ -270,12 +293,12 @@ mod tests {
         p.file("a", "a");
         p.folder("c");
         let mut e = Errands::new();
-        e.carry(1, Job::Copy { paths: p.all(&["a"]), to: p.at("c") }, HWND::default(), None);
+        e.carry(1, order(Job::Copy { paths: p.all(&["a"]), to: p.at("c") }), None);
         assert_eq!(wait(&e), Done::Did(1, Outcome { left: p.all(&["a"]), ..Outcome::default() }, None));
         assert!(matches!(wait(&e), Done::Failed(..)));
         // Y lo siguiente se hace.
         let steps = p.pairs(&[("a", "b")]);
-        e.carry(2, Job::Put(steps.clone()), HWND::default(), None);
+        e.carry(2, order(Job::Put(steps.clone())), None);
         assert_eq!(wait(&e), Done::Did(2, Outcome { steps, ..Outcome::default() }, None));
     }
 }

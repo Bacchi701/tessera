@@ -244,9 +244,16 @@ pub trait Program {
     }
     /// Se van sin que se hayan soltado.
     fn off(&mut self, _w: &mut Window) {}
-    /// Se sueltan. Las rutas pueden no ser las del principio. Si hay algo que hacer con ellos devuelve un número
-    /// para [`Program::is_landing`].
-    fn land(&mut self, _paths: Vec<String>, _at: (i32, i32), _held: Held, _w: &mut Window) -> Option<u64> {
+    /// Se sueltan. Las rutas pueden no ser las del principio, y no hay ninguna si aún no son archivos. Si hay algo que
+    /// hacer con ellos devuelve un número para [`Program::is_landing`].
+    fn land(
+        &mut self,
+        _paths: Vec<String>,
+        _loose: Option<drag::Loose>,
+        _at: (i32, i32),
+        _held: Held,
+        _w: &mut Window,
+    ) -> Option<u64> {
         None
     }
     /// Lo que se soltó sigue sin estar en su sitio, y quien lo trajo no puede borrarlo todavía.

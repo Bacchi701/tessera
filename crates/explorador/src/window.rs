@@ -1,15 +1,17 @@
 //! La ventana del explorador: le pasa a [`Browse`] lo que se teclea y lo que hace el ratón, dibuja lo que haya
 //! cambiado y les pide a Windows y a otros programas lo que haga falta.
 
+use crate::doer::Order;
 use crate::errands::{Done, Errands};
 use crate::here;
 use crate::pictures::Pictures;
 use crate::reader::{News, Reader};
+use crate::shell::Task;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 use tessera_app::copies::{self, Door, NEW};
-use tessera_app::drag::{self, Sign};
+use tessera_app::drag::{self, Loose, Sign};
 use tessera_app::frame::{self, Input, Mods, Pointer, Program, Waker, Window};
 use tessera_app::surface::Renderer;
 use tessera_app::{clipboard, log, paths, region, win};
@@ -19,6 +21,7 @@ use tessera_core::browse_menu::{Act, Menu};
 use tessera_core::browse_prefs::{COLUMNS, Prefs};
 use tessera_core::browse_view;
 use tessera_core::command::Command;
+use tessera_core::deeds::Job;
 use tessera_core::drag::{Fate, Held, Load};
 use tessera_core::folder::Clock;
 use tessera_core::geom::Rect;
@@ -88,6 +91,8 @@ pub struct Desk {
     acts: Vec<Act>,
     items: Vec<Act>,
     open: Option<Menu>,
+    /// Dónde ha salido, en la pantalla.
+    opened: Option<(i32, i32)>,
     /// Qué se ha pulsado, para poner su menú al lado.
     clicked: Option<usize>,
     /// Qué menú sale al soltar el botón derecho, si se ha apretado sobre algo.
@@ -120,8 +125,10 @@ pub struct Desk {
     /// Lo que hay debajo de los que se llevan por encima, lo que pasaría al soltarlos, y cuándo se supo.
     under: Option<(Option<Act>, Option<Fate>)>,
     under_at: f64,
-    /// Dónde se acaban de soltar, para sacar ahí el menú.
+    /// Dónde se acaban de soltar, para sacar ahí el menú, y lo que se ha soltado si aún no son archivos, hasta que se
+    /// sepa qué hacer con ello.
     landed: Option<(i32, i32)>,
+    gift: Option<Loose>,
     /// Cuándo hay que guardar los ajustes, y cuándo se guardaron los que se están usando.
     save_at: Option<f64>,
     saved: Option<SystemTime>,
@@ -176,6 +183,11 @@ fn pixels(r: RectF, w: &Window) -> Rect {
     Rect::new(x + px(r.x), y + px(r.y), px(r.w), px(r.h))
 }
 
+/// Donde sale un menú junto a algo.
+fn below(r: Rect) -> (i32, i32) {
+    (r.x, r.bottom())
+}
+
 /// Windows quita de en medio el puntero mientras se escribe, salvo que se le diga que no.
 fn hides_pointer() -> bool {
     let mut on = BOOL(0);
@@ -221,6 +233,7 @@ impl Desk {
             acts: vec![],
             items: vec![],
             open: None,
+            opened: None,
             clicked: None,
             aimed: None,
             at: None,
@@ -240,6 +253,7 @@ impl Desk {
             under: None,
             under_at: 0.0,
             landed: None,
+            gift: None,
             save_at: None,
             saved: saved(),
         };
@@ -325,6 +339,7 @@ impl Desk {
                         self.act(if i == 0 && is_there { Act::To(place) } else { Act::Beside(place) }, w);
                     }
                 }
+                Done::Taken(id) => self.b.taken(id),
                 Done::Did(id, out, why) => {
                     self.with(w, |b, kit| b.ended(id, &out, why, kit));
                     self.reader.changed();
@@ -334,6 +349,7 @@ impl Desk {
                         self.look_at_clip();
                     }
                 }
+                Done::Chosen(v, folder, paths) => self.with(w, |b, kit| b.chosen(v, &folder, &paths, kit)),
                 Done::Failed(es, en, why) => {
                     let (text, why) = (self.b.say(es, en), why.trim());
                     let text = if why.is_empty() { text.into() } else { format!("{text}: {why}") };
@@ -412,8 +428,11 @@ impl Desk {
     fn paste(&mut self, to: String, w: &Window) {
         let Some((paths, cut)) = clipboard::paste_files(w.hwnd()) else { return self.clip_is_busy(w) };
         let number = clipboard::number();
-        let paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        let id = self.with(w, |b, kit| b.drop_in(to, paths, cut, kit));
+        let paths: Vec<_> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let id = self.with(w, |b, kit| match paths.is_empty() {
+            true => b.bring_in(to, cut, Some(number), kit),
+            false => b.drop_in(to, paths, cut, kit),
+        });
         match id {
             Some(id) if cut => self.cut = Some((id, number)),
             // Ya estaban ahí.
@@ -461,7 +480,12 @@ impl Desk {
             Ask::Console { kind, folder } => self.errands.console(kind, folder),
             Ask::Windows(what) => self.errands.windows(&what),
             Ask::Weigh(folder) => self.errands.weigh(folder),
-            Ask::Do(id, job) => self.errands.carry(id, job, w.hwnd(), self.b.here.cloud.clone()),
+            Ask::Do(id, job) => {
+                let is_gift = matches!(job, Job::Take { clip: None, .. });
+                let gift = if is_gift { self.gift.take().and_then(|g| g.pack()) } else { None };
+                let order = Order { job, gift, owner: win::id(w.hwnd()), spanish: self.b.here.spanish };
+                self.errands.carry(id, order, self.b.here.cloud.clone());
+            }
             Ask::Files { paths, cut } => self.copy(&paths, cut, w),
             Ask::Paste(to) => self.paste(to, w),
             Ask::Text(text) => {
@@ -478,11 +502,18 @@ impl Desk {
                 self.with(w, |b, kit| b.paste(&text, kit));
             }
             Ask::Menu(m) => self.menu(m, w),
+            Ask::OpenWith(path) => self.errands.shell(Task::With(path), w.hwnd()),
+            Ask::Properties(paths) => self.errands.shell(Task::Properties(paths), w.hwnd()),
+            Ask::Share { paths, title } => self.errands.shell(Task::Share { paths, title }, w.hwnd()),
+            Ask::More { folder, paths } => {
+                let at = self.opened.take().unwrap_or_else(|| below(self.focused(w)));
+                let (more, renames) = (Mods::held().shift, self.b.can(&Act::Rename));
+                self.errands.shell(Task::Menu { folder, paths, at, more, renames }, w.hwnd());
+            }
             Ask::Drag { paths, moves } => self.carry(paths, moves, w),
             Ask::Prefs => self.save_at = self.save_at.or(Some(w.now() + PAUSE)),
             Ask::Full => w.set_full(!w.is_full()),
             Ask::Close => self.quit(w),
-            _ => {}
         }
     }
 
@@ -507,14 +538,23 @@ impl Desk {
         let Some(r) = button.and_then(|n| w.place_of(&Command::Pick(n))) else { return self.menu_at_focus(m, w) };
         // Los de abajo salen hacia arriba, para no tapar otras ventanas.
         let is_low = r.center().1 > w.origin().1 + w.size().1 / 2;
-        let items = self.items_of(m);
-        w.menu_by(items, r, is_low);
+        self.menu_by(m, r, is_low, w);
     }
 
     fn menu_at_focus(&mut self, m: Menu, w: &mut Window) {
-        let r = pixels(self.with(w, browse_view::focused), w);
+        let r = self.focused(w);
+        self.menu_by(m, r, false, w);
+    }
+
+    fn menu_by(&mut self, m: Menu, r: Rect, up: bool, w: &mut Window) {
         let items = self.items_of(m);
-        w.menu_by(items, r, false);
+        self.opened = Some(below(r));
+        w.menu_by(items, r, up);
+    }
+
+    /// Donde se está, en la pantalla.
+    fn focused(&mut self, w: &Window) -> Rect {
+        pixels(self.with(w, browse_view::focused), w)
     }
 
     fn items_of(&mut self, m: Menu) -> Vec<Item<usize>> {
@@ -633,8 +673,14 @@ impl Program for Desk {
             }
             Input::Menu(at) => match self.aimed.take() {
                 Some(Some(m)) => {
-                    let items = self.items_of(m);
-                    w.menu(items, at);
+                    self.opened = Some(at);
+                    // Con Mayús, el de Windows sin pasar por el corto.
+                    if Mods::held().shift && matches!(m, Menu::Items | Menu::Folder) {
+                        self.act(Act::More, w);
+                    } else {
+                        let items = self.items_of(m);
+                        w.menu(items, at);
+                    }
                 }
                 Some(None) => {}
                 None => {
@@ -649,7 +695,7 @@ impl Program for Desk {
                 }
             }
             Input::Key(k, m) => {
-                self.clicked = None;
+                (self.clicked, self.opened) = (None, None);
                 self.with(w, |b, kit| b.key(k.0, m.ctrl, m.shift, m.alt, kit));
             }
             Input::Text(text) => {
@@ -708,6 +754,7 @@ impl Program for Desk {
             self.open = None;
             self.b.forget();
         }
+        self.gift = self.gift.take().filter(|_| self.open == Some(Menu::Land));
         // El botón derecho se ha soltado en otro sitio, y no ha salido ningún menú.
         self.aimed = self.aimed.take().filter(|_| self.pressed);
         self.hear(w, Duration::ZERO);
@@ -771,9 +818,16 @@ impl Program for Desk {
         self.serve(w);
     }
 
-    fn land(&mut self, paths: Vec<String>, at: (i32, i32), held: Held, w: &mut Window) -> Option<u64> {
+    fn land(
+        &mut self,
+        paths: Vec<String>,
+        loose: Option<Loose>,
+        at: (i32, i32),
+        held: Held,
+        w: &mut Window,
+    ) -> Option<u64> {
         let on = w.at(at).and_then(|c| self.act_of(c));
-        (self.under, self.landed, self.is_new) = (None, Some(at), true);
+        (self.under, self.landed, self.gift, self.is_new) = (None, Some(at), loose, true);
         let n = self.with(w, |b, kit| b.land(paths, on.as_ref(), points(at, w), held, kit));
         self.serve(w);
         n
