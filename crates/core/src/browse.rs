@@ -7,6 +7,8 @@ use crate::browse_hand::{Grip, Taps};
 use crate::browse_menu::{self, Act, Field, Menu};
 use crate::browse_prefs::{Known, Prefs, Usual, zoom};
 use crate::browse_view::{self, Parts};
+use crate::browse_work::{No, Renamed, Work};
+use crate::deeds::{Deeds, Job};
 use crate::folder::{By, Clock, Draft, Group, Item, Kind, Order, Raw, Show};
 use crate::keys::Chord;
 use crate::pad::Pad;
@@ -157,23 +159,10 @@ pub enum Ask {
         paths: Vec<String>,
         cut: bool,
     },
-    /// Pegar en una carpeta lo que haya.
+    /// Pegar en una carpeta lo que haya, con [`Browse::drop_in`] si son archivos.
     Paste(String),
-    Rename {
-        path: String,
-        name: String,
-    },
-    /// Una carpeta, o un archivo vacío.
-    Make {
-        folder: String,
-        name: String,
-        is_folder: bool,
-    },
-    /// A la Papelera, o para siempre.
-    Bin(Vec<String>),
-    Erase(Vec<String>),
-    Undo,
-    Redo,
+    /// Un encargo, para [`Browse::ended`]. Los que se pidan antes tienen que empezar antes.
+    Do(u64, Job),
     Properties(Vec<String>),
     /// El menú de Windows: el de esos archivos o, si no hay ninguno, el de la carpeta.
     More {
@@ -252,7 +241,7 @@ pub struct Spot {
 }
 
 pub struct Browse {
-    tabs: Vec<Tab>,
+    pub(crate) tabs: Vec<Tab>,
     at: usize,
     pub strip: Strip,
     /// Las que se han cerrado, con el puesto que tenían.
@@ -278,17 +267,17 @@ pub struct Browse {
     /// Lo que se ha cortado, en mayúsculas, y si hay algo que pegar.
     cut: HashSet<String>,
     pastes: bool,
-    /// Qué se desharía, y qué se volvería a hacer.
-    pub(crate) deeds: [Option<String>; 2],
+    /// Lo que se le ha encargado a Windows, y lo que se puede deshacer.
+    pub(crate) works: Vec<Work>,
+    pub(crate) deeds: Deeds,
     pub(crate) side_roll: Roll,
     /// Las carpetas que Windows llama de otra manera, por su ruta en mayúsculas.
     names: HashMap<String, String>,
     pub(crate) note: Option<Note>,
     /// Lo que se acaba de crear: en cuanto esté, se le cambia el nombre.
-    born: Option<String>,
-    /// Los nombres que se han cambiado y aún no se han vuelto a leer: en qué pestaña, el de la lista y el de
-    /// ahora.
-    renamed: Vec<(u64, String, String)>,
+    pub(crate) born: Option<String>,
+    /// Los nombres que se han cambiado y aún no se han vuelto a leer.
+    pub(crate) renamed: Vec<Renamed>,
     /// Lo que ha llegado mientras el ratón tenía algo cogido.
     pub(crate) held: Option<(u64, Result<Contents, Trouble>)>,
     /// Cuándo se hizo algo por última vez.
@@ -337,6 +326,11 @@ fn load(pad: &mut Pad, text: &str, all: bool, t: &dyn Typist) {
 
 fn blank() -> Pad {
     Pad::new(Text::default(), Eol::Lf)
+}
+
+/// Se ha podido leer entero.
+fn is_whole(name: &str) -> bool {
+    !name.contains(char::REPLACEMENT_CHARACTER)
 }
 
 /// Como pega Windows la ruta de cada archivo.
@@ -406,7 +400,8 @@ impl Browse {
             drives: vec![],
             cut: HashSet::new(),
             pastes: false,
-            deeds: [None, None],
+            works: vec![],
+            deeds: Deeds::default(),
             side_roll: Roll::default(),
             names: HashMap::new(),
             note: None,
@@ -475,11 +470,6 @@ impl Browse {
         self.pastes = pastes;
     }
 
-    /// Cómo se llama lo que se desharía y lo que se volvería a hacer.
-    pub fn set_deeds(&mut self, deeds: [Option<String>; 2]) {
-        self.deeds = deeds;
-    }
-
     /// Unos ajustes nuevos: los que ha dejado otra ventana.
     pub fn adjust(&mut self, prefs: Prefs, kit: &Kit) {
         self.let_go(kit);
@@ -487,30 +477,15 @@ impl Browse {
         self.arrange(kit);
     }
 
-    /// No se ha podido cambiar ese nombre, o crear eso.
-    pub fn refused(&mut self, what: &Ask, why: String, now: f64) {
-        self.born = None;
-        if let Ask::Rename { path, name } = what {
-            // Se sigue llamando como antes de pedirlo, que puede no ser como se lee en la lista.
-            let is_there =
-                |t: &&Tab| t.place.path().zip(route::parent(path)).is_some_and(|(a, b)| route::is_same(a, b));
-            let tabs: Vec<_> = self.tabs.iter().filter(is_there).map(|t| t.id).collect();
-            for r in self.renamed.iter_mut().filter(|r| r.2 == *name && tabs.contains(&r.0)) {
-                r.2 = route::name(path).into();
-            }
-            self.renamed.retain(|r| r.1 != r.2);
-        }
-        self.tab_mut().choose();
-        self.tell(why, None, now);
-    }
-
     /// Dice algo durante un rato, con algo que se puede hacer.
     pub fn tell(&mut self, text: String, act: Option<(&'static str, Act)>, now: f64) {
         self.note = Some(Note { text, act, until: now + NOTE });
     }
 
+    /// Va a dejar de estar ahí: está cortado, o ya se lo están llevando.
     pub(crate) fn is_cut(&self, i: usize) -> bool {
-        !self.cut.is_empty() && self.path(i).is_some_and(|p| self.cut.contains(&route::key(&p)))
+        let is_any = !self.cut.is_empty() || !self.works.is_empty();
+        is_any && self.path(i).is_some_and(|p| self.cut.contains(&route::key(&p)) || self.is_going(&p))
     }
 
     // ---------------------------------------------------------------- cómo se llama cada sitio
@@ -529,13 +504,13 @@ impl Browse {
 
     /// Ese de la lista se sigue llamando así.
     fn is_as_read(&self, name: &str) -> bool {
-        !self.renamed.iter().any(|r| r.0 == self.tab().id && r.1 == name)
+        !self.renamed.iter().any(|r| r.tab == self.tab().id && r.old == name)
     }
 
     /// El nombre que se le acaba de poner a uno, mientras no se vuelva a leer.
     fn new_name(&self, i: usize) -> Option<&str> {
         let t = self.tab();
-        self.renamed.iter().find(|r| r.0 == t.id && r.1 == t.name(i)).map(|r| r.2.as_str())
+        self.renamed.iter().find(|r| r.tab == t.id && r.old == t.name(i)).map(|r| r.new.as_str())
     }
 
     /// El que se lee de uno.
@@ -742,7 +717,19 @@ impl Browse {
         }
         let sight = self.sight(kit);
         let t = &mut self.tabs[i];
-        self.renamed.retain(|r| r.0 != t.id);
+        // Los nombres nuevos ya están en lo que se ha leído, salvo los que Windows aún esté poniendo.
+        let has = |name: &str| got.as_ref().is_ok_and(|c| c.list.find(name).is_some_and(|n| c.list.name(n) == name));
+        let is_same = !t.is_stale();
+        let named = self.naming.as_mut().filter(|n| i == self.at && !has(&n.name));
+        let follows = named.and_then(|n| {
+            let r = self.renamed.iter().find(|r| r.tab == t.id && r.old == n.name && has(&r.new))?;
+            n.name.clone_from(&r.new);
+            Some(r.new.clone())
+        });
+        self.renamed.retain(|r| r.tab != t.id || is_same && r.work.is_some() && has(&r.old));
+        if let Some(new) = follows {
+            t.expect(vec![new]);
+        }
         let next = t.read(got, &sight, kit.now);
         let is_there = next == Next::Nothing;
         match next {
@@ -840,8 +827,7 @@ impl Browse {
             Folder | Text => inside,
             Paste => inside && self.pastes,
             PasteIn => self.pastes && one() == Some(true),
-            Undo => self.deeds[0].is_some(),
-            Redo => self.deeds[1].is_some(),
+            Undo | Redo => self.deeds.has(*a == Redo),
             Properties(None) => many > 0 || inside,
             OpenWith => one() == Some(false),
             // En el inicio cada cosa es de un sitio: el de Windows sale para una sola.
@@ -858,7 +844,8 @@ impl Browse {
         self.awake = kit.now;
         match (self.focus, &a) {
             (Focus::Field(_), a) if is_of_text(a) => return self.act_on_text(a, kit),
-            _ if !self.can(&a) => return,
+            // Lo que se acaba de pedir se puede deshacer aunque no haya acabado.
+            _ if !self.can(&a) && !(a == Act::Undo && self.deeds.is_soon(kit.now)) => return,
             (_, Act::Hint(_)) | (Focus::Field(Field::Address), Act::Address) => {}
             // En el de buscar se sigue escribiendo, salvo que se abra un menú.
             (Focus::Field(Field::Name | Field::Address), _) | (_, Act::Menu(_)) => self.leave(kit),
@@ -960,10 +947,8 @@ impl Browse {
             Act::Paths(paths) => self.asks.push(Ask::Text(quoted(&paths))),
             Act::CopyPaths => self.asks.push(Ask::Text(quoted(&self.picked()))),
             Act::Rename => self.rename(kit),
-            Act::Bin => self.with_picked(Ask::Bin, kit),
-            Act::Erase => self.with_picked(Ask::Erase, kit),
-            Act::Undo => self.asks.push(Ask::Undo),
-            Act::Redo => self.asks.push(Ask::Redo),
+            Act::Bin | Act::Erase => self.toss(a == Act::Erase, kit),
+            Act::Undo | Act::Redo => self.deeds.ask(a == Act::Redo),
             Act::Properties(Some(path)) => self.asks.push(Ask::Properties(vec![path])),
             Act::Properties(None) if self.tab().pick.many() == 0 => {
                 self.asks.extend(folder().map(|f| Ask::Properties(vec![f])));
@@ -1052,25 +1037,31 @@ impl Browse {
         self.tab_mut().choose()
     }
 
-    /// Si Windows no entiende tal cual el nombre de ese, y entonces lo dice: lo que se pidiera se le haría a
-    /// otro archivo.
-    pub(crate) fn refuses(&mut self, i: usize, now: f64) -> bool {
+    /// Windows no entiende tal cual el nombre de ese: lo que se pidiera se le haría a otro archivo.
+    pub(crate) fn is_odd(&self, i: usize) -> bool {
         let t = self.tab();
-        let (odd, name) = (t.list.at(t.shown.all[i]).odd, t.name(i));
-        if odd {
-            let text = match self.here.spanish {
-                true => format!("Windows no admite el nombre de «{name}», y no se puede hacer nada con él"),
-                false => format!("Windows does not accept the name “{name}”, so nothing can be done with it"),
-            };
-            self.tell(text, None, now);
+        t.list.at(t.shown.all[i]).odd && self.is_as_read(t.name(i))
+    }
+
+    /// Si es de esos, lo dice.
+    pub(crate) fn refuses(&mut self, i: usize, now: f64) -> bool {
+        if !self.is_odd(i) {
+            return false;
         }
-        odd
+        let name = self.tab().name(i);
+        let text = match (is_whole(name), self.here.spanish) {
+            (true, true) => format!("Windows no admite el nombre de «{name}». Cámbiaselo para poder usarlo"),
+            (true, false) => format!("Windows does not accept the name “{name}”. Rename it to use it"),
+            (false, true) => format!("Windows no admite el nombre de «{name}», y no se puede hacer nada con él"),
+            (false, false) => format!("Windows does not accept the name “{name}”, so nothing can be done with it"),
+        };
+        self.tell(text, None, now);
+        true
     }
 
     /// Las rutas de lo elegido, o ninguna si hay algún nombre de esos.
     pub(crate) fn usable(&mut self, now: f64) -> Option<Vec<String>> {
-        let t = self.tab();
-        let odd = t.pick.all().find(|i| t.list.at(t.shown.all[*i]).odd);
+        let odd = self.tab().pick.all().find(|i| self.is_odd(*i));
         if odd.is_some_and(|i| self.refuses(i, now)) {
             return None;
         }
@@ -1179,6 +1170,7 @@ impl Browse {
 
     /// Lo que se mueve en un cuadro. Devuelve si aún queda.
     pub fn step(&mut self, kit: &Kit) -> bool {
+        self.go_back(kit.now);
         let p = self.fit(kit);
         let mut goes_on = self.stretch(&p, kit);
         self.lay_tabs(&p, kit);
@@ -1211,7 +1203,9 @@ impl Browse {
         let long = now - self.awake;
         let blinks = self.here.blink.filter(|_| self.has_caret() && long < REST);
         let blink = blinks.map(|b| self.awake + (((long / b).floor() + 1.0) * b).min(REST));
-        [blink, self.tab().due(now), self.note.as_ref().map(|n| n.until)].into_iter().flatten().min_by(f64::total_cmp)
+        let undo = self.deeds.due().filter(|t| *t > now);
+        let all = [blink, self.tab().due(now), self.note.as_ref().map(|n| n.until), undo];
+        all.into_iter().flatten().min_by(f64::total_cmp)
     }
 
     // ---------------------------------------------------------------- escribir
@@ -1449,7 +1443,12 @@ impl Browse {
         let show = self.show();
         let t = self.tab();
         let on = t.pick.focus().filter(|i| t.pick.has(*i)).or_else(|| t.pick.all().next());
-        let Some(i) = on.filter(|i| !self.refuses(*i, kit.now)) else { return };
+        let Some(i) = on else { return };
+        // Los raros se pueden cambiar, salvo si no se han podido leer enteros.
+        if !is_whole(self.tab().name(i)) && self.refuses(i, kit.now) {
+            return;
+        }
+        self.choose();
         let t = self.tab();
         let (n, name) = (t.shown.all[i], self.new_name(i).unwrap_or(t.name(i)));
         // Si no se le ve la extensión, se queda la que tiene.
@@ -1472,20 +1471,17 @@ impl Browse {
         let t = self.tab();
         let own = said(&n.pad);
         let new = format!("{}{}", route::tidy(&own), n.tail);
-        if route::tidy(&own).is_empty() || new == n.old {
+        if route::tidy(&own).is_empty() || new == n.old || format!("{own}{}", n.tail) == n.old {
             return true;
         }
         let is_taken = self.is_taken(&new, &n.name);
         let why = match (route::wrong(&new), self.here.spanish) {
-            (Some(Wrong::Taken), true) => format!("Windows se reserva el nombre «{new}»"),
-            (Some(Wrong::Taken), false) => format!("Windows keeps the name “{new}” for itself"),
-            (Some(_), true) => "El nombre es demasiado largo".into(),
-            (Some(_), false) => "The name is too long".into(),
-            (None, true) if is_taken => format!("Aquí ya hay uno que se llama «{new}»"),
-            (None, false) if is_taken => format!("There is already one called “{new}” here"),
-            (None, _) => String::new(),
+            (Some(Wrong::Taken), true) => Some(format!("Windows se reserva el nombre «{new}»")),
+            (Some(Wrong::Taken), false) => Some(format!("Windows keeps the name “{new}” for itself")),
+            (Some(_), _) => Some(self.why_not(No::Long, &new)),
+            (None, _) => is_taken.then(|| self.why_not(No::There, &new)),
         };
-        if !why.is_empty() {
+        if let Some(why) = why {
             self.tell(why, None, kit.now);
             if stays {
                 (self.naming, self.focus) = (Some(n), Focus::Field(Field::Name));
@@ -1493,20 +1489,20 @@ impl Browse {
             return !stays;
         }
         let Some(folder) = t.place.path() else { return true };
-        let (id, path) = (t.id, route::join(folder, &n.old));
-        self.renamed.retain(|r| r.0 != id || r.1 != n.name);
-        self.renamed.push((id, n.name, new.clone()));
+        let (tab, from, to) = (t.id, route::join(folder, &n.old), route::join(folder, &new));
+        self.renamed.retain(|r| r.tab != tab || r.old != n.name);
         self.tab_mut().want(vec![new.clone()], kit.now);
-        self.asks.push(Ask::Rename { path, name: new });
+        let work = self.start(Job::Put(vec![(from, to)]), kit.now);
+        self.renamed.push(Renamed { tab, old: n.name, new, work });
         true
     }
 
     /// Si ya hay otro con ese nombre. `own` es el que lleva en la lista el que se quiere llamar así.
     fn is_taken(&self, new: &str, own: &str) -> bool {
         let t = self.tab();
-        let mut changed = self.renamed.iter().filter(|r| r.0 == t.id && r.1 != own);
+        let mut changed = self.renamed.iter().filter(|r| r.tab == t.id && r.old != own);
         let is_there = t.list.find(new).map(|n| t.list.name(n)).is_some_and(|n| n != own && self.is_as_read(n));
-        is_there || changed.any(|r| route::is_same(&r.2, new))
+        is_there || changed.any(|r| route::is_same(&r.new, new))
     }
 
     /// Lo da por bueno y pasa a cambiar el del siguiente, o el del anterior.
@@ -1531,11 +1527,13 @@ impl Browse {
         };
         let t = self.tab();
         let Some(folder) = t.place.path().map(String::from) else { return };
-        let name = route::free(name, is_folder, |n| self.is_taken(n, ""));
+        let is_taken = |n: &str| self.is_taken(n, "") || self.is_coming(&route::join(&folder, n));
+        let name = route::free(name, is_folder, is_taken);
         self.focus = Focus::List;
         self.want(vec![name.clone()], kit);
-        self.born = Some(name.clone());
-        self.asks.push(Ask::Make { folder, name, is_folder });
+        let path = route::join(&folder, &name);
+        self.born = Some(name);
+        self.start(Job::Make { path, is_folder }, kit.now);
     }
 
     // ---------------------------------------------------------------- el teclado
@@ -1702,8 +1700,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::browse_prefs::tests::known;
     use crate::command::Command;
-    use crate::folder::HIDDEN;
+    use crate::deeds::Outcome;
     use crate::folder::tests::{clock, file, key, named};
+    use crate::folder::{HIDDEN, SYSTEM};
     use crate::keys;
     use crate::menu::Does;
     use crate::notes_view::tests::inside;
@@ -1712,7 +1711,7 @@ pub(crate) mod tests {
     use crate::tab::{self, View};
     use crate::text::tests::Dice;
     use crate::ui::Scene;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
     /// Algo que hay en un disco.
     #[derive(Clone, Copy, Debug, Default)]
@@ -1773,15 +1772,22 @@ pub(crate) mod tests {
         pub recent: Vec<String>,
         /// Las carpetas tardan en leerse: hay que llamar a [`Desk::arrive`].
         pub slow: bool,
-        /// Lo que se pida cambiar no se hace.
+        /// Lo que se encarga no se hace hasta llamar a [`Desk::finish`].
         pub frozen: bool,
-        /// Windows no deja cambiar el próximo nombre ni crear lo próximo, y se dice.
+        pending: VecDeque<(u64, Job)>,
+        /// Lo próximo que se encargue no se podrá hacer.
         pub refuses: bool,
+        /// Los archivos que hay copiados, y si se han cortado.
+        pub clip: Option<(Vec<String>, bool)>,
+        /// El encargo que se lleva los cortados.
+        cut: Option<u64>,
+        /// Lo que ha ido a la Papelera.
+        binned: usize,
         /// Lo último que se ha pedido leer.
         pub watched: Option<(u64, Place)>,
         reads: Vec<String>,
         done: Vec<Ask>,
-        /// Lo que se ha pedido hacer con algo que no está, sin contar lo que se ha borrado.
+        /// Lo que se ha pedido hacer con algo que no está, sin contar lo que ya no está donde estaba.
         pub lost: Vec<Ask>,
         gone: BTreeSet<String>,
     }
@@ -1812,7 +1818,11 @@ pub(crate) mod tests {
                 recent: vec![],
                 slow: false,
                 frozen: false,
+                pending: VecDeque::new(),
                 refuses: false,
+                clip: None,
+                cut: None,
+                binned: 0,
                 watched: None,
                 reads: vec![],
                 done: vec![],
@@ -1909,12 +1919,16 @@ pub(crate) mod tests {
 
         fn do_ask(&mut self, a: Ask) {
             let on = match &a {
-                Ask::Open(all) | Ask::Bin(all) | Ask::Erase(all) | Ask::More { paths: all, .. } => all.as_slice(),
-                Ask::Files { paths, .. } | Ask::Drag { paths, .. } => paths,
-                Ask::OpenWith(path) | Ask::Rename { path, .. } => std::slice::from_ref(path),
-                _ => &[],
+                Ask::Open(all) | Ask::More { paths: all, .. } => all.clone(),
+                Ask::Files { paths, .. } | Ask::Drag { paths, .. } => paths.clone(),
+                Ask::OpenWith(path) => vec![path.clone()],
+                // Lo que se pega o se deshace puede ser de hace mucho.
+                Ask::Do(id, _) if self.b.deeds.goes_back(*id) => vec![],
+                Ask::Do(_, Job::Bin(all) | Job::Erase(all)) => all.clone(),
+                Ask::Do(_, Job::Put(all)) => all.iter().map(|(from, _)| from.clone()).collect(),
+                _ => vec![],
             };
-            if on.iter().any(|p| self.get(p).is_none() && !self.gone.contains(p)) {
+            if on.iter().any(|p| self.get(p).is_none() && !self.gone.contains(p) && !self.is_coming(p)) {
                 self.lost.push(a.clone());
             }
             match a.clone() {
@@ -1935,30 +1949,173 @@ pub(crate) mod tests {
                     let all = self.files.iter().filter(is_it).map(|f| f.0.clone()).collect();
                     self.b.completed(turn, all);
                 }
-                Ask::Rename { .. } | Ask::Make { .. } if self.refuses => {
-                    self.refuses = false;
-                    self.b.refused(&a, "No hay permiso".into(), self.now);
+                Ask::Do(id, job) => {
+                    // El número da igual.
+                    self.done.push(Ask::Do(0, job.clone()));
+                    self.pending.push_back((id, job));
+                    if !self.frozen {
+                        self.end_one(0, None);
+                    }
+                    return;
                 }
-                _ if self.frozen => {}
-                Ask::Rename { path, name } => {
-                    let new = route::join(route::parent(&path).unwrap(), &name);
-                    for (p, t) in self.take(&path) {
-                        self.files.insert(format!("{new}{}", &p[path.len()..]), t);
-                        // Lo que lleva dentro se puede estar viendo en otra pestaña.
-                        self.gone.extend(Some(p).filter(|p| *p != path));
+                Ask::Files { paths, cut } => {
+                    self.b.set_copied(if cut { &paths } else { &[] }, true);
+                    self.clip = Some((paths, cut));
+                }
+                Ask::Paste(to) => {
+                    if let Some((paths, cut)) = self.clip.clone() {
+                        let id = self.b.drop_in(to, paths, cut, &self.kit());
+                        self.cut = id.filter(|_| cut);
+                        if cut && id.is_none() {
+                            self.empty();
+                        }
                     }
                 }
-                Ask::Make { folder, name, is_folder } => {
-                    self.put(&route::join(&folder, &name), Thing { is_folder, ..Thing::default() });
-                }
-                Ask::Bin(all) | Ask::Erase(all) => all.iter().for_each(|p| self.drop(p)),
                 _ => {}
             }
-            let changes = matches!(a, Ask::Rename { .. } | Ask::Make { .. } | Ask::Bin(_) | Ask::Erase(_));
             self.done.push(a);
-            if changes && !self.frozen && !self.slow {
+        }
+
+        /// Ya no hay nada que pegar.
+        fn empty(&mut self) {
+            self.clip = None;
+            self.b.set_copied(&[], false);
+        }
+
+        /// Algo que se ha encargado lo dejará ahí.
+        fn is_coming(&self, path: &str) -> bool {
+            let into = |to: &String| route::is_in(path, to) || route::is_same(path, to);
+            self.pending.iter().any(|(_, job)| matches!(job, Job::Put(all) if all.iter().any(|(_, to)| into(to))))
+        }
+
+        /// Hace uno de los encargos que esperan o, con `why`, dice que no se puede poner ese nombre.
+        fn end_one(&mut self, which: usize, why: Option<No>) {
+            let (id, job) = self.pending.remove(which).unwrap();
+            let refuses = std::mem::take(&mut self.refuses) || why.is_some();
+            let why = why.or(Some(No::Name)).filter(|_| refuses && job.new_name().is_some());
+            let out = if refuses { job.nothing() } else { self.obey(&job, self.b.deeds.goes_back(id)) };
+            self.b.ended(id, &out, why, &self.kit());
+            if self.cut == Some(id) && self.clip.as_ref().is_some_and(|c| c.1) {
+                self.empty();
+            }
+            if !self.slow {
                 self.answer();
             }
+        }
+
+        /// Hace el más antiguo de los encargos que esperan.
+        pub fn finish(&mut self) {
+            self.end_one(0, None);
+            self.serve();
+        }
+
+        /// Windows dice que no se puede poner ese nombre.
+        pub fn refuse(&mut self, why: No) {
+            self.end_one(0, Some(why));
+            self.serve();
+        }
+
+        /// Lleva algo a otro sitio, con lo que tenga dentro. `renames` es que se le ha cambiado el nombre.
+        fn shift(&mut self, from: &str, to: &str, renames: bool) {
+            for (p, t) in self.take(from) {
+                self.put(&format!("{to}{}", &p[from.len()..]), t);
+                // Con un nombre recién cambiado nadie tiene que preguntar por el de antes. Lo que lleva dentro se
+                // puede estar viendo en otra pestaña.
+                self.gone.extend(Some(p).filter(|p| !renames || p != from));
+            }
+        }
+
+        fn is_folder(&self, path: &str) -> bool {
+            self.get(path).is_some_and(|t| t.is_folder)
+        }
+
+        /// Como Windows, pero sin preguntar nada: lo que no se pueda hacer se queda como está.
+        fn obey(&mut self, job: &Job, goes_back: bool) -> Outcome {
+            let mut out = Outcome::default();
+            let into = |p: &String, to: &str| (p.clone(), route::join(to, route::name(p)));
+            let all: Vec<(String, String)> = match job {
+                Job::Make { path, is_folder } => {
+                    let folder = route::parent(path).unwrap().to_string();
+                    if !self.is_folder(&folder) {
+                        return job.nothing();
+                    }
+                    let is_taken = |n: &str| self.get(&route::join(&folder, n)).is_some();
+                    let new = route::join(&folder, &route::free(route::name(path), *is_folder, is_taken));
+                    self.put(&new, Thing { is_folder: *is_folder, ..Thing::default() });
+                    out.steps.push((String::new(), new));
+                    return out;
+                }
+                Job::Copy { paths, to } | Job::Move { paths, to } if self.is_folder(to) => {
+                    paths.iter().map(|p| into(p, to)).collect()
+                }
+                Job::Copy { .. } | Job::Move { .. } => return job.nothing(),
+                Job::Put(all) => all.clone(),
+                Job::Bin(paths) | Job::Erase(paths) => paths.iter().map(|p| (p.clone(), String::new())).collect(),
+            };
+            for (from, mut to) in all {
+                if from.is_empty() {
+                    if self.get(&to).is_none() {
+                        self.put(&to, Thing { is_folder: true, ..Thing::default() });
+                        out.steps.push((from, to));
+                    }
+                    continue;
+                }
+                let Some(own) = self.get(&from) else {
+                    out.gone.push(from);
+                    continue;
+                };
+                match job {
+                    Job::Erase(_) => {
+                        self.drop(&from);
+                        continue;
+                    }
+                    Job::Put(_) if to.is_empty() => {
+                        if !self.files.keys().any(|p| route::is_in(p, &from) && !route::is_same(p, &from)) {
+                            self.drop(&from);
+                            out.steps.push((from, to));
+                        }
+                        continue;
+                    }
+                    Job::Bin(_) => {
+                        self.binned += 1;
+                        let ext = route::ext(route::name(&from));
+                        to = format!(
+                            r"C:\$Recycle.Bin\S-1\$R{}{}{ext}",
+                            self.binned,
+                            if ext.is_empty() { "" } else { "." }
+                        );
+                        for up in [r"C:\$Recycle.Bin", r"C:\$Recycle.Bin\S-1"] {
+                            self.put(up, Thing { is_folder: true, bits: HIDDEN | SYSTEM, ..Thing::default() });
+                        }
+                    }
+                    Job::Copy { to: folder, .. } if route::is_same(&from, &to) => {
+                        let is_taken = |n: &str| self.get(&route::join(folder, n)).is_some();
+                        to = route::join(folder, &route::free(route::name(&from), own.is_folder, is_taken));
+                    }
+                    _ => {}
+                }
+                let there = self.get(&to).filter(|_| !route::is_same(&from, &to));
+                if there.is_some_and(|t| t.is_folder || own.is_folder) || route::is_in(&to, &from) && own.is_folder {
+                    out.left.push(from);
+                    continue;
+                }
+                if there.is_some() {
+                    // Encima del que había.
+                    self.take(&to);
+                }
+                if matches!(job, Job::Copy { .. }) {
+                    let is_own = |p: &String| route::is_in(p, &from) || route::is_same(p, &from);
+                    let kept: Vec<_> = self.files.iter().filter(|f| is_own(f.0)).map(|f| (f.0.clone(), *f.1)).collect();
+                    kept.into_iter().for_each(|(p, t)| self.put(&format!("{to}{}", &p[from.len()..]), t));
+                } else {
+                    self.shift(&from, &to, matches!(job, Job::Put(_)) && !goes_back);
+                }
+                match there {
+                    Some(_) if matches!(job, Job::Copy { .. }) => out.over.push(to),
+                    _ => out.steps.push((from, to)),
+                }
+            }
+            out
         }
 
         /// Cuenta lo que hay ahora en lo último que se ha pedido leer.
@@ -2132,6 +2289,12 @@ pub(crate) mod tests {
 
         pub fn note(&self) -> &str {
             self.b.note.as_ref().map_or("", |n| &n.text)
+        }
+
+        /// Lo que se dice, con lo que se puede hacer con ello.
+        pub fn told(&self) -> String {
+            let act = self.b.note.as_ref().and_then(|n| n.act.as_ref()).map(|a| format!(" | {}", a.0));
+            format!("{}{}", self.note(), act.unwrap_or_default())
         }
 
         pub fn hints(&self) -> Vec<&str> {
@@ -2710,18 +2873,14 @@ pub(crate) mod tests {
         d.put(r"C:\uno\raro.", Thing { odd: true, ..Thing::default() });
         d.b.set_copied(&[], true);
         d.arrive();
-        let keys = "enter ctrl+enter shift+enter ctrl+x ctrl+c delete shift+delete alt+enter shift+f10 f2";
-        for key in keys.split(' ') {
-            d.keys("esc end");
+        let keys = "enter ctrl+enter shift+enter ctrl+x ctrl+c delete shift+delete alt+enter shift+f10";
+        // Ni aunque sea uno entre varios.
+        for (key, pick) in keys.split(' ').flat_map(|key| [(key, "end"), (key, "ctrl+a")]) {
+            d.keys("esc");
+            d.keys(pick);
             d.key(key);
-            let why = "Windows no admite el nombre de «raro.», y no se puede hacer nada con él";
-            assert_eq!((d.asks(), d.note(), d.field(Field::Name)), (vec![], why, "-".into()), "{key}");
-            // Ni aunque sea uno entre varios.
-            if key != "f2" {
-                d.keys("esc ctrl+a");
-                d.key(key);
-                assert_eq!((d.asks(), d.note()), (vec![], why), "{key}");
-            }
+            let why = "Windows no admite el nombre de «raro.». Cámbiaselo para poder usarlo";
+            assert_eq!((d.asks(), d.note()), (vec![], why), "{pick} {key}");
         }
         d.keys("esc end");
         d.act(Act::OpenWith);
@@ -3065,8 +3224,16 @@ pub(crate) mod tests {
 
     // ---------------------------------------------------------------- nombres
 
-    fn renamed(from: &str, to: &str) -> Ask {
-        Ask::Rename { path: from.into(), name: to.into() }
+    pub fn renamed(from: &str, to: &str) -> Ask {
+        Ask::Do(0, Job::Put(vec![(from.into(), route::join(route::parent(from).unwrap(), to))]))
+    }
+
+    pub fn made(folder: &str, name: &str, is_folder: bool) -> Ask {
+        Ask::Do(0, Job::Make { path: route::join(folder, name), is_folder })
+    }
+
+    pub fn binned(paths: &[&str]) -> Ask {
+        Ask::Do(0, Job::Bin(all(paths)))
     }
 
     #[test]
@@ -3127,8 +3294,8 @@ pub(crate) mod tests {
         d.key("enter");
         // Windows aún no lo ha hecho.
         assert_eq!((d.b.label(0), d.b.label(1), d.says().as_str()), ("z", "b", "[a*] b c"));
-        d.b.refused(&renamed(r"C:\uno\a", "z"), "No se puede".into(), d.now);
-        assert_eq!((d.b.label(0), d.note()), ("a", "No se puede"));
+        d.refuse(No::Name);
+        assert_eq!((d.b.label(0), d.note()), ("a", "Windows no admite el nombre «z»"));
         // Ni se elige si acaba saliendo uno con ese nombre.
         d.key("down");
         d.add(r"C:\uno", "z");
@@ -3142,9 +3309,11 @@ pub(crate) mod tests {
         assert_eq!(d.b.label(0), "y");
         d.act(Act::Twin(d.id(0)));
         assert_eq!((d.b.at(), d.b.label(0)), (1, "a"));
-        // Al volver a leer se ve lo que haya.
+        // Al volver a leer se ve lo que haya, si Windows ya ha acabado.
         d.key("ctrl+1");
-        assert_eq!(d.b.label(0), "a");
+        assert_eq!(d.b.label(0), "y");
+        d.finish();
+        assert_eq!(d.says(), "b c [y*] z");
     }
 
     /// Mientras no se vuelve a leer la carpeta, lo que se pida de él va con el nombre nuevo.
@@ -3175,7 +3344,7 @@ pub(crate) mod tests {
         d.key("tab");
         d.key("esc");
         d.keys("ctrl+a delete");
-        let gone = Ask::Bin(all(&[r"C:\uno\c", r"C:\uno\yx.txt", r"C:\uno\y.txt"]));
+        let gone = binned(&[r"C:\uno\c", r"C:\uno\yx.txt", r"C:\uno\y.txt"]);
         assert_eq!(d.asks(), [renamed(r"C:\uno\a.txt", "yx.txt"), gone]);
         // Se puede volver al de antes, y ponerle a otro el que se ha quedado libre.
         let mut d = Desk::new(r"C:\uno", "a b");
@@ -3361,7 +3530,7 @@ pub(crate) mod tests {
         d.arrive();
         assert_eq!((d.field(Field::Name), d.b.focus), ("-".into(), Focus::List));
         d.key("enter");
-        assert!(!d.asks().iter().any(|a| matches!(a, Ask::Rename { .. })));
+        assert!(!d.asks().iter().any(|a| matches!(a, Ask::Do(_, Job::Put(_)))));
         // Tampoco si se va la carpeta entera: el nombre no es para nada de la de encima.
         d.keys("home f2");
         d.write("x");
@@ -3377,10 +3546,6 @@ pub(crate) mod tests {
     }
 
     // ---------------------------------------------------------------- crear
-
-    fn made(folder: &str, name: &str, is_folder: bool) -> Ask {
-        Ask::Make { folder: folder.into(), name: name.into(), is_folder }
-    }
 
     #[test]
     fn crear_y_ponerle_nombre() {
@@ -3419,7 +3584,7 @@ pub(crate) mod tests {
         assert_eq!(call(&mut d, "home", "x"), "x b c");
         assert_eq!(call(&mut d, "down", "y"), "x y c");
         d.refuses = true;
-        assert_eq!((call(&mut d, "home", "z"), d.note()), ("x y c".into(), "No hay permiso"));
+        assert_eq!((call(&mut d, "home", "z"), d.note()), ("x y c".into(), "Windows no admite el nombre «z»"));
         d.refuses = true;
         assert_eq!(call(&mut d, "end", "z"), "x y c");
         d.asks();
@@ -3433,9 +3598,8 @@ pub(crate) mod tests {
         d.frozen = true;
         d.keys("down ctrl+shift+n");
         assert_eq!((d.says(), d.field(Field::Name)), ("[a*] b".into(), "-".into()));
-        let made = d.asks().pop().unwrap();
-        d.b.refused(&made, "No hay permiso".into(), d.now);
-        d.add(r"C:\uno", "");
+        d.refuse(No::Name);
+        assert_eq!(d.note(), "Windows no admite el nombre «Nueva carpeta»");
         d.put(r"C:\uno\Nueva carpeta", Thing { is_folder: true, ..Thing::default() });
         d.arrive();
         assert_eq!((d.says(), d.field(Field::Name)), ("Nueva carpeta [a*] b".into(), "-".into()));
@@ -3904,35 +4068,46 @@ pub(crate) mod tests {
             d.key(key);
             d.asks()
         };
+        assert_eq!(key("ctrl+v"), [], "no hay nada que pegar");
         assert_eq!(key("ctrl+c"), [Ask::Files { paths: one.clone(), cut: false }]);
         assert_eq!(key("ctrl+insert"), [Ask::Files { paths: one.clone(), cut: false }]);
         key("shift+down");
         assert_eq!(key("ctrl+x"), [Ask::Files { paths: two.clone(), cut: true }]);
-        assert_eq!(key("ctrl+v"), [], "no hay nada que pegar");
         assert_eq!(key("ctrl+shift+c"), [Ask::Text("\"C:\\uno\\a.txt\"\r\n\"C:\\uno\\b.txt\"".into())]);
         assert_eq!(key("alt+enter"), [Ask::Properties(two.clone())]);
         assert_eq!(key("shift+f10"), [Ask::More { folder: r"C:\uno".into(), paths: two.clone() }]);
         assert_eq!(key("ctrl+z"), [], "no hay nada que deshacer");
         assert_eq!(key("ctrl+n"), [Ask::Window(at(r"C:\uno"))]);
         assert_eq!(key("f10"), [Ask::Menu(Menu::More)]);
-        d.b.set_copied(&[], true);
-        d.b.set_deeds([Some("mover".into()), Some("copiar".into())]);
+        d.clip = None;
         let mut key = |key: &str| {
             d.key(key);
             d.asks()
         };
         assert_eq!(key("ctrl+v"), [Ask::Paste(r"C:\uno".into())]);
         assert_eq!(key("shift+insert"), [Ask::Paste(r"C:\uno".into())]);
-        assert_eq!(
-            (key("ctrl+z"), key("ctrl+y"), key("ctrl+shift+z")),
-            (vec![Ask::Undo], vec![Ask::Redo], vec![Ask::Redo])
-        );
-        assert_eq!(key("shift+delete"), [Ask::Erase(two)]);
+        for redo in ["ctrl+y", "ctrl+shift+z"] {
+            d.b.deeds = Deeds::fake(["mover", "copiar"]);
+            let mut key = |key: &str| {
+                d.key(key);
+                d.asks()
+            };
+            let back = |what: &str| [binned(&[&format!(r"C:\nada\{what}")])];
+            assert_eq!((key(redo), key("ctrl+z")), (back("copiar").into(), back("mover").into()));
+        }
+        d.write("a");
+        d.key("shift+down");
+        d.asks();
+        let mut key = |key: &str| {
+            d.key(key);
+            d.asks()
+        };
+        assert_eq!(key("shift+delete"), [Ask::Do(0, Job::Erase(two))]);
         d.put(r"C:\uno\a.txt", Thing::default());
         d.arrive();
         assert_eq!(d.says(), "dos* a.txt");
         d.keys("end delete");
-        assert_eq!((d.asks(), d.says()), (vec![Ask::Bin(one)], "dos*".into()));
+        assert_eq!((d.asks(), d.says()), (vec![Ask::Do(0, Job::Bin(one))], "dos*".into()));
         d.key("ctrl+d");
         assert_eq!(d.asks(), []);
         // Sin nada elegido, de la carpeta.
@@ -4051,7 +4226,7 @@ pub(crate) mod tests {
             let start = || {
                 let mut d = Desk::new(r"C:\uno", "a.txt b.txt dos/");
                 d.b.set_copied(&[], true);
-                d.b.set_deeds([Some("algo".into()), Some("algo".into())]);
+                d.b.deeds = Deeds::fake(["algo", "algo"]);
                 d.keys("ctrl+a");
                 d.key(place);
                 assert_ne!(d.b.focus, Focus::List);
@@ -4084,9 +4259,9 @@ pub(crate) mod tests {
                     // Crear una carpeta no le hace nada a ninguno. Desde el panel se puede deshacer, y el nombre
                     // que se está cambiando se cambia.
                     let is_fine = |a: &Ask| match a {
-                        Ask::Make { .. } => true,
-                        Ask::Undo | Ask::Redo => place == "tab",
-                        Ask::Rename { path, .. } => place == "f2" && path == r"C:\uno\dos",
+                        Ask::Do(_, Job::Make { .. }) => true,
+                        Ask::Do(_, Job::Bin(all)) => place == "tab" && *all == [r"C:\nada\algo"],
+                        Ask::Do(_, Job::Put(all)) => place == "f2" && all[0].0 == r"C:\uno\dos",
                         _ => false,
                     };
                     assert!(bad.iter().all(is_fine), "{place}: {vk:#x} {mods}: {bad:?}");
@@ -4212,15 +4387,16 @@ pub(crate) mod tests {
         d.click(Act::Hush);
         assert_eq!((d.note(), d.says()), ("", "[a*]".into()));
         // Lo que se puede hacer con él, y al hacerlo se quita.
-        d.b.set_deeds([Some("borrar".into()), None]);
+        d.b.deeds = Deeds::fake(["borrar", "nada"]);
+        d.frozen = true;
         d.b.tell("Borrado".into(), Some(("Deshacer", Act::Undo)), now);
         d.click(Act::Undo);
-        assert_eq!((d.asks(), d.note()), (vec![Ask::Undo], ""));
+        assert_eq!((d.asks(), d.note()), (vec![binned(&[r"C:\nada\borrar"])], ""));
         // Hacer otra cosa no lo quita.
-        d.b.tell("Borrado".into(), Some(("Deshacer", Act::Undo)), now);
+        d.b.tell("Deshecho".into(), Some(("Rehacer", Act::Redo)), now);
         d.key("ctrl+a");
-        assert_eq!(d.note(), "Borrado");
-        d.key("ctrl+z");
+        assert_eq!(d.note(), "Deshecho");
+        d.key("ctrl+y");
         assert_eq!(d.note(), "");
     }
 
@@ -4255,7 +4431,7 @@ pub(crate) mod tests {
         d.act(Act::Unpick);
         d.write("0o");
         d.key("delete");
-        assert_eq!(d.note(), "Windows does not accept the name “0odd.”, so nothing can be done with it");
+        assert_eq!(d.note(), "Windows does not accept the name “0odd.”. Rename it to use it");
         d.go("");
         assert_eq!((d.b.title(), d.names()), ("Home - File Explorer".into(), "[Home]".into()));
     }
@@ -4331,9 +4507,10 @@ pub(crate) mod tests {
 
         /// Se ve lo que hay en el disco, menos lo oculto y lo que no lleve lo que se busca.
         fn sees_all(&self, path: &str) -> bool {
-            let (t, hidden) = (self.d.b.tab(), self.d.b.show().hidden);
+            let (t, show) = (self.d.b.tab(), self.d.b.show());
             let is_in = |p: &str| route::parent(p).is_some_and(|up| route::is_same(up, path));
-            let own = self.d.files.iter().filter(|(p, t)| is_in(p) && (hidden || t.bits & HIDDEN == 0));
+            let is_seen = |bits: u32| bits & HIDDEN == 0 || show.hidden && (show.guarded || bits & SYSTEM == 0);
+            let own = self.d.files.iter().filter(|(p, t)| is_in(p) && is_seen(t.bits));
             let all: BTreeSet<_> = own.map(|f| route::name(f.0)).collect();
             let seen: BTreeSet<_> = (0..t.shown.all.len()).map(|i| t.name(i)).collect();
             if t.sought().is_empty() { seen == all } else { seen.is_subset(&all) }
@@ -4488,10 +4665,16 @@ pub(crate) mod tests {
                         self.d.refuses = true;
                     }
                     1 => {
-                        let paths = self.d.b.tab().picked();
-                        self.d.b.set_copied(&paths, true);
+                        let own: Vec<_> = self.d.files.keys().filter(|p| !route::is_root(p)).cloned().collect();
+                        let (paths, cut) = (vec![self.of(&own), self.of(&own)], self.is(2));
+                        self.log.push(format!("en otro programa, copia {paths:?}, corta {cut}"));
+                        self.d.b.set_copied(if cut { &paths } else { &[] }, true);
+                        self.d.clip = Some((paths, cut));
                     }
-                    _ => self.d.b.set_deeds([Some("Borrar".into()), None]),
+                    _ => {
+                        self.d.frozen ^= true;
+                        self.log.push(format!("los encargos esperan: {}", self.d.frozen));
+                    }
                 },
             }
         }
@@ -4556,7 +4739,7 @@ pub(crate) mod tests {
         /// Algo cambia en los discos, y a veces se cuenta.
         fn outside(&mut self) {
             let folder = self.a_folder();
-            match self.dice.below(10) {
+            match self.dice.below(14) {
                 0..4 => {
                     let own = self.of(&["1.txt", "nuevo.txt", "a/", "zeta/", "B", "Nueva", "7.png"]);
                     self.log.push(format!("aparece {own} en {folder}"));
@@ -4575,10 +4758,18 @@ pub(crate) mod tests {
                     self.d.broken.insert(folder, why);
                 }
                 8 => self.d.broken.clear(),
-                _ => {
+                9 => {
                     self.d.slow ^= true;
                     self.log.push(format!("lento: {}", self.d.slow));
                 }
+                // Lo que se encarga después puede acabar antes.
+                _ if !self.d.pending.is_empty() => {
+                    let which = self.dice.below(self.d.pending.len());
+                    self.log.push(format!("acaba {:?}", self.d.pending[which]));
+                    self.d.end_one(which, None);
+                    self.d.serve();
+                }
+                _ => {}
             }
             if self.is(2) {
                 self.log.push("llega".into());
@@ -4610,7 +4801,10 @@ pub(crate) mod tests {
         fn calm(&mut self) {
             self.log.push("calma".into());
             self.d.up();
-            (self.held, self.d.slow) = (false, false);
+            (self.held, self.d.slow, self.d.frozen) = (false, false, false);
+            while !self.d.pending.is_empty() {
+                self.d.finish();
+            }
             self.d.arrive();
             self.d.wait(8.0);
             self.check();
@@ -4618,6 +4812,7 @@ pub(crate) mod tests {
             let b = &self.d.b;
             assert_eq!(b.due(self.d.now), None);
             let t = b.tab();
+            assert!(b.works.is_empty() && !b.renamed.iter().any(|r| r.tab == t.id || r.work.is_some()));
             assert!(!t.is_stale(), "{:?} y se ve {:?}", t.place, t.source());
             let Some(path) = t.place.path() else { return };
             let why = self.d.broken.iter().find(|b| route::is_same(b.0, path)).map(|b| b.1.clone());
@@ -4648,9 +4843,10 @@ pub(crate) mod tests {
                 let lost = std::mem::take(&mut m.d.lost);
                 // Lo del inicio puede no estar: nadie avisa.
                 assert!(was_home || lost.is_empty(), "{lost:?}");
-                let old = asks
-                    .iter()
-                    .filter_map(|a| if let Ask::Rename { path, .. } = a { Some(path.clone()) } else { None });
+                let old = asks.iter().filter_map(|a| match a {
+                    Ask::Do(_, Job::Put(all)) => Some(all[0].0.clone()),
+                    _ => None,
+                });
                 m.old.extend(old);
                 if m.d.b.tab().id != was_on {
                     m.d.gone.extend(m.old.drain(..));

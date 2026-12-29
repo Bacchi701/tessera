@@ -167,8 +167,11 @@ pub struct Tab {
     coming: Option<Coming>,
     /// De qué sitio es la lista que se ve.
     seen: Option<Place>,
-    /// Los que hay que elegir en cuanto estén.
+    /// Los que hay que elegir en cuanto estén todos o, con `any`, los que haya en lo próximo que se lea.
     wants: Vec<String>,
+    any: bool,
+    /// Las veces que se ha elegido algo, o que se ha dicho lo que hay que elegir.
+    pub picks: u64,
     back: Vec<Stay>,
     on: Vec<Stay>,
     /// El hueco en el que se ve la lista.
@@ -199,6 +202,8 @@ impl Tab {
             coming: None,
             seen: None,
             wants: vec![],
+            any: false,
+            picks: 0,
             back: vec![],
             on: vec![],
             room: (0.0, 0.0),
@@ -502,12 +507,19 @@ impl Tab {
     /// Para elegir a mano: lo que se esperaba elegir ya no hace falta.
     pub fn choose(&mut self) -> &mut Pick {
         self.wants.clear();
+        self.picks += 1;
         &mut self.pick
+    }
+
+    /// De lo próximo que se lea, elige los que haya de estos, y los enseña. Si no hay ninguno, todo sigue como esté.
+    pub fn expect(&mut self, names: Vec<String>) {
+        (self.wants, self.any) = (names, true);
     }
 
     /// Elige estos en cuanto estén todos, y los enseña.
     pub fn want(&mut self, names: Vec<String>, now: f64) {
-        self.wants = names;
+        (self.wants, self.any) = (names, false);
+        self.picks += 1;
         if self.coming.is_none() {
             self.meet(now);
         }
@@ -515,29 +527,42 @@ impl Tab {
 
     fn meet(&mut self, now: f64) {
         let names = std::mem::take(&mut self.wants);
-        let Some(first) = names.first() else { return };
-        let all: Option<Vec<usize>> = self.find(&names).into_iter().collect();
-        if all.is_none() {
+        let found = self.find(&names);
+        if !self.any && found.contains(&None) {
             self.wants = names;
             return;
         }
-        let first = first.clone();
-        self.pick_all(&names, Some(&first));
-        if let Some(focus) = self.pick.focus() {
-            self.reveal(focus, now, false);
+        let mut all: Vec<usize> = found.into_iter().flatten().collect();
+        if self.any {
+            // Vienen en cualquier orden.
+            all.sort_unstable();
         }
+        let Some(&first) = all.first() else { return };
+        self.pick.none();
+        self.pick.look(first);
+        all.into_iter().for_each(|i| self.pick.add(i));
+        self.reveal(first, now, false);
     }
 
     /// Dónde está cada uno. Windows no distingue las mayúsculas, pero puede haber dos que solo se
     /// distingan en eso.
     fn find(&self, names: &[String]) -> Vec<Option<usize>> {
-        let all: HashMap<&str, usize> = (0..self.shown.all.len()).map(|i| (self.name(i), i)).collect();
-        let like = |name: &String| (0..self.shown.all.len()).find(|i| route::is_same(self.name(*i), name));
-        names.iter().map(|n| all.get(n.as_str()).copied().or_else(|| like(n))).collect()
+        if names.is_empty() {
+            return vec![];
+        }
+        // El primero de los que se llaman igual.
+        let all = (0..self.shown.all.len()).rev();
+        let own: HashMap<&str, usize> = all.clone().map(|i| (self.name(i), i)).collect();
+        let mut like: Option<HashMap<String, usize>> = None;
+        let mut find_like = |name: &String| {
+            let like = like.get_or_insert_with(|| all.clone().map(|i| (route::key(self.name(i)), i)).collect());
+            like.get(&route::key(name)).copied()
+        };
+        names.iter().map(|n| own.get(n.as_str()).copied().or_else(|| find_like(n))).collect()
     }
 
+    /// Elige estos, si están, en una lista en la que aún no se ha elegido nada.
     fn pick_all(&mut self, names: &[String], focus: Option<&str>) {
-        self.pick.none();
         if let Some(focus) = focus.and_then(|f| self.find(&[f.into()])[0]) {
             self.pick.look(focus);
         }
@@ -1048,6 +1073,71 @@ pub(crate) mod tests {
         t.want(vec!["x".into()], 0.0);
         go(&mut t, r"C:\tres", "x y");
         assert_eq!(says(&t), "x y");
+    }
+
+    /// Lo que deja un encargo: basta con lo que haya de ello en lo próximo que se lea.
+    #[test]
+    fn lo_que_llega_queda_elegido() {
+        let mut t = open(r"C:\uno", "a b c");
+        t.choose().go(0, false, false);
+        t.expect(vec!["z".into(), "no".into(), "X".into()]);
+        assert_eq!(says(&t), "[a*] b c");
+        read(&mut t, "a b c w0 w1 w2 w3 x z");
+        assert_eq!(says(&t), "a b c w0 w1 w2 w3 [x*] [z]");
+        // Se ve el primero.
+        let row = t.spread.place(7);
+        assert!(top(&t) > 0.0 && row.y >= top(&t) && row.bottom() <= top(&t) + ROOM.1);
+        // Si entonces no hay ninguno, todo sigue como estaba y ya no se espera.
+        t.expect(vec!["n".into()]);
+        read(&mut t, "a b x z");
+        assert_eq!(says(&t), "a b [x*] [z]");
+        read(&mut t, "a b n x z");
+        assert_eq!(says(&t), "a b n [x*] [z]");
+        // Quita lo que se esperaba de antes, y si se elige otra cosa se deja estar.
+        t.want(vec!["m".into()], 0.0);
+        t.expect(vec![]);
+        read(&mut t, "a b m x z");
+        assert_eq!(says(&t), "a b m [x*] [z]");
+        t.expect(vec!["n".into()]);
+        t.choose().go(1, false, false);
+        read(&mut t, "a b n x z");
+        assert_eq!(says(&t), "a [b*] n x z");
+        // Y lo que se quiere elegir después se espera hasta que esté.
+        t.expect(vec!["m".into()]);
+        t.want(vec!["o".into(), "p".into()], 0.0);
+        read(&mut t, "a b m o");
+        assert_eq!(says(&t), "a [b*] m o");
+        read(&mut t, "a b m o p");
+        assert_eq!(says(&t), "a b m [o*] [p]");
+    }
+
+    /// Lo que acaba más tarde no toca lo elegido si entretanto se ha elegido otra cosa.
+    #[test]
+    fn se_sabe_si_se_ha_elegido_algo() {
+        let mut t = open(r"C:\uno", "a b c");
+        let was = t.picks;
+        read(&mut t, "a b c d");
+        t.expect(vec!["b".into()]);
+        read(&mut t, "a b c");
+        t.sort(Order { up: false, ..UP }, &sight(), 0.0);
+        assert_eq!((says(&t).as_str(), t.picks), ("c [b*] a", was));
+        t.choose();
+        assert_ne!(t.picks, was);
+        let was = t.picks;
+        t.want(vec!["a".into()], 0.0);
+        assert_ne!(t.picks, was);
+    }
+
+    /// Muchos de una vez, sin que se vea ninguno.
+    #[test]
+    fn se_espera_a_muchos() {
+        let names = |from: usize| (0..20_000).map(|i| format!("a{}", from + i)).collect::<Vec<_>>();
+        let mut t = open(r"C:\uno", &names(0).join(" "));
+        let start = std::time::Instant::now();
+        t.expect(names(20_000));
+        t.meet(0.0);
+        assert!(start.elapsed().as_secs_f32() < 1.0, "{:?}", start.elapsed());
+        assert_eq!(t.pick.many(), 0);
     }
 
     #[test]

@@ -923,6 +923,7 @@ mod tests {
     use crate::browse::tests::{Desk, Thing, at};
     use crate::browse_prefs::Prefs;
     use crate::command::Command;
+    use crate::deeds::Deeds;
     use crate::folder::HIDDEN;
     use crate::panels::tests::paints;
     use crate::panels::{SYMBOLS, symbol};
@@ -2008,7 +2009,8 @@ mod tests {
         };
         assert!(over(&mut d).is_none());
         d.b.tell("Está en la Papelera".into(), Some(("Deshacer", Act::Undo)), d.now);
-        d.b.set_deeds([Some("x".into()), None]);
+        d.b.deeds = Deeds::fake(["x", ""]);
+        d.frozen = true;
         let (r, says) = over(&mut d).unwrap();
         assert_eq!(says, ["Está en la Papelera | Deshacer"]);
         assert!(is_above(&mut d, r));

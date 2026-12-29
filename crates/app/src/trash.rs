@@ -1,6 +1,7 @@
 //! Mandar algo a la Papelera. Con ella apagada Windows lo borraría para siempre sin preguntar: por
 //! eso aquí se mira primero si iría.
 
+use crate::progress::{self, Follow};
 use crate::win::wide;
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::*;
-use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, Result, implement, w};
+use windows::core::{HRESULT, HSTRING, PCWSTR, Result, w};
 
 /// En qué ha quedado.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +86,7 @@ impl Doomed {
             let all: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
             all.SetOperationFlags(how)?;
             all.SetOwnerWindow(self.owner)?;
-            all.DeleteItem(&self.item, &IFileOperationProgressSink::from(Watch(fate.clone())))?;
+            all.DeleteItem(&self.item, &progress::sink(fate.clone()))?;
             all.PerformOperations()?;
             Ok(all.GetAnyOperationsAborted()?.as_bool())
         }
@@ -122,61 +123,14 @@ struct Fate {
     binned: AtomicBool,
 }
 
-#[implement(IFileOperationProgressSink)]
-struct Watch(Arc<Fate>);
+impl Follow for Fate {
+    fn before(&self, how: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: Option<String>) -> Result<()> {
+        self.recycles.store(how & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0, Relaxed);
+        if self.trial { Err(E_ABORT.into()) } else { Ok(()) }
+    }
 
-type Item<'a> = Ref<'a, IShellItem>;
-
-impl IFileOperationProgressSink_Impl for Watch_Impl {
-    fn PreDeleteItem(&self, how: u32, _: Item) -> Result<()> {
-        self.0.recycles.store(how & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0, Relaxed);
-        if self.0.trial { Err(E_ABORT.into()) } else { Ok(()) }
-    }
-    fn PostDeleteItem(&self, _: u32, _: Item, _: HRESULT, binned: Item) -> Result<()> {
-        self.0.binned.store(binned.is_some(), Relaxed);
-        Ok(())
-    }
-    fn StartOperations(&self) -> Result<()> {
-        Ok(())
-    }
-    fn FinishOperations(&self, _: HRESULT) -> Result<()> {
-        Ok(())
-    }
-    fn PreRenameItem(&self, _: u32, _: Item, _: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-    fn PostRenameItem(&self, _: u32, _: Item, _: &PCWSTR, _: HRESULT, _: Item) -> Result<()> {
-        Ok(())
-    }
-    fn PreMoveItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-    fn PostMoveItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR, _: HRESULT, _: Item) -> Result<()> {
-        Ok(())
-    }
-    fn PreCopyItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-    fn PostCopyItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR, _: HRESULT, _: Item) -> Result<()> {
-        Ok(())
-    }
-    fn PreNewItem(&self, _: u32, _: Item, _: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-    fn PostNewItem(&self, _: u32, _: Item, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Item) -> Result<()> {
-        Ok(())
-    }
-    fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> {
-        Ok(())
-    }
-    fn ResetTimer(&self) -> Result<()> {
-        Ok(())
-    }
-    fn PauseTimer(&self) -> Result<()> {
-        Ok(())
-    }
-    fn ResumeTimer(&self) -> Result<()> {
-        Ok(())
+    fn after(&self, _: Option<&IShellItem>, _: HRESULT, binned: Option<&IShellItem>) {
+        self.binned.store(binned.is_some(), Relaxed);
     }
 }
 

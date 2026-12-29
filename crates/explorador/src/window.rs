@@ -103,6 +103,10 @@ pub struct Desk {
     caret: Option<RectF>,
     /// Se ha estado en otra ventana, y desde entonces pueden haber cambiado cosas.
     away: bool,
+    /// Por dónde iba el portapapeles la última vez que se miró.
+    clip: u32,
+    /// El encargo que se lleva lo que se había cortado, y por dónde iba el portapapeles al pegarlo.
+    cut: Option<(u64, u32)>,
     /// Cuándo hay que guardar los ajustes, y cuándo se guardaron los que se están usando.
     save_at: Option<f64>,
     saved: Option<SystemTime>,
@@ -215,6 +219,8 @@ impl Desk {
             due: None,
             caret: None,
             away: false,
+            clip: 0,
+            cut: None,
             save_at: None,
             saved: saved(),
         };
@@ -300,8 +306,18 @@ impl Desk {
                         self.act(if i == 0 && is_there { Act::To(place) } else { Act::Beside(place) }, w);
                     }
                 }
+                Done::Did(id, out, why) => {
+                    self.with(w, |b, kit| b.ended(id, &out, why, kit));
+                    self.reader.changed();
+                    // Ya está en su sitio, y si se volviera a pegar no se encontraría.
+                    if self.cut.take_if(|c| c.0 == id).is_some_and(|c| c.1 == clipboard::number()) {
+                        clipboard::empty(w.hwnd());
+                        self.look_at_clip();
+                    }
+                }
                 Done::Failed(es, en, why) => {
-                    let text = format!("{}: {}", self.b.say(es, en), why.trim());
+                    let (text, why) = (self.b.say(es, en), why.trim());
+                    let text = if why.is_empty() { text.into() } else { format!("{text}: {why}") };
                     self.b.tell(text, None, w.now());
                 }
             }
@@ -355,6 +371,46 @@ impl Desk {
         self.saved = saved();
     }
 
+    // ---------------------------------------------------------------- el portapapeles
+
+    /// Si ha cambiado lo que hay, se vuelve a ver si se puede pegar, y lo que se había cortado aquí deja de estarlo.
+    fn look_at_clip(&mut self) {
+        let now = clipboard::number();
+        if std::mem::replace(&mut self.clip, now) != now {
+            self.b.set_copied(&[], clipboard::has_files());
+        }
+    }
+
+    fn copy(&mut self, paths: &[String], cut: bool, w: &Window) {
+        if !clipboard::copy_files(w.hwnd(), paths, cut) {
+            return self.clip_is_busy(w);
+        }
+        self.clip = clipboard::number();
+        self.b.set_copied(if cut { paths } else { &[] }, true);
+    }
+
+    /// Lleva a una carpeta los archivos que haya copiados o cortados.
+    fn paste(&mut self, to: String, w: &Window) {
+        let Some((paths, cut)) = clipboard::paste_files(w.hwnd()) else { return self.clip_is_busy(w) };
+        let number = clipboard::number();
+        let paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let id = self.with(w, |b, kit| b.drop_in(to, paths, cut, kit));
+        match id {
+            Some(id) if cut => self.cut = Some((id, number)),
+            // Ya estaban ahí.
+            None if cut => {
+                clipboard::empty(w.hwnd());
+                self.look_at_clip();
+            }
+            _ => {}
+        }
+    }
+
+    fn clip_is_busy(&mut self, w: &Window) {
+        let text = self.b.say("Otro programa está usando el portapapeles", "Another program is using the clipboard");
+        self.b.tell(text.into(), None, w.now());
+    }
+
     // ---------------------------------------------------------------- lo que se pide
 
     /// Hace lo que se haya pedido, hasta que no se pide nada más.
@@ -386,6 +442,9 @@ impl Desk {
             Ask::Console { kind, folder } => self.errands.console(kind, folder),
             Ask::Windows(what) => self.errands.windows(&what),
             Ask::Weigh(folder) => self.errands.weigh(folder),
+            Ask::Do(id, job) => self.errands.carry(id, job, w.hwnd(), self.b.here.cloud.clone()),
+            Ask::Files { paths, cut } => self.copy(&paths, cut, w),
+            Ask::Paste(to) => self.paste(to, w),
             Ask::Text(text) => {
                 clipboard::copy(w.hwnd(), &text);
             }
@@ -402,9 +461,16 @@ impl Desk {
             Ask::Menu(m) => self.menu(m, w),
             Ask::Prefs => self.save_at = self.save_at.or(Some(w.now() + PAUSE)),
             Ask::Full => w.set_full(!w.is_full()),
-            Ask::Close => self.close(w),
+            Ask::Close => self.quit(w),
             _ => {}
         }
+    }
+
+    fn quit(&mut self, w: &mut Window) {
+        self.errands.settle();
+        self.save_prefs(w.now());
+        self.pictures.leave(w.renderer());
+        w.close();
     }
 
     // ---------------------------------------------------------------- menús
@@ -474,14 +540,15 @@ impl Program for Desk {
     }
 
     fn on(&mut self, e: Input, w: &mut Window) {
-        self.is_new |= !matches!(e, Input::Pointer(_) | Input::Woken);
+        if let Input::Pointer(at) = e {
+            self.hidden &= at == self.at;
+            self.moved |= at != self.at;
+            self.at = at;
+            return;
+        }
+        self.is_new |= !matches!(e, Input::Woken);
+        self.look_at_clip();
         match e {
-            Input::Pointer(at) => {
-                self.hidden &= at == self.at;
-                self.moved |= at != self.at;
-                self.at = at;
-                return;
-            }
             Input::Press { on, right } => {
                 self.pressed = true;
                 let on = on.and_then(|c| self.act_of(&c)).zip(self.at.map(|at| points(at, w)));
@@ -615,13 +682,14 @@ impl Program for Desk {
         going || moved
     }
 
+    /// Como con Alt+F4: si se está escribiendo un nombre, se cambia antes de irse.
     fn close(&mut self, w: &mut Window) {
-        self.save_prefs(w.now());
-        self.pictures.leave(w.renderer());
-        w.close();
+        self.act(Act::Quit, w);
+        self.serve(w);
     }
 
     fn ending(&mut self, w: &mut Window) -> Option<String> {
+        self.errands.settle();
         self.save_prefs(w.now());
         self.pictures.save(w.renderer());
         None

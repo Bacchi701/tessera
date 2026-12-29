@@ -429,7 +429,7 @@ impl Browse {
             true => ("redo", self.say("Rehacer", "Redo"), Act::Redo),
         };
         let mut item = self.item(icon, text, act);
-        if let Some(what) = self.deeds[usize::from(redo)].as_ref() {
+        if let Some(what) = self.deeds.name(redo) {
             item.text = format!("{text}: {what}");
         }
         item
@@ -496,7 +496,7 @@ impl Browse {
         if let Some((path, true)) = &one {
             // Lo demás de una carpeta sola, sin lo que ya está en este menú. Con un nombre que Windows no entiende
             // sería de otra.
-            let is_odd = t.pick.all().any(|i| t.list.at(t.shown.all[i]).odd);
+            let is_odd = t.pick.all().any(|i| self.is_odd(i));
             let is_here =
                 |i: &Item<Act>| matches!(i.does, Does::Act(Act::Paths(_) | Act::Properties(_) | Act::Windows(_)));
             all.extend(self.folder(path).into_iter().filter(|i| !is_here(i)).map(|i| i.only_if(!is_odd)));
@@ -537,6 +537,7 @@ impl Browse {
 mod tests {
     use super::*;
     use crate::browse::tests::{Desk, Thing, at};
+    use crate::deeds::Deeds;
     use crate::menu::tidy;
 
     /// Un menú: lo apagado entre paréntesis, lo marcado con «✓» y lo que abre otro con «>». Detrás de cada
@@ -711,7 +712,7 @@ mod tests {
         assert_eq!(inside(d.b.menu(&Menu::Folder), "Ver"), menu(&d, Menu::View));
         assert_eq!(inside(d.b.menu(&Menu::Folder), "Ordenar"), menu(&d, Menu::Sort));
         d.b.set_copied(&[], true);
-        d.b.set_deeds([Some("mover «a.txt»".into()), Some("borrar 3".into())]);
+        d.b.deeds = Deeds::fake(["mover «a.txt»", "borrar 3"]);
         let then = own
             .replace("(Pegar)", "Pegar")
             .replace("(Deshacer)", "Deshacer: mover «a.txt»")
@@ -906,7 +907,7 @@ mod tests {
         d.act(Act::Twin(d.id(0)));
         d.keys("ctrl+t ctrl+w");
         d.b.set_copied(&[], true);
-        d.b.set_deeds([Some("x".into()), Some("x".into())]);
+        d.b.deeds = Deeds::fake(["x", "x"]);
         d.key("ctrl+f");
         d.write("d");
         d.keys("tab home");

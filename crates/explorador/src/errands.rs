@@ -1,20 +1,31 @@
-//! Lo que la ventana les encarga a otros programas, sin esperar a ninguno.
+//! Lo que la ventana encarga, sin esperar a que acabe: lo que se hace con los archivos y lo que hacen otros programas.
 
-use crate::links;
+use crate::doer::Doing;
+use crate::{links, quick};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 use tessera_app::frame::Waker;
 use tessera_app::{log, programs, win};
+use tessera_core::browse_work::No;
+use tessera_core::deeds::{Job, Outcome};
 use tessera_core::tab::Place;
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use windows::core::{HSTRING, PWSTR, Result};
 
+/// Lo que se espera, al irse, a que empiece lo que se haya encargado.
+const LAST: Duration = Duration::from_secs(5);
+
 /// Lo que se sabe después.
+#[derive(Debug, PartialEq)]
 pub enum Done {
+    /// En qué ha quedado lo que se ha encargado con ese número y, si solo era un nombre, qué le pasa.
+    Did(u64, Outcome, Option<No>),
     /// A qué carpetas llevaban los accesos directos que se han abierto, y desde qué pestaña y sitio.
     Folders((u64, Place), Vec<String>),
     /// Qué no se ha podido hacer, en español y en inglés, y por qué.
@@ -25,11 +36,13 @@ pub struct Errands {
     heard: (Sender<Done>, Receiver<Done>),
     /// La ventana, a la que se despierta. Antes de que la haya no se encarga nada.
     waker: Option<Waker>,
+    /// Se cierra cuando empieza lo último que se ha encargado con los archivos.
+    begun: Option<Receiver<()>>,
 }
 
 impl Errands {
     pub fn new() -> Self {
-        Self { heard: channel(), waker: None }
+        Self { heard: channel(), waker: None, begun: None }
     }
 
     pub fn tell(&mut self, waker: Waker) {
@@ -40,23 +53,40 @@ impl Errands {
         self.heard.1.try_recv().ok()
     }
 
-    fn run(&self, work: impl FnOnce() -> Vec<Done> + Send + 'static) {
+    /// Hace algo en otro hilo, que va diciendo lo que se sepa.
+    fn run(&self, work: impl FnOnce(&dyn Fn(Done)) + Send + 'static) {
         let (to, waker) = (self.heard.0.clone(), self.waker);
-        let work = move || {
-            let all = work();
-            if !all.is_empty() {
-                all.into_iter().for_each(|d| drop(to.send(d)));
-                waker.iter().for_each(|w| w.wake());
-            }
+        let say = move |done| {
+            let _ = to.send(done);
+            waker.iter().for_each(|w| w.wake());
         };
-        if let Err(e) = std::thread::Builder::new().spawn(work) {
+        if let Err(e) = std::thread::Builder::new().spawn(move || work(&say)) {
             log::line(&format!("explorador: {e}"));
         }
     }
 
+    /// Hace algo con los archivos. `owner` es la ventana delante de la que pregunta Windows, y `cloud`, la carpeta de la
+    /// nube.
+    pub fn carry(&mut self, id: u64, job: Job, owner: HWND, cloud: Option<String>) {
+        let (own, begun) = channel();
+        let before = self.begun.replace(begun);
+        let owner = owner.0 as isize;
+        self.run(move |say| {
+            // Lo que se pide antes empieza antes: lo siguiente puede contar con ello.
+            let _ = before.map(|b| b.recv());
+            carry(id, job, owner, cloud.as_deref(), own, say);
+        });
+    }
+
+    /// Espera a que empiece todo lo que se haya encargado con los archivos. Lo que haga Windows sigue después sin este
+    /// programa, y lo demás no.
+    pub fn settle(&mut self) {
+        let _ = self.begun.take().map(|b| b.recv_timeout(LAST));
+    }
+
     /// Abre unos archivos con su programa. Los accesos directos a carpetas, no: dice a cuáles llevan.
     pub fn open(&self, files: Vec<String>, from: (u64, Place)) {
-        self.run(move || {
+        self.run(move |say| {
             let (mut folders, mut rest) = (vec![], vec![]);
             for file in files {
                 match links::folder(&file) {
@@ -64,30 +94,28 @@ impl Errands {
                     None => rest.push(file),
                 }
             }
-            let mut done = vec![];
             if !rest.is_empty()
                 && let Err(e) = programs::open_all(&rest)
             {
-                done.push(Done::Failed("No se ha podido abrir", "It could not be opened", e.to_string()));
+                say(Done::Failed("No se ha podido abrir", "It could not be opened", e.to_string()));
             }
             if !folders.is_empty() {
-                done.push(Done::Folders(from, folders));
+                say(Done::Folders(from, folders));
             }
-            done
         });
     }
 
     /// Abre una consola en una carpeta: la que se diga o, si no, la mejor que haya.
     pub fn console(&self, kind: Option<&'static str>, folder: String) {
-        self.run(move || {
+        self.run(move |say| {
             let mut why = String::new();
             for (exe, args) in consoles(kind) {
                 match start(&exe, args, &folder) {
-                    Ok(()) => return vec![],
+                    Ok(()) => return,
                     Err(e) => why = e.message(),
                 }
             }
-            vec![Done::Failed("No se ha podido abrir la consola", "The console could not be opened", why)]
+            say(Done::Failed("No se ha podido abrir la consola", "The console could not be opened", why));
         });
     }
 
@@ -105,7 +133,36 @@ impl Errands {
     }
 
     fn launch(&self, c: Command, es: &'static str, en: &'static str) {
-        self.run(move || spawn(c).err().into_iter().map(|e| Done::Failed(es, en, e.to_string())).collect());
+        self.run(move |say| {
+            if let Err(e) = spawn(c) {
+                say(Done::Failed(es, en, e.to_string()));
+            }
+        });
+    }
+}
+
+/// `begun` se suelta en cuanto pueda empezar lo siguiente.
+fn carry(id: u64, job: Job, owner: isize, cloud: Option<&str>, begun: Sender<()>, say: &dyn Fn(Done)) {
+    let is_name = job.new_name().is_some();
+    let quick::Quick { out, rest, why } = quick::run(job, cloud);
+    let Some(rest) = rest else { return say(Done::Did(id, out, None)) };
+    let nothing = rest.nothing();
+    if is_name && why.is_some() {
+        // A Windows le pasaría lo mismo, y preguntaría.
+        return say(Done::Did(id, out.then(nothing), why));
+    }
+    let doing = Doing::start(owner, rest);
+    drop(begun);
+    match doing.and_then(Doing::end) {
+        Ok(next) => say(Done::Did(id, out.then(next), None)),
+        Err(e) => {
+            log::line(&format!("explorador: no se sabe cómo ha acabado un encargo: {e}"));
+            // Si se ha caído preguntando algo, la ventana se ha quedado sin poder usarse.
+            let _ = unsafe { EnableWindow(win::hwnd(owner), true) };
+            let (es, en) = ("Windows no ha acabado lo que se le ha pedido", "Windows did not finish what it was asked");
+            say(Done::Did(id, out.then(nothing), None));
+            say(Done::Failed(es, en, String::new()));
+        }
     }
 }
 
@@ -124,7 +181,7 @@ pub fn spawn(mut c: Command) -> std::io::Result<()> {
 }
 
 /// Quien ha recibido el clic es este, y así lo que se abre puede ponerse delante.
-fn yields(program: u32) {
+pub fn yields(program: u32) {
     let _ = unsafe { AllowSetForegroundWindow(program) };
 }
 
@@ -157,4 +214,65 @@ fn start(exe: &Path, args: &str, folder: &str) -> Result<()> {
         let _ = CloseHandle(own.hProcess);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::place;
+
+    fn wait(e: &Errands) -> Done {
+        e.heard.1.recv_timeout(Duration::from_secs(20)).unwrap()
+    }
+
+    /// Cada uno necesita lo que ha hecho el de antes, y se cuentan en el mismo orden.
+    #[test]
+    fn uno_detras_de_otro() {
+        let p = place::Place::new("encargos");
+        p.file("0", "x");
+        let mut e = Errands::new();
+        let step = |n: u64| p.pairs(&[(&n.to_string(), &(n + 1).to_string())]);
+        (0..200).for_each(|n| e.carry(n, Job::Put(step(n)), HWND::default(), None));
+        e.settle();
+        assert_eq!(p.tree(), "200=x");
+        for n in 0..200 {
+            assert_eq!(wait(&e), Done::Did(n, Outcome { steps: step(n), ..Outcome::default() }, None));
+        }
+    }
+
+    /// Si lo que no puede ser es el nombre, no se le pide a Windows.
+    #[test]
+    fn un_nombre_que_no_puede_ser() {
+        let p = place::Place::new("nombres encargados");
+        p.file("a", "a");
+        p.file("b", "b");
+        let mut e = Errands::new();
+        let rename = |to: &str| Job::Put(p.pairs(&[("a", to)]));
+        let left = |names: &[&str]| Outcome { left: p.all(names), ..Outcome::default() };
+        for (job, out, why) in [
+            (rename("b"), left(&["a"]), No::There),
+            (rename("b?"), left(&["a"]), No::Name),
+            (Job::Make { path: p.at("a"), is_folder: true }, left(&[]), No::There),
+        ] {
+            e.carry(1, job, HWND::default(), None);
+            assert_eq!(wait(&e), Done::Did(1, out, Some(why)));
+        }
+        assert_eq!(p.tree(), "a=a | b=b");
+    }
+
+    /// Con las pruebas dentro, el programa no entiende el encargo, y es como si se cayera.
+    #[test]
+    fn si_no_contesta() {
+        let p = place::Place::new("sin respuesta");
+        p.file("a", "a");
+        p.folder("c");
+        let mut e = Errands::new();
+        e.carry(1, Job::Copy { paths: p.all(&["a"]), to: p.at("c") }, HWND::default(), None);
+        assert_eq!(wait(&e), Done::Did(1, Outcome { left: p.all(&["a"]), ..Outcome::default() }, None));
+        assert!(matches!(wait(&e), Done::Failed(..)));
+        // Y lo siguiente se hace.
+        let steps = p.pairs(&[("a", "b")]);
+        e.carry(2, Job::Put(steps.clone()), HWND::default(), None);
+        assert_eq!(wait(&e), Done::Did(2, Outcome { steps, ..Outcome::default() }, None));
+    }
 }

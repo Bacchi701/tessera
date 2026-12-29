@@ -1,10 +1,14 @@
-//! El portapapeles de Windows, solo con texto.
+//! El portapapeles de Windows, con texto y con archivos.
 
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
 use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+use windows::Win32::UI::Shell::{CFSTR_PREFERREDDROPEFFECT, DROPFILES, DragQueryFileW, HDROP};
 
 /// Lo más que se pega en un sitio en el que cabe un renglón, en letras.
 pub const LINE: usize = 4096;
@@ -38,25 +42,116 @@ impl Drop for Open {
     }
 }
 
-/// Devuelve si se ha podido. Si no, lo que hubiera sigue ahí.
-pub fn copy(owner: HWND, text: &str) -> bool {
-    let long = text.encode_utf16().count() + 1;
-    unsafe {
-        let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, long * 2) else { return false };
-        let at = GlobalLock(m) as *mut u16;
-        if !at.is_null() {
-            text.encode_utf16().chain([0]).enumerate().for_each(|(i, unit)| at.add(i).write(unit));
-            let _ = GlobalUnlock(m);
+/// Algo que se le va a dar al portapapeles.
+pub struct Block(HGLOBAL);
+
+impl Block {
+    /// Con las `many` primeras cosas de `all`, que tiene que tenerlas.
+    pub fn new<T: Copy>(many: usize, all: impl Iterator<Item = T>) -> Option<Self> {
+        unsafe {
+            let own = Self(GlobalAlloc(GMEM_MOVEABLE, many * size_of::<T>()).ok()?);
+            let at = GlobalLock(own.0) as *mut T;
+            if at.is_null() {
+                return None;
+            }
+            all.take(many).enumerate().for_each(|(i, one)| at.add(i).write(one));
+            let _ = GlobalUnlock(own.0);
+            Some(own)
         }
-        let open = if at.is_null() { None } else { Open::new(owner) };
-        let all = CF_UNICODETEXT.0 as u32;
-        // Desde que lo tiene Windows, la memoria es suya.
-        let done = open.is_some() && EmptyClipboard().is_ok() && SetClipboardData(all, Some(HANDLE(m.0))).is_ok();
-        if !done {
-            let _ = GlobalFree(Some(m));
+    }
+
+    /// Se lo da, si está abierto. Desde entonces la memoria es suya.
+    pub fn give(self, kind: u32) -> bool {
+        let done = unsafe { SetClipboardData(kind, Some(HANDLE(self.0.0))) }.is_ok();
+        if done {
+            std::mem::forget(self);
         }
         done
     }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        let _ = unsafe { GlobalFree(Some(self.0)) };
+    }
+}
+
+/// Cambia lo que haya por esto. Devuelve si se ha podido.
+fn fill(owner: HWND, all: Vec<(u32, Block)>) -> bool {
+    let Some(_open) = Open::new(owner) else { return false };
+    unsafe { EmptyClipboard() }.is_ok() && all.into_iter().all(|(kind, block)| block.give(kind))
+}
+
+/// Devuelve si se ha podido. Si no, lo que hubiera sigue ahí.
+pub fn copy(owner: HWND, text: &str) -> bool {
+    let block = Block::new(text.encode_utf16().count() + 1, text.encode_utf16().chain([0]));
+    block.is_some_and(|b| fill(owner, vec![(CF_UNICODETEXT.0.into(), b)]))
+}
+
+/// Unos archivos, para pegarlos en otra carpeta. Los que se cortan son para llevárselos. Devuelve si se ha podido.
+pub fn copy_files(owner: HWND, paths: &[String], cut: bool) -> bool {
+    let how = if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0 };
+    let list = files_as(paths);
+    let blocks = Block::new(list.len(), list.into_iter()).zip(Block::new(1, [how].into_iter()));
+    blocks.is_some_and(|(list, how)| fill(owner, vec![(CF_HDROP.0.into(), list), (preferred(), how)]))
+}
+
+/// Una lista de archivos, como las del Explorador de Windows.
+pub fn files_as(paths: &[impl AsRef<OsStr>]) -> Vec<u8> {
+    let head = size_of::<DROPFILES>();
+    let mut out = vec![0; head];
+    out[..4].copy_from_slice(&(head as u32).to_le_bytes());
+    // `fWide`: los nombres van en UTF-16.
+    out[head - 4..].copy_from_slice(&1u32.to_le_bytes());
+    let names = paths.iter().flat_map(|p| p.as_ref().encode_wide().chain([0]));
+    out.extend(names.chain([0]).flat_map(u16::to_le_bytes));
+    out
+}
+
+/// Los de una de esas listas.
+pub fn files_of(all: HDROP) -> Vec<PathBuf> {
+    let file = |i: u32| unsafe {
+        let mut name = vec![0; DragQueryFileW(all, i, None) as usize + 1];
+        let n = DragQueryFileW(all, i, Some(&mut name)) as usize;
+        OsString::from_wide(&name[..n]).into()
+    };
+    (0..unsafe { DragQueryFileW(all, u32::MAX, None) }).map(file).collect()
+}
+
+/// Lo que dice si son para copiarlos o para llevárselos.
+fn preferred() -> u32 {
+    unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) }
+}
+
+pub fn has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0.into()) }.is_ok()
+}
+
+/// Los archivos que haya, y si son para llevárselos.
+pub fn paste_files(owner: HWND) -> Option<(Vec<PathBuf>, bool)> {
+    let _open = Open::new(owner)?;
+    unsafe {
+        let paths = files_of(HDROP(GetClipboardData(CF_HDROP.0.into()).ok()?.0));
+        let how = GetClipboardData(preferred()).ok().and_then(|h| {
+            let m = HGLOBAL(h.0);
+            let at = GlobalLock(m) as *const u32;
+            let how = (!at.is_null() && GlobalSize(m) >= 4).then(|| at.read_unaligned());
+            let _ = GlobalUnlock(m);
+            how
+        });
+        // En la duda se copian, que no quita nada de donde está.
+        let is = |bit: u32| how.unwrap_or_default() & bit != 0;
+        Some((paths, is(DROPEFFECT_MOVE.0) && !is(DROPEFFECT_COPY.0)))
+    }
+}
+
+pub fn empty(owner: HWND) {
+    fill(owner, vec![]);
+}
+
+/// Cambia cada vez que se pone algo.
+pub fn number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 /// Lo que haya copiado, hasta `most` letras.
@@ -123,5 +218,28 @@ mod tests {
         assert_eq!(paste(own, LINE), "");
         other.join().unwrap();
         assert_eq!(paste(own, LINE), "uno");
+
+        // Los archivos.
+        assert!(!has_files() && paste_files(own).is_none());
+        let files = [r"C:\uno\añ😀 dos.txt", r"\\equipo\cosas\x", r"D:\"].map(String::from);
+        for cut in [false, true] {
+            let was = number();
+            assert!(copy_files(own, &files, cut));
+            assert!(has_files() && number() != was);
+            assert_eq!(paste_files(own), Some((files.iter().map(PathBuf::from).collect(), cut)));
+            assert_eq!(paste(own, LINE), "");
+        }
+        let was = number();
+        assert!(paste_files(own).is_some() && number() == was, "mirar no es cambiar");
+        // Si no dice para qué son, o que da igual, se copian.
+        let list = files_as(&files);
+        for how in [None, Some(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0), Some(DROPEFFECT_MOVE.0)] {
+            let mut all = vec![(CF_HDROP.0.into(), Block::new(list.len(), list.iter().copied()).unwrap())];
+            all.extend(how.map(|how| (preferred(), Block::new(1, [how].into_iter()).unwrap())));
+            assert!(fill(own, all));
+            assert_eq!(paste_files(own).unwrap().1, how == Some(DROPEFFECT_MOVE.0), "{how:?}");
+        }
+        empty(own);
+        assert!(!has_files() && number() != was);
     }
 }

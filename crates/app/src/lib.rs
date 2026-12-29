@@ -35,6 +35,7 @@ pub mod notify;
 pub mod openers;
 pub mod paths;
 pub mod programs;
+pub mod progress;
 pub mod recovery;
 pub mod region;
 pub mod replace;

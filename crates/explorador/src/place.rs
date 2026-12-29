@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use tessera_core::route;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -24,6 +25,16 @@ impl Place {
         if name.is_empty() { self.0.clone() } else { self.0.join(name) }.to_string_lossy().into_owned()
     }
 
+    pub fn all(&self, names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| self.at(n)).collect()
+    }
+
+    /// Cada cosa, de dónde a dónde. Lo que está vacío sigue vacío.
+    pub fn pairs(&self, all: &[(&str, &str)]) -> Vec<(String, String)> {
+        let at = |n: &str| if n.is_empty() { String::new() } else { self.at(n) };
+        all.iter().map(|(a, b)| (at(a), at(b))).collect()
+    }
+
     /// Hace una carpeta, con las que le falten de en medio.
     pub fn folder(&self, name: &str) -> String {
         std::fs::create_dir_all(self.at(name)).unwrap();
@@ -35,6 +46,27 @@ impl Place {
         std::fs::create_dir_all(Path::new(&self.at(name)).parent().unwrap()).unwrap();
         std::fs::write(self.at(name), what).unwrap();
         self.at(name)
+    }
+
+    /// Todo lo que hay, y lo que lleva dentro cada archivo.
+    pub fn tree(&self) -> String {
+        fn walk(folder: &Path, start: usize, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(folder).unwrap() {
+                let path = e.unwrap().path();
+                let name = &path.to_str().unwrap()[start..];
+                match path.is_dir() {
+                    true => {
+                        out.push(format!("{name}\\"));
+                        walk(&path, start, out);
+                    }
+                    false => out.push(format!("{name}={}", String::from_utf8_lossy(&std::fs::read(&path).unwrap()))),
+                }
+            }
+        }
+        let (root, mut out) = (route::long(&self.at("")), vec![]);
+        walk(Path::new(&root), root.len() + 1, &mut out);
+        out.sort_by_key(|name| name.to_lowercase());
+        out.join(" | ")
     }
 }
 

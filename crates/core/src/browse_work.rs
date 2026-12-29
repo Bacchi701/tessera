@@ -1,0 +1,605 @@
+//! El explorador de archivos: lo que se hace con los archivos. De hacerlo se encarga Windows. Aquí se decide qué se
+//! le pide y, cuando acaba, qué queda elegido, qué se dice y qué se puede deshacer.
+
+use crate::browse::{Ask, Browse, Kit};
+use crate::browse_menu::Act;
+use crate::deeds::{Ended, Job, Outcome};
+use crate::route;
+use std::collections::HashSet;
+
+/// Por qué no se le ha podido poner un nombre a algo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum No {
+    /// Ya hay otro que se llama así.
+    There,
+    /// Windows no lo admite.
+    Name,
+    Long,
+}
+
+/// Un encargo que se está haciendo.
+pub(crate) struct Work {
+    id: u64,
+    /// La pestaña en la que se ha pedido, y las veces que se había elegido algo en ella.
+    tab: u64,
+    picks: u64,
+    /// Lo que se lleva de donde está, y lo que crea.
+    away: HashSet<String>,
+    makes: Option<String>,
+}
+
+/// Un nombre que se ha cambiado, mientras no se vuelva a leer la carpeta.
+pub(crate) struct Renamed {
+    pub tab: u64,
+    /// El que lleva en la lista, y el que tiene ahora.
+    pub old: String,
+    pub new: String,
+    /// El encargo que se lo está poniendo, si no ha acabado.
+    pub work: Option<u64>,
+}
+
+impl Browse {
+    /// Le encarga algo a Windows. Devuelve su número, si hay algo que hacer.
+    pub(crate) fn start(&mut self, job: Job, now: f64) -> Option<u64> {
+        let job = job.tidy()?;
+        let id = self.deeds.start(job.name(self.here.spanish), job.clone(), now);
+        self.run(id, job);
+        Some(id)
+    }
+
+    fn run(&mut self, id: u64, job: Job) {
+        let t = self.tab();
+        let mut work = Work { id, tab: t.id, picks: t.picks, away: HashSet::new(), makes: None };
+        match &job {
+            Job::Bin(paths) | Job::Erase(paths) | Job::Move { paths, .. } => {
+                work.away = paths.iter().map(|p| route::key(p)).collect();
+            }
+            Job::Make { path, .. } => work.makes = Some(path.clone()),
+            Job::Copy { .. } | Job::Put(_) => {}
+        }
+        self.works.push(work);
+        self.asks.push(Ask::Do(id, job));
+    }
+
+    /// Sigue con lo que se haya pedido deshacer o volver a hacer, si ya toca.
+    pub(crate) fn go_back(&mut self, now: f64) {
+        if let Some((id, job)) = self.deeds.next(now) {
+            self.run(id, job);
+        }
+    }
+
+    /// Manda lo elegido a la Papelera o, con `erase`, lo borra para siempre.
+    pub(crate) fn toss(&mut self, erase: bool, kit: &Kit) {
+        let Some(mut paths) = self.usable(kit.now) else { return };
+        paths.retain(|p| !self.is_going(p));
+        self.start(if erase { Job::Erase(paths) } else { Job::Bin(paths) }, kit.now);
+    }
+
+    /// Lleva unos archivos a una carpeta: los que se pegan y los que se sueltan en ella. Devuelve el número del
+    /// encargo, si hay algo que hacer.
+    pub fn drop_in(&mut self, to: String, mut paths: Vec<String>, moves: bool, kit: &Kit) -> Option<u64> {
+        if moves {
+            paths.retain(|p| !self.is_going(p));
+        }
+        let is_here = self.is_here(&to);
+        let id = self.start(if moves { Job::Move { paths, to } } else { Job::Copy { paths, to } }, kit.now)?;
+        if is_here && !self.tab().sought().is_empty() {
+            // Con lo que se busca puede que no se vieran.
+            self.act(Act::Unseek, kit);
+        }
+        Some(id)
+    }
+
+    /// Es la carpeta que se ve.
+    fn is_here(&self, folder: &str) -> bool {
+        self.tab().place.path().is_some_and(|here| route::is_same(here, folder))
+    }
+
+    /// Un encargo ha acabado. `why` es por qué no se ha podido poner un nombre, si se sabe. Después hay que volver a
+    /// leer lo que se ve.
+    pub fn ended(&mut self, id: u64, out: &Outcome, why: Option<No>, kit: &Kit) {
+        let Some(Ended { deed, way, is_kept }) = self.deeds.end(id, out) else { return };
+        // Lo que se haya leído antes ya no vale.
+        self.held = None;
+        if let Job::Put(all) = &deed.job {
+            // Se llama como haya quedado, que puede ser como antes.
+            let now = out.steps.first().map(|s| &s.1).or(all.first().map(|a| &a.0));
+            for r in self.renamed.iter_mut().filter(|r| r.work == Some(id)) {
+                (r.new, r.work) = (now.map(|p| route::name(p).into()).unwrap_or_default(), None);
+            }
+        }
+        if let Some(i) = self.works.iter().position(|w| w.id == id) {
+            let w = self.works.remove(i);
+            let is_born = |path: &String| self.born.as_deref() == Some(route::name(path));
+            if w.tab == self.tab().id && w.makes.as_ref().is_some_and(is_born) {
+                // Puede que Windows le haya puesto otro nombre.
+                self.born = out.steps.first().map(|s| route::name(&s.1).into());
+            }
+            // Si entretanto no se ha elegido otra cosa, queda elegido lo que haya dejado.
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == w.tab && t.picks == w.picks) {
+                let names = t.place.path().map(|folder| out.landed(folder));
+                t.expect(names.unwrap_or_default());
+            }
+        }
+        // Un botón de antes haría ahora otra cosa.
+        let was = self.note.as_ref().and_then(|n| n.act.as_ref()).map(|a| a.1.clone());
+        if let Some(a @ (Act::Undo | Act::Redo)) = was
+            && (is_kept || way.is_some() || !self.deeds.has(a == Act::Redo))
+        {
+            self.note = None;
+        }
+        let is_whole = out.gone.is_empty() && out.odd.is_empty();
+        let text = match (&deed.job, why) {
+            (job, Some(no)) => job.new_name().map(|name| self.why_not(no, name)),
+            // Ya se ve.
+            (Job::Copy { to, .. } | Job::Move { to, .. }, _) if way.is_none() && is_whole && self.is_here(to) => None,
+            _ => deed.told(way, out, self.here.spanish),
+        };
+        if let Some(text) = text {
+            let back = match way {
+                Some(false) => (self.say("Rehacer", "Redo"), Act::Redo),
+                _ => (self.say("Deshacer", "Undo"), Act::Undo),
+            };
+            self.tell(text, (is_kept && is_whole && why.is_none()).then_some(back), kit.now);
+        }
+    }
+
+    /// Ya se lo están llevando de donde está.
+    pub(crate) fn is_going(&self, path: &str) -> bool {
+        let key = route::key(path);
+        self.works.iter().any(|w| w.away.contains(&key))
+    }
+
+    /// Se está creando.
+    pub(crate) fn is_coming(&self, path: &str) -> bool {
+        self.works.iter().filter_map(|w| w.makes.as_deref()).any(|p| route::is_same(p, path))
+    }
+
+    /// Por qué no se puede llamar así.
+    pub(crate) fn why_not(&self, no: No, name: &str) -> String {
+        match (no, self.here.spanish) {
+            (No::There, true) => format!("Aquí ya hay uno que se llama «{name}»"),
+            (No::There, false) => format!("There is already one called “{name}” here"),
+            (No::Name, true) => format!("Windows no admite el nombre «{name}»"),
+            (No::Name, false) => format!("Windows does not accept the name “{name}”"),
+            (No::Long, true) => "El nombre es demasiado largo".into(),
+            (No::Long, false) => "The name is too long".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browse::Focus;
+    use crate::browse::tests::{Desk, Thing, all, at, binned, made, renamed};
+    use crate::browse_menu::{Act, Field, Menu};
+    use crate::folder::HIDDEN;
+
+    /// Lo que se ve y lo que se dice.
+    fn now(d: &Desk) -> (String, String) {
+        (d.says(), d.told())
+    }
+
+    fn is(list: &str, note: &str) -> (String, String) {
+        (list.into(), note.into())
+    }
+
+    fn put(from: &str, to: &str) -> Ask {
+        Ask::Do(0, Job::Put(vec![(from.into(), to.into())]))
+    }
+
+    fn call(d: &mut Desk, key: &str, name: &str) {
+        d.keys(&format!("{key} f2"));
+        d.write(name);
+        d.key("enter");
+    }
+
+    #[test]
+    fn borrar_y_deshacerlo() {
+        let mut d = Desk::new(r"C:\uno", "dos/ a.txt b.txt c.txt");
+        d.write("a");
+        d.keys("shift+down delete");
+        assert_eq!(now(&d), is("dos c.txt*", "2 elementos están en la Papelera | Deshacer"));
+        // Vuelven los dos, y quedan elegidos.
+        d.key("ctrl+z");
+        assert_eq!(now(&d), is("dos [a.txt*] [b.txt] c.txt", "Deshecho: borrar 2 elementos | Rehacer"));
+        d.key("ctrl+y");
+        assert_eq!(now(&d), is("dos c.txt*", "Hecho otra vez: borrar 2 elementos | Deshacer"));
+        d.click(Act::Undo);
+        assert_eq!(now(&d), is("dos [a.txt*] [b.txt] c.txt", "Deshecho: borrar 2 elementos | Rehacer"));
+        // Lo que se borra para siempre no se puede deshacer, y lo deshecho antes ya no se puede volver a hacer.
+        d.key("shift+delete");
+        assert_eq!(now(&d), is("dos c.txt*", ""));
+        assert!(!d.b.can(&Act::Undo) && !d.b.can(&Act::Redo));
+        // En la otra lengua.
+        d.b.here.spanish = false;
+        d.keys("end delete");
+        assert_eq!(now(&d), is("dos*", "“c.txt” is in the Recycle Bin | Undo"));
+        d.key("ctrl+z");
+        assert_eq!(now(&d), is("dos [c.txt*]", "Undone: delete “c.txt” | Redo"));
+    }
+
+    #[test]
+    fn cambiar_un_nombre_y_deshacerlo() {
+        let mut d = Desk::new(r"C:\uno", "a.txt b.txt");
+        call(&mut d, "home", "z");
+        assert_eq!(now(&d), is("b.txt [z.txt*]", ""), "ya se ve");
+        d.asks();
+        d.key("ctrl+z");
+        assert_eq!(d.asks(), [renamed(r"C:\uno\z.txt", "a.txt")]);
+        assert_eq!(now(&d), is("[a.txt*] b.txt", "Deshecho: cambiar el nombre de «a.txt» | Rehacer"));
+        d.key("ctrl+y");
+        assert_eq!(now(&d), is("b.txt [z.txt*]", "Hecho otra vez: cambiar el nombre de «a.txt» | Deshacer"));
+        assert_eq!(d.b.menu(&Menu::Folder).iter().filter(|i| i.text.contains("«a.txt»")).count(), 1);
+    }
+
+    #[test]
+    fn crear_y_deshacerlo() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.keys("ctrl+shift+n esc ctrl+z");
+        // Va a la Papelera: puede que ya tenga algo dentro.
+        assert_eq!(d.asks(), [made(r"C:\uno", "Nueva carpeta", true), binned(&[r"C:\uno\Nueva carpeta"])]);
+        assert_eq!(now(&d), is("a*", "Deshecho: crear «Nueva carpeta» | Rehacer"));
+        d.key("ctrl+y");
+        assert_eq!(d.says(), "[Nueva carpeta*] a");
+        assert_eq!((d.b.focus, d.field(Field::Name)), (Focus::List, "-".into()), "ya tiene nombre");
+    }
+
+    #[test]
+    fn copiar_y_pegar() {
+        let mut d = Desk::new(r"C:\uno", "dos/ a.txt b.txt");
+        d.write("a");
+        d.keys("ctrl+c ctrl+v");
+        // Aquí ya se ve, y no hace falta decirlo.
+        assert_eq!(now(&d), is("dos [a (2).txt*] a.txt b.txt", ""));
+        d.key("ctrl+z");
+        assert_eq!(now(&d), is("dos a.txt* b.txt", "Deshecho: copiar «a.txt» | Rehacer"));
+        // En una de las que se ven, sin entrar en ella.
+        d.keys("end shift+up ctrl+c home");
+        d.act(Act::PasteIn);
+        assert_eq!(now(&d), is("[dos*] a.txt b.txt", "Se han copiado 2 elementos en «dos» | Deshacer"));
+        d.key("enter");
+        assert_eq!(d.says(), "a.txt b.txt");
+        d.key("ctrl+z");
+        assert_eq!(now(&d), is("", "Deshecho: copiar 2 elementos | Rehacer"));
+        d.key("ctrl+y");
+        assert_eq!(now(&d), is("[a.txt*] [b.txt]", "Hecho otra vez: copiar 2 elementos | Deshacer"));
+    }
+
+    #[test]
+    fn cortar_y_pegar() {
+        let mut d = Desk::new(r"C:\uno", "dos/ a.txt b.txt");
+        d.write("a");
+        d.key("ctrl+x");
+        assert!(d.b.is_cut(1) && !d.b.is_cut(2));
+        d.go(r"C:\uno\dos");
+        d.key("ctrl+v");
+        assert_eq!(now(&d), is("[a.txt*]", ""));
+        // Ya no hay nada cortado.
+        d.asks();
+        d.key("ctrl+v");
+        assert_eq!((d.asks(), d.b.can(&Act::Paste)), (vec![], false));
+        d.key("alt+up");
+        assert_eq!(d.says(), "[dos*] b.txt");
+        d.key("ctrl+z");
+        assert_eq!(now(&d), is("dos [a.txt*] b.txt", "Deshecho: mover «a.txt» | Rehacer"));
+        // A la carpeta en la que está no hay a dónde moverlo: deja de estar cortado, y nada más.
+        d.keys("ctrl+x ctrl+v");
+        let cut = Ask::Files { paths: all(&[r"C:\uno\a.txt"]), cut: true };
+        let undone = put(r"C:\uno\dos\a.txt", r"C:\uno\a.txt");
+        assert_eq!(d.asks(), [undone, cut, Ask::Paste(r"C:\uno".into())]);
+        assert!(!d.b.is_cut(1) && !d.b.can(&Act::Paste));
+        assert!(d.b.can(&Act::Redo), "no se ha hecho nada");
+    }
+
+    /// Mientras se lo llevan no se lleva otra vez.
+    #[test]
+    fn lo_cortado_no_se_lleva_dos_veces() {
+        let mut d = Desk::new(r"C:\uno", "dos/ a.txt b.txt");
+        d.frozen = true;
+        d.write("a");
+        d.key("ctrl+x");
+        d.act(Act::To(at(r"C:\uno\dos")));
+        d.keys("ctrl+v ctrl+v");
+        let moves = |a: &Ask| matches!(a, Ask::Do(_, Job::Move { .. }));
+        assert_eq!(d.asks().iter().filter(|a| moves(a)).count(), 1);
+        d.finish();
+        assert_eq!(now(&d), is("[a.txt*]", ""));
+    }
+
+    #[test]
+    fn al_acabar_no_se_quita_lo_que_se_haya_elegido() {
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        d.frozen = true;
+        d.keys("home ctrl+c ctrl+v end");
+        d.finish();
+        assert_eq!(d.says(), "a a (2) b [c*]");
+        // Ni lo que se haya pedido elegir.
+        d.keys("home delete");
+        d.b.open(at(r"C:\uno"), all(&["b"]), &d.kit());
+        d.serve();
+        d.finish();
+        assert_eq!(now(&d), is("a (2) [b*] c", "«a» está en la Papelera | Deshacer"));
+    }
+
+    /// Lo que se pega en una pestaña se elige en ella, aunque al acabar se esté en otra.
+    #[test]
+    fn se_elige_en_su_pestaña() {
+        let mut d = Desk::new(r"C:\uno", "a b");
+        d.add(r"C:\dos", "a x");
+        d.frozen = true;
+        d.keys("home ctrl+c");
+        d.go(r"C:\dos");
+        d.key("ctrl+v");
+        d.act(Act::Twin(d.id(0)));
+        d.key("end");
+        d.finish();
+        // Aquí también se ve lo que ha llegado, pero no se ha pedido desde ella.
+        assert_eq!((d.b.at(), now(&d)), (1, is("a [x*]", "")));
+        d.key("ctrl+1");
+        assert_eq!(d.says(), "[a*] x");
+        // Si allí se ha cerrado, no pasa nada.
+        d.key("ctrl+shift+n");
+        d.keys("ctrl+w");
+        d.finish();
+        assert_eq!((d.names().as_str(), d.says().as_str()), ("[dos]", "Nueva carpeta a [x*]"));
+    }
+
+    #[test]
+    fn deshacer_espera_a_lo_que_se_acaba_de_pedir() {
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        d.frozen = true;
+        d.keys("home delete");
+        d.asks();
+        // Aunque no haya nada más que deshacer.
+        d.key("ctrl+z");
+        assert_eq!((d.asks(), d.says()), (vec![], "[a*] b c".into()));
+        d.finish();
+        assert_eq!(d.asks().len(), 1);
+        d.finish();
+        assert_eq!(now(&d), is("[a*] b c", "Deshecho: borrar «a» | Rehacer"));
+        // Lo que tarda no deja parado lo demás: a los dos segundos se deshace lo de antes.
+        call(&mut d, "home", "x");
+        d.finish();
+        d.keys("home delete");
+        d.asks();
+        d.key("ctrl+z");
+        assert_eq!((d.asks(), d.b.due(d.now)), (vec![], Some(d.now + 2.0)));
+        d.wait(2.1);
+        assert_eq!(d.asks(), [renamed(r"C:\uno\x", "a")]);
+        assert_eq!(d.b.due(d.now), None);
+        // Sin nada que deshacer ni nada en marcha, no se guarda para después.
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        d.key("ctrl+z");
+        d.keys("home delete");
+        assert_eq!(now(&d), is("b* c", "«a» está en la Papelera | Deshacer"));
+    }
+
+    #[test]
+    fn lo_que_se_esta_llevando_se_ve_apagado() {
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        d.frozen = true;
+        let faint = |d: &Desk| (0..3).map(|i| d.b.is_cut(i)).collect::<Vec<_>>();
+        d.keys("home shift+down");
+        for key in ["delete", "shift+delete"] {
+            d.key(key);
+            assert_eq!((d.asks().len(), faint(&d)), (1, vec![true, true, false]), "{key}");
+            // Otra vez no hace falta.
+            d.keys("delete shift+delete");
+            assert_eq!(d.asks(), []);
+            d.refuses = true;
+            d.finish();
+            assert_eq!((now(&d), faint(&d)), (is("[a] [b*] c", ""), vec![false; 3]), "{key}");
+        }
+        // Con más, solo los demás.
+        d.keys("delete shift+down delete");
+        assert_eq!(d.asks(), [binned(&[r"C:\uno\a", r"C:\uno\b"]), binned(&[r"C:\uno\c"])]);
+    }
+
+    #[test]
+    fn por_que_no_se_puede_poner_un_nombre() {
+        let mut d = Desk::new(r"C:\uno", "a b");
+        d.frozen = true;
+        for (no, es, en) in [
+            (No::There, "Aquí ya hay uno que se llama «z»", "There is already one called “z” here"),
+            (No::Name, "Windows no admite el nombre «z»", "Windows does not accept the name “z”"),
+            (No::Long, "El nombre es demasiado largo", "The name is too long"),
+        ] {
+            for (spanish, text) in [(true, es), (false, en)] {
+                d.b.here.spanish = spanish;
+                call(&mut d, "home", "z");
+                assert_eq!(d.b.label(0), "z");
+                d.refuse(no);
+                assert_eq!((now(&d), d.b.label(0)), (is("[a*] b", text), "a"));
+            }
+        }
+        // Lo mismo al crear.
+        d.b.here.spanish = true;
+        d.key("ctrl+shift+n");
+        d.refuse(No::There);
+        assert_eq!(now(&d), is("[a*] b", "Aquí ya hay uno que se llama «Nueva carpeta»"));
+        d.add(r"C:\uno", "Nueva_carpeta/");
+        d.arrive();
+        assert_eq!(d.field(Field::Name), "-");
+    }
+
+    /// Su botón haría otra cosa de la que dice.
+    #[test]
+    fn un_aviso_de_antes_se_va() {
+        let mut d = Desk::new(r"C:\uno", "a b c d");
+        d.keys("home delete");
+        assert_eq!(d.told(), "«a» está en la Papelera | Deshacer");
+        call(&mut d, "home", "x");
+        assert_eq!(now(&d), is("c d [x*]", ""));
+        // Si no se ha hecho nada, sigue valiendo.
+        d.keys("home delete");
+        d.refuses = true;
+        d.keys("home delete");
+        assert_eq!(d.told(), "«c» está en la Papelera | Deshacer");
+        // Al borrar algo para siempre ya no se puede rehacer lo de antes.
+        d.key("ctrl+z");
+        assert_eq!(d.told(), "Deshecho: borrar «c» | Rehacer");
+        d.keys("end shift+delete");
+        assert_eq!(now(&d), is("c d*", ""));
+        // Los que no ofrecen eso no se van.
+        d.b.tell("Otra cosa".into(), None, d.now);
+        d.keys("end shift+delete");
+        assert_eq!(d.told(), "Otra cosa");
+    }
+
+    /// La carpeta se vuelve a leer por otra cosa cuando Windows aún no ha cambiado el nombre.
+    #[test]
+    fn el_nombre_nuevo_se_ve_hasta_que_acaba() {
+        let mut d = Desk::new(r"C:\uno", "a b");
+        d.frozen = true;
+        call(&mut d, "home", "z");
+        d.add(r"C:\uno", "0");
+        d.arrive();
+        let labels = |d: &Desk| (0..d.b.tab().shown.all.len()).map(|i| d.b.label(i).into()).collect::<Vec<String>>();
+        assert_eq!((labels(&d), d.says().as_str()), (all(&["0", "z", "b"]), "0 [a*] b"));
+        d.finish();
+        assert_eq!((labels(&d), d.says().as_str()), (all(&["0", "b", "z"]), "0 b [z*]"));
+        assert!(d.b.renamed.is_empty() && d.b.works.is_empty());
+        // Si lo ha hecho y aún no lo ha dicho, el que sale ahora con el nombre de antes es otro.
+        call(&mut d, "home", "y");
+        d.take(r"C:\uno\0");
+        d.add(r"C:\uno", "y");
+        d.arrive();
+        assert_eq!(labels(&d), ["b", "y", "z"]);
+        d.add(r"C:\uno", "0");
+        d.arrive();
+        assert_eq!(labels(&d), ["0", "b", "y", "z"]);
+    }
+
+    /// Se vuelve a cambiar antes de que se lea con el primero.
+    #[test]
+    fn un_nombre_detras_de_otro() {
+        let mut d = Desk::new(r"C:\uno", "a b");
+        d.slow = true;
+        call(&mut d, "home", "x");
+        d.key("f2");
+        d.write("y");
+        d.arrive();
+        assert_eq!((d.field(Field::Name), d.says().as_str()), ("y".into(), "b [x*]"));
+        d.key("enter");
+        d.arrive();
+        assert_eq!(d.says(), "b [y*]");
+        assert_eq!(d.asks(), [renamed(r"C:\uno\a", "x"), renamed(r"C:\uno\x", "y")]);
+    }
+
+    /// A los que Windows no entiende tal cual lo único que se les puede hacer es ponerles otro nombre.
+    #[test]
+    fn los_nombres_raros_se_pueden_cambiar() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        let odd = |d: &mut Desk, name: &str| d.put(&format!(r"C:\uno\{name}"), Thing { odd: true, ..Thing::default() });
+        odd(&mut d, "raro.");
+        d.arrive();
+        d.keys("end delete");
+        let why = "Windows no admite el nombre de «raro.». Cámbiaselo para poder usarlo";
+        assert_eq!((d.asks(), d.told().as_str()), (vec![], why));
+        // Sin tocarlo no se le cambia, y con lo que se escriba, sí.
+        d.keys("f2 enter");
+        assert_eq!((d.asks(), d.b.focus), (vec![], Focus::List));
+        d.key("f2");
+        assert_eq!(d.field(Field::Name), "[raro.]");
+        d.write("raro");
+        d.frozen = true;
+        d.key("enter");
+        assert_eq!(d.asks(), [renamed(r"C:\uno\raro.", "raro")]);
+        // Y ya se puede usar.
+        d.keys("ctrl+c");
+        assert_eq!(d.asks(), [Ask::Files { paths: all(&[r"C:\uno\raro"]), cut: false }]);
+        // Con el que no se puede leer entero, ni eso.
+        odd(&mut d, "x\u{FFFD}");
+        d.arrive();
+        d.b.here.spanish = false;
+        d.keys("end f2");
+        assert_eq!((d.b.focus, d.asks()), (Focus::List, vec![]));
+        assert_eq!(d.told(), "Windows does not accept the name “x\u{FFFD}”, so nothing can be done with it");
+    }
+
+    #[test]
+    fn entre_lo_pegado_hay_uno_oculto() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.put(r"C:\dos\x", Thing { bits: HIDDEN, ..Thing::default() });
+        d.add(r"C:\dos", "y");
+        d.clip = Some((all(&[r"C:\dos\x", r"C:\dos\y"]), false));
+        d.b.set_copied(&[], true);
+        d.key("ctrl+v");
+        assert_eq!(now(&d), is("a [y*]", ""));
+    }
+
+    #[test]
+    fn lo_que_ya_no_esta() {
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        d.keys("home shift+down");
+        d.drop(r"C:\uno\b");
+        d.key("delete");
+        assert_eq!(now(&d), is("c*", "«b» ya no está donde estaba"));
+        d.key("ctrl+z");
+        assert_eq!(d.says(), "[a*] c");
+        // Tampoco lo que se iba a pegar, aunque sea aquí.
+        d.key("ctrl+c");
+        d.drop(r"C:\uno\a");
+        d.key("ctrl+v");
+        assert_eq!(now(&d), is("c*", "«a» ya no está donde estaba"));
+    }
+
+    #[test]
+    fn dos_carpetas_nuevas_seguidas() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.frozen = true;
+        d.keys("ctrl+shift+n ctrl+shift+n");
+        assert_eq!(d.asks(), [made(r"C:\uno", "Nueva carpeta", true), made(r"C:\uno", "Nueva carpeta (2)", true)]);
+        d.finish();
+        assert_eq!(d.field(Field::Name), "-", "se espera a la última");
+        d.finish();
+        assert_eq!(d.field(Field::Name), "[Nueva carpeta (2)]");
+    }
+
+    /// Ya había una que no se había visto, y Windows le pone otro nombre.
+    #[test]
+    fn se_nombra_la_que_se_ha_creado() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.put(r"C:\uno\Nueva carpeta", Thing { is_folder: true, ..Thing::default() });
+        d.key("ctrl+shift+n");
+        assert_eq!(d.says(), "Nueva carpeta [Nueva carpeta (2)*] a");
+        assert_eq!(d.field(Field::Name), "[Nueva carpeta (2)]");
+    }
+
+    /// Lo que se pega se tiene que ver.
+    #[test]
+    fn pegar_deja_de_buscar() {
+        let mut d = Desk::new(r"C:\uno", "a b");
+        d.keys("home ctrl+c ctrl+f");
+        d.write("b");
+        d.keys("enter ctrl+v");
+        assert_eq!((d.says().as_str(), d.field(Field::Seek).as_str()), ("a [a (2)*] b", ""));
+        // Si es en otra carpeta, no.
+        d.add(r"C:\uno", "bis/");
+        d.arrive();
+        d.key("ctrl+f");
+        d.write("b");
+        d.keys("enter home");
+        d.act(Act::PasteIn);
+        assert_eq!(d.says(), "[bis*] b");
+        assert_eq!((d.told().as_str(), d.field(Field::Seek).as_str()), ("Se ha copiado «a» en «bis» | Deshacer", "b"));
+    }
+
+    /// Con lo que hay leído de antes mientras se tenía algo cogido no se hace nada: ya no vale.
+    #[test]
+    fn lo_leido_antes_de_acabar_no_cuenta() {
+        let mut d = Desk::new(r"C:\uno", "a b");
+        d.frozen = true;
+        d.keys("home ctrl+c ctrl+v");
+        let r = d.find(&Act::Item(1)).unwrap();
+        d.down((r.x + 200.0, r.bottom() + 20.0), false, false);
+        d.to((r.x + 180.0, r.bottom() + 40.0));
+        d.arrive();
+        assert!(d.b.held.is_some());
+        d.slow = true;
+        d.finish();
+        assert!(d.b.held.is_none());
+    }
+}

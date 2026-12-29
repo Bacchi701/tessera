@@ -113,8 +113,6 @@ impl Reader {
     }
 
     /// La propia ventana ha cambiado algo en la carpeta: se lee ya, y se cuenta aunque parezca lo mismo.
-    // Lo usará la ventana cuando cambie nombres y borre. Hasta entonces, solo sus pruebas.
-    #[cfg(test)]
     pub fn changed(&self) {
         self.shared.changes.fetch_add(1, SeqCst);
         self.ask(CHANGED);

@@ -441,7 +441,7 @@ fn swept(a: (f32, f32), b: (f32, f32)) -> RectF {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browse::tests::{Desk, Thing, all, at};
+    use crate::browse::tests::{Desk, Thing, all, at, renamed};
     use crate::browse_prefs::Prefs;
     use crate::browse_view::parts;
     use crate::tab::View;
@@ -909,7 +909,7 @@ mod tests {
             d.b.wheel(-1.0, 3.0, false, (500.0, 300.0), &d.kit());
             assert_eq!((d.field(Field::Name), d.b.focus), ("-".into(), Focus::List));
             d.serve();
-            let want = then.map(|n| Ask::Rename { path: r"C:\uno\a0".into(), name: n.into() });
+            let want = then.map(|n| renamed(r"C:\uno\a0", n));
             assert_eq!(d.asks(), Vec::from_iter(want), "{name}");
         }
     }
@@ -1229,7 +1229,7 @@ mod tests {
         assert_eq!(d.b.aim(&Act::Field(Field::Seek), on, &d.kit()), Some(Menu::Field(Field::Seek)));
         d.serve();
         assert_eq!((d.field(Field::Name), d.b.focus), ("-".into(), Focus::Field(Field::Seek)));
-        assert_eq!(d.asks(), [Ask::Rename { path: r"C:\uno\a".into(), name: "x".into() }]);
+        assert_eq!(d.asks(), [renamed(r"C:\uno\a", "x")]);
         for on in [Act::Item(1), Act::List] {
             let mut d = Desk::new(r"C:\uno", "a b c");
             d.keys("home f2");
@@ -1237,7 +1237,7 @@ mod tests {
             let at = d.place(&on);
             assert!(d.b.aim(&on, at, &d.kit()).is_some());
             d.serve();
-            assert_eq!(d.asks(), [Ask::Rename { path: r"C:\uno\a".into(), name: "x".into() }], "{on:?}");
+            assert_eq!(d.asks(), [renamed(r"C:\uno\a", "x")], "{on:?}");
             assert_eq!((d.field(Field::Name), d.b.focus), ("-".into(), Focus::List), "{on:?}");
         }
     }

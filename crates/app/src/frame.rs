@@ -9,7 +9,7 @@ use crate::glass::Style;
 use crate::glazier::{Glance, Glazier, NoGlass};
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, wheel_lines, wide};
-use crate::{animator, log, paths, sample};
+use crate::{animator, clipboard, log, paths, sample};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::{Cell, RefCell, RefMut};
@@ -38,7 +38,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -1108,7 +1108,9 @@ impl Window {
                 p.on(Input::Key(key, Mods::default()), self);
             }
             WM_DROPFILES => {
-                let files = dropped(HDROP(wp as _));
+                let all = HDROP(wp as _);
+                let files = clipboard::files_of(all);
+                unsafe { DragFinish(all) };
                 if self.options.drops && !files.is_empty() {
                     win::to_front(self.surface.hwnd);
                     p.on(Input::Dropped(files), self);
@@ -1405,19 +1407,6 @@ fn attend() {
         }
         window.show(program.as_mut());
     });
-}
-
-/// Los archivos que se han soltado encima.
-fn dropped(all: HDROP) -> Vec<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    let file = |i: u32| unsafe {
-        let mut name = vec![0; DragQueryFileW(all, i, None) as usize + 1];
-        let n = DragQueryFileW(all, i, Some(&mut name)) as usize;
-        PathBuf::from(std::ffi::OsString::from_wide(&name[..n]))
-    };
-    let files = (0..unsafe { DragQueryFileW(all, u32::MAX, None) }).map(file).collect();
-    unsafe { DragFinish(all) };
-    files
 }
 
 /// Un aviso sobre las ventanas de otros programas. Al soltarlo deja de llegar.

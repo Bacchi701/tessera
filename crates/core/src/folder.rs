@@ -184,7 +184,7 @@ fn is_disguised(name: &str, ext: &str) -> bool {
 
 /// No se ve y hace que lo que viene detrás se escriba al revés: con uno, «facturafdp.exe» se lee
 /// «facturaexe.pdf».
-fn turns(c: char) -> bool {
+pub(crate) fn turns(c: char) -> bool {
     matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 

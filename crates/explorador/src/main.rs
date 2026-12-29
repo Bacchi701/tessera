@@ -3,11 +3,15 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod doer;
+#[cfg(windows)]
 mod drives;
 #[cfg(windows)]
 mod errands;
 #[cfg(windows)]
 mod here;
+#[cfg(windows)]
+mod items;
 #[cfg(windows)]
 mod links;
 #[cfg(windows)]
@@ -18,6 +22,8 @@ mod pictures;
 mod place;
 #[cfg(windows)]
 mod portraits;
+#[cfg(windows)]
+mod quick;
 #[cfg(windows)]
 mod reader;
 #[cfg(windows)]
@@ -35,8 +41,10 @@ fn main() {
     win::system_libraries_only();
     let args: Vec<_> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     // Para lo que hace Windows se llama a sí mismo: ese trabajo carga mucho y así termina enseguida.
-    if args.first().is_some_and(|a| a == portraits::ORDER) {
-        return portraits::serve();
+    match args.first().map(String::as_str) {
+        Some(portraits::ORDER) => return portraits::serve(),
+        Some(doer::ORDER) => return doer::serve(),
+        _ => {}
     }
     if let Some((order, files)) = args.split_first()
         && order == programs::FILES
