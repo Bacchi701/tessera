@@ -14,12 +14,15 @@ use tessera_app::index::{Index, Pictures};
 use tessera_app::programs::{description, plain};
 use tessera_app::surface::Pixels;
 use tessera_app::win::{self, hwnd, wide};
-use tessera_app::{icons, programs, recovery};
+use tessera_app::{icons, log, paths, programs, recovery};
+use tessera_core::cpu::{Past, SETTLES_MS};
+use tessera_core::labels::{Labels, Stamp};
 use tessera_core::services::Service;
-use tessera_core::tasks::{Id, Named, Owner, Process, Reading, Session, Win};
+use tessera_core::tasks::{Id, Load, Named, Owner, Process, Reading, Session, Win, loads};
 use tessera_core::usage::dos_path;
 use windows::Wdk::System::SystemInformation::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
@@ -39,7 +42,8 @@ pub enum What {
 }
 
 pub struct Snapshot {
-    pub reading: Reading,
+    pub reading: Arc<Reading>,
+    pub loads: Arc<HashMap<Id, Load>>,
     pub wins: Vec<Win>,
     pub names: HashMap<Id, Named>,
     /// Solo para Detalles.
@@ -80,19 +84,27 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Reader(Arc<Shared>);
 
 const EVERY: Duration = Duration::from_secs(1);
-/// Entre las dos primeras lecturas: la primera cifra de procesador sale enseguida.
-const FIRST: Duration = Duration::from_millis(250);
+/// Lo que se espera cuando no hay con qué comparar: la primera cifra, cuanto antes.
+const FIRST: Duration = Duration::from_millis(500);
+/// Lo que se lee mientras se abre el programa no vale para comparar: contaría lo que cuesta abrirlo.
+const OPENS: Duration = Duration::from_millis(SETTLES_MS);
+/// De hace cuánto puede ser lo que se compara con lo de ahora: entre dos lecturas seguidas casi todo es azar, y
+/// tras un rato sin leer lo de antes no dice nada.
+const NEAR: std::ops::RangeInclusive<u64> = 400..=5000;
 /// Que alguien abra o cierre su sesión no pasa cada segundo.
 const SESSIONS: Duration = Duration::from_secs(5);
+/// Donde se recuerdan los nombres de los programas, y lo que se espera para volver a guardar los nuevos.
+const LABELS: &str = "nombres.json";
+const SAVES: Duration = Duration::from_secs(60);
 
 impl Reader {
-    pub fn new(wake: Waker, window: isize) -> Reader {
+    pub fn new(wake: Waker, window: isize, cores: u32) -> Reader {
         let shared = Arc::new(Shared::default());
         let own = shared.clone();
         std::thread::Builder::new()
             .name("lector".into())
             .stack_size(512 * 1024)
-            .spawn(move || read_for(&own, wake, window))
+            .spawn(move || read_for(&own, wake, window, cores))
             .expect("no se pudo crear el hilo de lectura");
         Reader(shared)
     }
@@ -134,15 +146,18 @@ impl Drop for Reader {
     }
 }
 
-fn read_for(s: &Shared, wake: Waker, window: isize) {
-    let (mut due, mut before) = (Instant::now(), What::Nothing);
+fn read_for(s: &Shared, wake: Waker, window: isize, cores: u32) {
+    let began = Instant::now();
+    let (mut due, mut before) = (began, What::Nothing);
     let (mut names, mut owners) = (Names::default(), Owners::default());
     // Lo que solo hace falta en una página se suelta al salir de ella.
     let (mut meters, mut services, mut asked) = (None, None, None);
+    // Los procesos como estaban las últimas veces, y lo que gastaban.
+    let mut past = Past::new(SETTLES_MS, NEAR);
+    let mut spent = Arc::new(HashMap::new());
     let mut checked = false;
-    let mut quick = false;
     loop {
-        let (what, wanted, side) = {
+        let (what, now, wanted, side) = {
             let mut o = lock(&s.order);
             loop {
                 if o.quit {
@@ -161,10 +176,9 @@ fn read_for(s: &Shared, wake: Waker, window: isize) {
                 }
             }
             if !o.wanted.is_empty() {
-                (What::Nothing, std::mem::take(&mut o.wanted), o.side)
+                (What::Nothing, false, std::mem::take(&mut o.wanted), o.side)
             } else {
-                o.now = false;
-                (o.what, vec![], 0)
+                (o.what, std::mem::take(&mut o.now), vec![], 0)
             }
         };
         if !wanted.is_empty() {
@@ -179,32 +193,68 @@ fn read_for(s: &Shared, wake: Waker, window: isize) {
         }
         if what != before {
             before = what;
-            quick = true;
             (meters, services, asked) = (None, None, None);
         }
-        due = Instant::now() + if std::mem::take(&mut quick) { FIRST } else { EVERY };
+        let start = Instant::now();
+        due = start + EVERY;
         if resting(window) {
             continue;
         }
+        let at = (start - began).as_millis() as u64;
+        let soon = if start < began + OPENS { began + OPENS } else { start + FIRST };
         let news = match what {
-            What::Meters => Ok(News::Meters(meters.get_or_insert_with(Meters::new).read(&mut names))),
+            What::Meters => {
+                let is_new = meters.is_none();
+                let (meters, past) = meters.get_or_insert_with(|| (Meters::new(), Past::new(SETTLES_MS, NEAR)));
+                let moment = meters.read(&mut names, past.base(at).is_some());
+                past.note(at, ());
+                if !moment.is_ready {
+                    due = soon;
+                    if !is_new {
+                        continue;
+                    }
+                }
+                Ok(News::Meters(moment))
+            }
             What::Services => match read_services(&mut services) {
                 Some(news) => news.map(News::Services),
                 None => continue,
             },
-            _ => read(&mut names, window, &mut checked).map(|mut s| {
-                if what == What::Details {
-                    s.owners = Some(owners.of(&s.reading, &s.names));
+            _ => match read_checked(&mut checked) {
+                Ok(reading) => {
+                    let reading = Arc::new(reading);
+                    let base: Option<&Arc<Reading>> = past.base(at);
+                    let is_ready = base.is_some();
+                    spent = Arc::new(loads(base.map(|r| &**r), &spent, &reading, cores));
+                    past.note(at, reading.clone());
+                    if !is_ready {
+                        due = soon;
+                        // La lista ya está puesta: esta solo es para comparar con la siguiente.
+                        if !now {
+                            continue;
+                        }
+                    }
+                    let found: HashMap<Id, Named> = reading.all.iter().map(|p| (p.id, names.of(p))).collect();
+                    names.keep(&reading);
+                    let ask = what == What::Users && asked.is_none_or(|t: Instant| t.elapsed() >= SESSIONS);
+                    if ask {
+                        asked = Some(start);
+                    }
+                    Ok(News::Processes(Snapshot {
+                        loads: spent.clone(),
+                        wins: windows(window),
+                        owners: (what == What::Details).then(|| owners.of(&reading, &found)),
+                        sessions: ask.then(sessions::all),
+                        names: found,
+                        reading,
+                    }))
                 }
-                if what == What::Users && asked.is_none_or(|t: Instant| t.elapsed() >= SESSIONS) {
-                    asked = Some(Instant::now());
-                    s.sessions = Some(sessions::all());
-                }
-                News::Processes(s)
-            }),
+                Err(e) => Err(e),
+            },
         };
         *lock(&s.news) = Some(news);
         wake.wake();
+        names.save();
     }
 }
 
@@ -246,15 +296,13 @@ fn resting(window: isize) -> bool {
     win::is_cloaked(own) || (win::is_fullscreen(front) && win::monitor_of(front) == win::monitor_of(own))
 }
 
-fn read(names: &mut Names, window: isize, checked: &mut bool) -> Result<Snapshot, String> {
+fn read_checked(checked: &mut bool) -> Result<Reading, String> {
     let reading = read_once()?;
     if !*checked {
         check(&reading)?;
         *checked = true;
     }
-    let found = reading.all.iter().map(|p| (p.id, names.of(p))).collect();
-    names.keep(&reading);
-    Ok(Snapshot { wins: windows(window), names: found, reading, owners: None, sessions: None })
+    Ok(reading)
 }
 
 fn windows(own: isize) -> Vec<Win> {
@@ -409,7 +457,7 @@ pub fn path_of(p: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
-/// La de uno que no se deja abrir. Windows la dice, pero con la unidad como la llama por dentro.
+/// La de cualquiera sin tener que abrirlo. Windows la dice, pero con la unidad como la llama por dentro.
 fn path_from_outside(pid: u32) -> Option<String> {
     /// `SystemProcessIdInformation`.
     const PATH: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(88);
@@ -441,12 +489,24 @@ pub fn drives() -> Vec<(String, String)> {
     (0..26).filter(|i| all & (1 << i) != 0).filter_map(drive).collect()
 }
 
+/// Lo que mide un archivo y cuándo se escribió, sin abrirlo.
+fn stamp(path: &str) -> Option<Stamp> {
+    let (name, mut d) = (wide(path), WIN32_FILE_ATTRIBUTE_DATA::default());
+    unsafe { GetFileAttributesExW(PCWSTR(name.as_ptr()), GetFileExInfoStandard, (&raw mut d).cast()) }.ok()?;
+    let both = |high: u32, low: u32| u64::from(high) << 32 | u64::from(low);
+    let written = d.ftLastWriteTime;
+    Some((both(d.nFileSizeHigh, d.nFileSizeLow), both(written.dwHighDateTime, written.dwLowDateTime)))
+}
+
 /// Cómo se llama cada programa. Se pregunta una vez por proceso y otra por archivo.
 #[derive(Default)]
 pub struct Names {
     known: HashMap<Id, Named>,
     files: HashMap<String, String>,
     drives: Option<Vec<(String, String)>>,
+    /// Los que se saben de otras veces.
+    labels: Option<Labels>,
+    saved: Option<Instant>,
 }
 
 impl Names {
@@ -466,24 +526,49 @@ impl Names {
     }
 
     fn look(&mut self, pid: u32, file: &str) -> Named {
-        let path = unsafe {
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().and_then(|h| {
-                let path = path_of(h);
-                let _ = CloseHandle(h);
-                path
-            })
-        };
         // Los del sistema dan nombres que no son de un archivo.
-        let path = path.filter(|p| p.contains('\\')).or_else(|| {
-            let inside = path_from_outside(pid).filter(|_| pid != 0)?;
-            dos_path(&inside, self.drives.get_or_insert_with(drives))
-        });
-        let path = path.unwrap_or_default();
-        if path.is_empty() {
-            return Named { name: plain(file), path };
+        let is_file = |p: &String| p.contains('\\');
+        // Preguntar la ruta desde fuera cuesta la quinta parte: Windows no busca cada vez la letra de la unidad.
+        let inside = path_from_outside(pid).filter(|_| pid != 0);
+        let mut path = inside.and_then(|p| dos_path(&p, self.drives.get_or_insert_with(drives)));
+        let mut name = path.as_ref().and_then(|p| self.name(p));
+        if name.is_none() {
+            // Lo han movido mientras estaba en marcha, o su unidad no tiene letra.
+            let open = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
+            let now = open.ok().and_then(|h| {
+                let path = path_of(h);
+                let _ = unsafe { CloseHandle(h) };
+                path.filter(is_file)
+            });
+            path = now.or(path);
+            name = path.as_ref().and_then(|p| self.name(p));
         }
-        let name = self.files.entry(path.clone()).or_insert_with(|| description(&path).unwrap_or_else(|| plain(&path)));
-        Named { name: name.clone(), path }
+        let path = path.unwrap_or_default();
+        Named { name: name.unwrap_or_else(|| plain(if path.is_empty() { file } else { &path })), path }
+    }
+
+    /// El del programa de un archivo, si está ahí.
+    fn name(&mut self, path: &str) -> Option<String> {
+        if let Some(name) = self.files.get(path) {
+            return Some(name.clone());
+        }
+        let stamp = stamp(path)?;
+        let language = || unsafe { GetUserDefaultUILanguage() }.into();
+        let labels = self.labels.get_or_insert_with(|| Labels::new(paths::load(LABELS), language()));
+        let name = labels.of(path, stamp, || description(path)).unwrap_or_else(|| plain(path));
+        self.files.insert(path.into(), name.clone());
+        Some(name)
+    }
+
+    /// Guarda los que se han averiguado, si hay alguno.
+    fn save(&mut self) {
+        if self.saved.is_some_and(|t| t.elapsed() < SAVES) {
+            return;
+        }
+        if let Some(l) = self.labels.as_mut().and_then(Labels::unsaved) {
+            paths::save(LABELS, l).unwrap_or_else(|e| log::line(&e));
+            self.saved = Some(Instant::now());
+        }
     }
 
     fn keep(&mut self, r: &Reading) {
@@ -523,6 +608,57 @@ mod tests {
         let mut of = |file: &str| names.of(r.all.iter().find(|p| p.file.eq_ignore_ascii_case(file)).unwrap());
         assert!(of("csrss.exe").path.to_lowercase().ends_with(r"\system32\csrss.exe"));
         assert_eq!(of("System"), Named { name: "System".into(), path: String::new() });
+    }
+
+    /// Es lo que más gastaba al abrirse: la segunda vez no se abre el archivo de ningún programa.
+    #[test]
+    fn el_nombre_de_un_programa_se_recuerda() {
+        let me = std::env::current_exe().unwrap().display().to_string();
+        let now = stamp(&me).unwrap();
+        let name = |stamp: Stamp| {
+            let mut labels = Labels::new(None, 0);
+            labels.of(&me, stamp, || Some("El de la otra vez".into()));
+            let mut names = Names { labels: Some(labels), ..Default::default() };
+            names.of_pid(std::process::id()).unwrap()
+        };
+        assert_eq!(name(now), Named { name: "El de la otra vez".into(), path: me.clone() });
+        // Con el archivo cambiado, se vuelve a mirar.
+        assert_eq!(name((now.0, now.1 - 1)).name, description(&me).unwrap_or_else(|| plain(&me)));
+    }
+
+    #[test]
+    fn la_ruta_es_la_misma_sin_abrir_el_proceso() {
+        let (mut names, mut seen) = (Names::default(), 0);
+        for p in read_once().unwrap().all {
+            let found = names.look(p.id.pid, "");
+            assert!(found.path.is_empty() || found.path.contains('\\'), "no es de un archivo: {p:?} {found:?}");
+            let open = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p.id.pid) };
+            let Ok(h) = open else { continue };
+            let path = path_of(h).filter(|p| p.contains('\\'));
+            let _ = unsafe { CloseHandle(h) };
+            if let Some(path) = path {
+                assert!(found.path.eq_ignore_ascii_case(&path), "{path} y {found:?}");
+                seen += 1;
+            }
+        }
+        assert!(seen > 20, "{seen}");
+    }
+
+    /// Como hacen los que se ponen al día solos: el de antes queda en marcha con otro nombre.
+    #[test]
+    fn se_sigue_al_archivo_que_cambia_de_nombre() {
+        let dir = std::env::temp_dir().join(format!("tessera-nombres-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, two) = (dir.join("uno.exe"), dir.join("dos.exe"));
+        std::fs::copy(win::windows_dir().join(r"System32\PING.EXE"), &one).unwrap();
+        let mut run = std::process::Command::new(&one);
+        let mut ping = run.args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        std::fs::rename(&one, &two).unwrap();
+        let found = Names::default().of_pid(ping.id());
+        ping.kill().unwrap();
+        let _ = ping.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(found.as_ref().is_some_and(|n| n.path.to_lowercase().ends_with(r"\dos.exe")), "{found:?}");
     }
 
     #[test]

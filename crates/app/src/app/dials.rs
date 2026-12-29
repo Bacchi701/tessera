@@ -27,6 +27,7 @@ use tessera_core::reach::Key;
 use tessera_core::template::{Snapshot, Source};
 use tessera_core::ui::{Op, Scene};
 use windows::Win32::Foundation::*;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -53,8 +54,8 @@ pub(super) struct Dials {
 }
 
 impl Dials {
-    fn new(kind: Kind) -> Self {
-        Self { kind, side: None, fell: false, snap: Snapshot::default(), sampler: Sampler::default(), shut: None }
+    fn new(kind: Kind, sampler: Sampler) -> Self {
+        Self { kind, side: None, fell: false, snap: Snapshot::default(), sampler, shut: None }
     }
 
     fn board(&self) -> &dyn Board {
@@ -215,12 +216,12 @@ impl App {
     pub(super) fn new_dials(&mut self, which: Panel) -> Dials {
         let s = &self.settings;
         if which == Panel::Notices {
-            return Dials::new(Kind::Notices(Box::new(Notices::new(s.spanish, sample::now()))));
+            return Dials::new(Kind::Notices(Box::new(Notices::new(s.spanish, sample::now()))), Sampler::default());
         }
         let mut c = Center::new(s.spanish, s.controls.tiles.clone());
         c.known = self.known.get_or_insert_with(|| paths::load(KNOWN).unwrap_or_default()).clone();
         c.known.light = c.known.light.filter(|_| s.controls.brightness);
-        Dials::new(Kind::Center(Box::new(c)))
+        Dials::new(Kind::Center(Box::new(c)), Sampler::opening(&self.past))
     }
 
     /// El panel ya está abierto: se empieza a preguntar. Mientras contesta, los avisos son los que había.
@@ -319,8 +320,7 @@ impl App {
                 let (s, cpu) = (&d.snap, d.sampler.cpu.shown());
                 let ram = s.ram_used as f32 * 100.0 / s.ram_total.max(1) as f32;
                 c.own = Own { cpu, ram, battery: s.battery, own_mb: memory().0, ..c.own };
-                // Lo del procesador sale de comparar dos medidas: la segunda, cuanto antes.
-                if cpu.is_some() { 1000 } else { 400 }
+                d.sampler.cpu.wait(unsafe { GetTickCount64() }).max(10) as u32
             }
             Kind::Notices(n) => {
                 n.tick(sample::now());

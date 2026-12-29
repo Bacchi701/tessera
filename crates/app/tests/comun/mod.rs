@@ -5,8 +5,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tessera_app::win::{self, hwnd, id};
 use tessera_core::center::{Ask, Dial, Tell, Watch};
@@ -273,6 +274,10 @@ impl Aparte {
     }
     pub fn calculadora(config: &str) -> Self {
         Self::start("calculadora", CALCULADORA, config, None)
+    }
+    /// El Administrador de tareas, sin esperar a que haya leído nada.
+    pub fn tareas(config: &str) -> Self {
+        Self::start("tareas", TAREAS, config, None)
     }
     /// El bloc de notas. Sin ningún archivo, con lo que hubiera la última vez.
     pub fn notas(config: &str, file: Option<&Path>) -> Self {
@@ -673,6 +678,31 @@ pub fn visible(h: isize) -> bool {
 
 pub fn wait(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// Mientras vive, esta prueba ocupa todos los núcleos.
+pub struct Busy(Arc<AtomicBool>);
+
+impl Busy {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        let on = Arc::new(AtomicBool::new(true));
+        for _ in 0..std::thread::available_parallelism().unwrap().get() {
+            let on = on.clone();
+            std::thread::spawn(move || {
+                while on.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        Self(on)
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 pub fn key(k: VIRTUAL_KEY, down: bool) {

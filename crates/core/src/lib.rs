@@ -30,6 +30,7 @@ pub mod formula;
 pub mod geom;
 pub mod graph;
 pub mod keys;
+pub mod labels;
 pub mod layout;
 pub mod lens;
 pub mod live;

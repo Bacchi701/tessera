@@ -39,6 +39,7 @@ use tessera_core::bridge::State;
 use tessera_core::center::Known;
 use tessera_core::command::{Command, Media, Panel, Power};
 use tessera_core::config::{self, Corners, Layer, Settings};
+use tessera_core::cpu::{Counts, Past};
 use tessera_core::geom::{Dir, Rect};
 use tessera_core::keys::{self, Chord};
 use tessera_core::layout::Layout;
@@ -277,6 +278,8 @@ struct App {
     screens: Vec<Screen>,
     data: Data,
     sampler: Sampler,
+    /// Lo que se ha usado el procesador hasta hace poco, para que lo que se abra lo diga desde el principio.
+    past: Past<Counts>,
     renderer: Renderer,
     glazier: Glazier,
     /// Ya está previsto mirar qué tiene detrás el vidrio.
@@ -445,6 +448,7 @@ impl App {
                 screens: vec![],
                 data: Data::default(),
                 sampler,
+                past: Past::new(0, 1000..=120_000),
                 renderer,
                 glazier: Glazier::new("vidrio.json"),
                 glass_due: false,
@@ -912,6 +916,7 @@ impl App {
     fn on_timer(&mut self, which: usize) {
         match which {
             T_CLOCK => {
+                self.glance();
                 self.data.snap.time = sample::now();
                 self.schedule_clock();
                 self.paint();
@@ -1323,6 +1328,7 @@ impl App {
         if pid == 0 || pid == std::process::id() || win::class(w) == programs::OWNER {
             return;
         }
+        self.glance();
         let h = id(w);
         // Al ocultar la activa, Windows elige otra, que puede ser la siguiente por ocultar. No
         // la ha pedido nadie, y volver a su escritorio desharía el cambio.

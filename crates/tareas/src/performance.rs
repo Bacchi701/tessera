@@ -18,6 +18,8 @@ const MOST: usize = 5;
 /// Una lectura de todo.
 #[derive(Clone, Debug, Default)]
 pub struct Moment {
+    /// Casi todo sale de comparar con la lectura de antes. Sin ella solo valen la memoria y los nombres.
+    pub is_ready: bool,
     pub cpu: Option<f32>,
     pub ram_used: u64,
     pub ram_total: u64,
@@ -50,8 +52,6 @@ pub struct Meters {
     snap: Snapshot,
     query: Option<Query>,
     names: Vec<(u64, String)>,
-    /// La primera lectura solo sirve para comparar.
-    first: bool,
 }
 
 impl Meters {
@@ -63,14 +63,14 @@ impl Meters {
             snap: Snapshot::default(),
             query: Query::open(),
             names: card_names(),
-            first: true,
         }
     }
 
-    pub fn read(&mut self, names: &mut Names) -> Moment {
+    pub fn read(&mut self, names: &mut Names, is_ready: bool) -> Moment {
         self.sampler.read(&self.wanted, &mut self.snap);
         let mut now = Moment {
-            cpu: (!std::mem::take(&mut self.first)).then_some(self.snap.cpu),
+            is_ready,
+            cpu: self.sampler.cpu.shown(),
             ram_used: self.snap.ram_used,
             ram_total: self.snap.ram_total,
             down: self.snap.net_down,
@@ -192,9 +192,9 @@ mod tests {
     fn lee_lo_que_haya() {
         // La CI no tiene tarjeta gráfica: basta con que nada falle y haya memoria.
         let mut m = Meters::new();
-        m.read(&mut Names::default());
+        m.read(&mut Names::default(), false);
         std::thread::sleep(std::time::Duration::from_millis(300));
-        let now = m.read(&mut Names::default());
+        let now = m.read(&mut Names::default(), true);
         println!("{now:?} {:?}", m.names);
         assert!(now.ram_total > now.ram_used && now.ram_used > 0);
         assert!(now.disks.iter().all(|d| (0.0..=100.0).contains(&d.active)));

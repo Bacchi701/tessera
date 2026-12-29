@@ -34,12 +34,17 @@ fn cumple_las_metas() {
     // Uno que gasta procesador, para que la lista cambie de orden.
     let script = "$t=Get-Date; while(((Get-Date)-$t).TotalSeconds -lt 420){ 1..20000 | % {$_*2} | Out-Null; Start-Sleep -m 300 }";
     let mut noise = Command::new("powershell").args(["-NoProfile", "-Command", script]).spawn().unwrap();
-    let mut best = u128::MAX;
+    let (mut first, mut second) = (u128::MAX, u128::MAX);
     for _ in 0..5 {
         let start = Instant::now();
-        let t = Tareas::start(DEFAULT);
-        best = best.min(start.elapsed().as_millis());
-        drop(t);
+        let t = Aparte::tareas(DEFAULT);
+        let after = |readings| {
+            t.when("lecturas", |v| v["count"].as_u64() >= Some(readings));
+            start.elapsed().as_millis()
+        };
+        (first, second) = (first.min(after(1)), second.min(after(2)));
+        let spent = cpu_ms(t.child.id());
+        println!("al abrirse, hasta la primera cifra, {spent:.0} ms de procesador");
     }
     let t = Tareas::start(DEFAULT);
     let pid = t.child.id();
@@ -88,7 +93,7 @@ fn cumple_las_metas() {
     let before = count();
     let away = over(20.0);
     println!("minimizado, {} lecturas: {away}", count() - before);
-    println!("desde abrir hasta la segunda lectura: {best} ms");
+    println!("desde abrir hasta la lista, {first} ms; hasta la primera cifra, {second} ms");
     let read = count() - before;
     let _ = noise.kill();
     let _ = noise.wait();
@@ -103,5 +108,6 @@ fn cumple_las_metas() {
     for (name, c) in &pages {
         assert!(all(c) < all(&theirs) && c.own < 3.0 && c.ram < 15.0, "{name}: {c:?} frente a {theirs:?}");
     }
-    assert!(best < 1000, "{best} ms");
+    // La cifra espera a que lo que cuesta abrirlo ya no cuente.
+    assert!(first < 500 && second < 1500, "{first} ms, {second} ms");
 }
