@@ -200,6 +200,8 @@ pub struct Glass {
     pub style: Style,
     compositor: Compositor,
     maker: Maker,
+    /// Las veces que se le ha dicho a un vidrio qué tiene detrás.
+    aims: Cell<u64>,
 }
 
 /// De dónde sale lo que se ve a través.
@@ -240,13 +242,14 @@ impl Glass {
             let (compositor, view) = View::new()?;
             // Si no puede ser, mejor saberlo aquí que con un panel ya abierto y sin fondo.
             compositor.CreateEffectFactory(&style.liquid(1.0)?)?;
-            return Ok(Glass { style, compositor, maker: Maker::Liquid(view) });
+            return Ok(Glass { style, compositor, maker: Maker::Liquid(view), aims: Cell::new(0) });
         }
         let controller = CompositorController::new()?;
         let compositor = controller.Compositor()?;
         let brush = compositor.CreateEffectFactory(&style.frosted()?)?.CreateBrush()?;
         brush.SetSourceParameter(h!("detras"), &compositor.CreateHostBackdropBrush()?)?;
-        Ok(Glass { style, compositor, maker: Maker::Frosted { controller, brush: brush.cast()? } })
+        let maker = Maker::Frosted { controller, brush: brush.cast()? };
+        Ok(Glass { style, compositor, maker, aims: Cell::new(0) })
     }
 
     /// Mira otra vez qué ventanas hay detrás y dónde. Falla si Windows ya no da las imágenes:
@@ -273,6 +276,11 @@ impl Glass {
             Maker::Liquid(view) => (view.is_calm(), view.asked.get()),
             Maker::Frosted { .. } => (true, 0),
         }
+    }
+
+    /// Cuántas veces se le ha dicho a un vidrio qué tiene detrás.
+    pub fn aims(&self) -> u64 {
+        self.aims.get()
     }
 
     /// Una ventana se ha movido. Solo importa si estaba, o está ahora, detrás de algún vidrio.
@@ -605,6 +613,8 @@ pub struct Pane {
     /// Lo que sobresale la ventana por cada lado, para que quepa la sombra.
     margin: i32,
     at: Cell<Option<Rect>>,
+    /// Dónde se va a quedar.
+    rest: Cell<Option<Rect>>,
     seen: Cell<f32>,
     on: Cell<bool>,
 }
@@ -645,6 +655,7 @@ impl Pane {
             scale,
             margin,
             at: Cell::new(None),
+            rest: Cell::new(None),
             seen: Cell::new(1.0),
             on: Cell::new(false),
         };
@@ -711,7 +722,8 @@ impl Pane {
 
     /// Dice a cada trozo qué parte de la pantalla tiene detrás.
     fn aim(&self) -> Result<()> {
-        let Some(at) = self.at.get().filter(|_| self.kit.is_some()) else { return Ok(()) };
+        let Some(at) = self.rest.get().filter(|_| self.kit.is_some()) else { return Ok(()) };
+        self.glass.aims.set(self.glass.aims.get() + 1);
         let screen = win::screen_at(at).unwrap_or(at);
         for (p, body) in &self.pieces {
             if let Body::Liquid(lens) = body {
@@ -723,13 +735,17 @@ impl Pane {
         Ok(())
     }
 
-    /// Sigue a la superficie: dónde está y cuánto se ve.
-    pub fn place(&self, r: Rect, seen: f32) -> Result<()> {
+    /// Sigue a la superficie: dónde está, lo que le falta para llegar a donde se va a quedar y cuánto se ve.
+    /// Mientras llega ya enseña lo que tendrá detrás entonces: si no, Windows lo dibujaría entero en cada cuadro.
+    pub fn place(&self, r: Rect, off: i32, seen: f32) -> Result<()> {
         let mut changed = false;
         if self.at.replace(Some(r)) != Some(r) {
             let m = self.margin;
             let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOREDRAW;
             unsafe { SetWindowPos(self.hwnd, None, r.x - m, r.y - m, r.w + 2 * m, r.h + 2 * m, flags)? };
+        }
+        let rest = Rect { y: r.y - off, ..r };
+        if self.rest.replace(Some(rest)) != Some(rest) {
             self.aim()?;
             self.watch();
             changed = matches!(self.glass.maker, Maker::Liquid(_));
@@ -772,7 +788,7 @@ impl Pane {
     /// Lo que se ve a través y hasta dónde, o que ya no se ve nada.
     fn watch(&self) {
         let Maker::Liquid(view) = &self.glass.maker else { return };
-        let area = self.at.get().filter(|_| self.on.get()).map(|r| r.grow((BEND * self.scale).ceil() as i32));
+        let area = self.rest.get().filter(|_| self.on.get()).map(|r| r.grow((BEND * self.scale).ceil() as i32));
         if let Err(e) = view.watch(self.hwnd, area, &self.sides) {
             log::line(&format!("vidrio: {}", e.message()));
         }

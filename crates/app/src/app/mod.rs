@@ -2241,6 +2241,7 @@ impl App {
             "activity": self.activity,
             "glass": self.glazier.glass.is_some(),
             "glass_style": self.glazier.glass.as_ref().map(|g| format!("{:?}", g.style.kind).to_lowercase()),
+            "glass_aims": self.glazier.glass.as_ref().map(|g| g.aims()),
             "no_glass": self.no_glass.map(NoGlass::reason),
         })
     }
