@@ -42,7 +42,7 @@ impl Drop for Open {
     }
 }
 
-/// Algo que se le va a dar al portapapeles.
+/// Algo que se le va a dar al portapapeles, o a otro programa.
 pub struct Block(HGLOBAL);
 
 impl Block {
@@ -62,7 +62,12 @@ impl Block {
 
     /// Se lo da, si está abierto. Desde entonces la memoria es suya.
     pub fn give(self, kind: u32) -> bool {
-        let done = unsafe { SetClipboardData(kind, Some(HANDLE(self.0.0))) }.is_ok();
+        self.pass(|m| unsafe { SetClipboardData(kind, Some(HANDLE(m.0))) }.is_ok())
+    }
+
+    /// Se lo da a quien sea, que dice si se queda con la memoria.
+    pub fn pass(self, take: impl FnOnce(HGLOBAL) -> bool) -> bool {
+        let done = take(self.0);
         if done {
             std::mem::forget(self);
         }
@@ -123,6 +128,16 @@ fn preferred() -> u32 {
     unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) }
 }
 
+/// El número que haya en un trozo de memoria de los que se pasan los programas.
+pub fn number_in(m: HGLOBAL) -> Option<u32> {
+    unsafe {
+        let at = GlobalLock(m) as *const u32;
+        let n = (!at.is_null() && GlobalSize(m) >= 4).then(|| at.read_unaligned());
+        let _ = GlobalUnlock(m);
+        n
+    }
+}
+
 pub fn has_files() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP.0.into()) }.is_ok()
 }
@@ -132,13 +147,7 @@ pub fn paste_files(owner: HWND) -> Option<(Vec<PathBuf>, bool)> {
     let _open = Open::new(owner)?;
     unsafe {
         let paths = files_of(HDROP(GetClipboardData(CF_HDROP.0.into()).ok()?.0));
-        let how = GetClipboardData(preferred()).ok().and_then(|h| {
-            let m = HGLOBAL(h.0);
-            let at = GlobalLock(m) as *const u32;
-            let how = (!at.is_null() && GlobalSize(m) >= 4).then(|| at.read_unaligned());
-            let _ = GlobalUnlock(m);
-            how
-        });
+        let how = GetClipboardData(preferred()).ok().and_then(|h| number_in(HGLOBAL(h.0)));
         // En la duda se copian, que no quita nada de donde está.
         let is = |bit: u32| how.unwrap_or_default() & bit != 0;
         Some((paths, is(DROPEFFECT_MOVE.0) && !is(DROPEFFECT_COPY.0)))

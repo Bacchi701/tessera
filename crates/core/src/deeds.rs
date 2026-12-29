@@ -859,6 +859,12 @@ mod tests {
             d.end(id, &Outcome { steps, ..Outcome::default() });
         }
         assert_eq!((d.kept[0].len(), names(&d)), (1, "2 -".into()));
+        // Justo hasta el límite, y uno más.
+        for (many, kept) in [(FILES - 1, 1), (1, 2), (1, 2)] {
+            let id = d.start(many.to_string(), Job::Put(vec![]), 0.0);
+            d.end(id, &Outcome { steps: vec![Default::default(); many], ..Outcome::default() });
+            assert_eq!(d.kept[0].len(), kept);
+        }
         let steps = vec![Default::default(); FILES * 2];
         let id = d.start("todos".into(), Job::Put(vec![]), 0.0);
         d.end(id, &Outcome { steps, ..Outcome::default() });

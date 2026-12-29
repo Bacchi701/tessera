@@ -94,15 +94,14 @@ fn is_from(path: &str, folder: &str) -> bool {
 /// Lo que se ha soltado con el botón derecho, mientras no se diga qué hacer con ello.
 pub(crate) struct Landed {
     n: u64,
-    goal: Goal,
-    paths: Vec<String>,
-    /// Si se puede copiar, y si se puede mover.
-    ways: (bool, bool),
+    own: Over,
 }
 
 impl Landed {
+    /// Se puede copiar o, con `moves`, mover.
     pub fn can(&self, moves: bool) -> bool {
-        if moves { self.ways.1 } else { self.ways.0 }
+        let ways = self.own.goal.as_ref().map(|g| self.own.ways(g));
+        ways.is_some_and(|w| if moves { w.1 } else { w.0 })
     }
 }
 
@@ -302,9 +301,9 @@ impl Browse {
         let fate = self.over(on, at, held, kit);
         let o = self.over.take()?;
         self.catch_up(kit);
-        let (goal, moves, n) = (o.goal.clone()?, fate?.moves, self.number());
-        let landed = Landed { n, ways: o.ways(&goal), goal, paths: o.load.paths };
-        if o.load.asks {
+        let (moves, n) = (fate?.moves, self.number());
+        let landed = Landed { n, own: o };
+        if landed.own.load.asks {
             self.landed = Some(landed);
             self.asks.push(Ask::Menu(Menu::Land));
             return Some(n);
@@ -314,13 +313,15 @@ impl Browse {
 
     /// Lleva lo que se ha soltado, si hay algo que llevar.
     fn send(&mut self, l: Landed, moves: bool, kit: &Kit) -> bool {
-        if matches!(l.goal, Goal::Here(_)) {
+        let (goal, paths) = (l.own.goal, l.own.load.paths);
+        if matches!(goal, Some(Goal::Here(_))) {
             // Es como pulsar en la lista.
             self.leave(kit);
         }
-        let work = match l.goal {
-            Goal::Bin => self.throw(l.paths, false, kit.now),
-            Goal::Here(to) | Goal::There(to) => self.drop_in(to, l.paths, moves, kit),
+        let work = match goal {
+            Some(Goal::Bin) => self.throw(paths, false, kit.now),
+            Some(Goal::Here(to) | Goal::There(to)) => self.drop_in(to, paths, moves, kit),
+            None => None,
         };
         let work = work.and_then(|id| self.works.iter_mut().find(|w| w.id == id));
         work.map(|w| w.land = Some(l.n)).is_some()
@@ -343,16 +344,26 @@ impl Browse {
         self.landed = None;
     }
 
+    /// Lo que está encima o, si se ha soltado con el botón derecho, lo que espera a que se diga qué hacer.
+    fn aimed(&self) -> Option<&Over> {
+        self.over.as_ref().or(self.landed.as_ref().map(|l| &l.own))
+    }
+
     /// Caería en eso, y el puntero está encima.
     pub(crate) fn is_aimed(&self, a: &Act, r: &RectF) -> bool {
-        self.over.as_ref().is_some_and(|o| {
-            matches!(o.goal, Some(Goal::There(_) | Goal::Bin)) && o.on.as_ref() == Some(a) && r.contains(o.at.0, o.at.1)
-        })
+        let Some(o) = self.aimed().filter(|o| o.on.as_ref() == Some(a) && r.contains(o.at.0, o.at.1)) else {
+            return false;
+        };
+        match (&o.goal, a) {
+            // Mientras se contesta, la lista puede cambiar.
+            (Some(Goal::There(to)), Act::Item(i)) => self.path(*i).is_some_and(|own| route::is_same(&own, to)),
+            (goal, _) => matches!(goal, Some(Goal::There(_) | Goal::Bin)),
+        }
     }
 
     /// Caería en la carpeta que se ve.
     pub(crate) fn is_aimed_here(&self) -> bool {
-        self.over.as_ref().is_some_and(|o| matches!(o.goal, Some(Goal::Here(_))))
+        self.aimed().is_some_and(|o| matches!(o.goal, Some(Goal::Here(_))))
     }
 }
 
@@ -726,6 +737,28 @@ mod tests {
         assert_eq!(texts, ["Copy here", "Move here", "Cancel"]);
     }
 
+    /// Hacer otra cosa sin contestar es dejarlos donde estaban.
+    #[test]
+    fn hacer_otra_cosa_es_no_contestar() {
+        let ways: [fn(&mut Desk); 4] = [
+            |d| d.key("down"),
+            |d| d.act(Act::All),
+            |d| d.click_at(BELOW, false, false),
+            |d| _ = d.b.aim(&Act::List, BELOW, &d.kit()),
+        ];
+        for (i, way) in ways.into_iter().enumerate() {
+            let mut d = Desk::new(r"C:\uno", "a.txt");
+            d.add(r"C:\otra", "x");
+            d.b.enter(Load { asks: true, ..load(&[r"C:\otra\x"]) });
+            let n = drop(&mut d, &[r"C:\otra\x"], BELOW, "").unwrap();
+            assert!(d.b.is_landing(n) && d.b.can(&Act::Land(Some(false))));
+            way(&mut d);
+            assert!(!d.b.is_landing(n) && !d.b.can(&Act::Land(Some(false))), "{i}");
+            d.act(Act::Land(Some(false)));
+            assert_eq!(jobs(&mut d), [], "{i}");
+        }
+    }
+
     /// Soltarlos en la carpeta que se ve es como pulsar en ella: se deja de escribir, y se sigue en la lista.
     #[test]
     fn al_soltarlos_aqui_se_sigue_en_la_lista() {
@@ -1020,10 +1053,54 @@ mod tests {
     fn marks(d: &mut Desk) -> Vec<RectF> {
         let color = d.look.accent.faded(0.7);
         let of = |o: &Op| match o {
-            Op::Edge { rect, light, .. } if light[0] == color => Some(*rect),
+            Op::Edge { rect, line, light, .. } if light[0] == color => Some((*rect, *line)),
+            _ => None,
+        };
+        let all: Vec<_> = d.draw().0.ops.iter().filter_map(of).collect();
+        assert!(all.iter().all(|m| m.1 == 1.0), "{all:?}");
+        all.into_iter().map(|m| m.0).collect()
+    }
+
+    /// Lo que se tiñe por dentro. Con lo que ya está elegido, también eso.
+    fn stains(d: &mut Desk) -> Vec<RectF> {
+        let own = d.look.accent.faded(0.28);
+        let of = |o: &Op| match o {
+            Op::Rect { rect, color, .. } if *color == own => Some(*rect),
             _ => None,
         };
         d.draw().0.ops.iter().filter_map(of).collect()
+    }
+
+    /// Con el botón derecho se sigue viendo hasta que se contesta.
+    #[test]
+    fn se_ve_donde_se_han_soltado() {
+        let mut d = Desk::new(r"C:\uno", "dos/ tres/ a.txt");
+        d.add(r"C:\otra", "x");
+        let own = [r"C:\otra\x"];
+        let asks = |d: &mut Desk, to: (f32, f32)| {
+            d.b.enter(Load { asks: true, ..load(&own) });
+            over(d, to, "");
+            assert!(drop(d, &own, to, "").is_some());
+        };
+        let folder = d.place(&Act::Item(1));
+        asks(&mut d, folder);
+        let r = d.find(&Act::Item(1)).unwrap();
+        assert_eq!((marks(&mut d), stains(&mut d)), (vec![r], vec![r]));
+        // Si entretanto queda otra en su sitio, no es esa.
+        d.add(r"C:\uno", "eco/");
+        d.arrive();
+        assert_eq!((d.says(), marks(&mut d)), ("dos eco tres a.txt".into(), vec![]));
+        d.drop(r"C:\uno\eco");
+        d.arrive();
+        assert_eq!(marks(&mut d), [r]);
+        d.act(Act::Land(None));
+        assert_eq!(marks(&mut d), []);
+        // En la que se ve, y sin contestar.
+        asks(&mut d, BELOW);
+        let list = d.b.fit(&d.kit()).list;
+        assert_eq!(marks(&mut d), [list.inset(1.0)]);
+        d.b.forget();
+        assert_eq!(marks(&mut d), []);
     }
 
     #[test]
@@ -1037,7 +1114,7 @@ mod tests {
         for a in own {
             on(&mut d, &a, "");
             let r = d.find(&a).unwrap();
-            assert_eq!(marks(&mut d), [r], "{a:?}");
+            assert_eq!((marks(&mut d), stains(&mut d)), (vec![r], vec![r]), "{a:?}");
         }
         // Descargas está en el panel y en la dirección: solo donde está el ratón.
         let a = to(r"C:\Users\yo\Downloads");
@@ -1056,7 +1133,7 @@ mod tests {
         for place in [BELOW, d.place(&Act::Item(1)), d.place(&Act::Sort(By::Name)), blank] {
             over(&mut d, place, "");
             let [r] = marks(&mut d)[..] else { panic!("{place:?}") };
-            assert!(r.contains(BELOW.0, BELOW.1) && r.y >= p.list.y && r.bottom() <= p.list.bottom(), "{r:?}");
+            assert_eq!((r, stains(&mut d)), (p.list.inset(1.0), vec![]));
         }
         // Donde no se puede, nada.
         over(&mut d, BELOW, "alt");

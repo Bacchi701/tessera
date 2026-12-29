@@ -60,6 +60,11 @@ impl Pictures {
         out
     }
 
+    /// Dibuja algo suelto con las que haya, sin que cuente como lo que se ve.
+    pub fn sketch<T>(&self, scale: f32, r: &Renderer, f: impl FnOnce(&dyn Art) -> T) -> T {
+        f(&Wall { album: &self.album, kept: &self.kept, r, scale })
+    }
+
     fn ask(&mut self, now: f64) {
         let Some(waker) = self.waker else { return };
         let asks = self.album.get_mut().asks(now);

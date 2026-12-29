@@ -46,46 +46,6 @@ fn se_hacen_cosas_con_los_archivos() {
     std::fs::remove_dir_all(&dir.0).unwrap();
 }
 
-/// Elige uno de los que se ven.
-fn pick(e: &Aparte, name: &str) {
-    let i = names(&e.view()).iter().position(|n| *n == name).unwrap_or_else(|| panic!("no está «{name}»"));
-    e.press(&act(Act::Item(i)));
-    e.when(name, |v| list(v, "picked") == [name]);
-}
-
-/// Entra en una carpeta de las que se ven, y vuelve.
-fn enter(e: &Aparte, own: &Place, name: &str) {
-    pick(e, name);
-    tap(VK_RETURN);
-    at(e, &own.at(name));
-}
-
-fn leave(e: &Aparte, own: &Place) {
-    chord(&[VK_MENU, VK_UP]);
-    at(e, &own.0);
-}
-
-/// Espera a que se vea eso, y a que sea también lo que hay en el disco.
-fn are(e: &Aparte, own: &Place, folder: &str, want: &[&str]) -> Value {
-    let v = e.when(&format!("{want:?}"), |v| names(v) == want);
-    let mut real: Vec<_> = std::fs::read_dir(own.at(folder)).unwrap().map(|f| f.unwrap().file_name()).collect();
-    let mut want = want.to_vec();
-    real.sort();
-    want.sort();
-    assert_eq!(real, want);
-    v
-}
-
-fn says(e: &Aparte, text: &str) {
-    e.when(text, |v| v["note"] == text);
-}
-
-/// Deshace o vuelve a hacer lo último, y espera a que se diga.
-fn back(e: &Aparte, k: VIRTUAL_KEY, text: &str) {
-    chord(&[VK_CONTROL, k]);
-    says(e, text);
-}
-
 fn writing(v: &Value, name: &str) -> bool {
     v["focus"] == "Field(Name)" && v["field"].as_str().is_some_and(|f| f.trim_end_matches(".txt") == name)
 }

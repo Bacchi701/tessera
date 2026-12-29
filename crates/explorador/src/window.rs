@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 use tessera_app::copies::{self, Door, NEW};
+use tessera_app::drag::{self, Sign};
 use tessera_app::frame::{self, Input, Mods, Pointer, Program, Waker, Window};
 use tessera_app::surface::Renderer;
 use tessera_app::{clipboard, log, paths, region, win};
@@ -18,6 +19,7 @@ use tessera_core::browse_menu::{Act, Menu};
 use tessera_core::browse_prefs::{COLUMNS, Prefs};
 use tessera_core::browse_view;
 use tessera_core::command::Command;
+use tessera_core::drag::{Fate, Held, Load};
 use tessera_core::folder::Clock;
 use tessera_core::geom::Rect;
 use tessera_core::menu::{self, Item};
@@ -43,6 +45,12 @@ const AGAIN: f64 = 10.0;
 const FIRST: Duration = Duration::from_millis(100);
 /// Lo más largo que se pega en un campo.
 const LONGEST: usize = 1 << 16;
+/// Dónde va el puntero respecto a la tarjeta de lo que se lleva, en puntos: desde su izquierda, y por debajo de
+/// ella. Al otro lado escribe Windows lo que pasaría al soltarlo.
+const HAND: (f32, f32) = (24.0, 6.0);
+/// Los segundos sin saber nada de lo que otro programa trae por encima para darlo por perdido, si el ratón vuelve a
+/// ser de la ventana. Lo normal es que se sepa varias veces por segundo.
+const LOST: f64 = 1.0;
 
 /// Cómo está la ventana en este instante.
 #[derive(Clone, Copy, Default)]
@@ -107,6 +115,13 @@ pub struct Desk {
     clip: u32,
     /// El encargo que se lleva lo que se había cortado, y por dónde iba el portapapeles al pegarlo.
     cut: Option<(u64, u32)>,
+    /// Ya se le pueden soltar archivos encima.
+    receives: bool,
+    /// Lo que hay debajo de los que se llevan por encima, lo que pasaría al soltarlos, y cuándo se supo.
+    under: Option<(Option<Act>, Option<Fate>)>,
+    under_at: f64,
+    /// Dónde se acaban de soltar, para sacar ahí el menú.
+    landed: Option<(i32, i32)>,
     /// Cuándo hay que guardar los ajustes, y cuándo se guardaron los que se están usando.
     save_at: Option<f64>,
     saved: Option<SystemTime>,
@@ -221,6 +236,10 @@ impl Desk {
             away: false,
             clip: 0,
             cut: None,
+            receives: false,
+            under: None,
+            under_at: 0.0,
+            landed: None,
             save_at: None,
             saved: saved(),
         };
@@ -459,6 +478,7 @@ impl Desk {
                 self.with(w, |b, kit| b.paste(&text, kit));
             }
             Ask::Menu(m) => self.menu(m, w),
+            Ask::Drag { paths, moves } => self.carry(paths, moves, w),
             Ask::Prefs => self.save_at = self.save_at.or(Some(w.now() + PAUSE)),
             Ask::Full => w.set_full(!w.is_full()),
             Ask::Close => self.quit(w),
@@ -477,6 +497,10 @@ impl Desk {
 
     /// Abre un menú al lado de su botón o, si no se ve, de donde se esté.
     fn menu(&mut self, m: Menu, w: &mut Window) {
+        if let Some((x, y)) = self.landed.take_if(|_| m == Menu::Land) {
+            let ((left, top), items) = (w.origin(), self.items_of(m));
+            return w.menu(items, (left + x, top + y));
+        }
         let own = Act::Menu(m.clone());
         let is_its = |n: &usize| self.acts.get(*n) == Some(&own);
         let button = self.clicked.filter(is_its).or_else(|| (0..self.acts.len()).find(is_its));
@@ -517,12 +541,34 @@ impl Desk {
     /// Lo que haya hecho con el botón apretado desde la última vez.
     fn drag(&mut self, w: &Window) {
         if std::mem::take(&mut self.moved)
-            && self.grabbed
+            && self.pressed
             && let Some(at) = self.at
         {
             self.with(w, |b, kit| b.moved(points(at, w), kit));
-            self.is_new = true;
+            self.is_new |= self.grabbed;
         }
+    }
+
+    // ---------------------------------------------------------------- lo que se lleva con el ratón
+
+    /// Saca de la ventana lo elegido, con una tarjeta junto al puntero que dice qué es.
+    fn carry(&mut self, paths: Vec<String>, moves: bool, w: &mut Window) {
+        let (b, m, r, many) = (&mut self.b, self.m, w.renderer(), paths.len());
+        // Fuera de la ventana no hay vidrio.
+        let look = &w.settings().look;
+        let draw = |art: &dyn Art| with(b, m, w.room(), look, r, art, |b, kit| browse_view::parcel(b, many, kit));
+        let (scene, (wide, high)) = self.pictures.sketch(m.scale, r, draw);
+        let px = |v: f32| (v * m.scale).ceil() as i32;
+        let picture = if wide > 0.0 { r.picture(&scene.ops, (px(wide), px(high)), m.scale).ok() } else { None };
+        let sign = picture.map(|picture| Sign { picture, at: (px(HAND.0), px(high + HAND.1)) });
+        let own = win::id(w.hwnd());
+        w.outside(move || drag::carry(own, paths, moves, sign));
+    }
+
+    fn leave(&mut self, w: &Window) {
+        self.under = None;
+        self.is_new = true;
+        self.with(w, Browse::off);
     }
 }
 
@@ -541,6 +587,10 @@ impl Program for Desk {
 
     fn on(&mut self, e: Input, w: &mut Window) {
         if let Input::Pointer(at) = e {
+            if at.is_some() && self.under.is_some() && w.now() > self.under_at + LOST {
+                // Quien lo traía ya no está.
+                self.leave(w);
+            }
             self.hidden &= at == self.at;
             self.moved |= at != self.at;
             self.at = at;
@@ -649,8 +699,14 @@ impl Program for Desk {
 
     /// Lo que pide el puntero se hace una vez por cuadro, aunque el ratón avise más veces.
     fn step(&mut self, w: &mut Window, now: f64) -> bool {
-        if self.door.is_some() && unsafe { IsWindowVisible(w.hwnd()) }.as_bool() {
-            self.door = None;
+        if !self.receives && unsafe { IsWindowVisible(w.hwnd()) }.as_bool() {
+            (self.door, self.receives) = (None, true);
+            drag::receive(w.hwnd());
+        }
+        // Se ha cerrado sin elegir nada, o ya se ha hecho lo elegido.
+        if self.open == Some(Menu::Land) && !w.has_menu() {
+            self.open = None;
+            self.b.forget();
         }
         // El botón derecho se ha soltado en otro sitio, y no ha salido ningún menú.
         self.aimed = self.aimed.take().filter(|_| self.pressed);
@@ -695,6 +751,38 @@ impl Program for Desk {
         None
     }
 
+    fn enter(&mut self, load: Load, w: &mut Window) {
+        (self.under, self.under_at) = (Some((None, None)), w.now());
+        self.b.enter(load);
+    }
+
+    fn over(&mut self, at: (i32, i32), held: Held, w: &mut Window) -> Option<Fate> {
+        let on = w.at(at).and_then(|c| self.act_of(c));
+        let fate = self.with(w, |b, kit| b.over(on.as_ref(), points(at, w), held, kit));
+        let now = Some((on, fate.clone()));
+        self.is_new |= now != self.under;
+        (self.under, self.under_at) = (now, w.now());
+        self.serve(w);
+        fate
+    }
+
+    fn off(&mut self, w: &mut Window) {
+        self.leave(w);
+        self.serve(w);
+    }
+
+    fn land(&mut self, paths: Vec<String>, at: (i32, i32), held: Held, w: &mut Window) -> Option<u64> {
+        let on = w.at(at).and_then(|c| self.act_of(c));
+        (self.under, self.landed, self.is_new) = (None, Some(at), true);
+        let n = self.with(w, |b, kit| b.land(paths, on.as_ref(), points(at, w), held, kit));
+        self.serve(w);
+        n
+    }
+
+    fn is_landing(&self, n: u64) -> bool {
+        self.b.is_landing(n)
+    }
+
     fn keep(&self) -> Value {
         Value::Null
     }
@@ -710,6 +798,7 @@ impl Program for Desk {
         let field = |f| b.pad(f).map(|p| p.writer.text()).map(|t| t.read(0..t.len()).into_owned());
         let focus = if let Focus::Field(f) = b.focus { field(f) } else { None };
         let ([images, photos, missing], maker) = self.pictures.tally();
+        let over = self.under.as_ref().map(|(_, fate)| fate.as_ref().map(|f| f.says.replace("%1", &f.name)));
         json!({
             "title": b.title(), "at": b.at(), "tabs": b.tabs().iter().map(tab).collect::<Vec<_>>(),
             "path": t.place.path(), "reading": t.is_stale(), "trouble": t.trouble.as_ref().map(|t| format!("{t:?}")),
@@ -720,6 +809,7 @@ impl Program for Desk {
             "caret": self.caret.map(|r| pixels(r, w)), "menu_of": self.open.as_ref().map(|m| format!("{m:?}")),
             "columns": COLUMNS.map(|by| b.prefs.columns.get(by).map(|c| c.wide)), "going": self.going,
             "drawn": !self.is_new, "images": images, "photos": photos, "missing": missing, "maker": maker,
+            "over": over.map(Option::unwrap_or_default),
             "buttons": self.acts.iter().enumerate().map(button).collect::<Vec<_>>(),
         })
     }

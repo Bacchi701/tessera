@@ -2,24 +2,27 @@
 //! La usan los programas que van aparte; cada uno pone solo su contenido.
 //!
 //! Como en [`crate::app`], el procedimiento de ventana solo encola. La excepción es mover
-//! o cambiar de tamaño: Windows entra entonces en su propio bucle y se atiende desde él.
+//! o cambiar de tamaño, y llevar archivos con el ratón: Windows entra entonces en su propio
+//! bucle y se atiende desde él.
 
 use crate::board::{self, Board};
 use crate::glass::Style;
 use crate::glazier::{Glance, Glazier, NoGlass};
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, wheel_lines, wide};
-use crate::{animator, clipboard, log, paths, sample};
+use crate::{animator, clipboard, drag, log, paths, sample};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 use tessera_core::anim::Track;
 use tessera_core::command::Command;
 use tessera_core::config::{DEFAULT, Settings};
+use tessera_core::drag::{Fate, Held, Load};
 use tessera_core::geom::Rect;
 use tessera_core::menu::{self, Does, Item};
 use tessera_core::panels::Look;
@@ -49,6 +52,8 @@ const WM_WAKE: u32 = WM_APP + 2;
 const WM_OTHER: u32 = WM_APP + 3;
 /// Otra copia ha pasado unos archivos, que están en [`HANDED`].
 const WM_HANDED: u32 = WM_APP + 4;
+/// Toca otro cuadro de lo que se mueve: [`Beats`].
+const WM_BEAT: u32 = WM_APP + 5;
 
 /// `DWMWA_REDIRECTIONBITMAP_ALPHA`, desde Windows 11 24H2.
 const SEE_THROUGH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(39);
@@ -81,6 +86,8 @@ const LINE: f32 = 32.0;
 const GLIDE: f32 = 0.24;
 /// El orden de una lista se respeta mientras el puntero se haya movido hace poco.
 const BUSY: Duration = Duration::from_secs(2);
+/// Cada cuánto se mira si ya se puede acabar, en milisegundos, si no llega ningún aviso: [`stay_while`].
+const CHECK: u32 = 250;
 
 /// La otra copia abierta no contesta.
 pub const STUCK: i32 = 2;
@@ -229,6 +236,23 @@ pub trait Program {
     fn ending(&mut self, _w: &mut Window) -> Option<String> {
         None
     }
+    /// Con [`drag::receive`], el ratón trae unos archivos por encima de la ventana, sin soltarlos aún.
+    fn enter(&mut self, _load: Load, _w: &mut Window) {}
+    /// Pasan por un sitio de ella, en píxeles. Devuelve qué pasaría si se soltaran ahí, si se puede.
+    fn over(&mut self, _at: (i32, i32), _held: Held, _w: &mut Window) -> Option<Fate> {
+        None
+    }
+    /// Se van sin que se hayan soltado.
+    fn off(&mut self, _w: &mut Window) {}
+    /// Se sueltan. Las rutas pueden no ser las del principio. Si hay algo que hacer con ellos devuelve un número
+    /// para [`Program::is_landing`].
+    fn land(&mut self, _paths: Vec<String>, _at: (i32, i32), _held: Held, _w: &mut Window) -> Option<u64> {
+        None
+    }
+    /// Lo que se soltó sigue sin estar en su sitio, y quien lo trajo no puede borrarlo todavía.
+    fn is_landing(&self, _n: u64) -> bool {
+        false
+    }
     /// Lo que quiere recordar para la próxima vez.
     fn keep(&self) -> Value;
     /// Para las pruebas.
@@ -330,6 +354,8 @@ pub struct Window {
     locked: bool,
     stale: bool,
     quit: bool,
+    /// Lo que se ha dejado para después: [`Window::outside`].
+    outside: Option<Box<dyn FnOnce()>>,
     started: Instant,
     /// Último sitio sin maximizar.
     normal: Rect,
@@ -475,6 +501,12 @@ impl Window {
 
     pub fn close(&mut self) {
         self.quit = true;
+    }
+
+    /// Hace algo en cuanto se acabe de atender esto. Es para lo que tiene un bucle propio, como llevar archivos con
+    /// el ratón: la ventana sigue a lo suyo mientras dura.
+    pub fn outside(&mut self, f: impl FnOnce() + 'static) {
+        self.outside = Some(Box::new(f));
     }
 
     /// Al atender [`Input::Press`]: lo que se ha pulsado se arrastra hasta que se suelte.
@@ -1164,6 +1196,12 @@ impl Window {
                 }
             }
             WM_WAKE => p.on(Input::Woken, self),
+            WM_BEAT => {
+                BEATS.with_borrow_mut(|b| b.iter_mut().for_each(|b| b.waits = false));
+                if self.moving() {
+                    self.step();
+                }
+            }
             WM_DESCRIBE if std::env::var_os("TESSERA_STATE_DIR").is_some() => {
                 let name = self.options.memory.replace(".json", "-vista.json");
                 let mut v = p.describe(self);
@@ -1225,7 +1263,10 @@ impl Window {
         (self.dragging, self.grabbed) = (false, false);
         let now = self.now();
         self.surface.press(false, now);
-        let _ = unsafe { ReleaseCapture() };
+        // Puede que ya lo tenga otra ventana de este hilo: al llevar archivos lo coge una de Windows.
+        if win::has_mouse(self.surface.hwnd) {
+            let _ = unsafe { ReleaseCapture() };
+        }
     }
 
     fn drag(&mut self, y: i32) {
@@ -1372,8 +1413,10 @@ struct Frame {
 thread_local! {
     static QUEUE: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
-    /// Windows está moviendo la ventana y nuestro bucle no corre.
+    /// Windows está moviendo la ventana, o llevando algo que ha salido de ella, y nuestro bucle no corre.
     static MODAL: Cell<bool> = const { Cell::new(false) };
+    /// Mientras se lleva algo, quien marca los cuadros.
+    static BEATS: RefCell<Option<Beats>> = const { RefCell::new(None) };
     /// Tamaño mínimo, con el marco, y color del fondo.
     static MIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static BACK: Cell<u32> = const { Cell::new(0) };
@@ -1397,16 +1440,65 @@ fn set_min(o: &Options, scale: f32) {
     MIN.set((r.right - r.left, r.bottom - r.top));
 }
 
-/// Atiende lo encolado y dibuja. Si ya se está en ello, lo nuevo espera su turno.
-fn attend() {
-    FRAME.with(|f| {
-        let Ok(mut f) = f.try_borrow_mut() else { return };
-        let Some(Frame { window, program }) = f.as_mut() else { return };
+/// Algo con la ventana, si no se está ya con ella.
+fn with<T>(f: impl FnOnce(&mut Frame) -> T) -> Option<T> {
+    FRAME.with(|own| own.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// Atiende lo encolado, le pide algo al programa y dibuja. Si ya se está en ello, nada: lo encolado espera su turno.
+pub(crate) fn with_program<T>(f: impl FnOnce(&mut dyn Program, &mut Window) -> T) -> Option<T> {
+    with(|Frame { window, program }| {
         while let Some(e) = QUEUE.with(|q| q.borrow_mut().pop_front()) {
             window.handle(e, program.as_mut());
         }
+        let out = f(program.as_mut(), window);
         window.show(program.as_mut());
-    });
+        if window.moving() {
+            BEATS.with_borrow_mut(|b| b.iter_mut().for_each(Beats::ask));
+        }
+        out
+    })
+}
+
+fn attend() {
+    // Mientras se le dice algo a otro programa puede llegar más que atender.
+    while with_program(|_, _| ()).is_some() && drag::settle() {}
+}
+
+/// Lo que se soltó sigue sin estar en su sitio. Si se está atendiendo algo no se sabe, y se da por que sí.
+pub(crate) fn is_landing(n: u64) -> bool {
+    with(|f| f.program.is_landing(n)).unwrap_or(true)
+}
+
+/// Un hilo que avisa del siguiente cuadro, una vez por cada una que se le pide. Hace falta mientras el bucle es de
+/// otro: el nuestro espera los cuadros él mismo.
+struct Beats {
+    tx: Sender<()>,
+    waits: bool,
+}
+
+impl Beats {
+    fn new(h: HWND) -> Self {
+        let ((tx, rx), own) = (channel(), win::id(h));
+        let body = move || {
+            let clock = animator::Clock::new();
+            clock.boost(true);
+            while rx.recv().is_ok() {
+                clock.tick();
+                let _ = unsafe { PostMessageW(Some(win::hwnd(own)), WM_BEAT, WPARAM(0), LPARAM(0)) };
+            }
+            clock.boost(false);
+        };
+        let made = std::thread::Builder::new().name("cuadros".into()).stack_size(256 * 1024).spawn(body);
+        if let Err(e) = made {
+            log::line(&format!("sin cuadros mientras se arrastra: {e}"));
+        }
+        Self { tx, waits: false }
+    }
+
+    fn ask(&mut self) {
+        self.waits = self.waits || self.tx.send(()).is_ok();
+    }
 }
 
 /// Un aviso sobre las ventanas de otros programas. Al soltarlo deja de llegar.
@@ -1550,7 +1642,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_DROPFILES => {}
             WM_ENTERSIZEMOVE => MODAL.set(true),
             WM_EXITSIZEMOVE => MODAL.set(false),
-            WM_CLOSE | WM_DESCRIBE | WM_WAKE => {}
+            WM_CLOSE | WM_DESCRIBE | WM_WAKE | WM_BEAT => {}
             _ if msg == come() => out = LRESULT(1),
             _ => out = DefWindowProcW(h, msg, wp, lp),
         }
@@ -1782,6 +1874,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             locked: false,
             stale: true,
             quit: false,
+            outside: None,
             started: Instant::now(),
             normal: at,
             paints: 0,
@@ -1800,6 +1893,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         // Si la abrió un atajo, nadie le ha cedido el primer plano.
         win::to_front(hwnd);
         pump();
+        drag::finish();
         let _ = WTSUnRegisterSessionNotification(hwnd);
         let last = FRAME.with(|f| f.borrow_mut().take());
         if let Some(mut f) = last {
@@ -1823,32 +1917,77 @@ fn desk(hwnd: HWND) -> windows::core::Result<Desk> {
     Ok(Desk { board: Rc::new(RefCell::new(b)), back, painted: None })
 }
 
-unsafe fn pump() {
-    let ask = |f: &dyn Fn(&mut Frame) -> bool| FRAME.with(|w| w.borrow_mut().as_mut().is_some_and(f));
-    let mut clock: Option<animator::Clock> = None;
-    let mut boosted = false;
-    while !ask(&|f| f.window.quit) {
-        let moving = ask(&|f| f.window.moving());
-        if moving || boosted {
-            let clock = clock.get_or_insert_with(animator::Clock::new);
-            if moving != boosted {
+/// El bucle de la ventana, vuelta a vuelta.
+#[derive(Default)]
+struct Turns {
+    clock: Option<animator::Clock>,
+    boosted: bool,
+}
+
+impl Turns {
+    /// Atiende lo que haya llegado. Si algo se mueve, un cuadro; si no, espera a que llegue algo, como mucho `most`
+    /// milisegundos.
+    fn turn(&mut self, most: u32) {
+        let moving = with(|f| f.window.moving()).unwrap_or_default();
+        if moving || self.boosted {
+            let clock = self.clock.get_or_insert_with(animator::Clock::new);
+            if moving != self.boosted {
                 clock.boost(moving);
-                boosted = moving;
+                self.boosted = moving;
             }
             if moving {
                 clock.tick();
-                ask(&|f| {
-                    f.window.step();
-                    true
-                });
+                with(|f| f.window.step());
             }
         }
-        MsgWaitForMultipleObjectsEx(None, if moving { 0 } else { INFINITE }, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         let mut m = MSG::default();
-        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&m);
-            DispatchMessageW(&m);
+        unsafe {
+            MsgWaitForMultipleObjectsEx(None, if moving { 0 } else { most }, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
         }
         attend();
     }
+}
+
+impl Drop for Turns {
+    fn drop(&mut self) {
+        if let Some(clock) = self.clock.as_ref().filter(|_| self.boosted) {
+            clock.boost(false);
+        }
+    }
+}
+
+fn pump() {
+    let mut turns = Turns::default();
+    while with(|f| f.window.quit) != Some(true) {
+        turns.turn(INFINITE);
+        let Some((f, h)) = with(|f| f.window.outside.take().map(|o| (o, f.window.surface.hwnd))).flatten() else {
+            continue;
+        };
+        BEATS.set(Some(Beats::new(h)));
+        MODAL.set(true);
+        f();
+        MODAL.set(false);
+        BEATS.set(None);
+        attend();
+    }
+}
+
+/// Sigue con la ventana mientras se cumpla algo, sin volver a quien haya llamado. Si entretanto se cierra, se
+/// esconde y se acaba con lo que haya.
+pub(crate) fn stay_while(goes_on: impl Fn() -> bool) {
+    let (mut turns, mut is_hidden) = (Turns::default(), false);
+    while goes_on() {
+        if let Some(h) = with(|f| f.window.quit.then_some(f.window.surface.hwnd)).flatten()
+            && !std::mem::replace(&mut is_hidden, true)
+        {
+            let _ = unsafe { ShowWindow(h, SW_HIDE) };
+        }
+        turns.turn(CHECK);
+    }
+    // Lo que se haya querido sacar mientras tanto ya no lo lleva nadie.
+    with(|f| f.window.outside = None);
 }

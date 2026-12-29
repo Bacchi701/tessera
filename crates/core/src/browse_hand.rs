@@ -1271,6 +1271,16 @@ mod tests {
     /// Acaba lo que se estuviera haciendo, con el ratón o escribiendo.
     #[test]
     fn el_boton_derecho_con_algo_a_medias() {
+        // En un campo, el recuadro que se estaba haciendo ya no elige nada más.
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        let r = d.find(&Act::Item(2)).unwrap();
+        press(&mut d, (r.x + 200.0, r.bottom() + 20.0));
+        let on = d.place(&Act::Field(Field::Seek));
+        d.b.aim(&Act::Field(Field::Seek), on, &d.kit());
+        assert_eq!(d.b.grip, Grip::None);
+        d.to((r.x + 180.0, r.y + 5.0));
+        assert_eq!(d.says(), "a b c");
+
         let mut d = Desk::new(r"C:\uno", "a b c");
         let r = d.find(&Act::Item(2)).unwrap();
         press(&mut d, (r.x + 200.0, r.bottom() + 20.0));

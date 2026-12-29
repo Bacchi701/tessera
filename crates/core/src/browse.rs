@@ -3516,6 +3516,68 @@ pub(crate) mod tests {
         assert_eq!((d.field(Field::Name), d.says()), ("[b]".into(), "[b*] c z".into()));
     }
 
+    /// Borrarlo entero y dar a Entrar no hace nada, y tampoco es para quejarse.
+    #[test]
+    fn sin_ningun_nombre_se_queda_el_que_tenia() {
+        for hides in [false, true] {
+            let mut d = Desk::new(r"C:\uno", "a.txt b.txt");
+            if hides {
+                d.act(Act::Exts);
+                d.asks();
+            }
+            for name in ["", "  "] {
+                d.keys("home f2 ctrl+a delete");
+                d.write(name);
+                d.key("enter");
+                let now = (d.asks(), d.note().to_string(), d.says(), d.b.focus);
+                assert_eq!(now, (vec![], String::new(), "[a.txt*] b.txt".into(), Focus::List), "{hides} «{name}»");
+            }
+        }
+    }
+
+    /// La lista con el nombre nuevo puede llegar antes de que Windows diga que ha acabado.
+    #[test]
+    fn el_del_nombre_nuevo_sigue_elegido() {
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        d.frozen = true;
+        d.keys("home f2");
+        d.write("z");
+        d.key("enter");
+        d.drop(r"C:\uno\a");
+        d.add(r"C:\uno", "z");
+        d.arrive();
+        assert_eq!(d.says(), "b c [z*]");
+    }
+
+    /// Lo que estaba a punto de quedar elegido no quita del que se está nombrando.
+    #[test]
+    fn mientras_se_nombra_uno_no_se_elige_otro() {
+        let mut d = Desk::new(r"C:\uno", "a b");
+        d.key("home");
+        d.b.open(at(r"C:\uno"), vec!["c".into()], &d.kit());
+        d.serve();
+        d.key("f2");
+        d.add(r"C:\uno", "c");
+        d.arrive();
+        assert_eq!((d.field(Field::Name), d.says()), ("[a]".into(), "[a*] b c".into()));
+    }
+
+    /// El que se está poniendo en otra pestaña no está cogido aquí.
+    #[test]
+    fn el_mismo_nombre_en_dos_pestanas() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.add(r"C:\dos", "b");
+        d.frozen = true;
+        d.keys("home f2");
+        d.write("x");
+        d.keys("enter ctrl+t");
+        d.go(r"C:\dos");
+        d.keys("home f2");
+        d.write("x");
+        d.key("enter");
+        assert_eq!((d.asks(), d.note()), (vec![renamed(r"C:\uno\a", "x"), renamed(r"C:\dos\b", "x")], ""));
+    }
+
     /// Con varios cambiados sin que se hayan vuelto a leer, los demás siguen contando.
     #[test]
     fn dos_no_se_llaman_igual_aunque_otro_haya_cambiado() {
@@ -3689,9 +3751,8 @@ pub(crate) mod tests {
         d.arrive();
         assert_eq!(d.field(Field::Name), "[Nueva carpeta]");
         // Si mientras se elige otra cosa, ya no, aunque después se elija.
-        d.key("esc");
-        d.drop(r"C:\uno\Nueva carpeta");
-        d.arrive();
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        d.frozen = true;
         d.keys("ctrl+shift+n end");
         new(&mut d);
         d.arrive();

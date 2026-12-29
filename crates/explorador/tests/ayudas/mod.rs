@@ -11,6 +11,7 @@ use tessera_core::config::DEFAULT;
 use tessera_core::tab;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 pub fn list<'a>(v: &'a Value, what: &str) -> Vec<&'a str> {
     v[what].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect()
@@ -54,6 +55,46 @@ pub fn double(e: &Aparte, i: usize) {
     let (x, y) = e.button(&act(Act::Item(i)));
     click(x, y);
     click(x, y);
+}
+
+/// Elige uno de los que se ven.
+pub fn pick(e: &Aparte, name: &str) {
+    let i = names(&e.view()).iter().position(|n| *n == name).unwrap_or_else(|| panic!("no está «{name}»"));
+    e.press(&act(Act::Item(i)));
+    e.when(name, |v| list(v, "picked") == [name]);
+}
+
+/// Entra en una carpeta de las que se ven, y vuelve.
+pub fn enter(e: &Aparte, own: &Place, name: &str) {
+    pick(e, name);
+    tap(VK_RETURN);
+    at(e, &own.at(name));
+}
+
+pub fn leave(e: &Aparte, own: &Place) {
+    chord(&[VK_MENU, VK_UP]);
+    at(e, &own.0);
+}
+
+/// Espera a que se vea eso, y a que sea también lo que hay en el disco.
+pub fn are(e: &Aparte, own: &Place, folder: &str, want: &[&str]) -> Value {
+    let v = e.when(&format!("{want:?}"), |v| names(v) == want);
+    let mut real: Vec<_> = std::fs::read_dir(own.at(folder)).unwrap().map(|f| f.unwrap().file_name()).collect();
+    let mut want = want.to_vec();
+    real.sort();
+    want.sort();
+    assert_eq!(real, want);
+    v
+}
+
+pub fn says(e: &Aparte, text: &str) {
+    e.when(text, |v| v["note"] == text);
+}
+
+/// Deshace o vuelve a hacer lo último, y espera a que se diga.
+pub fn back(e: &Aparte, k: VIRTUAL_KEY, text: &str) {
+    chord(&[VK_CONTROL, k]);
+    says(e, text);
 }
 
 pub struct Place(pub PathBuf);

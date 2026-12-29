@@ -19,6 +19,7 @@ pub mod bridge;
 pub mod center;
 pub mod clipboard;
 pub mod copies;
+pub mod drag;
 pub mod files;
 pub mod frame;
 pub mod glass;
