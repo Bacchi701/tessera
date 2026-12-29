@@ -1,4 +1,4 @@
-//! Los accesos directos a carpetas, que se siguen sin salir de la ventana.
+//! Los accesos directos: a qué carpeta llevan, que se siguen sin salir de la ventana, y lo que dicen.
 
 use std::fs::File;
 use std::io::Read;
@@ -14,17 +14,22 @@ pub fn folder(path: &str) -> Option<String> {
     if route::ext(route::name(path)) != "lnk" {
         return None;
     }
-    let mut all = vec![];
-    File::open(route::long(path)).ok()?.take(MOST).read_to_end(&mut all).ok()?;
-    let to = match route::typed(&link::folder(&all, old)?, None, |_| None)? {
+    let to = match route::typed(&link::folder(&read(path)?, old)?, None, |_| None)? {
         Typed::Path(to) => to,
         _ => return None,
     };
     std::fs::metadata(route::long(&to)).ok()?.is_dir().then_some(to)
 }
 
+/// Lo que hay en uno.
+pub fn read(path: &str) -> Option<Vec<u8>> {
+    let mut all = vec![];
+    File::open(route::long(path)).ok()?.take(MOST).read_to_end(&mut all).ok()?;
+    Some(all)
+}
+
 /// Las letras de los programas de antes, que dependen de la lengua de Windows.
-fn old(text: &[u8]) -> Option<String> {
+pub fn old(text: &[u8]) -> Option<String> {
     let mut to = vec![0; text.len()];
     let n = unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), text, Some(&mut to)) } as usize;
     String::from_utf16(&to[..n]).ok().filter(|t| text.is_empty() == t.is_empty())
@@ -33,7 +38,7 @@ fn old(text: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::folder as leads;
-    use crate::place::Place;
+    use crate::place::{Com, Place};
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     use windows::core::{HSTRING, Interface};
@@ -49,7 +54,7 @@ mod tests {
 
     #[test]
     fn llevan_a_donde_dice_windows() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _com = Com::new();
         let p = Place::new("accesos");
         for name in ["una", "Ñandú y café", "日本", "🙂 dos"] {
             let (folder, at) = (p.folder(name), p.at(&format!("{name}.lnk")));

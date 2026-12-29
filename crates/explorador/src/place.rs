@@ -1,8 +1,10 @@
 //! Una carpeta de pruebas, que se borra al acabar.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::core::HSTRING;
 
 pub struct Place(pub PathBuf);
@@ -28,7 +30,9 @@ impl Place {
         self.at(name)
     }
 
+    /// Escribe un archivo, y hace su carpeta si falta.
     pub fn file(&self, name: &str, what: impl AsRef<[u8]>) -> String {
+        std::fs::create_dir_all(Path::new(&self.at(name)).parent().unwrap()).unwrap();
         std::fs::write(self.at(name), what).unwrap();
         self.at(name)
     }
@@ -37,6 +41,27 @@ impl Place {
 impl Drop for Place {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Lo que enseña el explorador de Windows se guarda en un solo sitio: de una en una, las que lo cambian o se comparan
+/// con él.
+pub static OPTIONS: Mutex<()> = Mutex::new(());
+
+/// Mientras está, este hilo puede llamar a lo de Windows que lo necesita. Tienen que decirlo todos los que lo hacen:
+/// cuando acaba el último, Windows suelta sus bibliotecas aunque las esté usando otro.
+pub struct Com;
+
+impl Com {
+    pub fn new() -> Self {
+        unsafe { OleInitialize(None) }.unwrap();
+        Self
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        unsafe { OleUninitialize() };
     }
 }
 

@@ -122,12 +122,19 @@ impl Reader {
 
     /// Mientras no se vea la ventana no hay nada que mirar.
     pub fn rest(&self) {
-        self.ask(RESTS);
+        self.turn(true, 0);
     }
 
     /// Se vuelve a la ventana. Si la carpeta se está vigilando no hace falta nada.
     pub fn front(&self) {
-        self.ask(FRONT);
+        self.turn(false, FRONT);
+    }
+
+    fn turn(&self, rests: bool, what: u32) {
+        if let Some((_, call)) = &self.now {
+            call.rests.store(rests, SeqCst);
+        }
+        self.ask(what);
     }
 
     fn ask(&self, what: u32) {
@@ -214,13 +221,14 @@ impl<T: Send + 'static> Errand<T> {
 
 const CHANGED: u32 = 1;
 const FRONT: u32 = 2;
-const RESTS: u32 = 4;
 
 /// Lo que se le dice al hilo de una carpeta.
 #[derive(Default)]
 struct Call {
     bell: Signal,
     over: AtomicBool,
+    /// La ventana no se ve.
+    rests: AtomicBool,
     asks: AtomicU32,
 }
 
@@ -302,16 +310,21 @@ fn work(look: &Look, call: &Call, shared: &Shared) {
 /// Espera a que haya que volver a leer, que nunca es antes de `free`. Si dice que no, es que no hay que seguir.
 fn wait(call: &Call, mut watch: Option<Watch>, mut next: Option<Instant>, free: Instant, tries: &mut u32) -> bool {
     loop {
-        let bells = [call.bell.0, watch.as_ref().map(Watch::bell).unwrap_or_default()];
+        let mut bells = vec![call.bell.0];
+        bells.extend(watch.iter().flat_map(Watch::bells));
         let most = next.map_or(INFINITE, |n| n.saturating_duration_since(Instant::now()).as_millis() as u32 + 1);
-        unsafe { WaitForMultipleObjects(&bells[..1 + usize::from(watch.is_some())], false, most) };
+        unsafe { WaitForMultipleObjects(&bells, false, most) };
         if call.is_over() {
             return false;
         }
-        if call.takes(RESTS) {
+        // En este orden: quien vuelve dice primero que ya no se descansa, y después que ha vuelto.
+        let is_back = call.takes(FRONT);
+        let rests = call.rests.load(SeqCst);
+        if rests {
             (watch, next) = (None, None);
         }
-        if call.asks.load(SeqCst) & CHANGED != 0 || call.takes(FRONT) && watch.is_none() && next.is_none() {
+        let is_needed = is_back && !rests && watch.is_none() && next.is_none();
+        if is_needed || call.asks.load(SeqCst) & CHANGED != 0 {
             return true;
         }
         let state = watch.as_ref().map_or(State::Still, Watch::state);
@@ -665,16 +678,21 @@ mod tests {
         let (p, mut eyes) = (Place::new("descanso"), Eyes::new());
         p.folder("a");
         eyes.look(&p.at("a")).unwrap();
-        let (start, mut n, mut reads) = (Instant::now(), 0, 0);
+        let (start, mut n, mut seen, mut reads) = (Instant::now(), 0, 0, 0);
         while start.elapsed() < Duration::from_secs(3) {
             n += 1;
             p.file(&format!(r"a\{n}"), "");
-            reads += u32::from(eyes.next(1).is_some());
+            if let Some(got) = eyes.next(1) {
+                (seen, reads) = (got.unwrap().list.len(), reads + 1);
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
         println!("{n} archivos en 3 s: {reads} lecturas");
         assert!((5..=13).contains(&reads), "{reads}");
-        eyes.until("el último", |l| l.len() == n);
+        // El último, si no se ha visto ya.
+        if seen < n {
+            eyes.until("el último", |l| l.len() == n);
+        }
     }
 
     #[test]
@@ -758,6 +776,16 @@ mod tests {
         assert!(eyes.next(500).is_none());
         p.file(r"b\dos", "");
         eyes.until("después", |l| l.len() == 2);
+        // Aunque se vaya y se vuelva antes de haber empezado.
+        eyes.turn += 1;
+        eyes.reader.look(eyes.turn, &p.at("b"), false, true);
+        eyes.reader.rest();
+        eyes.reader.front();
+        eyes.until("la misma", |l| l.len() == 2);
+        std::thread::sleep(Duration::from_millis(300));
+        p.file(r"b\tres", "");
+        eyes.until("y otra vez", |l| l.len() == 3);
+        let second = Arc::downgrade(&eyes.reader.now.as_ref().unwrap().1);
         eyes.reader.leave();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(second.strong_count(), 0);

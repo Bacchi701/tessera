@@ -144,7 +144,7 @@ impl Names {
         if bits & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM).0 == 0 {
             return None;
         }
-        let known = path.to_uppercase();
+        let known = route::key(path);
         if let Some(name) = lock(&self.others).get(&known) {
             return name.clone();
         }
@@ -195,7 +195,7 @@ fn other(folder: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::place::{Place, mark};
+    use crate::place::{Com, OPTIONS, Place, mark};
     use tessera_core::folder::{Draft, Raw, Show};
 
     /// Números que parecen al azar, siempre los mismos.
@@ -249,8 +249,8 @@ mod tests {
 
     #[test]
     fn los_tipos_se_llaman_y_se_esconden_como_en_windows() {
+        let (_com, _alone) = (Com::new(), OPTIONS.lock());
         let (n, mut all, mut wrong) = (Names::default(), 0, vec![]);
-        let mut took = std::time::Duration::ZERO;
         for i in 0.. {
             let (mut name, mut long) = ([0u16; 256], 256);
             let to = Some(PWSTR(name.as_mut_ptr()));
@@ -264,10 +264,7 @@ mod tests {
             };
             let ext = ext.to_lowercase();
             let of = theirs(&format!(r"C:\x\foto.{ext}"), SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME | SHGFI_DISPLAYNAME);
-            let start = std::time::Instant::now();
-            let (kind, _) = n.kind(&ext, false);
-            took += start.elapsed();
-            assert_eq!(kind, text(&of.szTypeName), ".{ext}");
+            assert_eq!(n.kind(&ext, false).0, text(&of.szTypeName), ".{ext}");
             all += 1;
             let mut one = Draft::new("");
             one.add(Raw { name: &format!("foto.{ext}"), ..Raw::default() });
@@ -277,7 +274,7 @@ mod tests {
                 wrong.push(ext);
             }
         }
-        println!("SONDA {all} tipos, {took:?}. No se esconden igual {}: {wrong:?}", wrong.len());
+        println!("de {all} tipos no se esconden igual {}: {wrong:?}", wrong.len());
         assert!(all > 300 && wrong.len() * 40 < all);
         for ext in ["txt", "jpg", "zip", "exe", "bat", "cmd", "ps1", "reg", "msi", "mp4", "png", "pdf", "html"] {
             assert!(n.kind(ext, false).1 && !wrong.iter().any(|w| w == ext), ".{ext}");
@@ -292,6 +289,7 @@ mod tests {
 
     #[test]
     fn las_carpetas_con_otro_nombre() {
+        let _com = Com::new();
         let (n, place) = (Names::default(), Place::new("otros nombres"));
         // Una carpeta de dentro con su `desktop.ini`.
         let with = |name: &str, ini: &[u8]| {
@@ -338,12 +336,12 @@ mod tests {
 
     #[test]
     fn el_camino_con_los_nombres_de_windows() {
+        let _com = Com::new();
         let n = Names::default();
         let docs = r"C:\Users\Public\Documents";
         let name = text(&theirs(docs, SHGFI_DISPLAYNAME).szDisplayName);
         assert_ne!(name, "Documents");
         let given = n.along(docs);
-        println!("SONDA {given:?}");
         assert_eq!(given.last(), Some(&(docs.to_string(), name)));
         // Las que se llaman igual no salen.
         assert!(given.iter().all(|(path, name)| !path.ends_with(&format!(r"\{name}"))));

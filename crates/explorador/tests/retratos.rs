@@ -1,0 +1,277 @@
+//! El proceso que hace los iconos y las miniaturas, hablándole como le habla la ventana.
+#![cfg(windows)]
+
+#[path = "../../app/tests/comun/mod.rs"]
+mod comun;
+
+use comun::*;
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+use tessera_core::album::{Disk, Want, What};
+use tessera_core::browse_prefs::Known;
+
+/// El mismo icono, según por dónde se le pida a Windows, puede venir con algún punto un poco distinto.
+fn is_like(a: &Image, b: &Image) -> bool {
+    a.side == b.side && a.dots.iter().zip(&b.dots).all(|(a, b)| a.abs_diff(*b) <= 3)
+}
+
+/// Una imagen: lo que mide de lado, lo que ocupa si es una foto y sus puntos.
+struct Image {
+    side: u32,
+    photo: (u32, u32),
+    dots: Vec<u8>,
+}
+
+impl Image {
+    fn at(&self, x: u32, y: u32) -> [u8; 4] {
+        *self.dots[((y * self.side + x) * 4) as usize..].first_chunk().unwrap()
+    }
+
+    /// Lo que mide de ancho y de alto lo que se ve.
+    fn span(&self) -> (u32, u32) {
+        let seen = |n: &u32| self.at(n % self.side, n / self.side)[3] > 0;
+        let all: Vec<_> = (0..self.side * self.side).filter(seen).map(|n| (n % self.side, n / self.side)).collect();
+        let long = |of: fn(&(u32, u32)) -> u32| {
+            all.iter().map(of).max().map_or(0, |n| n + 1) - all.iter().map(of).min().unwrap_or(0)
+        };
+        (long(|p| p.0), long(|p| p.1))
+    }
+}
+
+struct Maker {
+    child: Child,
+    heard: Receiver<(u64, Option<Image>)>,
+    last: u64,
+}
+
+impl Maker {
+    fn new() -> Self {
+        let mut c = Command::new(exe("tessera-explorador.exe"));
+        let mut child = c.arg("--retratos").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let (mut out, (to, heard)) = (child.stdout.take().unwrap(), channel());
+        std::thread::spawn(move || {
+            let mut head = [0; 21];
+            while out.read_exact(&mut head).is_ok() {
+                let [side, w, h] = [9, 13, 17].map(|at| u32::from_le_bytes(*head[at..].first_chunk().unwrap()));
+                let mut dots = vec![0; (side * side * 4) as usize];
+                out.read_exact(&mut dots).unwrap();
+                let image = (head[8] == 1).then_some(Image { side, photo: (w, h), dots });
+                let _ = to.send((u64::from_le_bytes(*head.first_chunk().unwrap()), image));
+            }
+        });
+        Self { child, heard, last: 0 }
+    }
+
+    fn ask(&mut self, what: What, of: &str, side: u32) -> u64 {
+        self.last += 1;
+        let line = serde_json::to_string(&Want { id: self.last, what, of: of.into(), side }).unwrap();
+        writeln!(self.child.stdin.as_mut().unwrap(), "{line}").unwrap();
+        self.last
+    }
+
+    fn next(&self) -> (u64, Option<Image>) {
+        self.heard.recv_timeout(Duration::from_secs(20)).expect("contesta")
+    }
+
+    fn one(&mut self, what: What, of: &str, side: u32) -> Option<Image> {
+        let (id, (got, image)) = (self.ask(what, of, side), self.next());
+        assert_eq!(got, id);
+        assert!(image.as_ref().is_none_or(|i| i.side == side), "{what:?} «{of}» a {side}");
+        image
+    }
+
+    fn own(&mut self, path: &Path) -> Option<Image> {
+        self.one(What::Own, path.to_str().unwrap(), 32)
+    }
+}
+
+impl Drop for Maker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Place(PathBuf);
+
+impl Place {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("tessera-retratos-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(tessera_app::copies::long(dir))
+    }
+    fn file(&self, name: &str, data: &[u8]) -> PathBuf {
+        std::fs::write(self.0.join(name), data).unwrap();
+        self.0.join(name)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn los_que_valen_para_muchos() {
+    let mut m = Maker::new();
+    let start = Instant::now();
+    let known = [Known::Desktop, Known::Documents, Known::Downloads, Known::Music, Known::Pictures, Known::Videos];
+    let disks = [Disk::Windows, Disk::Fixed, Disk::Removable, Disk::Net, Disk::Disc, Disk::Memory];
+    let mut all: Vec<_> = known.map(What::Known).into_iter().chain(disks.map(What::Disk)).map(|w| (w, "")).collect();
+    all.extend([(What::Folder, ""), (What::Arrow, "")]);
+    all.extend(["", "txt", "exe", "dll", "zip", "jpg", "ini", "html"].map(|ext| (What::Kind, ext)));
+    let mut seen = HashSet::new();
+    for (what, of) in &all {
+        for side in [16, 20, 24, 32, 48, 72, 96, 128, 256] {
+            let i = m.one(*what, of, side).unwrap_or_else(|| panic!("{what:?} «{of}» a {side}"));
+            assert_eq!(i.photo, (0, 0));
+            // Ocupa su sitio, y no es uno pequeño en medio de un hueco. La flecha solo tiene la esquina.
+            let (w, h) = i.span();
+            assert!(
+                w.max(h) * 10 >= side * if *what == What::Arrow { 2 } else { 7 },
+                "{what:?} «{of}»: {w}×{h} de {side}"
+            );
+            // Hay Windows en los que un USB tiene el de un disco.
+            if side == 32 && *what != What::Disk(Disk::Removable) {
+                assert!(seen.insert(i.dots), "{what:?} «{of}» es como otro");
+            }
+        }
+        if seen.len() == 1 {
+            println!("el primero, en {:?}", start.elapsed());
+        }
+    }
+    println!("{} de nueve tamaños en {:?}", all.len(), start.elapsed());
+    // De lo que Windows no conoce, el de una hoja en blanco.
+    let blank = m.one(What::Kind, "", 32).unwrap().dots;
+    assert!(m.one(What::Kind, "zzqq", 32).unwrap().dots == blank);
+}
+
+/// Los que llevan el suyo dentro, y los accesos directos, que tienen el de a dónde llevan.
+#[test]
+fn los_de_cada_archivo() {
+    let (mut m, p) = (Maker::new(), Place::new("suyos"));
+    let windows = PathBuf::from(std::env::var("SystemRoot").unwrap());
+    let (notepad, regedit) = (windows.join("notepad.exe"), windows.join("regedit.exe"));
+    let [note, reg] = [&notepad, &regedit].map(|path| m.own(path).unwrap());
+    let kind = m.one(What::Kind, "exe", 32).unwrap();
+    assert!(!is_like(&note, &reg) && !is_like(&note, &kind) && !is_like(&reg, &kind));
+    // Uno que solo lo parece tiene el de su tipo.
+    assert!(m.own(&p.file("falso.exe", b"nada")).is_none_or(|i| is_like(&i, &kind)));
+    assert!(m.own(&p.0.join("no está.exe")).is_none());
+
+    let far = r"\\127.0.0.1\c$\Windows\regedit.exe";
+    let make = |name: &str, to: &str, icon: &str| {
+        let script = "$l=(New-Object -ComObject WScript.Shell).CreateShortcut($env:DESDE); $l.TargetPath=$env:HASTA; \
+                      if ($env:ICONO) { $l.IconLocation=$env:ICONO }; $l.Save()";
+        let at = p.0.join(name);
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-Command", script]).env("DESDE", &at).env("HASTA", to).env("ICONO", icon);
+        assert!(c.status().unwrap().success());
+        at
+    };
+    let text = |path: &Path| path.to_str().unwrap().to_string();
+    assert!(is_like(&m.own(&make("a.lnk", &text(&notepad), "")).unwrap(), &note));
+    // El que diga él, antes que el de a dónde lleva.
+    let own = make("b.lnk", &text(&notepad), &format!("{},0", text(&regedit)));
+    assert!(is_like(&m.own(&own).unwrap(), &reg));
+    let folder = m.one(What::Folder, "", 32).unwrap();
+    assert!(is_like(&m.own(&make("c.lnk", &text(&windows), "")).unwrap(), &folder));
+    // A una hoja de texto, el de las hojas de texto.
+    let sheet = p.file("hoja.txt", b"hola");
+    let txt = m.one(What::Kind, "txt", 32).unwrap();
+    assert!(is_like(&m.own(&make("d.lnk", &text(&sheet), "")).unwrap(), &txt));
+    // Lo que está en otro equipo no se mira: ni el icono ni a dónde lleva.
+    assert!(m.own(&make("e.lnk", far, "")).is_none());
+    assert!(is_like(&m.own(&make("f.lnk", &text(&notepad), &format!("{far},0"))).unwrap(), &note));
+    assert!(m.own(&p.file("roto.lnk", b"nada")).is_none());
+
+    let page = |name: &str, icon: &str| {
+        p.file(name, format!("[InternetShortcut]\r\nURL=https://example.com/\r\n{icon}").as_bytes())
+    };
+    let icon = |file: &str| format!("IconFile={file}\r\nIconIndex=0\r\n");
+    assert!(is_like(&m.own(&page("a.url", &icon(&text(&regedit)))).unwrap(), &reg));
+    for other in ["", &icon(far), &icon("https://example.com/favicon.ico")] {
+        assert!(m.own(&page("b.url", other)).is_none(), "{other}");
+    }
+}
+
+/// Una foto lisa, sin comprimir.
+fn photo(w: u32, h: u32, [r, g, b]: [u8; 3]) -> Vec<u8> {
+    let row: Vec<u8> =
+        (0..w).flat_map(|_| [b, g, r]).chain([0; 3]).take((w * 3).next_multiple_of(4) as usize).collect();
+    let data = row.repeat(h as usize);
+    let mut out = b"BM".to_vec();
+    out.extend([54 + data.len() as u32, 0, 54, 40, w, h].iter().flat_map(|n| n.to_le_bytes()));
+    out.extend([1, 0, 24, 0]);
+    out.extend([0; 24]);
+    out.extend(data);
+    out
+}
+
+#[test]
+fn lo_que_hay_dentro() {
+    let (mut m, p) = (Maker::new(), Place::new("fotos"));
+    let mut see = |path: &Path, side| m.one(What::Inside, path.to_str().unwrap(), side);
+    let red = [200, 30, 20];
+    for (name, w, h, want) in
+        [("ancha.bmp", 300, 200, (96, 64)), ("alta.bmp", 100, 400, (24, 96)), ("ñandú 日本.bmp", 500, 500, (96, 96))]
+    {
+        let i = see(&p.file(name, &photo(w, h, red)), 96).unwrap();
+        assert_eq!((i.photo, i.span()), (want, want), "{name}");
+        // En medio, y del color que es.
+        let near = |a: u8, b: u8| a.abs_diff(b) <= 3;
+        let [b, g, r, a] = i.at(48, 48);
+        assert!(near(r, red[0]) && near(g, red[1]) && near(b, red[2]) && a == 255, "{name}: {:?}", i.at(48, 48));
+    }
+    // Las pequeñas no se agrandan.
+    assert_eq!(see(&p.file("chica.bmp", &photo(20, 10, red)), 96).unwrap().photo, (20, 10));
+    // Al cambiar el archivo cambia la suya.
+    let one = p.file("cambia.bmp", &photo(50, 50, red));
+    let first = see(&one, 48).unwrap();
+    wait(1100);
+    p.file("cambia.bmp", &photo(50, 50, [10, 60, 200]));
+    assert!(see(&one, 48).unwrap().dots != first.dots);
+    for (name, data) in [("rota.bmp", &b"nada"[..]), ("rota.jpg", b"nada"), ("hoja.txt", b"hola"), ("vacia.jpg", b"")] {
+        assert!(see(&p.file(name, data), 96).is_none(), "{name}");
+    }
+    assert!(see(&p.0.join("no está.jpg"), 96).is_none());
+}
+
+/// Al cerrarse la ventana acaba lo que tiene a medias y no se queda.
+#[test]
+fn termina_solo() {
+    let p = Place::new("termina");
+    let start = Instant::now();
+    let mut m = Maker::new();
+    let all: Vec<_> = (0..40).map(|i| p.file(&format!("{i}.bmp"), &photo(2000, 1500, [i * 6, 90, 90]))).collect();
+    m.one(What::Folder, "", 32).unwrap();
+    println!("arranca y hace uno en {:?}, con {:.1} MB", start.elapsed(), memory(m.child.id()));
+    let start = Instant::now();
+    for path in &all {
+        m.ask(What::Inside, path.to_str().unwrap(), 128);
+    }
+    let first = m.next();
+    println!("la primera foto, en {:?}", start.elapsed());
+    assert!(first.1.is_some());
+    println!("haciendo fotos, {:.1} MB", memory(m.child.id()));
+    let start = Instant::now();
+    drop(m.child.stdin.take());
+    until("termina", || m.child.try_wait().unwrap().is_some());
+    println!("termina en {:?}", start.elapsed());
+    let more = std::iter::from_fn(|| m.heard.recv_timeout(Duration::from_secs(1)).ok()).count();
+    println!("y ha hecho {} de 40", more + 1);
+
+    // Con lo que no se entiende no hace nada.
+    let mut m = Maker::new();
+    writeln!(m.child.stdin.as_mut().unwrap(), "nada\n{{\"id\": 1}}\n").unwrap();
+    assert!(m.one(What::Folder, "", 16).is_some());
+    let start = Instant::now();
+    drop(m.child.stdin.take());
+    until("termina", || m.child.try_wait().unwrap().is_some());
+    println!("sin nada a medias, en {:?}", start.elapsed());
+}

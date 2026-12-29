@@ -3,6 +3,7 @@
 
 use crate::errands::{Done, Errands};
 use crate::here;
+use crate::pictures::Pictures;
 use crate::reader::{News, Reader};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -53,7 +54,7 @@ struct Moment {
     monday: u32,
 }
 
-/// Aún no hay imágenes.
+/// Sin imágenes, que solo hacen falta para dibujar.
 struct Bare;
 
 impl Art for Bare {
@@ -66,6 +67,7 @@ pub struct Desk {
     b: Browse,
     reader: Reader,
     errands: Errands,
+    pictures: Pictures,
     /// Hasta que se vea la ventana, nadie más decide si abre otra.
     door: Option<Door>,
     /// Con qué se empieza. Después, nada.
@@ -118,6 +120,7 @@ fn with<T>(
     room: (f32, f32),
     look: &Look,
     r: &Renderer,
+    art: &dyn Art,
     f: impl FnOnce(&mut Browse, &Kit) -> T,
 ) -> T {
     let font = browse_view::field_font(look);
@@ -132,7 +135,7 @@ fn with<T>(
         field: &field,
         measure: r,
         look,
-        art: &Bare,
+        art,
         clock: Clock { today: region::today(), monday: m.monday, local: &local },
         date: &date,
         scale: m.scale,
@@ -190,6 +193,7 @@ impl Desk {
             b: Browse::new(paths::load::<Prefs>(PREFS).unwrap_or_default(), here, places, 0.0),
             reader: Reader::new(),
             errands: Errands::new(),
+            pictures: Pictures::new(here::photos()),
             door,
             first: Some(first),
             home: None,
@@ -228,12 +232,13 @@ impl Desk {
     pub fn begin(mut self, waker: Waker) -> Self {
         self.reader.tell(move || waker.wake());
         self.errands.tell(waker);
+        self.pictures.tell(waker);
         self
     }
 
     fn with<T>(&mut self, w: &Window, f: impl FnOnce(&mut Browse, &Kit) -> T) -> T {
         self.m = Moment { scale: w.scale(), now: w.now(), moves: w.settings().animations.enabled, ..self.m };
-        with(&mut self.b, self.m, w.room(), w.look(), w.renderer(), f)
+        with(&mut self.b, self.m, w.room(), w.look(), w.renderer(), &Bare, f)
     }
 
     fn act_of(&self, on: &Command) -> Option<Act> {
@@ -329,6 +334,7 @@ impl Desk {
         self.b.here.usual = here::usual(self.b.here.spanish);
         self.b.here.pins = self.b.here.usual.iter().map(|u| u.path.clone()).collect();
         self.m.monday = region::first_day();
+        self.pictures.show_photos(here::photos());
         let show = here::show();
         if std::mem::replace(&mut self.b.here.show, show) != show || own.is_some() {
             let prefs = own.unwrap_or_else(|| self.b.prefs.clone());
@@ -365,6 +371,9 @@ impl Desk {
     fn ask(&mut self, a: Ask, w: &mut Window) {
         match a {
             Ask::Read { turn, place, fresh } => {
+                if fresh {
+                    self.pictures.renew();
+                }
                 self.look(turn, &place, fresh);
                 self.fill_home(w);
             }
@@ -453,7 +462,9 @@ impl Desk {
 
 impl Program for Desk {
     fn draw(&mut self, room: (f32, f32), _: f32, look: &Look, r: &Renderer) -> Scene {
-        let (scene, acts) = with(&mut self.b, self.m, room, look, r, browse_view::draw);
+        let (b, m) = (&mut self.b, self.m);
+        let draw = |art: &dyn Art| with(b, m, room, look, r, art, browse_view::draw);
+        let (scene, acts) = self.pictures.draw(m.scale, m.now, r, draw);
         self.acts = acts;
         scene
     }
@@ -577,6 +588,7 @@ impl Program for Desk {
         // El botón derecho se ha soltado en otro sitio, y no ha salido ningún menú.
         self.aimed = self.aimed.take().filter(|_| self.pressed);
         self.hear(w, Duration::ZERO);
+        self.is_new |= self.pictures.hear(now, w.renderer());
         self.serve(w);
         let moved = self.moved;
         self.drag(w);
@@ -597,7 +609,7 @@ impl Program for Desk {
         if self.save_at.is_some_and(|t| now >= t) {
             self.save_prefs(now);
         }
-        if let Some(t) = self.due.into_iter().chain(self.save_at).min_by(f64::total_cmp) {
+        if let Some(t) = [self.due, self.save_at, self.pictures.due()].into_iter().flatten().min_by(f64::total_cmp) {
             w.wake_in(((t - now) * 1000.0).ceil().max(1.0) as u32);
         }
         going || moved
@@ -605,11 +617,13 @@ impl Program for Desk {
 
     fn close(&mut self, w: &mut Window) {
         self.save_prefs(w.now());
+        self.pictures.leave(w.renderer());
         w.close();
     }
 
     fn ending(&mut self, w: &mut Window) -> Option<String> {
         self.save_prefs(w.now());
+        self.pictures.save(w.renderer());
         None
     }
 
@@ -625,6 +639,7 @@ impl Program for Desk {
         let names: Vec<_> = (0..t.shown.all.len().min(200)).map(|i| t.name(i)).collect();
         let field = |f| b.pad(f).map(|p| p.writer.text()).map(|t| t.read(0..t.len()).into_owned());
         let focus = if let Focus::Field(f) = b.focus { field(f) } else { None };
+        let ([images, photos, missing], maker) = self.pictures.tally();
         json!({
             "title": b.title(), "at": b.at(), "tabs": b.tabs().iter().map(tab).collect::<Vec<_>>(),
             "path": t.place.path(), "reading": t.is_stale(), "trouble": t.trouble.as_ref().map(|t| format!("{t:?}")),
@@ -633,6 +648,7 @@ impl Program for Desk {
             "form": format!("{:?}", t.form), "focus": format!("{:?}", b.focus), "field": focus, "front": b.front,
             "caret": self.caret.map(|r| pixels(r, w)), "menu_of": self.open.as_ref().map(|m| format!("{m:?}")),
             "columns": COLUMNS.map(|by| b.prefs.columns.get(by).map(|c| c.wide)), "going": self.going,
+            "drawn": !self.is_new, "images": images, "photos": photos, "missing": missing, "maker": maker,
             "buttons": self.acts.iter().enumerate().map(button).collect::<Vec<_>>(),
         })
     }

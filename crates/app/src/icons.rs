@@ -78,7 +78,12 @@ pub fn natural(icon: HICON, max: u32) -> Option<Pixels> {
         b.bmWidth.clamp(1, 256) as u32
     };
     let p = from_icon(icon, side)?;
-    Some(if side > max { Pixels { side: max, data: fit(&p.data, side, side, max) } } else { p })
+    Some(if side > max { framed(p, max) } else { p })
+}
+
+/// En medio de un cuadro de ese lado, si mide menos. Si mide más, encogido.
+pub fn framed(p: Pixels, side: u32) -> Pixels {
+    if p.side == side { p } else { Pixels { side, data: fit(&p.data, p.side, p.side, side) } }
 }
 
 fn from_icon(icon: HICON, side: u32) -> Option<Pixels> {

@@ -12,8 +12,12 @@ mod here;
 mod links;
 #[cfg(windows)]
 mod names;
+#[cfg(windows)]
+mod pictures;
 #[cfg(all(windows, test))]
 mod place;
+#[cfg(windows)]
+mod portraits;
 #[cfg(windows)]
 mod reader;
 #[cfg(windows)]
@@ -31,6 +35,9 @@ fn main() {
     win::system_libraries_only();
     let args: Vec<_> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     // Para lo que hace Windows se llama a sí mismo: ese trabajo carga mucho y así termina enseguida.
+    if args.first().is_some_and(|a| a == portraits::ORDER) {
+        return portraits::serve();
+    }
     if let Some((order, files)) = args.split_first()
         && order == programs::FILES
     {

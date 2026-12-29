@@ -985,6 +985,23 @@ mod tests {
         assert_eq!(ink(&one(Op::Image { rect: RectF::new(0.0, 0.0, 8.0, 8.0), image: 2, alpha: 1.0 }, (8, 8))), 0.0);
     }
 
+    /// Con el texto a 125 %, un píxel entero contado en puntos no siempre vuelve a salir entero.
+    #[test]
+    fn una_imagen_casi_en_su_sitio_tambien_se_copia() {
+        let whole = painted(&[Op::Image { rect: RectF::new(0.0, 1.0, 4.0, 4.0), image: 1, alpha: 1.0 }], (4, 6), 1.0);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.25, 3.0] {
+            for x in 0..300 {
+                let rect = RectF::new(x as f32 / scale, 700.0 / scale, 4.0 / scale, 4.0 / scale);
+                let by = 699.0 / scale;
+                let clip = RectF::new(0.0, 0.0, 900.0, 900.0);
+                let list = Op::Scroll(Some(Scroll { clip, by, long: 0.0 }));
+                let got = painted(&[list, Op::Image { rect, image: 1, alpha: 1.0 }], (304, 6), scale);
+                let row = |y: usize| &got[y * 304 + x as usize..][..4];
+                assert!((0..6).all(|y| row(y) == &whole[y * 4..][..4]), "{x} a {scale}");
+            }
+        }
+    }
+
     #[test]
     fn una_imagen_movida_o_encogida_se_suaviza() {
         let draw = |x, side| one(Op::Image { rect: RectF::new(x, 1.0, side, 4.0), image: 1, alpha: 1.0 }, (8, 8));

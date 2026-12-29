@@ -7,6 +7,8 @@ use crate::names::lock;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+use tessera_app::win;
+use tessera_core::album::Disk;
 use tessera_core::browse::Drive;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
@@ -111,7 +113,16 @@ fn plain(letter: char, kind: u32, spanish: bool) -> Drive {
         _ => None,
     };
     let name = name.unwrap_or_else(|| (if spanish { "Disco local" } else { "Local Disk" }).into());
-    Drive { path: root(letter), name: format!("{name} ({letter}:)"), used: 0, total: 0 }
+    let is_windows = || win::windows_dir().to_string_lossy().starts_with(letter);
+    let disk = match kind {
+        DRIVE_REMOTE => Disk::Net,
+        DRIVE_REMOVABLE => Disk::Removable,
+        DRIVE_CDROM => Disk::Disc,
+        DRIVE_RAMDISK => Disk::Memory,
+        _ if is_windows() => Disk::Windows,
+        _ => Disk::Fixed,
+    };
+    Drive { path: root(letter), name: format!("{name} ({letter}:)"), disk, used: 0, total: 0 }
 }
 
 /// De una carpeta de la red puesta en una letra: «fotos (\\servidor)». Se le pregunta a Windows de qué está
@@ -168,21 +179,24 @@ fn one(letter: char, kind: u32, spanish: bool) -> Option<Drive> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::place::Com;
     use std::sync::mpsc::channel;
     use std::time::Instant;
     use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW};
 
     #[test]
     fn las_del_equipo_con_el_nombre_que_les_da_windows() {
+        let _com = Com::new();
         let (drives, (to, heard)) = (Arc::new(Drives::default()), channel());
         let say = move |all| to.send(all).unwrap();
         let start = Instant::now();
         drives.look(false, say.clone());
         let all = heard.recv_timeout(Duration::from_secs(5)).unwrap();
         println!("{all:?} en {:?}", start.elapsed());
-        let own = tessera_app::win::windows_dir().to_string_lossy()[..3].to_string();
+        let own = win::windows_dir().to_string_lossy()[..3].to_string();
         let d = all.iter().find(|d| d.path == own).unwrap();
-        assert!(d.used > 0 && d.used < d.total);
+        assert!(d.used > 0 && d.used < d.total && d.disk == Disk::Windows);
+        assert_eq!(all.iter().filter(|d| d.disk == Disk::Windows).count(), 1);
         assert!(all.is_sorted_by_key(|d| &d.path));
         for d in &all {
             let (mut f, long) = (SHFILEINFOW::default(), size_of::<SHFILEINFOW>() as u32);
@@ -236,7 +250,7 @@ mod tests {
         println!("{all:?}");
         let d = all.iter().find(|d| d.path == r"R:\").unwrap();
         assert_eq!(d.name, r"c$ (\\localhost) (R:)");
-        assert!(d.total > 0);
+        assert!(d.total > 0 && d.disk == Disk::Net);
         assert!(net(&["R:", "/delete", "/y"]).status.success());
         drives.look(true, say);
         assert!(next().iter().all(|d| d.path != r"R:\"));

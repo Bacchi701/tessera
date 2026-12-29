@@ -471,7 +471,7 @@ impl Browse {
 
     /// Lo que se ha copiado: los archivos cortados, si los hay, y si se puede pegar.
     pub fn set_copied(&mut self, cut: &[String], pastes: bool) {
-        self.cut = cut.iter().map(|p| p.to_uppercase()).collect();
+        self.cut = cut.iter().map(|p| route::key(p)).collect();
         self.pastes = pastes;
     }
 
@@ -510,7 +510,7 @@ impl Browse {
     }
 
     pub(crate) fn is_cut(&self, i: usize) -> bool {
-        !self.cut.is_empty() && self.path(i).is_some_and(|p| self.cut.contains(&p.to_uppercase()))
+        !self.cut.is_empty() && self.path(i).is_some_and(|p| self.cut.contains(&route::key(&p)))
     }
 
     // ---------------------------------------------------------------- cómo se llama cada sitio
@@ -519,7 +519,7 @@ impl Browse {
         let Some(path) = place.path() else { return self.say("Inicio", "Home").into() };
         let usual = self.here.usual.iter().find(|u| route::is_same(&u.path, path)).map(|u| &u.name);
         let drive = || self.drives.iter().find(|d| route::is_same(&d.path, path)).map(|d| &d.name);
-        let name = usual.or_else(drive).or_else(|| self.names.get(&path.to_uppercase()));
+        let name = usual.or_else(drive).or_else(|| self.names.get(&route::key(path)));
         name.map_or_else(|| route::name(path).into(), String::clone)
     }
 
@@ -738,7 +738,7 @@ impl Browse {
             return self.held = Some((turn, got));
         }
         if let Ok(got) = &got {
-            self.names.extend(got.given.iter().map(|(path, name)| (path.to_uppercase(), name.clone())));
+            self.names.extend(got.given.iter().map(|(path, name)| (route::key(path), name.clone())));
         }
         let sight = self.sight(kit);
         let t = &mut self.tabs[i];
@@ -2341,6 +2341,19 @@ pub(crate) mod tests {
         let (turn, given) = (d.b.tab().turn, vec![(r"c:\users".into(), "Usuarios".into())]);
         d.b.read(turn, Ok(Contents { given, ..Contents::default() }), &d.kit());
         assert_eq!((d.names(), d.b.title()), ("[Usuarios]".into(), "Usuarios - Explorador de archivos".into()));
+    }
+
+    /// «ß» en mayúscula son dos letras, pero Windows no confunde «straße» con «STRASSE».
+    #[test]
+    fn dos_que_solo_parecen_la_misma() {
+        let mut d = Desk::new(r"C:\a", "straße/ STRASSE/");
+        let (turn, given) = (d.b.tab().turn, vec![(r"C:\A\STRAßE".into(), "Calle".into())]);
+        let list = d.list_of(&at(r"C:\a")).unwrap();
+        d.b.read(turn, Ok(Contents { given, ..list }), &d.kit());
+        assert_eq!([r"C:\a\straße", r"C:\a\STRASSE"].map(|p| d.b.called(&at(p))), ["Calle", "STRASSE"]);
+        d.b.set_copied(&[r"C:\A\STRAßE".into()], true);
+        let cut = (0..2).filter(|i| d.b.is_cut(*i)).filter_map(|i| d.b.path(i));
+        assert_eq!(cut.collect::<Vec<_>>(), [r"C:\a\straße"]);
     }
 
     /// Cuando la pide otra ventana, lo que se tuviera cogido con el ratón se suelta.

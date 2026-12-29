@@ -89,6 +89,11 @@ pub fn is_same(a: &str, b: &str) -> bool {
     upper(a).eq(upper(b))
 }
 
+/// Con qué se guarda una ruta para encontrarla luego. La tienen igual las que para Windows son la misma.
+pub fn key(path: &str) -> String {
+    upper(path).collect()
+}
+
 /// Está dentro de esa carpeta, o es ella.
 pub fn is_in(path: &str, folder: &str) -> bool {
     let mut path = upper(path);

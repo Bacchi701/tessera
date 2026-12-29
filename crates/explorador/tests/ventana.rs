@@ -50,6 +50,16 @@ fn at(e: &Aparte, path: &Path) -> Value {
     e.when(&format!("en «{own}»"), |v| v["path"] == own && v["reading"] == false)
 }
 
+/// Espera a que no falte ninguna imagen de las que se ven.
+fn painted(e: &Aparte) -> Value {
+    let mut last = Value::Null;
+    until_ms(20_000, "las imágenes", || {
+        last = e.view();
+        last["drawn"] == true && last["missing"] == 0 && last["images"] != 0
+    });
+    last
+}
+
 fn double(e: &Aparte, i: usize) {
     let (x, y) = e.button(&act(Act::Item(i)));
     click(x, y);
@@ -86,6 +96,7 @@ fn se_recorren_las_carpetas() {
     }
     let own = Place(dir.folder("cosas"));
     fill(&own);
+    with_photos();
 
     let start = Instant::now();
     let e = Aparte::explorador(DEFAULT, Some(&short));
@@ -95,6 +106,8 @@ fn se_recorren_las_carpetas() {
     assert_eq!(names(&v), ALL);
     e.when("delante", |v| v["front"] == true);
     assert_eq!((front(), &v["title"]), (e.hwnd, &Value::from("cosas - Explorador de archivos")));
+    let v = painted(&e);
+    println!("con los iconos en {:?}, que son {}", start.elapsed(), v["images"]);
     wait(300);
     capture("e-detalles");
     teclado(&e, &own);
@@ -105,6 +118,7 @@ fn se_recorren_las_carpetas() {
     copias(&e, &own);
     programas(&e, &own);
     vistas(&e, &own);
+    imagenes(&e, &own);
     fallos(&e, &own);
     let e = recordar(e, &own);
     muchos(&e, &own);
@@ -117,6 +131,13 @@ fn se_recorren_las_carpetas() {
         assert!(!log.contains(word), "{log}");
     }
     std::fs::remove_dir_all(&dir.0).unwrap();
+}
+
+/// Los Windows de servidor vienen de fábrica sin miniaturas.
+fn with_photos() {
+    let advanced = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+    let args = ["add", advanced, "/v", "IconsOnly", "/t", "REG_DWORD", "/d", "0", "/f"];
+    assert!(Command::new("reg").args(args).output().unwrap().status.success());
 }
 
 fn fill(own: &Place) {
@@ -410,6 +431,89 @@ fn vistas(e: &Aparte, own: &Place) {
     at(e, &own.0);
 }
 
+/// Una foto lisa, sin comprimir.
+fn photo(w: u32, h: u32, color: [u8; 3]) -> Vec<u8> {
+    let row: Vec<u8> = (0..w).flat_map(|_| color).chain([0; 3]).take((w * 3).next_multiple_of(4) as usize).collect();
+    let data = row.repeat(h as usize);
+    let mut out = b"BM".to_vec();
+    out.extend([54 + data.len() as u32, 0, 54, 40, w, h].iter().flat_map(|n| n.to_le_bytes()));
+    out.extend([1, 0, 24, 0]);
+    out.extend([0; 24]);
+    out.extend(data);
+    out
+}
+
+/// Los iconos y las miniaturas, que las hace otro proceso que no se queda.
+fn imagenes(e: &Aparte, own: &Place) {
+    let maker = |v: &Value| v["maker"].as_u64().map(|p| p as u32);
+    let dir = Place(own.folder("fotos"));
+    dir.folder("viaje");
+    for (i, (w, h)) in [(300, 200), (200, 300), (900, 200), (64, 64), (1600, 1200), (30, 20)].into_iter().enumerate() {
+        let n = i as u8 * 40;
+        std::fs::write(dir.at(&format!("foto {}.bmp", i + 1)), photo(w, h, [200 - n, 90, 30 + n])).unwrap();
+    }
+    dir.file("rota.bmp", "nada");
+    dir.file("notas.txt", "hola");
+    dir.file("página.html", "<p>hola");
+    let windows = std::env::var("SystemRoot").unwrap();
+    std::fs::copy(Path::new(&windows).join("regedit.exe"), dir.at("programa.exe")).unwrap();
+    std::fs::copy(own.at("a otra.lnk"), dir.at("viajes.lnk")).unwrap();
+    e.when("la nueva", |v| names(v).contains(&"fotos"));
+    chord(&[VK_CONTROL, VK_L]);
+    write(dir.0.to_str().unwrap());
+    tap(VK_RETURN);
+    at(e, &dir.0);
+    chord(&[VK_CONTROL, VK_SHIFT, VK_2]);
+    let start = Instant::now();
+    e.when("en iconos", |v| v["form"].as_str().unwrap().contains("Icons(96)"));
+    let v = painted(e);
+    println!("las fotos en {:?}: {} imágenes, de ellas {} fotos", start.elapsed(), v["images"], v["photos"]);
+    assert_eq!(v["photos"], 6);
+    let pid = maker(&v).unwrap();
+    println!("quien las hace, {:.1} MB; la ventana, {:.1} MB", memory(pid), memory(e.child.id()));
+    glide((5, 5));
+    wait(300);
+    capture("e-fotos");
+
+    // Si se cae, otro sigue.
+    chord(&[VK_CONTROL, VK_SHIFT, VK_1]);
+    let end = Command::new("taskkill").args(["/f", "/pid", &pid.to_string()]).output().unwrap();
+    println!("parado: {}", String::from_utf8_lossy(&end.stdout).trim());
+    e.when("en iconos", |v| v["form"].as_str().unwrap().contains("Icons(256)"));
+    let v = painted(e);
+    println!("con otro: {} imágenes, de ellas {} fotos", v["images"], v["photos"]);
+    assert!(v["photos"].as_u64().unwrap() >= 3);
+    capture("e-fotos-grandes");
+
+    // Cambiar una foto la cambia aquí.
+    chord(&[VK_CONTROL, VK_SHIFT, VK_2]);
+    e.when("en iconos", |v| v["form"].as_str().unwrap().contains("Icons(96)"));
+    painted(e);
+    let r = e.place(&act(Act::Item(1))).unwrap();
+    let dot = || pixel(r.center().0, r.y + r.h / 3);
+    let (was, start) = (dot(), Instant::now());
+    std::fs::write(dir.at("foto 1.bmp"), photo(300, 200, [20, 220, 20])).unwrap();
+    until("la de ahora", || dot() != was);
+    println!("la foto cambiada, a los {:?}", start.elapsed());
+
+    // Cuando ya no falta ninguna se va, y los iconos quedan guardados.
+    let start = Instant::now();
+    let pid = maker(&painted(e)).unwrap();
+    until_ms(12_000, "se va", || e.view()["maker"].is_null() && !alive(pid));
+    println!("se va a los {:?}", start.elapsed());
+    let kept = own.0.parent().unwrap().join("explorador-iconos");
+    println!("guardados, {} KB", std::fs::metadata(kept).unwrap().len() / 1024);
+    e.press("Menu(View)");
+    e.when("«Ver»", |v| items(v).contains(&"Detalles"));
+    e.choose("Detalles");
+    painted(e);
+    chord(&[VK_MENU, VK_UP]);
+    let v = at(e, &own.0);
+    assert_eq!(list(&v, "picked"), ["fotos"]);
+    std::fs::remove_dir_all(&dir.0).unwrap();
+    e.when("como estaba", |v| names(v) == ALL);
+}
+
 /// Una carpeta que no está, y la que desaparece mientras se ve.
 fn fallos(e: &Aparte, own: &Place) {
     chord(&[VK_CONTROL, VK_L]);
@@ -437,11 +541,20 @@ fn recordar(mut e: Aparte, own: &Place) -> Aparte {
     e.when("«Ver»", |v| items(v).contains(&"Iconos medianos"));
     e.choose("Iconos medianos");
     e.when("en iconos", |v| v["form"].as_str().unwrap().contains("Icons(48)"));
+    tap(VK_HOME);
+    tap(VK_RETURN);
+    at(&e, &own.at("alfa"));
+    painted(&e);
     chord(&[VK_CONTROL, VK_SHIFT, VK_W]);
     let start = Instant::now();
     until_ms(3000, "cerrada", || e.child.try_wait().unwrap().is_some());
     println!("cerrada en {:?}", start.elapsed());
     drop(e);
+    // Los iconos de siempre salen de lo guardado, sin que nadie los haga.
+    let quick = Aparte::explorador(DEFAULT, Some(&own.at("alfa")));
+    let v = at(&quick, &own.at("alfa"));
+    assert!(v["missing"] == 0 && v["images"].as_u64() >= Some(2) && v["maker"].is_null(), "{v:#}");
+    drop(quick);
     std::fs::write(own.0.parent().unwrap().join("tessera.toml"), light_theme()).unwrap();
     let start = Instant::now();
     let e = Aparte::explorador(DEFAULT, Some(&own.0));

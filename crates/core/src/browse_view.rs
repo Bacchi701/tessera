@@ -2,7 +2,7 @@
 //! en [`crate::browse`].
 
 use crate::album::What;
-use crate::browse::{Browse, Focus, HINTS, Kit, Piece, Spot};
+use crate::browse::{Browse, Focus, HINTS, Kit, Picture, Piece, Spot};
 use crate::browse_menu::{Act, Field, Menu, by_name};
 use crate::browse_prefs::{COLUMNS, Known};
 use crate::brush::{Brush, Face, ROUND, SHORT};
@@ -46,9 +46,9 @@ const STATUS: f32 = 28.0;
 const BAR: f32 = 12.0;
 const GAP: f32 = 8.0;
 /// El icono de una fila y el de una tarjeta del inicio, y dónde empieza el nombre en cada una.
-const SMALL: f32 = 18.0;
+const SMALL: f32 = 16.0;
 const LARGE: f32 = 40.0;
-const AFTER_SMALL: f32 = 36.0;
+const AFTER_SMALL: f32 = 34.0;
 const AFTER_LARGE: f32 = 64.0;
 /// Un renglón del nombre de un icono, y lo mínimo que mide el campo en el que se cambia.
 const LINE: f32 = 17.0;
@@ -469,6 +469,34 @@ fn list(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
     bar(v, p.down, mark(&t.roll, &p.down, kit), Act::Bar);
 }
 
+/// De qué es la imagen de uno.
+fn what(b: &Browse, i: usize) -> What {
+    let t = b.tab();
+    if !t.list.is_folder(t.shown.all[i]) {
+        return What::Kind;
+    }
+    let path = t.source().path().map_or_else(|| t.name(i).into(), |folder| route::join(folder, t.name(i)));
+    let disk = || b.drives.iter().find(|d| route::is_same(&d.path, &path)).map(|d| What::Disk(d.disk));
+    b.known(&path).map(What::Known).or_else(disk).unwrap_or(What::Folder)
+}
+
+/// La imagen de uno, en píxeles enteros para que no se vea borrosa.
+fn picture(v: &mut Brush<Act>, icon: &RectF, a: &Picture, alpha: f32, kit: &Kit) {
+    let side = (icon.w * kit.scale).round();
+    let rect = RectF::new(kit.snap(icon.x), kit.snap(icon.y), side / kit.scale, side / kit.scale);
+    v.s.ops.push(Op::Image { rect, image: a.image, alpha });
+    if let Some((wide, high)) = a.photo {
+        // Para que se vea dónde acaba, sea del color que sea.
+        let [w, h] = [wide, high].map(|part| (side * part).round());
+        let [x, y] = [w, h].map(|long| ((side - long) / 2.0).floor() / kit.scale);
+        let own = RectF::new(rect.x + x, rect.y + y, w / kit.scale, h / kit.scale);
+        v.s.edge(own, 0.0, kit.scale.floor().max(1.0) / kit.scale, [kit.look.text.faded(0.16 * alpha); 4]);
+    }
+    if let Some(image) = a.over {
+        v.s.ops.push(Op::Image { rect, image, alpha });
+    }
+}
+
 /// Uno de la lista.
 fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, RectF)], kit: &Kit) {
     let (t, k) = (b.tab(), kit.look);
@@ -487,12 +515,9 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
     }
     // Lo cortado y lo oculto, más apagados.
     let faint = if b.is_cut(i) || t.list.is_hidden(n) { 0.5 } else { 1.0 };
-    let what = if is_folder { What::Folder } else { What::Kind };
-    let own = Piece { folder: t.source().path(), name: t.name(i), what, item, kind, side: c.icon.w };
+    let own = Piece { folder: t.source().path(), name: t.name(i), what: what(b, i), item, kind, side: c.icon.w };
     match kit.art.of(&own) {
-        Some(a) => {
-            v.s.ops.push(Op::Image { rect: c.icon, image: a.image, alpha: faint });
-        }
+        Some(a) => picture(v, &c.icon, &a, faint, kit),
         None => {
             let name = if route::is_root(t.name(i)) && is_home {
                 "disk"
@@ -893,8 +918,9 @@ fn hints(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::album::Disk;
+    use crate::browse::Art;
     use crate::browse::tests::{Desk, Thing, at};
-    use crate::browse::{Art, Picture};
     use crate::browse_prefs::Prefs;
     use crate::command::Command;
     use crate::folder::HIDDEN;
@@ -1392,42 +1418,106 @@ mod tests {
         assert_eq!(signs(&mut d, r), ["folder"]);
     }
 
-    /// La imagen de cada cosa, si ya se tiene: en medio del hueco de su icono y con su forma.
+    /// Las imágenes que hay: dónde va cada una, cuál es y lo que se ve.
+    fn images(d: &mut Desk) -> Vec<(RectF, u64, f32)> {
+        let own = |o: &Op| if let Op::Image { rect, image, alpha } = o { Some((*rect, *image, *alpha)) } else { None };
+        d.draw().0.ops.iter().filter_map(own).collect()
+    }
+
+    /// Todo tiene la suya. En el número va por quién se ha preguntado: lo que es, si se sabe su carpeta, lo que
+    /// mide y lo largo de su nombre. Los accesos directos llevan la flecha encima, y las fotos son apaisadas.
+    struct All;
+
+    impl Art for All {
+        fn of(&self, p: &Piece) -> Option<Picture> {
+            let what = match p.what {
+                What::Folder => 1,
+                What::Known(known) => 10 + known as u64,
+                What::Disk(disk) => 20 + disk as u64,
+                What::Kind => 3,
+                _ => return None,
+            };
+            let is_inside = u64::from(p.folder == Some(TREE));
+            let image = (what * 10 + is_inside) * 1_000_000 + p.side as u64 * 1000 + p.name.len() as u64;
+            let is_photo = p.side > 90.0 && p.what == What::Kind;
+            let over = p.name.ends_with(".lnk").then_some(7);
+            Some(Picture { image, photo: is_photo.then_some((1.0, 0.5)), over })
+        }
+    }
+
+    /// La imagen de cada cosa, si ya se tiene, en lugar de su símbolo.
     #[test]
     fn las_imagenes() {
-        /// De los archivos, apaisadas. En el número va por quién se ha preguntado.
-        struct Wide;
-        impl Art for Wide {
-            fn of(&self, p: &Piece) -> Option<Picture> {
-                let far = if p.folder == Some(TREE) { 0 } else { 1_000_000 };
-                let image = far + p.side as u64 * 1000 + p.name.len() as u64;
-                (p.what == What::Kind).then_some(Picture { image, photo: None, over: None })
-            }
-        }
-        let images = |d: &mut Desk| {
-            let own =
-                |o: &Op| if let Op::Image { rect, image, alpha } = o { Some((*rect, *image, *alpha)) } else { None };
-            d.draw().0.ops.iter().filter_map(own).collect::<Vec<_>>()
-        };
         let mut d = full();
-        d.art = &Wide;
+        d.art = &All;
         d.b.set_copied(&[format!(r"{TREE}\acta.docx")], true);
         let (list, all) = (whole(&d).list, images(&mut d));
         let row = d.find(&Act::Item(2)).unwrap();
-        let own = RectF::new(row.x + GAP, row.y + (row.h - 9.0) / 2.0, SMALL, 9.0);
-        assert_eq!((all.len(), all[0]), (4, (own, 18_009, 0.5)));
-        assert_eq!((all[1].1, all[1].2), (18_013, 1.0));
-        // Las carpetas, con su símbolo.
-        assert_eq!(signs(&mut d, list), ["folder", "folder", "cloud"]);
+        let own = RectF::new(row.x + GAP, row.y + (row.h - SMALL) / 2.0, SMALL, SMALL);
+        // Dos carpetas y cuatro archivos. Lo cortado, más apagado.
+        assert_eq!((all.len(), all[0].1 / 1_000_000, all[2]), (6, 11, (own, 31_016_009, 0.5)));
+        assert_eq!((all[3].1, all[3].2), (31_016_013, 1.0));
+        // De símbolos, solo el de lo que está en la nube.
+        assert_eq!(signs(&mut d, list), ["cloud"]);
+        // En iconos. Una foto lleva un borde por donde acaba ella, y no su hueco.
         d.act(Act::View(View::Icons(96)));
         let (all, cell) = (images(&mut d), d.find(&Act::Item(2)).unwrap());
-        let own = RectF::new(cell.x + (cell.w - 96.0) / 2.0, cell.y + 6.0 + 24.0, 96.0, 48.0);
-        assert_eq!(all[0], (own, 96_009, 0.5));
-        // En el inicio se pregunta por su ruta entera.
+        let own = RectF::new(cell.x + (cell.w - 96.0) / 2.0, cell.y + 6.0, 96.0, 96.0);
+        assert_eq!(all[2], (own, 31_096_009, 0.5));
+        let edge = d.look.text.faded(0.16 * 0.5);
+        assert_eq!(edges(&mut d, edge), [RectF { y: own.y + 24.0, h: 48.0, ..own }]);
+    }
+
+    /// Las carpetas de la persona y las unidades tienen la suya, estén donde estén.
+    #[test]
+    fn las_imagenes_de_las_carpetas_y_las_unidades() {
+        let mut d = full();
+        d.art = &All;
         d.recent = vec![format!(r"{TREE}\acta.docx")];
         d.go("");
-        let long = TREE.len() as u64 + 10;
-        assert_eq!(images(&mut d).into_iter().map(|i| i.1).collect::<Vec<_>>(), [1_040_000 + long]);
+        let what = |d: &mut Desk| images(d).into_iter().map(|i| i.1 / 1_000_000).collect::<Vec<_>>();
+        let [downloads, documents] = [Known::Downloads, Known::Documents].map(|k| 100 + 10 * k as u64);
+        let [windows, fixed] = [Disk::Windows, Disk::Fixed].map(|k| 200 + 10 * k as u64);
+        assert_eq!(what(&mut d), [downloads, documents, windows, fixed, 30]);
+        d.go(r"C:\Users\yo");
+        let all: Vec<_> = (0..d.b.tab().shown.all.len()).map(|i| d.b.tab().name(i).to_string()).collect();
+        assert_eq!(all, ["Documents", "Downloads", "OneDrive", "Pictures", "Videos"]);
+        let [pictures, videos] = [Known::Pictures, Known::Videos].map(|k| 100 + 10 * k as u64);
+        assert_eq!(what(&mut d), [documents, downloads, 10, pictures, videos]);
+    }
+
+    /// La flecha de los accesos directos va encima de su icono, igual de grande y de apagada.
+    #[test]
+    fn la_flecha_de_los_accesos_directos() {
+        let mut d = Desk::new(TREE, "a.lnk b.txt");
+        d.art = &All;
+        d.b.set_copied(&[format!(r"{TREE}\a.lnk")], true);
+        let all = images(&mut d);
+        assert_eq!(all.iter().map(|i| i.1).collect::<Vec<_>>(), [31_016_005, 7, 31_016_005]);
+        assert_eq!((all[0].0, all[0].2, all[1].2), (all[1].0, 0.5, 0.5));
+    }
+
+    /// Con cualquier tamaño de letra caen en píxeles enteros, que si no se verían borrosas.
+    #[test]
+    fn las_imagenes_no_se_ven_borrosas() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.25] {
+            let mut d = full();
+            (d.art, d.scale) = (&All, scale);
+            for view in [View::Rows, View::Icons(48), View::Icons(96)] {
+                d.act(Act::View(view));
+                d.key("end");
+                d.wait(1.0);
+                let by = d.b.tab().roll.at(d.now, scale) * scale;
+                let is_whole = |v: f32| (v - v.round()).abs() < 0.01;
+                let all = images(&mut d);
+                assert!(!all.is_empty());
+                for (r, id, _) in all {
+                    let side = ((id / 1000 % 1000) as f32 * scale).round();
+                    assert!(is_whole(r.x * scale) && is_whole(r.y * scale - by), "{r:?} a {scale}");
+                    assert!((r.w * scale - side).abs() < 0.01 && r.w == r.h, "{r:?} a {scale}: {side}");
+                }
+            }
+        }
     }
 
     /// Por muchos que haya, cuesta lo mismo.

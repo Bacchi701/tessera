@@ -8,21 +8,26 @@ use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegG
 use windows::Win32::UI::Shell::*;
 use windows::core::{GUID, PCWSTR, w};
 
-/// Sus opciones de carpeta.
+/// Una de sus opciones de carpeta.
+fn option(name: PCWSTR) -> Option<u32> {
+    let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
+    let (mut n, mut long) = (0u32, 4);
+    let to = Some((&raw mut n).cast());
+    let got = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD, None, to, Some(&mut long)) };
+    got.is_ok().then_some(n)
+}
+
 pub fn show() -> Show {
-    let of = |name: PCWSTR| {
-        let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
-        let (mut n, mut long) = (0u32, 4);
-        let to = Some((&raw mut n).cast());
-        unsafe { RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD, None, to, Some(&mut long)) }
-            .is_ok()
-            .then_some(n)
-    };
     Show {
-        hidden: of(w!("Hidden")) == Some(1),
-        guarded: of(w!("ShowSuperHidden")) == Some(1),
-        exts: of(w!("HideFileExt")) == Some(0),
+        hidden: option(w!("Hidden")) == Some(1),
+        guarded: option(w!("ShowSuperHidden")) == Some(1),
+        exts: option(w!("HideFileExt")) == Some(0),
     }
+}
+
+/// Enseña lo que hay dentro de los archivos, y no solo su icono.
+pub fn photos() -> bool {
+    option(w!("IconsOnly")) != Some(1)
 }
 
 /// Las carpetas de la persona, en el orden en el que las ancla Windows.
@@ -65,6 +70,7 @@ pub fn var(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::place::OPTIONS;
     use std::time::Instant;
 
     #[test]
@@ -85,6 +91,7 @@ mod tests {
 
     #[test]
     fn lo_que_ensena_el_de_windows() {
+        let _alone = OPTIONS.lock();
         let start = Instant::now();
         println!("{:?} en {:?}", show(), start.elapsed());
         let advanced = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
@@ -92,15 +99,17 @@ mod tests {
             let args = ["add", advanced, "/v", name, "/t", "REG_DWORD", "/d", n, "/f"];
             assert!(std::process::Command::new("reg").args(args).output().unwrap().status.success());
         };
-        let was = show();
+        let (was, photos_too) = (show(), photos());
         for on in [true, false] {
             set("Hidden", if on { "1" } else { "2" });
             set("ShowSuperHidden", if on { "1" } else { "0" });
             set("HideFileExt", if on { "0" } else { "1" });
-            assert_eq!(show(), Show { hidden: on, guarded: on, exts: on });
+            set("IconsOnly", if on { "0" } else { "1" });
+            assert_eq!((show(), photos()), (Show { hidden: on, guarded: on, exts: on }, on));
         }
         set("Hidden", if was.hidden { "1" } else { "2" });
         set("ShowSuperHidden", if was.guarded { "1" } else { "0" });
         set("HideFileExt", if was.exts { "0" } else { "1" });
+        set("IconsOnly", if photos_too { "0" } else { "1" });
     }
 }
