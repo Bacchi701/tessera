@@ -129,10 +129,11 @@ impl Browse {
             self.note = None;
         }
         let is_whole = out.gone.is_empty() && out.odd.is_empty();
+        let is_seen = way.is_none() && is_whole && !out.stopped;
         let text = match (&deed.job, why) {
             (job, Some(no)) => job.new_name().map(|name| self.why_not(no, name)),
             // Ya se ve.
-            (Job::Copy { to, .. } | Job::Move { to, .. }, _) if way.is_none() && is_whole && self.is_here(to) => None,
+            (Job::Copy { to, .. } | Job::Move { to, .. }, _) if is_seen && self.is_here(to) => None,
             _ => deed.told(way, out, self.here.spanish),
         };
         if let Some(text) = text {
@@ -422,6 +423,17 @@ mod tests {
         d.add(r"C:\uno", "Nueva_carpeta/");
         d.arrive();
         assert_eq!(d.field(Field::Name), "-");
+    }
+
+    /// Al parar una copia, lo que haya llegado se ve, y parece que está todo.
+    #[test]
+    fn se_dice_que_se_ha_quedado_a_medias() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.stops = true;
+        d.keys("home ctrl+c ctrl+v");
+        assert_eq!(now(&d), is("a [a (2)*]", "Se ha quedado a medias: copiar «a» | Deshacer"));
+        d.key("ctrl+z");
+        assert_eq!(now(&d), is("a*", "Deshecho: copiar «a» | Rehacer"));
     }
 
     /// Su botón haría otra cosa de la que dice.

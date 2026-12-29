@@ -482,8 +482,13 @@ impl Browse {
         self.note = Some(Note { text, act, until: now + NOTE });
     }
 
+    /// Lo que se está diciendo, si se dice algo.
+    pub fn told(&self) -> Option<&str> {
+        self.note.as_ref().map(|n| n.text.as_str())
+    }
+
     /// Va a dejar de estar ahí: está cortado, o ya se lo están llevando.
-    pub(crate) fn is_cut(&self, i: usize) -> bool {
+    pub fn is_cut(&self, i: usize) -> bool {
         let is_any = !self.cut.is_empty() || !self.works.is_empty();
         is_any && self.path(i).is_some_and(|p| self.cut.contains(&route::key(&p)) || self.is_going(&p))
     }
@@ -1777,6 +1782,8 @@ pub(crate) mod tests {
         pending: VecDeque<(u64, Job)>,
         /// Lo próximo que se encargue no se podrá hacer.
         pub refuses: bool,
+        /// Lo siguiente se para cuando ya se ha hecho algo.
+        pub stops: bool,
         /// Los archivos que hay copiados, y si se han cortado.
         pub clip: Option<(Vec<String>, bool)>,
         /// El encargo que se lleva los cortados.
@@ -1820,6 +1827,7 @@ pub(crate) mod tests {
                 frozen: false,
                 pending: VecDeque::new(),
                 refuses: false,
+                stops: false,
                 clip: None,
                 cut: None,
                 binned: 0,
@@ -1993,7 +2001,8 @@ pub(crate) mod tests {
             let (id, job) = self.pending.remove(which).unwrap();
             let refuses = std::mem::take(&mut self.refuses) || why.is_some();
             let why = why.or(Some(No::Name)).filter(|_| refuses && job.new_name().is_some());
-            let out = if refuses { job.nothing() } else { self.obey(&job, self.b.deeds.goes_back(id)) };
+            let mut out = if refuses { job.nothing() } else { self.obey(&job, self.b.deeds.goes_back(id)) };
+            out.stopped = std::mem::take(&mut self.stops);
             self.b.ended(id, &out, why, &self.kit());
             if self.cut == Some(id) && self.clip.as_ref().is_some_and(|c| c.1) {
                 self.empty();
@@ -2288,7 +2297,7 @@ pub(crate) mod tests {
         }
 
         pub fn note(&self) -> &str {
-            self.b.note.as_ref().map_or("", |n| &n.text)
+            self.b.told().unwrap_or_default()
         }
 
         /// Lo que se dice, con lo que se puede hacer con ello.

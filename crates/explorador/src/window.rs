@@ -704,7 +704,9 @@ impl Program for Desk {
         let button = |(i, a): (usize, &Act)| json!({"act": format!("{a:?}"), "rect": w.place_of(&Command::Pick(i))});
         let tab = |t: &Tab| json!({"id": t.id, "name": b.called(&t.place), "path": t.place.path()});
         // De una carpeta enorme basta con el principio.
-        let names: Vec<_> = (0..t.shown.all.len().min(200)).map(|i| t.name(i)).collect();
+        let some = || 0..t.shown.all.len().min(200);
+        let names: Vec<_> = some().map(|i| t.name(i)).collect();
+        let faded: Vec<_> = some().filter(|i| b.is_cut(*i)).map(|i| t.name(i)).collect();
         let field = |f| b.pad(f).map(|p| p.writer.text()).map(|t| t.read(0..t.len()).into_owned());
         let focus = if let Focus::Field(f) = b.focus { field(f) } else { None };
         let ([images, photos, missing], maker) = self.pictures.tally();
@@ -712,6 +714,7 @@ impl Program for Desk {
             "title": b.title(), "at": b.at(), "tabs": b.tabs().iter().map(tab).collect::<Vec<_>>(),
             "path": t.place.path(), "reading": t.is_stale(), "trouble": t.trouble.as_ref().map(|t| format!("{t:?}")),
             "many": t.shown.all.len(), "names": names, "picked": t.pick.all().map(|i| t.name(i)).collect::<Vec<_>>(),
+            "faded": faded, "note": b.told(),
             "groups": t.shown.groups.iter().map(|g| g.title.as_str()).collect::<Vec<_>>(),
             "form": format!("{:?}", t.form), "focus": format!("{:?}", b.focus), "field": focus, "front": b.front,
             "caret": self.caret.map(|r| pixels(r, w)), "menu_of": self.open.as_ref().map(|m| format!("{m:?}")),

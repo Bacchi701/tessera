@@ -157,8 +157,11 @@ fn carry(id: u64, job: Job, owner: isize, cloud: Option<&str>, begun: Sender<()>
         Ok(next) => say(Done::Did(id, out.then(next), None)),
         Err(e) => {
             log::line(&format!("explorador: no se sabe cómo ha acabado un encargo: {e}"));
-            // Si se ha caído preguntando algo, la ventana se ha quedado sin poder usarse.
-            let _ = unsafe { EnableWindow(win::hwnd(owner), true) };
+            // Si se ha caído preguntando algo, la ventana se ha quedado apagada y detrás de otras.
+            let owner = win::hwnd(owner);
+            if unsafe { EnableWindow(owner, true) }.as_bool() {
+                win::to_front(owner);
+            }
             let (es, en) = ("Windows no ha acabado lo que se le ha pedido", "Windows did not finish what it was asked");
             say(Done::Did(id, out.then(nothing), None));
             say(Done::Failed(es, en, String::new()));

@@ -1,20 +1,20 @@
 //! El explorador de archivos de principio a fin, con el programa de verdad, el ratón y el teclado.
 #![cfg(windows)]
 
+mod ayudas;
 #[path = "../../app/tests/comun/mod.rs"]
 mod comun;
 
+use ayudas::*;
 use comun::*;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
-use tessera_app::copies;
 use tessera_app::win::{self, hwnd, id};
 use tessera_core::browse_menu::Act;
 use tessera_core::config::DEFAULT;
 use tessera_core::folder::By;
-use tessera_core::tab;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -22,79 +22,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const ALL: [&str; 8] =
     ["alfa", "Beta", "a otra.lnk", "aquí.cmd", "archivo 2.txt", "archivo 10.txt", "factura.pdf.exe", "Zeta.md"];
 
-fn list<'a>(v: &'a Value, what: &str) -> Vec<&'a str> {
-    v[what].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect()
-}
-
-fn names(v: &Value) -> Vec<&str> {
-    list(v, "names")
-}
-
-/// Los elementos del menú abierto, si lo hay.
-fn items(v: &Value) -> Vec<&str> {
-    v["menu"].as_array().map_or(vec![], |m| m.iter().map(|i| i["text"].as_str().unwrap()).collect())
-}
-
-/// Como sale en lo que enseña la ventana.
-fn act(a: Act) -> String {
-    format!("{a:?}")
-}
-
-fn to(path: &Path) -> tab::Place {
-    tab::Place::Folder(path.to_string_lossy().into_owned())
-}
-
-/// Espera a que se vea una carpeta, ya leída.
-fn at(e: &Aparte, path: &Path) -> Value {
-    let own = path.to_str().unwrap();
-    e.when(&format!("en «{own}»"), |v| v["path"] == own && v["reading"] == false)
-}
-
-/// Espera a que no falte ninguna imagen de las que se ven.
-fn painted(e: &Aparte) -> Value {
-    let mut last = Value::Null;
-    until_ms(20_000, "las imágenes", || {
-        last = e.view();
-        last["drawn"] == true && last["missing"] == 0 && last["images"] != 0
-    });
-    last
-}
-
-fn double(e: &Aparte, i: usize) {
-    let (x, y) = e.button(&act(Act::Item(i)));
-    click(x, y);
-    click(x, y);
-}
-
-struct Place(PathBuf);
-
-impl Place {
-    fn at(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-    fn file(&self, name: &str, text: &str) -> PathBuf {
-        std::fs::write(self.at(name), text).unwrap();
-        self.at(name)
-    }
-    fn folder(&self, name: &str) -> PathBuf {
-        std::fs::create_dir_all(self.at(name)).unwrap();
-        self.at(name)
-    }
-}
-
 #[test]
 fn se_recorren_las_carpetas() {
-    // La carpeta temporal puede venir con un nombre corto.
-    let dir = std::env::temp_dir().join(format!("explorador-prueba-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (short, dir) = (dir.join("cosas"), Place(copies::long(dir)));
-    dir.file("tessera.toml", DEFAULT);
-    // SAFETY: es la única prueba de este ejecutable y aún no hay más hilos.
-    unsafe {
-        std::env::set_var("TESSERA_CONFIG_DIR", &dir.0);
-        std::env::set_var("TESSERA_STATE_DIR", &dir.0);
-    }
+    let dir = Place::new("explorador-prueba");
     let own = Place(dir.folder("cosas"));
+    // La carpeta temporal puede venir con un nombre corto.
+    let short = std::env::temp_dir().join(dir.0.file_name().unwrap()).join("cosas");
     fill(&own);
     with_photos();
 
@@ -124,12 +57,7 @@ fn se_recorren_las_carpetas() {
     muchos(&e, &own);
     drop(e);
 
-    // Los nombres no quedan en el registro.
-    let log = std::fs::read_to_string(dir.at("tessera.log")).unwrap_or_default();
-    println!("--- registro\n{log}");
-    for word in ["cosas", "archivo", "alfa", "Zeta", "explorador-prueba"] {
-        assert!(!log.contains(word), "{log}");
-    }
+    dir.is_silent(&["cosas", "archivo", "alfa", "Zeta", "explorador-prueba"]);
     std::fs::remove_dir_all(&dir.0).unwrap();
 }
 

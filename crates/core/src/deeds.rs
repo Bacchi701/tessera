@@ -54,6 +54,8 @@ pub struct Outcome {
     pub gone: Vec<String>,
     /// Y los que Windows confundiría con otros, por acabar en punto o en espacio.
     pub odd: Vec<String>,
+    /// La persona no ha dejado que siguiera. De una carpeta que ha ido puede faltar algo.
+    pub stopped: bool,
 }
 
 impl Outcome {
@@ -64,6 +66,7 @@ impl Outcome {
         self.left.extend(next.left);
         self.gone.extend(next.gone);
         self.odd.extend(next.odd);
+        self.stopped |= next.stopped;
         self
     }
 
@@ -462,6 +465,9 @@ impl Deed {
         }
         if out.is_nothing() {
             return None;
+        }
+        if out.stopped && (way.is_some() || matches!(self.job, Job::Copy { .. } | Job::Move { .. })) {
+            return Some(format!("{}: {}", say("Se ha quedado a medias", "Only partly done"), self.name));
         }
         if let Some(redo) = way {
             let how = if redo { say("Hecho otra vez", "Done again") } else { say("Deshecho", "Undone") };
@@ -958,6 +964,31 @@ mod tests {
         assert_eq!(say(None, &odd(&[r"C:\a\y.", r"C:\a\x "])), want);
     }
 
+    /// De una carpeta a la que se le ha dicho que pare no se sabe si ha ido entera.
+    #[test]
+    fn se_dice_que_se_ha_quedado_a_medias() {
+        let (paths, to) = (all(&[r"C:\a\x"]), r"C:\b".to_string());
+        let steps = pairs(&[(r"C:\a\x", r"C:\b\x")]);
+        let out = |stopped| Outcome { steps: steps.clone(), stopped, ..Outcome::default() };
+        let say = |job: &Job, way, out: &Outcome| {
+            [true, false].map(|es| Deed { name: job.name(es), job: job.clone() }.told(way, out, es).unwrap_or_default())
+        };
+        let copy = Job::Copy { paths: paths.clone(), to: to.clone() };
+        let shift = Job::Move { paths: paths.clone(), to };
+        let bin = Job::Bin(paths);
+        let copied = ["Se ha quedado a medias: copiar «x»", "Only partly done: copy “x”"];
+        assert_eq!(say(&copy, None, &out(true)), copied);
+        assert_eq!(say(&shift, None, &out(true)), ["Se ha quedado a medias: mover «x»", "Only partly done: move “x”"]);
+        // Da igual en qué sentido se estuviera yendo.
+        assert_eq!(say(&copy, Some(true), &out(true)), copied);
+        assert_eq!(say(&copy, Some(false), &out(true)), copied);
+        // Lo que va a la Papelera va entero o no va.
+        assert_eq!(say(&bin, None, &out(true)), say(&bin, None, &out(false)));
+        // Si no se ha llegado a hacer nada, ya se sabe.
+        let none = Outcome { left: all(&[r"C:\a\x"]), stopped: true, ..Outcome::default() };
+        assert_eq!([say(&copy, None, &none), say(&copy, Some(false), &none)], [["", ""], ["", ""]]);
+    }
+
     /// Parte de un encargo se hace al momento, y lo demás después.
     #[test]
     fn lo_que_se_hace_en_dos_veces_se_cuenta_junto() {
@@ -969,6 +1000,7 @@ mod tests {
                 left: vec![at("left")],
                 gone: vec![at("gone")],
                 odd: vec![at("odd")],
+                stopped: n == "1",
             }
         };
         let both = one("1").then(one("2"));
@@ -977,6 +1009,7 @@ mod tests {
         assert_eq!(both.left, [r"C:\left\1", r"C:\left\2"]);
         assert_eq!(both.gone, [r"C:\gone\1", r"C:\gone\2"]);
         assert_eq!(both.odd, [r"C:\odd\1", r"C:\odd\2"]);
+        assert!(both.stopped && one("2").then(one("1")).stopped && !one("2").then(one("3")).stopped);
     }
 
     // ---------------------------------------------------------------- un Windows de mentira

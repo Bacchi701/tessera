@@ -71,7 +71,7 @@ pub fn serve() {
 
 /// Con COM iniciado en este hilo.
 fn obey(owner: HWND, job: Job) -> Result<Outcome> {
-    let mut b = Boss { owner, items: Items::new()?, out: Outcome::default(), stopped: false };
+    let mut b = Boss { owner, items: Items::new()?, out: Outcome::default() };
     match job {
         Job::Copy { paths, to } => b.send(paths, &to, true),
         Job::Move { paths, to } => b.send(paths, &to, false),
@@ -91,8 +91,6 @@ struct Boss {
     owner: HWND,
     items: Items,
     out: Outcome,
-    /// La persona ha dicho que no se siga.
-    stopped: bool,
 }
 
 /// Lo que se le pide a Windows de una vez.
@@ -178,7 +176,7 @@ impl Boss {
                 log::line(&format!("explorador: Windows no ha acabado un encargo: {}", e.code()));
             }
         }
-        self.stopped |= t.stopped;
+        self.out.stopped |= t.stopped;
         Ok(refused)
     }
 
@@ -191,7 +189,7 @@ impl Boss {
         let is_there_too = |p: &String| copies && route::parent(p).is_some_and(|f| route::is_same(f, to));
         let (twice, once): (Vec<_>, Vec<_>) = paths.into_iter().partition(is_there_too);
         for (paths, how) in [(twice, SENDS | FOF_RENAMEONCOLLISION), (once, SENDS)] {
-            if self.stopped {
+            if self.out.stopped {
                 self.out.left.extend(paths);
                 continue;
             }
@@ -220,7 +218,7 @@ impl Boss {
             if from.is_empty() || to.is_empty() || !is_there(&from) || !is_there(folder) {
                 self.perform(std::mem::replace(&mut b, Batch::new(how)?))?;
             }
-            if self.stopped {
+            if self.out.stopped {
                 self.out.left.extend(Some(from).filter(|p| !p.is_empty()));
             } else if from.is_empty() {
                 // Si no hace falta permiso, basta con esto, que hace también las de encima.
@@ -262,9 +260,24 @@ impl Boss {
         Ok(())
     }
 
+    /// Una memoria o una carpeta de la red no tienen Papelera, y se puede apagar la de una unidad.
+    fn has_bin(&self, path: &str) -> bool {
+        trash::Doomed::new(self.owner, HSTRING::from(path)).map_or(true, |d| d.refused(0).is_none())
+    }
+
     /// A la Papelera. Lo que no puede ir a ella se borra para siempre solo si la persona dice que sí.
     fn bin(&mut self, mut todo: Vec<String>) -> Result<()> {
-        let mut never: Vec<String> = vec![];
+        let is_long = |p: &str| p.encode_utf16().count() >= MAX_PATH as usize;
+        // Si se le pidiera todo junto, Windows preguntaría si se borra todo, también lo que sí puede ir, y después otra
+        // vez por lo que no.
+        let mut roots: Vec<(String, bool)> = vec![];
+        for p in todo.iter().filter(|p| !is_long(p)) {
+            if !roots.iter().any(|(own, _)| route::is_same_root(own, p)) {
+                roots.push((p.clone(), self.has_bin(p)));
+            }
+        }
+        let has_none = |p: &mut String| roots.iter().any(|(own, has)| !has && route::is_same_root(own, p));
+        let mut never: Vec<String> = todo.extract_if(.., has_none).collect();
         loop {
             let mut b =
                 Batch { bins: true, ..self.asking(FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING)? };
@@ -279,18 +292,13 @@ impl Boss {
                 self.out.left = left;
                 break;
             };
-            // Una memoria o una carpeta de la red no tienen Papelera: así se pregunta una sola vez por todo lo suyo.
-            let is_long = |p: &str| p.encode_utf16().count() >= MAX_PATH as usize;
-            let has_bin = self.out.steps.iter().any(|(from, _)| route::is_same_root(from, &no));
-            let is_like = |p: &String| match has_bin {
-                true => *p == no || is_long(p) && is_long(&no),
-                false => route::is_same_root(p, &no),
-            };
+            // Por las rutas largas se pregunta una sola vez.
+            let is_like = |p: &String| *p == no || is_long(p) && is_long(&no);
             let (none, some): (Vec<_>, Vec<_>) = left.into_iter().partition(is_like);
             never.extend(none);
             todo = some;
         }
-        if self.stopped {
+        if self.out.stopped {
             self.out.left.extend(never);
             return Ok(());
         }
