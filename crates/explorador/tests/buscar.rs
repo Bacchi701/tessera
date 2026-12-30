@@ -178,13 +178,14 @@ fn de_varias_carpetas(e: &Aparte) {
     key(VK_CONTROL, false);
     e.when("dos", |v| list(v, "picked") == AFTER[2..]);
 
-    let of = |h: isize| win::title(win::hwnd(h));
+    // Con el título entero: puede haber abierta otra de las de Windows, como la de «System Properties».
+    let is_it = |h: isize| win::title(win::hwnd(h)) == "nota de mayo, ... Properties";
     let shows = |shot: &str| {
-        let h = sheet("las propiedades", |h| of(h).ends_with(" Properties"));
+        let h = sheet("las propiedades", is_it);
         until("delante", || front() == h);
         wait(500);
         capture(shot);
-        println!("«{}»: {:?}", of(h), Question::of(h).reads());
+        println!("{shot}: {:?}", Question::of(h).reads());
         close(h);
         is_over(e);
     };
@@ -194,7 +195,7 @@ fn de_varias_carpetas(e: &Aparte) {
     chord(&[VK_MENU, VK_RETURN]);
     let start = Instant::now();
     let mut all = std::iter::from_fn(|| (start.elapsed().as_secs() < 20).then(win::top_level)).flatten().map(id);
-    close(all.find(|h| visible(*h) && of(*h).ends_with(" Properties")).expect("las propiedades"));
+    close(all.find(|h| visible(*h) && is_it(*h)).expect("las propiedades"));
     is_over(e);
     assert_eq!(e.view()["note"], Value::Null);
 
