@@ -86,7 +86,8 @@ impl<'a, A> Brush<'a, A> {
     pub fn field(&mut self, r: RectF, on: bool) {
         let k = self.look;
         self.s.rect(r, ROUND, if on { k.accent.faded(0.9) } else { k.text.faded(0.12) });
-        self.s.rect(r.inset(1.0), ROUND - 1.0, k.background);
+        // El color del borde no se ve por dentro.
+        self.s.rect(r.inset(1.0), ROUND - 1.0, if on { k.solid() } else { k.background });
         self.s.rect(r.inset(1.0), ROUND - 1.0, k.card);
     }
 
@@ -117,8 +118,11 @@ mod tests {
 
     /// Lo que pinta algo, sin el fondo, y lo que se puede pulsar.
     fn draws(paint: impl FnOnce(&mut Brush<&'static str>)) -> (Vec<Op>, Vec<Spot>) {
-        let k = paints();
-        let mut b = Brush::new(&k, &Mono, (300.0, 200.0));
+        draws_as(&paints(), paint)
+    }
+
+    fn draws_as(k: &Look, paint: impl FnOnce(&mut Brush<&'static str>)) -> (Vec<Op>, Vec<Spot>) {
+        let mut b = Brush::new(k, &Mono, (300.0, 200.0));
         assert_eq!(b.s.ops, [rect(RectF::new(0.0, 0.0, 300.0, 200.0), 0.0, k.background)]);
         paint(&mut b);
         let spots = b.s.hits.iter().zip(&b.acts).enumerate().map(|(n, (h, act))| {
@@ -173,6 +177,19 @@ mod tests {
         }
         let (ops, _) = draws(|b| b.line(HERE));
         assert_eq!(ops, [rect(HERE, 0.0, k.text.faded(0.08))]);
+    }
+
+    /// Con vidrio, el fondo apenas tapa: en el campo en el que se escribe, el color del borde se vería por
+    /// dentro y no se distinguiría lo elegido. Los demás dejan ver el vidrio.
+    #[test]
+    fn el_campo_sobre_vidrio() {
+        let k = paints().over_glass(0.2);
+        assert!(k.background.a < 60);
+        for (on, ground) in [(true, paints().background), (false, k.background)] {
+            let (ops, _) = draws_as(&k, |b| b.field(HERE, on));
+            let inner = |color| rect(HERE.inset(1.0), ROUND - 1.0, color);
+            assert_eq!(ops[1..], [inner(ground), inner(k.card)]);
+        }
     }
 
     /// Se pulsa en toda ella, y se ve solo la marca, de puntas redondas.

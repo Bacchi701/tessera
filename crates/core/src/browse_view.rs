@@ -705,7 +705,7 @@ pub fn parcel(b: &Browse, many: usize, kit: &Kit) -> (Scene, (f32, f32)) {
         RectF::new(name.right() + GAP, (high - 20.0) / 2.0, wide, 20.0)
     });
     let whole = RectF::new(0.0, 0.0, badge.map_or(name.right(), |r| r.right()) + GAP, high);
-    v.s.rect(whole, ROUND, k.background);
+    v.s.rect(whole, ROUND, k.solid());
     v.s.edge(whole, ROUND, 1.0, [k.text.faded(0.16); 4]);
     face(&mut v, b, i, RectF::new(GAP, (high - side) / 2.0, side, side), false, 1.0, kit);
     v.text(name, label, 13.0, k.text, Align::Left);
@@ -786,7 +786,7 @@ fn head(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
         let Some(t) = b.tabs().iter().find(|t| t.id == id) else { continue };
         let r = RectF::new(p.strip.x + x, p.strip.y, w, p.strip.h);
         if b.strip.carried() == Some(id) {
-            v.s.rect(r, ROUND, k.background);
+            v.s.rect(r, ROUND, k.solid());
         }
         let is_shown = id == b.tab().id;
         if is_shown {
@@ -993,7 +993,7 @@ fn status(v: &mut Brush<Act>, b: &Browse, p: &Parts, now: f64) {
 /// Una caja por encima de lo demás.
 fn above(v: &mut Brush<Act>, r: RectF) {
     let k = v.look;
-    v.s.rect(r, ROUND, k.background);
+    v.s.rect(r, ROUND, k.solid());
     v.s.rect(r, ROUND, k.card);
     v.s.edge(r, ROUND, 1.0, [k.text.faded(0.16); 4]);
 }
@@ -1188,10 +1188,20 @@ mod tests {
         d.draw().0.ops.iter().filter_map(edge).collect()
     }
 
+    /// Si lo que hay ahí no deja ver lo de debajo.
+    fn is_solid(d: &mut Desk, r: RectF) -> bool {
+        boxes(d, paints().background).contains(&r)
+    }
+
     /// Si ahí hay una caja que no deja ver lo de debajo, con su borde.
     fn is_above(d: &mut Desk, r: RectF) -> bool {
         let k = d.look;
-        boxes(d, k.background).contains(&r) && boxes(d, k.card).contains(&r) && edges(d, k.text.faded(0.16)) == [r]
+        is_solid(d, r) && boxes(d, k.card).contains(&r) && edges(d, k.text.faded(0.16)) == [r]
+    }
+
+    /// Sobre vidrio, donde el fondo apenas tapa.
+    fn over_glass(d: &mut Desk) {
+        d.look = Box::leak(Box::new(d.look.over_glass(0.2)));
     }
 
     /// Lo que se puede pulsar en un sitio, sin lo que esté debajo de otra cosa.
@@ -1753,7 +1763,8 @@ mod tests {
             let is_in = |r: RectF| r.common(&whole) == Some(r);
             let spare = |o: &Op| if matches!(o, Op::Text { .. }) { 4.0 } else { 1.0 };
             assert!(s.ops.iter().all(|o| is_in(o.bounds().inset(spare(o)))) && s.hits.is_empty(), "{:?}", s.ops);
-            assert!(matches!(&s.ops[0], Op::Rect { rect, color, .. } if *rect == whole && *color == d.look.background));
+            let ground = paints().background;
+            assert!(matches!(&s.ops[0], Op::Rect { rect, color, .. } if *rect == whole && *color == ground));
             let image = |o: &Op| if let Op::Image { rect, image, .. } = o { Some((*rect, *image)) } else { None };
             let (at, image) = s.ops.iter().find_map(image).unwrap();
             let words = read(&s).0;
@@ -1790,6 +1801,9 @@ mod tests {
         d.go("");
         d.click(Act::Item(0));
         assert_eq!(see(&d, 1).1.w, LARGE);
+        // También se lee si las ventanas son de vidrio.
+        over_glass(&mut d);
+        see(&d, 1);
         // Sin ninguno no hay nada que enseñar.
         d.b.choose().none();
         assert_eq!(parcel(&d.b, 1, &d.kit()).0.ops.len(), 0);
@@ -2066,12 +2080,14 @@ mod tests {
         d.down((on.0 - 20.0, on.1), false, false);
         d.to((on.0 + 10.0, on.1));
         assert_eq!(last(&mut d), "a");
-        // Y no deja ver la que tapa.
-        let (r, k) = (d.find(&Act::Tab(d.id(0))).unwrap(), d.look);
-        let is_solid = |d: &mut Desk| boxes(d, k.background).contains(&r);
-        assert!(is_solid(&mut d));
+        // Y no deja ver la que tapa, tampoco sobre vidrio.
+        let r = d.find(&Act::Tab(d.id(0))).unwrap();
+        d.look = Box::leak(Box::new(paints()));
+        assert!(is_solid(&mut d, r));
+        over_glass(&mut d);
+        assert!(is_solid(&mut d, r));
         d.up();
-        assert!(!is_solid(&mut d));
+        assert!(!is_solid(&mut d, r));
         assert_eq!(last(&mut d), "c");
     }
 
@@ -2432,6 +2448,8 @@ mod tests {
         let (r, says) = over(&mut d).unwrap();
         assert_eq!(says, ["Está en la Papelera | Deshacer"]);
         assert!(is_above(&mut d, r));
+        over_glass(&mut d);
+        assert!(is_above(&mut d, r));
         let list = whole(&d).list;
         assert!(list.contains(r.x, r.y) && list.contains(r.right(), r.bottom()));
         assert!((r.x + r.w / 2.0 - list.x - list.w / 2.0).abs() < 1.0);
@@ -2469,6 +2487,8 @@ mod tests {
         // Tapan lo de debajo: ahí no se pulsa otra cosa, tampoco en su borde.
         assert_eq!(d.on((r.x + 100.0, r.y + 5.0)), Some(Act::Hint(0)));
         let own = RectF::new(p.path.x, p.path.bottom() + 4.0, p.path.w, HINTS as f32 * CAP + 8.0);
+        assert!(is_above(&mut d, own));
+        over_glass(&mut d);
         assert!(is_above(&mut d, own));
         assert_eq!(d.on((own.x + 1.0, own.y + 1.0)), Some(Act::Hush));
         assert_eq!(d.on((own.right() - 1.0, own.bottom() - 1.0)), Some(Act::Hush));

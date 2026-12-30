@@ -384,7 +384,7 @@ fn head(v: &mut Brush<Act>, n: &Notes, p: &Parts, kit: &Kit) {
 fn tab(v: &mut Brush<Act>, n: &Notes, r: RectF, i: usize, (name, folder): &(String, Option<String>)) {
     let (k, d) = (v.look, &n.docs.all()[i]);
     if n.strip.carried() == Some(d.id) {
-        v.s.rect(r, ROUND, k.background);
+        v.s.rect(r, ROUND, k.solid());
     }
     let is_shown = i == n.docs.at();
     if is_shown {
@@ -577,11 +577,11 @@ fn card(q: &Question, name: &str, spanish: bool, kit: &Kit) -> Card {
 fn question(v: &mut Brush<Act>, q: &Question, mark: usize, name: &str, spanish: bool, kit: &Kit) {
     let (k, room) = (v.look, kit.room);
     let all = RectF::new(0.0, 0.0, room.0, room.1);
-    v.s.rect(all, 0.0, k.background.faded(0.65));
+    v.s.rect(all, 0.0, k.solid().faded(0.65));
     v.area(all, Act::Veil);
     let Card { rect, title, more, caps } = card(q, name, spanish, kit);
     v.s.rect(rect, 12.0, k.text.faded(0.2));
-    v.s.rect(rect.inset(1.0), 11.0, k.background);
+    v.s.rect(rect.inset(1.0), 11.0, k.solid());
     v.s.rect(rect.inset(1.0), 11.0, k.card);
     let mut y = rect.y + EDGE - 2.0;
     let mut line = |v: &mut Brush<Act>, text: &str, h: f32, font: Font, color| {
@@ -597,8 +597,7 @@ fn question(v: &mut Brush<Act>, q: &Question, mark: usize, name: &str, spanish: 
         let is_first = i == mark;
         v.s.rect(r, ROUND, if is_first { Color { a: 255, ..k.accent } } else { k.text.faded(0.09) });
         v.click(r, Act::Answer(*a));
-        let color = if is_first { Color { a: 255, ..k.background } } else { k.text };
-        v.text(r, name, 13.0, color, Align::Center);
+        v.text(r, name, 13.0, if is_first { k.solid() } else { k.text }, Align::Center);
     }
 }
 
@@ -1010,8 +1009,10 @@ pub(crate) mod tests {
             _ => None,
         });
         assert_eq!(over, Some(Act::Tab(ids[0])));
-        // Y no se ve la de debajo.
+        // Y no se ve la de debajo, tampoco sobre vidrio.
         let ground = d.look.background;
+        assert!(boxes(&mut d, ground).contains(&RectF::new(r.x + 40.0, r.y, r.w, r.h)));
+        d.look(|k| *k = k.over_glass(0.2));
         assert!(boxes(&mut d, ground).contains(&RectF::new(r.x + 40.0, r.y, r.w, r.h)));
     }
 
@@ -1142,6 +1143,13 @@ pub(crate) mod tests {
         let first = filled(&mut d);
         d.key("right");
         assert!(first.is_some() && first != filled(&mut d));
+        // Con vidrio también apaga lo de detrás, y su caja no deja verlo.
+        paint(&mut d);
+        let (ground, room) = (d.look.background, d.room);
+        d.look(|k| *k = k.over_glass(0.2));
+        let rect = card(d.n.asked().unwrap().0, "algo", true, &d.kit()).rect;
+        assert_eq!(boxes(&mut d, ground.faded(0.65)), [RectF::new(0.0, 0.0, room.0, room.1)]);
+        assert_eq!(boxes(&mut d, ground), [rect.inset(1.0)]);
     }
 
     #[test]
