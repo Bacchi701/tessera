@@ -1594,7 +1594,7 @@ impl Browse {
             (Field::Address, ENTER) => self.travel(kit),
             (Field::Address, TAB) => self.complete(kit),
             (Field::Address, UP | DOWN) => self.hint(vk == DOWN, kit),
-            (Field::Name, ENTER) => _ = self.settle(true, kit),
+            (Field::Name, ENTER) => self.settle(true, kit),
             (Field::Name, TAB) => self.next_name(!shift, kit),
             (Field::Seek, ENTER | DOWN | TAB) => self.enter_list(kit),
             (_, BACK) => self.edit(kit, |p, t| p.erase(erase(Move::Left, Move::WordLeft), t)),

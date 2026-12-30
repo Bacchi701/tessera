@@ -1022,6 +1022,10 @@ mod tests {
         press(&mut d, on);
         d.up();
         assert_eq!(own(&d), ("-".into(), Focus::List));
+        // Con dos ya son varios.
+        d.keys("home shift+down f2");
+        d.b.wheel(-1.0, 3.0, false, list, &d.kit());
+        assert_eq!(d.b.focus, Focus::Field(Field::Name));
     }
 
     /// Girarla con algo cogido no lo suelta.

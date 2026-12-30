@@ -2515,6 +2515,12 @@ mod tests {
         d.keys("home shift+down f2");
         d.write("con");
         assert_eq!([word(&mut d, "con.md").color, word(&mut d, "b").color], [k.danger, k.text]);
+        // Con que cambie uno, ya se ve que los demás no.
+        let mut two = Desk::new(r"C:\uno", "IMG_1 VID_3");
+        two.look = k;
+        two.keys("end shift+home f2 home delete delete delete");
+        two.write("Foto");
+        assert_eq!(word(&mut two, "VID_3").color, k.dim);
         // Uno solo no se marca.
         d.keys("esc home f2");
         assert_eq!([word(&mut d, "a.txt").color, word(&mut d, "b").color], [k.text; 2]);

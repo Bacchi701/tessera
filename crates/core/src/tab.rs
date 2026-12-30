@@ -719,17 +719,11 @@ impl Tab {
 
     /// Elige estos en cuanto estén todos, y los enseña. El borde es para el primero.
     pub fn want(&mut self, names: Vec<String>, now: f64) {
-        self.follow_names(names);
+        (self.wants, self.any, self.led) = (names, false, true);
+        self.picks += 1;
         if self.coming.is_none() {
             self.meet(now);
         }
-    }
-
-    /// Lo elegido se va a llamar así: en cuanto se lea, sigue elegido. En la lista de ahora esos nombres pueden ser de
-    /// otros.
-    pub fn follow_names(&mut self, names: Vec<String>) {
-        (self.wants, self.any, self.led) = (names, false, true);
-        self.picks += 1;
     }
 
     fn meet(&mut self, now: f64) {

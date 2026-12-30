@@ -84,7 +84,7 @@ impl Naming {
 
     /// Qué hay que decir de ese de la lista.
     pub fn fate(&self, name: &str) -> Option<Fate> {
-        let one = self.places.get(name).filter(|_| self.many() > 1 && self.changed > 0).map(|i| &self.all[*i])?;
+        let one = self.places.get(name).filter(|_| self.changed > 0).map(|i| &self.all[*i])?;
         match one.changes() {
             false => Some(Fate::Stays),
             true => route::wrong(&one.new).map(|_| Fate::Bad),
@@ -117,14 +117,14 @@ impl Naming {
             // Si no queda nada, o no se ha tocado, como estaba.
             let is_same = name.is_empty() || format!("{own}{}", self.tail) == old;
             one.new = if is_same { old.into() } else { format!("{name}{}", self.tail) };
-            return;
+        } else {
+            let (new, changes) = (format!("{own}{}", self.tail), self.pad.writer.changes());
+            let is_taken = |folder: &str, name: &str| self.taken.contains(&route::key(&format!("{folder}{name}")));
+            let mut all: Vec<_> = self.all.iter().map(Named::one).collect();
+            all[self.own].name = &self.base;
+            let names = renames::names(&all, &Typed { own: self.own, new: &new, changes: &changes }, is_taken);
+            self.all.iter_mut().zip(names).for_each(|(one, new)| one.new = new);
         }
-        let (new, changes) = (format!("{own}{}", self.tail), self.pad.writer.changes());
-        let is_taken = |folder: &str, name: &str| self.taken.contains(&route::key(&format!("{folder}{name}")));
-        let mut all: Vec<_> = self.all.iter().map(Named::one).collect();
-        all[self.own].name = &self.base;
-        let names = renames::names(&all, &Typed { own: self.own, new: &new, changes: &changes }, is_taken);
-        self.all.iter_mut().zip(names).for_each(|(one, new)| one.new = new);
         self.changed = self.all.iter().filter(|one| one.changes()).count();
     }
 }
@@ -192,10 +192,9 @@ impl Browse {
         several.map(|n| n.is_away = true).is_some()
     }
 
-    /// Da por buenos los nombres. Si alguno no vale se dice por qué y, con `stays`, se sigue escribiendo. Devuelve si se
-    /// ha acabado.
-    pub(crate) fn settle(&mut self, stays: bool, kit: &Kit) -> bool {
-        let Some(n) = self.naming.take() else { return true };
+    /// Da por buenos los nombres. Si alguno no vale se dice por qué y, con `stays`, se sigue escribiendo.
+    pub(crate) fn settle(&mut self, stays: bool, kit: &Kit) {
+        let Some(n) = self.naming.take() else { return };
         self.focus = Focus::List;
         let new = || n.all.iter().filter(|one| one.changes());
         if let Some(why) = new().find_map(|one| self.no_name(one, n.all.len() == 1)) {
@@ -203,16 +202,13 @@ impl Browse {
             if stays {
                 (self.naming, self.focus) = (Some(n), Focus::Field(Field::Name));
             }
-            return !stays;
+            return;
         }
-        let Some(folder) = self.tab().place.path().map(String::from).filter(|_| new().next().is_some()) else {
-            return true;
-        };
+        let Some(folder) = self.tab().place.path().map(String::from).filter(|_| new().next().is_some()) else { return };
         let whole = |path: &str| route::join(&folder, path);
         let pairs = n.all.iter().map(|one| (one.old.clone(), one.to())).collect();
         let steps = renames::steps(pairs, |path| n.taken.contains(&route::key(path)));
         let steps = steps.into_iter().map(|(from, to)| (whole(&from), whole(&to))).collect();
-        self.tab_mut().follow_names(n.led().map(Named::to).collect());
         let id = self.start(Job::Put(steps), kit.now);
         if let Some(w) = self.works.last_mut().filter(|w| Some(w.id) == id) {
             w.names = n.led().map(|one| whole(&one.old)).collect();
@@ -221,7 +217,6 @@ impl Browse {
             let r = Renamed { new: one.to(), from: whole(&one.old), id, is_done: false };
             self.tab_mut().renamed.insert(one.name.clone(), r);
         }
-        true
     }
 
     /// Por qué uno no se puede llamar así. Si se cambian varios, ya se sabe que no es el de otro.
@@ -246,12 +241,10 @@ impl Browse {
     /// Lo da por bueno y pasa a cambiar el del siguiente, o el del anterior. Si son varios, se acaba.
     pub(crate) fn next_name(&mut self, on: bool, kit: &Kit) {
         let at = self.naming.as_ref().filter(|n| n.all.len() == 1).and_then(|n| self.find(n.name()));
-        if !self.settle(true, kit) {
-            return;
-        }
+        self.settle(true, kit);
         let len = self.tab().shown.all.len();
         let to = at.and_then(|at| if on { at.checked_add(1) } else { at.checked_sub(1) }).filter(|i| *i < len);
-        if let Some(to) = to {
+        if let Some(to) = to.filter(|_| self.naming.is_none()) {
             self.choose().go(to, false, false);
             self.rename(kit);
         }
@@ -264,16 +257,12 @@ impl Browse {
         let is_own = i == self.at && !t.renamed.is_empty();
         let Some(n) = self.naming.as_mut().filter(|_| is_own) else { return };
         let there: HashSet<&str> = (0..got.len() as u32).map(|n| got.name(n)).collect();
-        let mut is_other = false;
         for one in &mut n.all {
-            let is_new = |r: &&Renamed| r.is_done || !there.contains(one.name.as_str());
+            // Lo de las carpetas de dentro no se vuelve a leer.
+            let is_new = |r: &&Renamed| r.is_done || !is_deep(&one.name) && !there.contains(one.name.as_str());
             if let Some(r) = t.renamed.get(&one.name).filter(is_new) {
                 one.name.clone_from(&r.new);
-                is_other = true;
             }
-        }
-        if is_other {
-            t.expect_led(n.led().map(|one| one.name.clone()).collect());
         }
     }
 
@@ -282,13 +271,13 @@ impl Browse {
         let Some(mut n) = self.naming.take() else { return };
         let t = self.tab();
         let places: HashMap<&str, usize> = (0..t.shown.all.len()).map(|i| (t.name(i), i)).collect();
-        if t.is_stale() || !places.contains_key(n.name()) {
-            return self.focus = Focus::List;
-        }
         let own = n.name().to_string();
         n.all.retain(|one| places.contains_key(one.name.as_str()));
         n.all.sort_by_key(|one| places[one.name.as_str()]);
-        n.own = n.all.iter().position(|one| one.name == own).unwrap_or(0);
+        let Some(i) = n.all.iter().position(|one| one.name == own).filter(|_| !t.is_stale()) else {
+            return self.focus = Focus::List;
+        };
+        n.own = i;
         self.name(n);
         self.naming.as_mut().map(Naming::spread);
     }

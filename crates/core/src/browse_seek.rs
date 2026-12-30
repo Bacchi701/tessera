@@ -616,6 +616,28 @@ mod tests {
         assert_eq!((d.says(), d.b.focus), (r"nota.txt mas\nota2.txt mas\otra*".into(), Focus::List));
     }
 
+    /// Lo de dentro que aún no lleva su nombre nuevo cuando ya ha cambiado el de su carpeta.
+    #[test]
+    fn uno_que_no_ha_cambiado_y_su_carpeta_si() {
+        for again in [false, true] {
+            let mut d = sought("o");
+            d.frozen = true;
+            call(&mut d, "enter f2", "mas");
+            call(&mut d, "down down f2", "nota4");
+            if again {
+                d.key("f2");
+            }
+            d.finish();
+            assert_eq!((d.b.label(1), d.b.path(1).unwrap()), ("nota4.txt", r"C:\uno\mas\nota4.txt".into()));
+            // Ya se llama así: no hay nada que cambiar.
+            d.asks();
+            if again {
+                d.key("enter");
+            }
+            assert_eq!(d.asks(), []);
+        }
+    }
+
     /// Lo que pasa en la carpeta de otra pestaña no es de la que se ve, aunque dentro se llamen igual.
     #[test]
     fn dos_que_se_llaman_igual() {
