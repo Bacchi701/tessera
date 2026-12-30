@@ -293,9 +293,10 @@ fn comprimido(e: &Aparte, own: &Place, dir: &Place) {
 
 /// De la Papelera de Windows, que solo deja llevárselo. Vuelve con su nombre.
 fn papelera(e: &Aparte, own: &Place) {
-    let name = format!("tirado-{}.txt", std::process::id());
+    // Con el signo delante sale de los primeros, aunque otras pruebas hayan dejado muchos en ella.
+    let name = format!("!tirado-{}.txt", std::process::id());
     own.file(&name, "t");
-    let with = ["beta", "a.txt", &name];
+    let with = ["beta", &name, "a.txt"];
     are(e, own, "", &with);
     pick(e, &name);
     tap(VK_DELETE);
@@ -307,6 +308,10 @@ fn papelera(e: &Aparte, own: &Place) {
     assert_eq!(own.read(&format!(r"beta\{name}")), Some("t".into()));
     until("ya no está allí", || spot(there, &name).is_none());
     back(e, VK_Z, &format!("Deshecho: mover «{name}»"));
+    // Lo que llega mientras se ve, Windows lo pone al final hasta que se vuelve a mirar.
+    win::to_front(hwnd(there));
+    until("delante", || front() == there);
+    tap(VK_F5);
     until("está allí", || spot(there, &name).is_some());
     assert_eq!(own.read(&format!(r"beta\{name}")), None);
     close(there);

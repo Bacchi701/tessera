@@ -302,6 +302,8 @@ fn irse(mut e: Aparte, own: &Place) {
     pick(&e, "b.txt");
     tap(VK_F2);
     write("último");
+    // Pedido por otro programa, el cierre se atiende antes que las teclas que falten.
+    e.when("escrito", |v| writing(v, "último"));
     close(e.hwnd);
     gone(&mut e);
     assert_eq!((own.read("último.txt"), own.read("b.txt")), (Some("b.txt".into()), None));
