@@ -3,7 +3,6 @@
 use crate::doer::{self, Doing};
 use crate::shell::{self, Order, Said, Task};
 use crate::{links, quick};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -147,7 +146,7 @@ impl Errands {
 
     /// Abre algo en el explorador de Windows.
     pub fn windows(&self, what: &str) {
-        self.launch(explorer(what), "No se ha podido abrir", "It could not be opened");
+        self.launch(programs::explorer(what), "No se ha podido abrir", "It could not be opened");
     }
 
     /// Enseña qué ocupa una carpeta en el mapa del disco.
@@ -194,14 +193,6 @@ fn carry(id: u64, mut order: doer::Order, cloud: Option<&str>, begun: Sender<()>
             say(Done::Failed(es, en, String::new()));
         }
     }
-}
-
-/// El explorador de Windows, con algo que enseñar.
-pub fn explorer(what: &str) -> Command {
-    let mut c = Command::new(win::windows_dir().join("explorer.exe"));
-    // Lee las órdenes a su manera: sin comillas, una coma le parte la ruta.
-    c.raw_arg(format!("\"{what}\""));
-    c
 }
 
 /// Empieza un programa que no tiene que contestar nada.

@@ -100,7 +100,7 @@ fn read(key: &str, name: &str) -> Option<String> {
     (r == ERROR_SUCCESS).then(|| text.trim_end_matches('\0').into())
 }
 
-fn write(key: &str, name: &str, text: &str) -> Result<(), String> {
+pub(crate) fn write(key: &str, name: &str, text: &str) -> Result<(), String> {
     let (k, name, text) = (wide(key), wide(name), wide(text));
     let r = unsafe {
         let (k, name) = (PCWSTR(k.as_ptr()), PCWSTR(name.as_ptr()));
@@ -110,11 +110,12 @@ fn write(key: &str, name: &str, text: &str) -> Result<(), String> {
     if r == ERROR_SUCCESS { Ok(()) } else { Err(format!("{key}: {}", r.to_hresult().message())) }
 }
 
-fn written(list: &[(String, String, String)]) -> bool {
+/// Está todo eso: clave, valor y texto.
+pub(crate) fn written(list: &[(String, String, String)]) -> bool {
     list.iter().all(|(key, name, text)| read(key, name).as_ref() == Some(text))
 }
 
-fn put(list: &[(String, String, String)]) -> Result<(), String> {
+pub(crate) fn put(list: &[(String, String, String)]) -> Result<(), String> {
     list.iter().try_for_each(|(key, name, text)| write(key, name, text))
 }
 
@@ -123,7 +124,7 @@ fn hollow(key: &str) -> bool {
 }
 
 /// Quita lo suyo y las claves que por eso se quedan vacías.
-fn remove(base: &str, list: &[(String, String, String)]) -> Result<(), String> {
+pub(crate) fn remove(base: &str, list: &[(String, String, String)]) -> Result<(), String> {
     let mut failed = vec![];
     for (key, name, _) in list {
         let (k, name) = (wide(key), wide(name));
@@ -227,7 +228,7 @@ impl Opener {
             return false;
         }
         let text = format!(
-            "¿Quieres abrir {what}?\n\nWindows no deja que un programa lo cambie por ti. Si dices que sí se abrirá su pantalla: elige «{}» en cada tipo que quieras ({like}). También puedes hacerlo más tarde en el menú de Tessera, en Personalizar.",
+            "¿Quieres abrir {what}?\n\nWindows no deja que un programa lo cambie por ti. Si dices que sí se abrirá su pantalla: elige «{}» en cada tipo que quieras ({like}). También puedes hacerlo más tarde en el menú de Tessera: Personalizar, «Herramientas de Tessera».",
             self.name.0
         );
         if win::say(&text, MB_YESNO | MB_ICONQUESTION) == IDYES
@@ -261,21 +262,21 @@ pub fn offer() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const EXE: &str = r"C:\Mis programas\Tessera\tessera-fotos.exe";
 
     /// Una rama de prueba: la lista de verdad no se toca.
-    struct Branch(String);
+    pub(crate) struct Branch(pub String);
     impl Branch {
-        fn new(name: &str) -> Self {
+        pub fn new(name: &str) -> Self {
             Self(format!(r"Software\Tessera-prueba-{name}-{}", std::process::id()))
         }
-        fn read(&self, key: &str, name: &str) -> Option<String> {
+        pub fn read(&self, key: &str, name: &str) -> Option<String> {
             read(&format!(r"{}\{key}", self.0), name)
         }
-        fn has(&self, key: &str) -> bool {
+        pub fn has(&self, key: &str) -> bool {
             let (key, mut k) = (wide(&format!(r"{}\{key}", self.0)), HKEY::default());
             let r = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), None, KEY_READ, &mut k) };
             let _ = unsafe { RegCloseKey(k) };

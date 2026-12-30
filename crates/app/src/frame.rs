@@ -10,7 +10,7 @@ use crate::glass::Style;
 use crate::glazier::{Glance, Glazier, NoGlass};
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, wheel_lines, wide};
-use crate::{animator, clipboard, drag, log, paths, sample};
+use crate::{animator, clipboard, drag, hand, log, paths, sample};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::{Cell, RefCell, RefMut};
@@ -30,7 +30,6 @@ use tessera_core::ui::{Color, Op, RectF, Scene, Scroll};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::System::Threading::{
@@ -1720,36 +1719,18 @@ pub fn summon(h: HWND, ask: usize) -> bool {
 
 /// Distingue lo que pasa [`hand`] de lo que pueda mandar cualquier otro programa.
 const FILES: usize = 0x5445_5353;
-/// Lo que pueden medir entre todos los nombres que se pasan, en letras.
-const MOST: usize = 1 << 20;
 
 /// Le pasa unos archivos a una ventana abierta que los admita, que se pone delante. Devuelve si los ha
 /// cogido.
 pub fn hand(h: HWND, files: &[PathBuf]) -> bool {
-    let all: Vec<u16> = files.iter().flat_map(|f| wide(&f.to_string_lossy())).collect();
-    let data = COPYDATASTRUCT { dwData: FILES, cbData: (all.len() * 2) as u32, lpData: all.as_ptr() as _ };
-    let mut answer = 0;
-    unsafe {
-        let _ = AllowSetForegroundWindow(win::pid(h));
-        let (flags, data) = (SMTO_ABORTIFHUNG, LPARAM(&raw const data as isize));
-        SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), data, flags, 2000, Some(&mut answer));
-    }
-    all.len() <= MOST && answer == 1
+    let files: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+    hand::over(h, FILES, &files, 2000)
 }
 
-/// Lo que manda [`hand`]. Windows ya lo ha copiado en la memoria de este proceso.
+/// Lo que manda [`hand`].
 fn handed(lp: LPARAM) -> Option<Vec<PathBuf>> {
-    use std::os::windows::ffi::OsStringExt;
-    let data = unsafe { (lp.0 as *const COPYDATASTRUCT).as_ref() }.filter(|d| d.dwData == FILES && DROPS.get())?;
-    let long = data.cbData as usize / 2;
-    let mut all = vec![0u16; long];
-    if long > MOST || data.lpData.is_null() && long > 0 {
-        return None;
-    }
-    // Puede no estar alineado.
-    unsafe { std::ptr::copy_nonoverlapping(data.lpData as *const u8, all.as_mut_ptr() as *mut u8, long * 2) };
-    let names = all.split(|c| *c == 0).filter(|n| !n.is_empty());
-    Some(names.map(|n| std::ffi::OsString::from_wide(n).into()).collect())
+    let (mark, files) = hand::taken(lp).filter(|_| DROPS.get())?;
+    (mark == FILES).then(|| files.into_iter().map(PathBuf::from).collect())
 }
 
 /// Dónde abrirla: donde estaba, si sigue siendo una pantalla, o en el centro de la que

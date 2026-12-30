@@ -9,10 +9,12 @@
 //! otros, la clave se reparte según la ruta (`UseFilter`) y solo se cambian los de Windows.
 //!
 //! O queda entero o no queda nada, y lo que haya puesto otro programa no se toca.
+//!
+//! Las carpetas no necesitan una clave de aquí ([`crate::folders`]), pero sí el puente: cuentan como una más.
 
-use crate::programs::{OWN, Own, TASKS};
+use crate::programs::{EXPLORER, OWN, Own, TASKS};
 use crate::win::{self, wide};
-use crate::{bridge, frame, helper, log, paths};
+use crate::{bridge, folders, frame, helper, log, paths};
 use std::io::{Error, ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,7 +36,7 @@ pub const BACK: &str = "--devolver";
 pub const LEAVE: &str = "--dejar";
 
 /// El número sube cuando cambia lo que hace el puente.
-const FILE: &str = "puente-2.exe";
+const FILE: &str = "puente-3.exe";
 const KEYS: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
 const VALUE: PCWSTR = w!("Debugger");
 /// Con un 1, Windows mira las partes de la clave, y cada una habla de un solo archivo.
@@ -48,21 +50,9 @@ fn key(own: &Own) -> String {
     format!(r"{KEYS}\{}", path.rsplit('\\').next().unwrap_or(&path).to_lowercase())
 }
 
-/// Un texto del registro; vacío si no está.
+/// Un texto de la clave; vacío si no está. Algo que no se sabe leer es de otro.
 fn text(key: &str, name: PCWSTR) -> String {
-    let key = wide(key);
-    let mut buf = vec![0u16; 1024];
-    let mut n = size_of_val(&buf[..]) as u32;
-    let r = unsafe {
-        let to = Some(buf.as_mut_ptr() as _);
-        RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), name, RRF_RT_REG_SZ, None, to, Some(&mut n))
-    };
-    match r {
-        ERROR_SUCCESS => String::from_utf16_lossy(&buf[..n as usize / 2]).trim_end_matches('\0').into(),
-        ERROR_FILE_NOT_FOUND => String::new(),
-        // Algo que no se sabe leer es de otro.
-        _ => "?".into(),
-    }
+    win::registry_text(HKEY_LOCAL_MACHINE, key, name)
 }
 
 fn has(key: &str, name: PCWSTR) -> bool {
@@ -119,6 +109,16 @@ fn tools() -> impl Iterator<Item = &'static Own> {
     OWN.iter().filter(|o| Path::new(&o.original()).is_file())
 }
 
+/// El puente de esta versión, si está puesto.
+pub fn here() -> Option<PathBuf> {
+    folder().map(|(dir, _)| dir.join(FILE)).filter(|f| f.is_file())
+}
+
+/// Las carpetas también pueden abrirse con lo de Tessera, o ya se abren.
+fn with_folders() -> bool {
+    EXPLORER.path().is_some() && folders::are_free()
+}
+
 /// Lo que ha puesto otro programa en su lugar.
 fn theirs(own: &Own) -> Option<String> {
     let dir = folder().map_or(String::new(), |(_, name)| name);
@@ -142,8 +142,10 @@ pub fn state() -> State {
     let Some((dir, name)) = folder() else { return State::Off };
     let found: Vec<(&Own, Found)> = tools().map(|o| (o, find(o))).collect();
     let places = found.iter().flat_map(|(own, f)| f.whose(&files(own), &name, own.key));
+    // A las carpetas les basta con que esté el puente de esta versión.
+    let folders = with_folders().then(|| if here().is_some() { Whose::Ours(FILE) } else { Whose::Nobody });
     let there = |w| matches!(w, Whose::Ours(f) if dir.join(f).is_file());
-    state_of(&places.map(|w| (w, there(w))).collect::<Vec<_>>(), FILE)
+    state_of(&places.chain(folders).map(|w| (w, there(w))).collect::<Vec<_>>(), FILE)
 }
 
 /// El puente que Windows abre en lugar de este programa, si es de Tessera y está.
@@ -189,6 +191,13 @@ fn probed(process: HANDLE) -> Result<i32> {
     }
 }
 
+/// Ese puente se abre como cualquier otro programa.
+pub fn opens(bridge: &Path) -> bool {
+    use std::os::windows::io::IntoRawHandle;
+    let child = Command::new(bridge).args([ORDER, TASKS.key, "x", PROBE]).spawn();
+    child.is_ok_and(|c| probed(HANDLE(c.into_raw_handle() as _)).is_ok())
+}
+
 /// Abre la herramienta como lo haría cualquiera, a ver si contesta el puente.
 fn probe(own: &Own) -> Result<i32> {
     use std::os::windows::io::IntoRawHandle;
@@ -222,13 +231,10 @@ fn erase(key: &str, name: Option<PCWSTR>) -> Result<()> {
     if [ERROR_SUCCESS, ERROR_FILE_NOT_FOUND].contains(&r) { Ok(()) } else { Err(failed(r)) }
 }
 
+/// Si todas las reemplaza ya otro programa se pone solo el puente, que es lo que hace falta para las carpetas.
 pub fn put() -> Result<()> {
     let (dir, _) = folder().ok_or(ErrorKind::NotFound)?;
-    let tools: Vec<&Own> = tools().filter(|o| theirs(o).is_none()).collect();
-    if tools.is_empty() {
-        return Err(failed(ERROR_ALREADY_ASSIGNED));
-    }
-    let done = put_all(&tools, &dir);
+    let done = put_all(&tools().filter(|o| theirs(o).is_none()).collect::<Vec<_>>(), &dir);
     if done.is_err() {
         let _ = back();
     } else {
@@ -250,7 +256,7 @@ fn put_all(tools: &[&Own], dir: &Path) -> Result<()> {
         f.sync_all()
     })?;
     // Si aquí no se dejan abrir programas de esta manera, el de Windows tampoco se podría.
-    let args = format!("{ORDER} {} x {PROBE}", tools[0].key);
+    let args = format!("{ORDER} {} x {PROBE}", TASKS.key);
     probed(patiently(most, || bridge::open_past(&file, &args).map_err(failed))?)?;
     // El archivo ya está comprobado: si ahora se va la luz, o está todo o no está el valor.
     for own in tools {
@@ -367,7 +373,8 @@ impl Outcome {
             Self::Put => {
                 let set = frame::settings().tools;
                 let put = |o: &&Own| (o.enabled)(&set) && bridge_for(&o.original()).is_some();
-                let which = list(&tools().filter(put).collect::<Vec<_>>());
+                let folders = folders::are_ours().then_some(&EXPLORER);
+                let which = list(&tools().filter(put).chain(folders).collect::<Vec<_>>());
                 return format!("Listo: estas herramientas de Tessera ya salen desde otros programas.\n{which}");
             }
             Self::Unfit => "No se puso: con el cambio, las de Windows no se abrían bien. Todo queda como estaba.",
@@ -390,23 +397,32 @@ impl Outcome {
 pub fn change(on: bool, owner: HWND) -> Outcome {
     let Ok(me) = std::env::current_exe() else { return Outcome::Failed };
     let admin = |what| helper::as_admin(&me.display().to_string(), what, owner);
-    if on && tools().all(|o| theirs(o).is_some()) {
+    if on && tools().all(|o| theirs(o).is_some()) && !with_folders() {
         return Outcome::Taken;
     }
-    match admin(if on { PUT } else { BACK }) {
+    let back = || {
+        // Antes que el puente: sin él, Windows no podría abrir ninguna.
+        let _ = folders::leave().inspect_err(|e| log::line(&format!("carpetas: {e}")));
+        admin(BACK)
+    };
+    let done = match if on { admin(PUT) } else { back() } {
         Ok(0) if !on => Outcome::Back,
         Ok(0) if check(owner) => Outcome::Put,
         Ok(0) => {
             log::line("reemplazo: las de Windows no se abren bien con él");
-            if admin(BACK) == Ok(0) { Outcome::Unfit } else { Outcome::Left }
+            if back() == Ok(0) { Outcome::Unfit } else { Outcome::Left }
         }
-        Ok(c) if c == ERROR_ALREADY_ASSIGNED.0 => Outcome::Taken,
         Err(e) if e == ERROR_CANCELLED.0 => Outcome::Cancelled,
         Ok(e) | Err(e) => {
             log::line(&format!("reemplazo: {}", Error::from_raw_os_error(e as i32)));
             Outcome::Failed
         }
+    };
+    // Según lo que haya quedado, y solo con Tessera en marcha: es ella quien las quita al cerrarse.
+    if bridge::is_there() {
+        let _ = folders::apply(&frame::settings().tools).inspect_err(|e| log::line(&format!("carpetas: {e}")));
     }
+    done
 }
 
 /// Lo ofrece una vez por herramienta al abrir la versión que la trae; después queda en el menú de
@@ -423,7 +439,9 @@ pub fn offer() -> bool {
         return true;
     }
     let set = frame::settings().tools;
-    let ready: Vec<&Own> = tools().filter(|o| (o.enabled)(&set) && o.path().is_some() && free(o)).collect();
+    let explorer = (with_folders() && here().is_none()).then_some(&EXPLORER);
+    let ready = tools().filter(|o| o.path().is_some() && free(o)).chain(explorer);
+    let ready: Vec<&Own> = ready.filter(|o| (o.enabled)(&set)).collect();
     let mut asked: Vec<String> = paths::load(ASKED).unwrap_or_default();
     let new: Vec<&Own> = ready.iter().copied().filter(|o| !asked.iter().any(|k| k == o.key)).collect();
     if new.is_empty() {
@@ -456,7 +474,7 @@ fn question(tools: &[&Own], also: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::programs::CALCULATOR;
+    use crate::programs::{CALCULATOR, EXPLORER};
 
     #[test]
     fn se_dice_que_se_reemplaza_y_que_no() {
@@ -468,6 +486,7 @@ mod tests {
             "¿Quieres que esta herramienta de Tessera ocupe también el lugar de la de Windows?\n\n• Calculadora. "
         ));
         assert!(!one.contains("Administrador"));
+        assert!(question(&[&EXPLORER], true).contains("\n\n• Explorador de archivos. La Papelera, «Este equipo»"));
     }
 
     #[test]

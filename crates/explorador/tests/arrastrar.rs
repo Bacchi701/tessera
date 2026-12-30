@@ -15,8 +15,6 @@ use tessera_app::win::{self, hwnd, id};
 use tessera_core::browse_menu::Act;
 use tessera_core::config::DEFAULT;
 use tessera_core::geom::Rect;
-use windows::Win32::System::Com::*;
-use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -274,26 +272,6 @@ fn con_el_derecho(e: &Aparte, own: &Place) {
 fn set(h: isize, r: Rect) {
     unsafe { SetWindowPos(hwnd(h), Some(HWND_TOP), r.x, r.y, r.w, r.h, SWP_SHOWWINDOW) }.unwrap();
     wait(500);
-}
-
-/// El dibujo de uno de los archivos que enseña otro programa. Puede que no diga su extensión.
-fn spot(h: isize, name: &str) -> Option<(i32, i32)> {
-    let bare = name.trim_end_matches(".txt");
-    let look = || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-        let all = uia.ElementFromHandle(hwnd(h))?.FindAll(TreeScope_Descendants, &uia.CreateTrueCondition()?)?;
-        for i in 0..all.Length()? {
-            let e = all.GetElement(i)?;
-            let (own, r) = (String::from_utf16_lossy(&e.CurrentName()?), e.CurrentBoundingRectangle()?);
-            if (own == name || own == bare) && r.right > r.left && e.CurrentControlType()? == UIA_ListItemControlTypeId
-            {
-                return Ok(Some((r.left + 14, (r.top + r.bottom) / 2)));
-            }
-        }
-        windows::core::Result::Ok(None)
-    };
-    look().ok().flatten()
 }
 
 fn find(what: &str, is_it: impl Fn(windows::Win32::Foundation::HWND) -> bool) -> isize {

@@ -197,36 +197,6 @@ fn set(h: isize, r: Rect) {
     wait(500);
 }
 
-/// Lo que se lee en otro programa, y dónde.
-fn parts(h: isize) -> Vec<(String, RECT, UIA_CONTROLTYPE_ID)> {
-    let look = || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-        let all = uia.ElementFromHandle(hwnd(h))?.FindAll(TreeScope_Descendants, &uia.CreateTrueCondition()?)?;
-        let one = |i| {
-            let e = all.GetElement(i)?;
-            Ok((String::from_utf16_lossy(&e.CurrentName()?), e.CurrentBoundingRectangle()?, e.CurrentControlType()?))
-        };
-        (0..all.Length()?).map(one).collect::<windows::core::Result<_>>()
-    };
-    // Si algo cambia mientras se lee, hay que volver a empezar.
-    let mut all = None;
-    until("leerlo", || {
-        all = look().ok();
-        all.is_some()
-    });
-    all.unwrap()
-}
-
-/// El dibujo de uno de los archivos que enseña el Explorador. Puede que no diga su extensión.
-fn spot(h: isize, name: &str) -> Option<(i32, i32)> {
-    let bare = name.trim_end_matches(".txt");
-    let is = |(own, r, kind): &(String, RECT, UIA_CONTROLTYPE_ID)| {
-        (own == name || own == bare) && r.right > r.left && *kind == UIA_ListItemControlTypeId
-    };
-    parts(h).into_iter().find(is).map(|(_, r, _)| (r.left + 14, (r.top + r.bottom) / 2))
-}
-
 /// El Explorador de Windows, al lado de la nuestra y con algo dentro.
 fn explorer(what: &str, title: &str, name: &str) -> isize {
     Command::new("explorer.exe").arg(what).status().unwrap();

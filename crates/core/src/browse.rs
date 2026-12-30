@@ -1200,8 +1200,8 @@ impl Browse {
         }
         let Some(paths) = self.usable(kit.now) else { return };
         let t = self.tab();
-        let is_folder = t.pick.all().map(|i| t.list.is_folder(t.shown.all[i]));
-        let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().zip(is_folder).partition(|p| p.1);
+        let is_folder = |i| t.list.is_folder(t.shown.all[i]) && !route::is_object(t.name(i));
+        let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().zip(t.pick.all().map(is_folder)).partition(|p| p.1);
         if !files.is_empty() {
             self.asks.push(Ask::Open(files.into_iter().map(|f| f.0).collect()));
         }
@@ -3069,6 +3069,14 @@ pub(crate) mod tests {
         d.write("b");
         d.act(Act::OpenWith);
         assert_eq!(d.asks(), [Ask::OpenWith(r"C:\uno\b.txt".into())]);
+        // La que para Windows es otra cosa la abre él.
+        let odd = "Todo.{ED7BA470-8E54-465E-825C-99712043E01C}";
+        let mut own = Desk::new(r"C:\uno", &format!("{odd}/ dos/"));
+        for keys in ["ctrl+a enter", "ctrl+a ctrl+enter", "ctrl+a shift+enter"] {
+            own.keys(keys);
+            assert_eq!(own.asks()[0], Ask::Open(all(&[&format!(r"C:\uno\{odd}")])), "{keys}");
+            own.key("alt+left");
+        }
         // Sin nada elegido, nada. Con qué abrir, solo un archivo.
         d.act(Act::Unpick);
         d.key("enter");

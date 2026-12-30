@@ -23,13 +23,14 @@ use crate::stage::Stage;
 use crate::surface::{self, Renderer, Surface};
 use crate::tray::Tray;
 use crate::win::{self, Kind, Screen, id, wide};
-use crate::{autostart, bridge, guard, helper, ipc, log, notify, openers, paths, programs, replace, tweaks};
+use crate::{
+    autostart, bridge, copies, folders, guard, helper, ipc, log, notify, openers, paths, programs, replace, tweaks,
+};
 use bars::{PATIENCE, Placed, What};
 use menu::{About, At};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::Weak;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -147,6 +148,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_ENDSESSION if wp.0 != 0 => {
             // Windows termina el proceso al volver de aquí.
             recovery::rescue();
+            let _ = folders::leave();
             return LRESULT(0);
         }
         WM_POWERBROADCAST if wp.0 as u32 == PBT_POWERSETTINGCHANGE && lp.0 != 0 => {
@@ -605,6 +607,9 @@ impl App {
         }
         self.clear_surfaces();
         recovery::rescue();
+        if let Err(e) = folders::leave() {
+            log::line(&format!("carpetas: {e}"));
+        }
         if self.traceless {
             if let Err(e) = tweaks::revert_all() {
                 log::line(&e);
@@ -1318,6 +1323,7 @@ impl App {
 
     /// `w` es la ventana activa.
     fn on_foreground(&mut self, w: HWND) {
+        folders::mind();
         let pid = win::pid(w);
         // Ninguna o una propia: nada que cambiar.
         if pid == 0 || pid == std::process::id() || win::class(w) == programs::OWNER {
@@ -1686,6 +1692,9 @@ impl App {
             if let Err(e) = openers::apply(&tools) {
                 log::line(&format!("con qué se abren los archivos: {e}"));
             }
+            if let Err(e) = folders::apply(&tools) {
+                log::line(&format!("carpetas: {e}"));
+            }
         });
     }
 
@@ -1786,16 +1795,30 @@ impl App {
     /// Abre algo elegido en la barra, el inicio o un menú: con el programa de Tessera que
     /// ocupa su lugar, si lo hay.
     fn open(&self, how: programs::How, target: &str) -> Result<(), String> {
-        match self.stand_in(target).filter(|_| how == programs::How::Normal) {
-            Some((own, original)) => programs::open_own(own, &[], original.into()),
-            None => programs::open_as(how, target)?,
+        if how != programs::How::Normal || !self.open_own(target, false) {
+            programs::open_as(how, target)?;
         }
         Ok(())
     }
 
+    /// Otra ventana de un programa que ya tiene alguna.
+    fn open_another(&self, target: &str) -> Result<(), String> {
+        if self.open_own(target, true) { Ok(()) } else { programs::open(target) }
+    }
+
+    fn open_own(&self, target: &str, another: bool) -> bool {
+        let Some((own, original)) = self.stand_in(target) else { return false };
+        let Some(exe) = own.path() else { return false };
+        let args = if another && own.tabs { vec![copies::NEW.into()] } else { vec![] };
+        let original = original.to_string();
+        programs::open_own(exe, args, move || programs::open_windows(&original));
+        true
+    }
+
     /// El de Tessera que se abre en vez de ese, y a cuál de Windows reemplaza.
-    fn stand_in<'a>(&'a self, target: &'a str) -> Option<(PathBuf, &'a str)> {
-        let own = |t| Some((Own::instead_of(t).filter(|o| (o.enabled)(&self.settings.tools))?.path()?, t));
+    fn stand_in<'a>(&'a self, target: &'a str) -> Option<(&'static Own, &'a str)> {
+        let on = |o: &&Own| (o.enabled)(&self.settings.tools) && o.path().is_some();
+        let own = |t| Some((Own::instead_of(t).filter(on)?, t));
         own(target).or_else(|| own(self.index.exe_of(target)))
     }
 
@@ -1961,15 +1984,15 @@ impl App {
     fn watch_keys(&mut self) {
         let k = &self.settings.keyboard;
         let own = |o: &Own| (o.enabled)(&self.settings.tools) && o.path().is_some();
-        let (tasks, calculator) = (own(&programs::TASKS), own(&programs::CALCULATOR));
-        let some = k.win || k.alt_tab || k.hold_for_help || tasks || calculator || !self.hooked.is_empty();
+        let [tasks, calculator, explorer] = [&programs::TASKS, &programs::CALCULATOR, &programs::EXPLORER].map(own);
+        let some = k.win || k.alt_tab || k.hold_for_help || tasks || calculator || explorer || !self.hooked.is_empty();
         if !some || self.fullscreen.is_some() || self.activity.locked {
             self.keys = None;
         } else if self.keys.is_none() {
             let one = |(chord, c): &(Chord, Command)| Shortcut { chord: *chord, tiled: matches!(c, Command::Snap(_)) };
             let shortcuts = self.hooked.iter().map(one).collect();
             let (win, alt_tab, help) = (k.win, k.alt_tab, k.hold_for_help);
-            let watch = input::Watch { win, alt_tab, help, tasks, calculator, shortcuts };
+            let watch = input::Watch { win, alt_tab, help, tasks, calculator, explorer, shortcuts };
             self.keys = Keys::new(id(self.main), watch);
             if self.keys.is_none() {
                 log::line("no se pudieron vigilar la tecla Windows y Alt+Tab");

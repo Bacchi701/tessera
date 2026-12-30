@@ -9,6 +9,7 @@ use tessera_app::win::{self, hwnd, id};
 use tessera_core::browse_menu::Act;
 use tessera_core::config::DEFAULT;
 use tessera_core::tab;
+use windows::Win32::Foundation::RECT;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -95,6 +96,40 @@ pub fn says(e: &Aparte, text: &str) {
 pub fn back(e: &Aparte, k: VIRTUAL_KEY, text: &str) {
     chord(&[VK_CONTROL, k]);
     says(e, text);
+}
+
+/// Lo que se lee en la ventana de otro programa, dónde está y qué es.
+pub fn parts(h: isize) -> Vec<(String, RECT, UIA_CONTROLTYPE_ID)> {
+    let look = || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        let all = uia.ElementFromHandle(hwnd(h))?.FindAll(TreeScope_Descendants, &uia.CreateTrueCondition()?)?;
+        let one = |i| {
+            let e = all.GetElement(i)?;
+            Ok((String::from_utf16_lossy(&e.CurrentName()?), e.CurrentBoundingRectangle()?, e.CurrentControlType()?))
+        };
+        (0..all.Length()?).map(one).collect::<windows::core::Result<_>>()
+    };
+    // Si algo cambia mientras se lee, hay que volver a empezar.
+    let mut all = None;
+    until("leerlo", || {
+        all = look().ok();
+        all.is_some()
+    });
+    all.unwrap()
+}
+
+/// Los archivos que enseña el Explorador de Windows, o el escritorio.
+pub fn theirs(h: isize) -> Vec<(String, RECT)> {
+    let is = |(_, r, kind): &(String, RECT, UIA_CONTROLTYPE_ID)| r.right > r.left && *kind == UIA_ListItemControlTypeId;
+    parts(h).into_iter().filter(is).map(|(name, r, _)| (name, r)).collect()
+}
+
+/// El dibujo de uno de esos archivos. Puede que no se vea su extensión.
+pub fn spot(h: isize, name: &str) -> Option<(i32, i32)> {
+    let bare = name.trim_end_matches(".txt");
+    let found = theirs(h).into_iter().find(|(own, _)| own == name || own == bare);
+    found.map(|(_, r)| (r.left + 14, (r.top + r.bottom) / 2))
 }
 
 pub struct Place(pub PathBuf);

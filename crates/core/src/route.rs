@@ -199,6 +199,11 @@ pub fn typed(text: &str, here: Option<&str>, var: impl Fn(&str) -> Option<String
     Some(Typed::Path(parts.iter().fold(start, |path, part| join(&path, part))))
 }
 
+/// Dice entera dónde está algo, se esté donde se esté.
+pub fn is_whole(path: &str) -> bool {
+    matches!(typed(path, None, |_| None), Some(Typed::Path(_)))
+}
+
 /// La letra de la unidad, en mayúscula, y lo que va detrás.
 fn drive(path: &str) -> Option<(char, &str)> {
     let mut all = path.chars();
@@ -258,6 +263,14 @@ pub fn ext(name: &str) -> String {
 /// Hasta dónde llega un nombre sin su extensión. Si no queda nada, el nombre entero.
 pub fn stem(name: &str) -> usize {
     dot(name).filter(|i| *i > 0 && i + 1 < name.len()).unwrap_or(name.len())
+}
+
+/// Una carpeta con uno de esos códigos por extensión es para Windows otra cosa, que él sabe enseñar: así se hace, por
+/// ejemplo, la que reúne todo su Panel de control.
+pub fn is_object(name: &str) -> bool {
+    let code = name.rsplit_once(".{").and_then(|(_, code)| code.strip_suffix('}')).unwrap_or_default();
+    let parts: Vec<&str> = code.split('-').collect();
+    parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12]) && parts.concat().bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Para Windows los espacios y los puntos de detrás no son del nombre.
@@ -515,6 +528,29 @@ mod tests {
                 assert_eq!((join(&up.path, &down.name), name(&down.path)), (down.path.clone(), down.name.as_str()));
                 assert!(is_in(&down.path, &up.path) && !is_in(&up.path, &down.path), "{text}");
             }
+        }
+    }
+
+    #[test]
+    fn las_carpetas_que_para_windows_son_otra_cosa() {
+        let all = "{ED7BA470-8E54-465E-825C-99712043E01C}";
+        for name in [format!("Todo.{all}"), format!("a.b.{}", all.to_lowercase()), format!(".{all}")] {
+            assert!(is_object(&name), "{name}");
+        }
+        for name in [
+            "Todo".into(),
+            all.into(),
+            format!("Todo{all}"),
+            format!("Todo.{all}.bak"),
+            format!("Todo.{all} "),
+            all.replace('-', ""),
+            format!("Todo.{}", all.replace('-', "0")),
+            format!("Todo.{}", all.replace("ED", "GD")),
+            format!("Todo.{}", all.replace("ED", "ñD")),
+            format!("Todo.{}", &all[..37]),
+            format!("Todo.({})", &all[1..37]),
+        ] {
+            assert!(!is_object(&name), "{name}");
         }
     }
 

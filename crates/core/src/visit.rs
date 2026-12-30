@@ -36,6 +36,34 @@ pub fn asked(args: &[String], here: &str, long: impl Fn(String) -> String) -> (V
     (paths.into_iter().map(|p| mark.clone() + &long(p)).collect(), windows)
 }
 
+/// Solo pide ver unos sitios o enseñar elegidas unas cosas, con rutas enteras.
+pub fn is_visit(args: &[String]) -> bool {
+    let paths = args.strip_prefix(&[PICK.into()]).unwrap_or(args);
+    !paths.is_empty() && paths.iter().all(|p| route::is_whole(p))
+}
+
+/// Las que Windows enseña a su manera y no como una carpeta más: las letras instaladas, lo que hay en la Papelera,
+/// las que llevan un código por extensión.
+pub fn is_special(path: &str, windows: &str) -> bool {
+    let own = |name| route::is_in(path, &route::join(windows, name));
+    // En cada unidad hay una.
+    let bin = || path.get(1..3) == Some(r":\") && route::is_in(path, &format!(r"{}$Recycle.Bin", &path[..3]));
+    own("Fonts") || own("assembly") || bin() || route::is_object(route::name(path))
+}
+
+/// Los primeros que caben en una línea de órdenes, que en Windows no pasa de 32.767 letras.
+pub fn fitting(mut paths: Vec<String>) -> Vec<String> {
+    let mut room = 32_000;
+    let mut fits = |path: &String| {
+        // Cada uno va entre comillas y con un espacio delante.
+        room -= path.encode_utf16().count() as isize + 3;
+        room >= 0
+    };
+    let many = paths.iter().take_while(|p| fits(p)).count();
+    paths.truncate(many);
+    paths
+}
+
 /// A qué sitios llevan unas rutas de esas.
 pub fn visits(paths: &[String]) -> Vec<Visit> {
     let mut all: Vec<Visit> = vec![];
@@ -94,6 +122,66 @@ mod tests {
             (paths.join(" ").as_str(), windows.join(" ").as_str()),
             (r"C:\uno", r"shell:RecycleBinFolder \\equipo")
         );
+    }
+
+    #[test]
+    fn lo_que_se_puede_pedir_desde_fuera() {
+        let can = |args: &[&str]| is_visit(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        for args in [&[r"C:\uno"][..], &[r"C:\"], &[r"\\equipo\fotos", r"D:\dos"], &[PICK, r"C:\a.txt", r"C:\b.txt"]] {
+            assert!(can(args), "{args:?}");
+        }
+        for args in [
+            &[][..],
+            &[PICK],
+            &["--hacer"],
+            &["--abrir-archivos", r"C:\uno.exe"],
+            &[r"C:\uno", "dos"],
+            &[r"C:\uno", PICK],
+            &["shell:Downloads"],
+            &["cmd"],
+            &[""],
+        ] {
+            assert!(!can(args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn las_que_windows_ensena_a_su_manera() {
+        let is = |path: &str| is_special(path, r"C:\Windows");
+        for path in [
+            r"C:\Windows\Fonts",
+            r"c:\WINDOWS\fonts",
+            r"C:\Windows\assembly\GAC_MSIL",
+            r"C:\$Recycle.Bin",
+            r"d:\$RECYCLE.BIN\S-1-5-21-1\$RAB12CD",
+            r"C:\uno\Todo.{ED7BA470-8E54-465E-825C-99712043E01C}",
+        ] {
+            assert!(is(path), "{path}");
+        }
+        for path in [
+            r"C:\Windows",
+            r"C:\Windows\Fontsite",
+            r"D:\Windows\Fonts",
+            r"C:\",
+            r"C:\uno\$Recycle.Bin",
+            r"\\equipo\$Recycle.Bin\uno",
+        ] {
+            assert!(!is(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn los_que_caben_en_una_orden() {
+        let path = |n: usize| format!(r"C:\ñ\{n:0>200}.txt");
+        assert_eq!(fitting((0..100).map(path).collect()).len(), 100);
+        let many = fitting((0..1000).map(path).collect());
+        // Las comillas y el espacio de cada uno también cuentan.
+        let long: usize = many.iter().map(|p| p.encode_utf16().count() + 3).sum();
+        assert!((31_000..32_000).contains(&long), "{long}");
+        // Los primeros, sin saltarse ninguno.
+        assert!(many.iter().enumerate().all(|(i, p)| *p == path(i)));
+        let (short, huge) = (path(1), "a".repeat(40_000));
+        assert_eq!(fitting(vec![short.clone(), huge, short.clone()]), [short]);
     }
 
     #[test]

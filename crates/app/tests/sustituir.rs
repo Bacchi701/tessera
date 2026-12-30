@@ -183,7 +183,7 @@ fn sustituir() {
     everything(&through);
 
     assert!(run(replace::PUT).success());
-    let bridge = dir().join("puente-2.exe");
+    let bridge = dir().join("puente-3.exe");
     let ours = value(&bridge.display().to_string(), "taskmgr");
     assert_eq!(debugger(), Some(ours.clone()));
     assert!(replace::state() == State::On && replace::check(HWND::default()));
@@ -202,7 +202,7 @@ fn sustituir() {
     let t = Tessera::start_from(&broken.join("tessera.exe"), DEFAULT);
     windows("");
     until("el de Windows", || find(WINDOWS).is_some());
-    until("sin puentes", || !running("puente-2.exe"));
+    until("sin puentes", || !running("puente-3.exe"));
     gone(WINDOWS);
     drop(t);
     let _ = std::fs::remove_dir_all(broken);

@@ -73,7 +73,7 @@ fn main() {
     // Mientras fuera la carpeta de trabajo, Windows no dejaría borrarla ni sacar el USB en el que está.
     let _ = std::env::set_current_dir(win::windows_dir());
     for what in &windows {
-        if let Err(e) = errands::spawn(errands::explorer(what)) {
+        if let Err(e) = errands::spawn(programs::explorer(what)) {
             log::line(&format!("explorador: no se pudo abrir el de Windows: {e}"));
         }
     }

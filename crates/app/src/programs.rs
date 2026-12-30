@@ -4,7 +4,7 @@
 use std::ffi::{OsStr, c_void};
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use tessera_core::catalog::{Group, is_steam_game};
 use tessera_core::config::{Program, Tools};
 use tessera_core::files::discreet;
 use tessera_core::route;
+use tessera_core::visit::{self, PICK};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE, SetStdHandle};
@@ -22,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, s, w};
 
 use crate::win::{self, wide};
-use crate::{log, openers, replace};
+use crate::{copies, frame, log, openers, replace};
 
 /// Clase de la ventana desde la que se abren los programas: Tessera no la toma por uno.
 pub const OWNER: &str = "TesseraAbrir";
@@ -201,6 +202,8 @@ pub struct Own {
     pub listed: Option<&'static str>,
     /// El que está en la lista donde no hay Tienda, como en Windows Server.
     older: Option<&'static str>,
+    /// Lleva pestañas: abrirlo otra vez lleva a la ventana que haya, si no se pide otra con [`copies::NEW`].
+    pub tabs: bool,
     /// Desde dónde sigue saliendo el de Windows cuando lo reemplaza.
     pub keeps: &'static str,
     /// Su nombre en `[tools]`, y si está encendido.
@@ -216,6 +219,7 @@ pub const TASKS: Own = Own {
     exact: false,
     listed: None,
     older: None,
+    tabs: false,
     keeps: "Con Ctrl+Alt+Supr y con F12 sigue saliendo el de Windows.",
     setting: "task_manager",
     enabled: |t| t.task_manager,
@@ -230,6 +234,7 @@ pub const CALCULATOR: Own = Own {
     exact: true,
     listed: Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
     older: Some(r"System32\win32calc.exe"),
+    tabs: false,
     keeps: "En el menú Inicio de Windows sigue saliendo la de Windows; en el de Tessera, no.",
     setting: "calculator",
     enabled: |t| t.calculator,
@@ -245,15 +250,32 @@ pub const NOTES: Own = Own {
     exact: true,
     listed: Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
     older: None,
+    tabs: true,
     keeps: "",
     setting: "notepad",
     enabled: |t| t.notepad,
 };
 
+/// `explorer.exe` es también el escritorio de Windows y su barra: en su lugar no se pone nada. Lo que cambia
+/// es con qué se abren las carpetas ([`crate::folders`]).
+pub const EXPLORER: Own = Own {
+    key: "folder",
+    exe: "tessera-explorador.exe",
+    name: ("Explorador de archivos", "File Explorer"),
+    windows: &["explorer.exe"],
+    exact: true,
+    listed: Some("Microsoft.Windows.Explorer"),
+    older: None,
+    tabs: true,
+    keeps: "La Papelera, «Este equipo», los comprimidos y los móviles se siguen abriendo con el de Windows.",
+    setting: "explorer",
+    enabled: |t| t.explorer,
+};
+
 /// Los que ocupan su lugar en todo Windows, con el puente.
 pub static OWN: [Own; 2] = [TASKS, CALCULATOR];
 /// Los que lo ocupan en Tessera.
-pub static HERE: [Own; 3] = [TASKS, CALCULATOR, NOTES];
+pub static HERE: [Own; 4] = [TASKS, CALCULATOR, NOTES, EXPLORER];
 
 impl Own {
     pub fn by_key(key: &str) -> Option<&'static Own> {
@@ -354,8 +376,8 @@ impl Extra {
 }
 
 /// Abre uno de los de Tessera, desde un hilo corto para no parar a nadie. Si no se puede,
-/// se cierra con un error o no enseña nada, abre `instead`, que es el de Windows.
-pub fn open_own(exe: PathBuf, args: &'static [&'static str], instead: String) {
+/// se cierra con un error o no enseña nada, se hace `instead`: abrir el de Windows.
+pub fn open_own(exe: PathBuf, args: Vec<String>, instead: impl FnOnce() -> Result<(), String> + Send + 'static) {
     let body = move || {
         let mut c = Command::new(&exe);
         c.args(args);
@@ -386,7 +408,7 @@ pub fn open_own(exe: PathBuf, args: &'static [&'static str], instead: String) {
         };
         if let Some(why) = failed {
             log::line(&format!("{} no se pudo abrir ({why}): va el de Windows", exe.display()));
-            if let Err(e) = open_windows(&instead) {
+            if let Err(e) = instead() {
                 log::line(&e);
             }
         }
@@ -409,10 +431,47 @@ pub fn open_windows(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Enseña algo en el explorador de Windows: una carpeta, o lo que él sepa abrir y no tenga ruta.
+pub fn explorer(what: &str) -> Command {
+    let mut c = Command::new(win::windows_dir().join("explorer.exe"));
+    // Lee las órdenes a su manera: sin comillas, una coma le parte la ruta.
+    c.raw_arg(format!("\"{what}\""));
+    c
+}
+
+/// Lo mismo en el de Tessera, si le toca a él: una carpeta, o la de algo que se quiere ver elegido.
+fn in_tessera(how: How, target: &str, tools: &Tools) -> Option<Command> {
+    let exe = EXPLORER.path().filter(|_| (EXPLORER.enabled)(tools))?;
+    let path = copies::long(PathBuf::from(target)).to_string_lossy().into_owned();
+    let (args, folder) = match how {
+        How::Folder if route::is_whole(&path) => (vec![PICK.into(), path.clone()], route::parent(&path)?),
+        How::Normal if route::is_whole(&path) && Path::new(&path).is_dir() => (vec![path.clone()], path.as_str()),
+        _ => return None,
+    };
+    if visit::is_special(folder, &win::windows_dir().to_string_lossy()) {
+        return None;
+    }
+    let mut c = Command::new(exe);
+    c.args(args);
+    Some(c)
+}
+
 /// Trabajo de ese proceso. Si algo falla, Windows enseña por qué.
 pub fn open_here(how: How, target: &str) -> windows::core::Result<()> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.ok()?;
     let owner = owner()?;
+    if let Some(mut c) = in_tessera(how, target, &frame::settings().tools) {
+        match c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            Ok(mut child) => {
+                hand_over(owner, child.id());
+                if child.try_wait().ok().flatten().is_none_or(|s| s.success()) {
+                    return Ok(());
+                }
+                log::line("el explorador de Tessera no se pudo abrir: va el de Windows");
+            }
+            Err(e) => log::line(&format!("el explorador de Tessera no se pudo abrir ({e}): va el de Windows")),
+        }
+    }
     let verb = match how {
         How::Folder => {
             let file = win::wide(target);
@@ -762,10 +821,16 @@ mod tests {
         }
         assert_eq!(CALCULATOR.original(), windows(r"System32\calc.exe"));
         let off = Tools { task_manager: false, ..Default::default() };
-        assert_eq!(HERE.each_ref().map(|o| (o.enabled)(&off)), [false, true, true]);
+        assert_eq!(HERE.each_ref().map(|o| (o.enabled)(&off)), [false, true, true, true]);
         // El puente no sabe nada del bloc de notas: Windows ya tiene algo puesto en su sitio.
         assert_eq!(OWN.each_ref().map(|o| Own::by_key(o.key).is_some()), [true; 2]);
         assert!(Own::by_key(NOTES.key).is_none());
+        // Ni pone nada en el del Explorador, que es también el escritorio.
+        assert_eq!(
+            [of(&windows("EXPLORER.EXE")), of(r"shell:AppsFolder\Microsoft.Windows.Explorer")],
+            [Some("folder"); 2]
+        );
+        assert!(OWN.iter().all(|o| !o.is_original("", &windows("explorer.exe"))));
     }
 
     /// En una sola prueba, porque hay programas que están en las dos listas y corren a la vez.
