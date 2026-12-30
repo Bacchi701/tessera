@@ -186,9 +186,10 @@ fn is_as_it_was(e: &Aparte, own: &Place) {
     wait(1000);
     let v = are(e, own, "", &ALL);
     assert!(v["note"].is_null(), "{}", v["note"]);
-    // Las capturas de esta prueba también empiezan así, pero son archivos.
-    let nests = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|f| f.path().is_dir());
-    let nests: Vec<_> = nests.map(|f| f.file_name()).filter(|n| n.to_string_lossy().starts_with("tessera-")).collect();
+    // Las de las pruebas llevan una palabra detrás, y las del explorador el número de quien las hace.
+    let is_nest = |n: &str| n.strip_prefix("tessera-").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
+    let all = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|f| f.file_name());
+    let nests: Vec<_> = all.filter(|n| is_nest(&n.to_string_lossy())).collect();
     assert!(nests.is_empty(), "{nests:?}");
 }
 

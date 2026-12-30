@@ -227,6 +227,8 @@ fn cumple_las_metas() {
             std::fs::write(file, vec![b'a'; i % 300]).unwrap();
         }
     }
+    // Sin tarjeta gráfica, un efecto de Windows lo pinta el procesador, y se mediría eso.
+    usual_effects();
     let _ = unsafe { SetCursorPos(2, 2) };
     let back = backdrop();
     calm();
