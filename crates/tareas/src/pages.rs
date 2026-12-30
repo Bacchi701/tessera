@@ -15,13 +15,14 @@ use std::time::{Duration, Instant};
 use tessera_app::frame::{Input, Mods, Program, Waker, Window};
 use tessera_app::surface::Renderer;
 use tessera_app::{clipboard, log, programs};
+use tessera_core::columns::{self, Columns};
 use tessera_core::command::Command;
 use tessera_core::menu::{self, Item};
 use tessera_core::panels::Look;
 use tessera_core::search;
 use tessera_core::services::{self, Order, Service, State};
-use tessera_core::table::{Key, List, Row, Sort, View};
-use tessera_core::tasks::{self, Id, Owner, Process, Session, bytes, percent};
+use tessera_core::table::{Column, Key, List, Row, Sort, View};
+use tessera_core::tasks::{self, Id, Owner, Process, Seen, Session, bytes, percent};
 use tessera_core::tasks_view::{self as view, Act, Button, Meter, Tab, place_of, seen};
 use tessera_core::ui::{HISTORY, Scene};
 use tessera_core::usage::{self, History};
@@ -60,6 +61,10 @@ enum Do {
     Order(Order),
     Disconnect,
     SignOut,
+    /// Pone o quita una columna.
+    Column(Sort),
+    /// Las columnas que hay si no se toca nada.
+    Usual,
     Open(String),
     Web(String),
     Windows,
@@ -79,6 +84,8 @@ pub struct Tasks {
     done: (Sender<Done>, Receiver<Done>),
     cores: u32,
     tab: Tab,
+    /// Las que se ven en Procesos y en Usuarios.
+    columns: Columns,
     /// Por qué columna se ordena cada página, y si de menos a más.
     orders: HashMap<Tab, (Sort, bool)>,
     view: View,
@@ -101,8 +108,10 @@ pub struct Tasks {
     /// Por qué no se puede leer la página.
     trouble: Option<String>,
     ending: Vec<(String, Vec<Id>, Instant)>,
-    /// Sobre qué fila se abrió el menú, y qué ofrece.
-    menu: Option<(Key, Vec<Do>)>,
+    /// Lo que había debajo al apretar el botón derecho.
+    under: Option<Option<Act>>,
+    /// Sobre qué fila se abrió el menú, si es de una, y qué ofrece.
+    menu: Option<(Option<Key>, Vec<Do>)>,
     acts: Vec<Act>,
     /// Iconos ya pedidos.
     asked: HashSet<String>,
@@ -117,18 +126,25 @@ fn image(path: &str) -> u64 {
     h.finish()
 }
 
+/// Si una página se puede ordenar por ahí.
+fn has(t: Tab, sort: Sort, own: &Columns) -> bool {
+    sort == Sort::Name || t.sheet(own).is_some_and(|s| s.columns.iter().any(|c| c.sort == sort))
+}
+
+/// Cómo se ordena una página si nadie dice otra cosa: por lo que más gasta o, si no se ve, por el nombre.
+fn first(t: Tab, own: &Columns) -> (Sort, bool) {
+    let by_name = matches!(t, Tab::Details | Tab::Services) || !has(t, Sort::Cpu, own);
+    if by_name { (Sort::Name, true) } else { (Sort::Cpu, false) }
+}
+
 /// Con qué orden se quedó cada página, si sigue teniendo esa columna.
-fn orders(kept: &Value) -> HashMap<Tab, (Sort, bool)> {
+fn orders(kept: &Value, own: &Columns) -> HashMap<Tab, (Sort, bool)> {
     let of = |t: Tab| {
         let own = &kept["orders"][t.name()];
         let (sort, up) = if t == Tab::Processes { (&kept["sort"], &kept["up"]) } else { (&own[0], &own[1]) };
-        let sort = Sort::named(sort.as_str()?)?;
-        let has = sort == Sort::Name || t.sheet()?.columns.iter().any(|c| c.sort == sort);
-        has.then_some((sort, *up == true))
+        Some((Sort::named(sort.as_str()?)?, *up == true))
     };
-    let first =
-        |t: Tab| if matches!(t, Tab::Details | Tab::Services) { (Sort::Name, true) } else { (Sort::Cpu, false) };
-    Tab::ALL.into_iter().map(|t| (t, of(t).unwrap_or(first(t)))).collect()
+    Tab::ALL.into_iter().map(|t| (t, of(t).filter(|(s, _)| has(t, *s, own)).unwrap_or(first(t, own)))).collect()
 }
 
 /// Por qué no se hizo lo que se pidió a un servicio.
@@ -157,13 +173,16 @@ fn explain(t: Trouble, spanish: bool) -> String {
 
 impl Tasks {
     pub fn new(waker: Waker, kept: Value) -> Tasks {
+        let columns = kept["columns"].as_array().map(|all| Columns::named(all.iter().filter_map(Value::as_str)));
+        let columns = columns.unwrap_or_default();
         let mut out = Tasks {
             waker,
             reader: None,
             done: channel(),
             cores: unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1),
             tab: kept["page"].as_str().and_then(Tab::named).unwrap_or_default(),
-            orders: orders(&kept),
+            orders: orders(&kept, &columns),
+            columns,
             // La de uno mismo sale desplegada.
             view: View { open: HashSet::from([Key::Session(sessions::own())]), ..View::default() },
             now: None,
@@ -179,6 +198,7 @@ impl Tasks {
             doing: None,
             trouble: None,
             ending: vec![],
+            under: None,
             menu: None,
             acts: vec![],
             asked: HashSet::new(),
@@ -219,17 +239,18 @@ impl Tasks {
             (Tab::History, _, Some((h, _))) => usage::list(h, v),
             (tab @ (Tab::Processes | Tab::Users | Tab::Details), Some(s), _) => {
                 let named = |p: &Process| s.names.get(&p.id).cloned().unwrap_or_default();
+                let seen = Seen { now: &s.reading, loads: &s.loads, wins: &s.wins, named: &named, more: &s.more };
                 match tab {
-                    Tab::Users => tasks::users(&s.reading, &s.loads, &s.wins, &named, &self.sessions, v),
+                    Tab::Users => tasks::users(&seen, &self.sessions, &self.columns, v),
                     Tab::Details => {
                         let owner = |p: &Process| match &s.owners {
                             Some(all) => all.get(&p.id).cloned().unwrap_or_default(),
                             // Viene de otra página: enseguida se sabrá.
                             None => Owner { user: "…".into(), bits: "…" },
                         };
-                        tasks::details(&s.reading, &s.loads, &s.wins, &named, &owner, v)
+                        tasks::details(&seen, &owner, v)
                     }
-                    _ => tasks::processes(&s.reading, &s.loads, &s.wins, &named, v),
+                    _ => tasks::processes(&seen, &self.columns, v),
                 }
             }
             _ => List::default(),
@@ -326,13 +347,13 @@ impl Tasks {
             None => return,
         };
         (self.trouble, self.count) = (None, self.count + 1);
-        let live = self.tab.sheet().is_some();
+        let live = self.tab.is_list();
         match news {
             News::Processes(mut s) => {
                 if let Some(all) = s.sessions.take() {
                     self.sessions = all;
                 }
-                self.now = Some(s);
+                self.now = Some(*s);
                 self.follow_ending();
                 if live {
                     self.rebuild(w.busy());
@@ -712,11 +733,78 @@ impl Tasks {
         w.refresh();
     }
 
+    /// El de una fila o el de las columnas, según lo que haya debajo. Con el teclado, el de la fila elegida.
     fn open_menu(&mut self, at: (i32, i32), w: &mut Window) {
-        let Some(r) = self.selected.as_ref().and_then(|k| self.row(k)) else { return };
-        let (items, acts) = menu::numbered(self.choices(r));
-        self.menu = Some((r.key.clone(), acts));
+        let of = match self.under.take() {
+            Some(Some(Act::Row(k) | Act::Fold(k))) => Some(k),
+            Some(None | Some(Act::Sort(_))) => None,
+            None => self.selected.clone(),
+            _ => return,
+        };
+        let Some((items, acts)) = self.offers(of.as_ref(), w) else { return };
+        self.menu = Some((of, acts));
         w.menu(items, at);
+    }
+
+    /// Se suelen cambiar varios seguidos: el menú sigue abierto, y enseña cómo queda.
+    fn keep_menu(&mut self, of: Option<Key>, w: &mut Window) {
+        if let Some((items, acts)) = self.offers(of.as_ref(), w) {
+            self.menu = Some((of, acts));
+            w.keep_menu(items);
+        }
+    }
+
+    /// Lo que lleva el menú de una fila, o el de las columnas.
+    fn offers(&self, of: Option<&Key>, w: &Window) -> Option<(Vec<Item<usize>>, Vec<Do>)> {
+        let mut items = of.map_or(Some(vec![]), |k| self.row(k).map(|r| self.choices(r)))?;
+        if self.is_own() {
+            let columns = self.for_columns(w.room().0);
+            if of.is_none() {
+                items = columns;
+            } else {
+                // Delante de abrir el de Windows, que va siempre al final.
+                let more = Item::more("layout", self.tr("Columnas", "Columns"), columns);
+                items.insert(items.len() - 1, more);
+            }
+        }
+        (!items.is_empty()).then(|| menu::numbered(items))
+    }
+
+    /// Si la página que se ve lleva las columnas que se han elegido.
+    fn is_own(&self) -> bool {
+        matches!(self.tab, Tab::Processes | Tab::Users)
+    }
+
+    /// Las que se pueden ver. De las elegidas que no quepan en una ventana de ese ancho, se dice.
+    fn for_columns(&self, wide: f32) -> Vec<Item<Do>> {
+        let item = |c: &Column| {
+            let mut text = self.tr(c.title.0, c.title.1).to_string();
+            if self.columns.needs(c.sort).is_some_and(|w| w > wide) {
+                text += self.tr("  ·  no cabe", "  ·  no room");
+            }
+            Item::switch("", text, self.columns.has(c.sort), Do::Column(c.sort))
+        };
+        let usual = Item::new("", self.tr("Las de siempre", "The usual ones"), Do::Usual);
+        let end = [Item::line(), usual.only_if(!self.columns.is_usual())];
+        columns::ALL.iter().map(item).chain(end).collect()
+    }
+
+    /// Cambia las que se ven.
+    fn set_columns(&mut self, columns: Columns, w: &mut Window) {
+        self.columns = columns;
+        // Por una que ya no se ve no se ordena.
+        for (tab, order) in &mut self.orders {
+            if !has(*tab, order.0, &self.columns) {
+                *order = first(*tab, &self.columns);
+            }
+        }
+        let before = (self.view.sort, self.view.up);
+        self.sort();
+        self.rebuild(before == (self.view.sort, self.view.up));
+        if let Some(r) = &self.reader {
+            r.show(self.columns.clone());
+        }
+        w.refresh();
     }
 
     /// Lo que se puede hacer con una fila.
@@ -867,6 +955,15 @@ impl Tasks {
         let Some(what) = acts.into_iter().nth(n) else { return };
         let done = match what {
             Do::Windows => return self.windows_own(w),
+            Do::Column(_) | Do::Usual => {
+                let mut columns = Columns::default();
+                if let Do::Column(sort) = what {
+                    columns.clone_from(&self.columns);
+                    columns.turn(sort);
+                }
+                self.set_columns(columns, w);
+                return self.keep_menu(key, w);
+            }
             Do::Open(to) => programs::open(&to),
             Do::Web(text) => programs::open(&search::address(&w.settings().launcher.web, &text)),
             Do::Details(pid) => {
@@ -882,7 +979,7 @@ impl Tasks {
             }
             what => {
                 // Se actúa sobre la fila en la que se abrió, si aún está.
-                let Some(r) = self.row(&key).cloned() else { return };
+                let Some(r) = key.and_then(|k| self.row(&k)).cloned() else { return };
                 match self.act_on(&r, what, w) {
                     Some(done) => done,
                     None => return,
@@ -916,10 +1013,7 @@ impl Tasks {
                 if done.is_err() {
                     return Some(done);
                 }
-                // Se suelen cambiar varios: el menú sigue abierto.
-                let (items, acts) = menu::numbered(self.choices(r));
-                self.menu = Some((k.clone(), acts));
-                w.keep_menu(items);
+                self.keep_menu(Some(k.clone()), w);
             }
             (Do::Order(o), Key::Service(id)) => self.order(id, o, w),
             (Do::Disconnect, Key::Session(id)) => self.leave(*id, false, w),
@@ -991,7 +1085,7 @@ impl Tasks {
                 }
                 return w.refresh();
             }
-            _ if self.tab.sheet().is_none() => return,
+            _ if !self.tab.is_list() => return,
             _ => {}
         }
         let total = self.list.rows.len();
@@ -1051,7 +1145,7 @@ impl Tasks {
 impl Program for Tasks {
     fn draw(&mut self, room: (f32, f32), by: f32, look: &Look, r: &Renderer) -> Scene {
         let spanish = self.view.spanish;
-        let (scene, acts) = match (self.tab, self.tab.sheet()) {
+        let (scene, acts) = match (self.tab, self.tab.sheet(&self.columns)) {
             (tab, Some(sheet)) => {
                 let near = seen(&self.list, room, by);
                 let paths = self.list.rows[near].iter().map(|r| &r.path);
@@ -1107,7 +1201,7 @@ impl Program for Tasks {
         match e {
             Input::Seen(on) => {
                 let (waker, own, cores) = (self.waker, w.hwnd().0 as isize, self.cores);
-                let reader = self.reader.get_or_insert_with(|| Reader::new(waker, own, cores));
+                let reader = self.reader.get_or_insert_with(|| Reader::new(waker, own, cores, self.columns.clone()));
                 if on {
                     self.enter();
                 } else {
@@ -1117,18 +1211,22 @@ impl Program for Tasks {
             Input::Woken => self.news(w),
             Input::Asked(STARTUP) => self.turn(Tab::Startup, w),
             Input::Asked(_) => {}
-            Input::Press { on, .. } => match on.and_then(|c| self.act_of(&c)) {
-                Some(Act::Row(k) | Act::Fold(k)) => {
-                    if let Some(n) = self.list.place(&k) {
-                        self.select(n, w);
+            Input::Press { on, right } => {
+                let on = on.and_then(|c| self.act_of(&c));
+                match &on {
+                    Some(Act::Row(k) | Act::Fold(k)) => {
+                        if let Some(n) = self.list.place(k) {
+                            self.select(n, w);
+                        }
                     }
+                    None if self.selected.is_some() => {
+                        self.selected = None;
+                        w.refresh();
+                    }
+                    _ => {}
                 }
-                None if self.selected.is_some() => {
-                    self.selected = None;
-                    w.refresh();
-                }
-                _ => {}
-            },
+                self.under = right.then_some(on);
+            }
             Input::Click(c) => {
                 if let Some(a) = self.act_of(&c) {
                     self.click(a, w);
@@ -1142,7 +1240,7 @@ impl Program for Tasks {
             Input::Menu(at) => self.open_menu(at, w),
             Input::Chosen(n) => self.chosen(n, w),
             Input::Key(k, m) => self.key(k, m, w),
-            Input::Text(t) if self.tab.sheet().is_some() => self.filter(|f| f.push_str(&t), w),
+            Input::Text(t) if self.tab.is_list() => self.filter(|f| f.push_str(&t), w),
             Input::Text(_) => {}
             Input::Front(_) | Input::Middle(_) | Input::Beside(_) | Input::Drives => {}
             // Son de las ventanas que los piden.
@@ -1153,10 +1251,11 @@ impl Program for Tasks {
     fn keep(&self) -> Value {
         let of = |t: Tab| self.orders.get(&t).copied().unwrap_or_default();
         let (sort, up) = of(Tab::Processes);
-        let others = Tab::ALL.into_iter().filter(|t| *t != Tab::Processes && t.sheet().is_some());
+        let others = Tab::ALL.into_iter().filter(|t| *t != Tab::Processes && t.is_list());
         let orders: serde_json::Map<String, Value> =
             others.map(|t| (t.name().into(), json!([of(t).0.name(), of(t).1]))).collect();
-        json!({ "page": self.tab.name(), "sort": sort.name(), "up": up, "orders": orders })
+        let columns: Vec<&str> = self.columns.names().collect();
+        json!({ "page": self.tab.name(), "sort": sort.name(), "up": up, "orders": orders, "columns": columns })
     }
 
     fn describe(&self, w: &Window) -> Value {
@@ -1183,7 +1282,7 @@ impl Program for Tasks {
         }
         let entry =
             |(n, e): (usize, &Entry)| json!({ "name": e.name, "on": e.state.on, "rect": spot(&Act::Switch(n)) });
-        let heads = self.tab.sheet().map_or(&[][..], |s| s.columns).iter();
+        let heads = self.tab.sheet(&self.columns).map_or(&[][..], |s| s.columns).iter();
         let heads: serde_json::Map<String, Value> =
             heads.map(|c| (c.sort.name().into(), json!(spot(&Act::Sort(c.sort))))).collect();
         let (chosen, button) = (self.selected.as_ref().and_then(|k| self.row(k)), self.button());
@@ -1194,6 +1293,8 @@ impl Program for Tasks {
             "filter": self.view.filter,
             "sort": [self.view.sort.name(), self.view.up],
             "heads": heads,
+            "columns": self.columns.names().collect::<Vec<_>>(),
+            "totals": self.list.totals,
             "note": self.footer(),
             "doing": self.doing,
             "count": self.count,

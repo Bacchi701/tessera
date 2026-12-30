@@ -673,8 +673,18 @@ pub fn plain(path: &str) -> String {
     file.strip_suffix(".exe").unwrap_or(file).into()
 }
 
-/// La descripción que lleva dentro un ejecutable. Lo que la lee no se carga hasta que hace falta.
+/// La descripción que lleva dentro un ejecutable.
 pub fn description(path: &str) -> Option<String> {
+    inside(path, "FileDescription")
+}
+
+/// Quién lo hace.
+pub fn maker(path: &str) -> Option<String> {
+    inside(path, "CompanyName")
+}
+
+/// Uno de los textos que lleva dentro un ejecutable. Lo que los lee no se carga hasta que hace falta.
+fn inside(path: &str, what: &str) -> Option<String> {
     type Size = unsafe extern "system" fn(PCWSTR, *mut u32) -> u32;
     type Read = unsafe extern "system" fn(PCWSTR, u32, u32, *mut c_void) -> BOOL;
     let file = wide(path);
@@ -688,12 +698,12 @@ pub fn description(path: &str) -> Option<String> {
         }
         let mut data = vec![0u64; (size as usize).div_ceil(8)];
         read(file, 0, size, data.as_mut_ptr() as _).ok().ok()?;
-        described(&data)
+        text_of(&data, what)
     }
 }
 
 /// El tamaño de cada cosa lo dice el propio ejecutable: no se lee nada de fuera de `data`.
-fn described(data: &[u64]) -> Option<String> {
+fn text_of(data: &[u64], what: &str) -> Option<String> {
     type Ask = unsafe extern "system" fn(*const c_void, PCWSTR, *mut *mut c_void, *mut u32) -> BOOL;
     let value: Ask = unsafe { win::optional(w!("version.dll"), s!("VerQueryValueW")) }?;
     let all: &[u16] = unsafe { data.align_to() }.1;
@@ -706,7 +716,7 @@ fn described(data: &[u64]) -> Option<String> {
         Some(&there[..there.len().min(len as usize)])
     };
     let [language, page] = *ask(r"\VarFileInfo\Translation")?.first_chunk()?;
-    let text = ask(&format!(r"\StringFileInfo\{language:04x}{page:04x}\FileDescription"))?;
+    let text = ask(&format!(r"\StringFileInfo\{language:04x}{page:04x}\{what}"))?;
     let text = String::from_utf16_lossy(text.split(|c| *c == 0).next()?);
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_string())
@@ -784,7 +794,7 @@ mod tests {
             let (words, _) = all.as_chunks::<4>();
             let words: Vec<u64> = words.iter().map(|w| unsafe { std::mem::transmute(*w) }).collect();
             assert_eq!(end % 4, 0);
-            described(&words[..end / 4])
+            text_of(&words[..end / 4], "FileDescription")
         };
         assert_eq!(of(12).as_deref(), Some("El de música"));
         assert_eq!(of(2).as_deref(), Some("El"));

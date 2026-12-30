@@ -176,7 +176,7 @@ pub fn list(h: &History, v: &View) -> List {
     }
     let sum = |of: fn(&Program) -> u64| all.iter().map(of).sum::<u64>();
     let totals = vec![clock(sum(|p| p.cpu_ms)), of_net(sum(|p| p.net)), bytes(sum(|p| p.notices), v.spanish)];
-    List { rows: ordered(rows, &SHEET, v), totals, ..List::default() }
+    List { rows: ordered(rows, SHEET.columns, v), totals, ..List::default() }
 }
 
 #[cfg(test)]

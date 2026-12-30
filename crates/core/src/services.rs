@@ -153,7 +153,7 @@ pub fn list(all: &[Service], v: &View) -> List {
         ..Row::new(Key::Service(s.id.clone()), if s.name.is_empty() { &s.id } else { &s.name })
     };
     let rows = all.iter().filter(|s| found(s)).map(|s| (row(s), vec![])).collect();
-    List { rows: ordered(rows, &SHEET, v), ..List::default() }
+    List { rows: ordered(rows, SHEET.columns, v), ..List::default() }
 }
 
 #[cfg(test)]

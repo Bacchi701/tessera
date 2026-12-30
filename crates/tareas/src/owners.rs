@@ -250,7 +250,7 @@ mod tests {
         // El mismo, como si llevara abierto mucho tiempo.
         let old = Process { id: Id { born: 1, ..p.id }, ..p.clone() };
         let (new, old_id) = (p.id, old.id);
-        let r = Reading { at_ms: 0, all: vec![p, old] };
+        let r = Reading { all: vec![p, old], ..Reading::default() };
         let mut owners = Owners::default();
         let mut of = || {
             let all = owners.of(&r, &HashMap::new());

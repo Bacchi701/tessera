@@ -145,11 +145,15 @@ pub fn set_affinity(id: Id, mask: usize) -> Result<(), String> {
 
 /// Si está en modo de eficiencia. Nada si no se deja preguntar.
 pub fn efficiency(id: Id) -> Option<bool> {
-    let h = open(id, PROCESS_QUERY_INFORMATION).ok()?;
+    is_thrifty(*open(id, PROCESS_QUERY_LIMITED_INFORMATION).ok()?)
+}
+
+/// Si lo está uno abierto.
+pub fn is_thrifty(p: HANDLE) -> Option<bool> {
     let mut s =
         PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ..Default::default() };
     let size = size_of_val(&s) as u32;
-    unsafe { GetProcessInformation(*h, ProcessPowerThrottling, &mut s as *mut _ as _, size) }.ok()?;
+    unsafe { GetProcessInformation(p, ProcessPowerThrottling, &mut s as *mut _ as _, size) }.ok()?;
     Some(s.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0)
 }
 

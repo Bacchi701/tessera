@@ -54,6 +54,27 @@ pub fn counts() -> Option<Counts> {
     Some(Counts { ms: unsafe { GetTickCount64() }, idle: ticks(idle), total: ticks(kernel) + ticks(user) })
 }
 
+/// Los bytes que han bajado y subido por la red del equipo desde que se encendió.
+pub fn network() -> Option<(u64, u64)> {
+    let (mut down, mut up) = (0, 0);
+    unsafe {
+        let mut table = std::ptr::null_mut();
+        if GetIfTable2(&mut table).is_err() || table.is_null() {
+            return None;
+        }
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        for r in rows {
+            // Bit 0: adaptador físico. Los filtros virtuales repiten el tráfico.
+            if r.OperStatus == IfOperStatusUp && r.InterfaceAndOperStatusFlags._bitfield & 1 != 0 {
+                down += r.InOctets;
+                up += r.OutOctets;
+            }
+        }
+        FreeMibTable(table as *const _);
+    }
+    Some((down, up))
+}
+
 /// Un volumen como lo leen la barra y los widgets: negativo si está silenciado.
 pub fn shown(l: Level) -> f32 {
     if l.muted { -1.0 } else { l.at }
@@ -126,22 +147,7 @@ impl Sampler {
     }
 
     fn net(&mut self, s: &mut Snapshot) {
-        let (mut down, mut up) = (0u64, 0u64);
-        unsafe {
-            let mut table = std::ptr::null_mut();
-            if GetIfTable2(&mut table).is_err() || table.is_null() {
-                return;
-            }
-            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
-            for r in rows {
-                // Bit 0: adaptador físico. Los filtros virtuales repiten el tráfico.
-                if r.OperStatus == IfOperStatusUp && r.InterfaceAndOperStatusFlags._bitfield & 1 != 0 {
-                    down += r.InOctets;
-                    up += r.OutOctets;
-                }
-            }
-            FreeMibTable(table as *const _);
-        }
+        let Some((down, up)) = network() else { return };
         let at = Instant::now();
         if let Some((t0, d0, u0)) = self.net.replace((at, down, up)) {
             let dt = at.duration_since(t0).as_secs_f64();

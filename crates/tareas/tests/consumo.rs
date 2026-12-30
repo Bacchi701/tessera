@@ -95,6 +95,15 @@ fn cumple_las_metas() {
     println!("minimizado, {} lecturas: {away}", count() - before);
     println!("desde abrir hasta la lista, {first} ms; hasta la primera cifra, {second} ms");
     let read = count() - before;
+    drop(t);
+    // Con todas las columnas puestas, que es lo más que llega a mirar.
+    let every =
+        r#"{"own":{"columns":["state","maker","pid","file","line","cpu","memory","disk","network","gpu","engine"]}}"#;
+    let start = Instant::now();
+    let t = Tareas::start_after(DEFAULT, every);
+    let third = start.elapsed().as_millis();
+    let every = over_of(t.child.id(), 30.0);
+    println!("con todas las columnas, {every}; hasta la primera cifra, {third} ms");
     let _ = noise.kill();
     let _ = noise.wait();
     assert_eq!(read, 0, "lee aunque no se vea");
@@ -104,10 +113,11 @@ fn cumple_las_metas() {
     assert!(all(&list) < all(&theirs) && list.ram < theirs.ram, "{list:?} frente a {theirs:?}");
     assert!(list.ram < 12.0 && meters.ram < 15.0, "{list:?} {meters:?}");
     assert!(list.own < 3.0 && meters.own < 5.0 && away.own < 0.1, "{list:?} {meters:?} {away:?}");
+    assert!(all(&every) < all(&theirs) && every.own < 3.0 && every.ram < 20.0, "{every:?} frente a {theirs:?}");
     // Ninguna gasta más que la lista de siempre del de Windows.
     for (name, c) in &pages {
         assert!(all(c) < all(&theirs) && c.own < 3.0 && c.ram < 15.0, "{name}: {c:?} frente a {theirs:?}");
     }
     // La cifra espera a que lo que cuesta abrirlo ya no cuente.
-    assert!(first < 500 && second < 1500, "{first} ms, {second} ms");
+    assert!(first < 500 && second < 1500 && third < 1500, "{first} ms, {second} ms, {third} ms");
 }

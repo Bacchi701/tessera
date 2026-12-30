@@ -33,29 +33,43 @@ pub enum Sort {
     Memory,
     Disk,
     Network,
+    Gpu,
+    /// El motor de la tarjeta gráfica que más se usa.
+    Engine,
     Notices,
     Pid,
     State,
     User,
     Bits,
     About,
+    /// Quién hace el programa.
+    Maker,
+    /// Su archivo.
+    File,
+    /// Con qué orden se abrió.
+    Line,
     Service,
     Group,
 }
 
 impl Sort {
-    const NAMES: [(Sort, &str); 13] = [
+    const NAMES: [(Sort, &str); 18] = [
         (Sort::Name, "name"),
         (Sort::Cpu, "cpu"),
         (Sort::Memory, "memory"),
         (Sort::Disk, "disk"),
         (Sort::Network, "network"),
+        (Sort::Gpu, "gpu"),
+        (Sort::Engine, "engine"),
         (Sort::Notices, "notices"),
         (Sort::Pid, "pid"),
         (Sort::State, "state"),
         (Sort::User, "user"),
         (Sort::Bits, "bits"),
         (Sort::About, "about"),
+        (Sort::Maker, "maker"),
+        (Sort::File, "file"),
+        (Sort::Line, "line"),
         (Sort::Service, "service"),
         (Sort::Group, "group"),
     ];
@@ -72,7 +86,7 @@ impl Sort {
     /// Hacia dónde se ordena la primera vez: el texto, de la A a la Z; lo que se gasta, de más a
     /// menos.
     pub fn starts_up(self) -> bool {
-        !matches!(self, Sort::Cpu | Sort::Memory | Sort::Disk | Sort::Network | Sort::Notices)
+        !matches!(self, Sort::Cpu | Sort::Memory | Sort::Disk | Sort::Network | Sort::Gpu | Sort::Notices)
     }
 }
 
@@ -91,15 +105,15 @@ pub struct Column {
 
 /// Las columnas de una página.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Sheet {
+pub struct Sheet<'a> {
     /// Qué se lee encima del nombre.
     pub name: (&'static str, &'static str),
-    pub columns: &'static [Column],
+    pub columns: &'a [Column],
     /// Qué se lee en el filtro cuando está vacío.
     pub hint: (&'static str, &'static str),
 }
 
-impl Sheet {
+impl Sheet<'_> {
     /// Las que caben en una ventana de ese ancho, y qué celda es la de cada una.
     pub fn shown(&self, width: f32) -> Vec<(usize, Column)> {
         self.columns.iter().copied().enumerate().filter(|(_, c)| width >= c.from).collect()
@@ -197,8 +211,8 @@ impl List {
 }
 
 /// Pone en orden unas filas, cada una con las que lleva dentro, y las deja seguidas.
-pub fn ordered(mut groups: Vec<(Row, Vec<Row>)>, sheet: &Sheet, v: &View) -> Vec<Row> {
-    let at = sheet.columns.iter().position(|c| c.sort == v.sort);
+pub fn ordered(mut groups: Vec<(Row, Vec<Row>)>, columns: &[Column], v: &View) -> Vec<Row> {
+    let at = columns.iter().position(|c| c.sort == v.sort);
     let held: Option<HashMap<&Key, usize>> =
         v.held.as_ref().map(|h| h.iter().enumerate().map(|(i, k)| (k, i)).collect());
     let place = |r: &Row| {
@@ -223,6 +237,7 @@ pub fn ordered(mut groups: Vec<(Row, Vec<Row>)>, sheet: &Sheet, v: &View) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::columns::tests::every;
     use crate::tasks_view::Tab;
 
     const fn column(sort: Sort, from: f32) -> Column {
@@ -247,7 +262,7 @@ mod tests {
     fn sorted(sort: Sort, up: bool) -> String {
         let all = [row("beta", 9, "Zeta"), row("Alfa", 100, "ámbar"), row("gama", 9, "Barco")];
         let v = View { sort, up, ..View::default() };
-        names(&ordered(all.into_iter().map(|r| (r, vec![])).collect(), &SHEET, &v))
+        names(&ordered(all.into_iter().map(|r| (r, vec![])).collect(), SHEET.columns, &v))
     }
 
     #[test]
@@ -273,7 +288,7 @@ mod tests {
             (row("dos", 2, ""), vec![row("d1", 3, "")]),
         ];
         let v = View { sort: Sort::Pid, ..View::default() };
-        assert_eq!(names(&ordered(groups, &SHEET, &v)), "dos d1 uno u2 u1");
+        assert_eq!(names(&ordered(groups, SHEET.columns, &v)), "dos d1 uno u2 u1");
     }
 
     #[test]
@@ -281,13 +296,14 @@ mod tests {
         let all = ["a", "b", "c", "d"].map(|n| (row(n, 0, ""), vec![]));
         let held = Some(["d", "b", "z"].map(|n| Key::Service(n.into())).into());
         // Lo nuevo, detrás.
-        assert_eq!(names(&ordered(all.into(), &SHEET, &View { held, ..View::default() })), "d b a c");
+        assert_eq!(names(&ordered(all.into(), SHEET.columns, &View { held, ..View::default() })), "d b a c");
     }
 
     #[test]
     fn se_recuerda_por_que_se_ordena() {
+        let every = every();
         for tab in Tab::ALL {
-            for c in tab.sheet().map_or(&[][..], |s| s.columns) {
+            for c in tab.sheet(&every).map_or(&[][..], |s| s.columns) {
                 assert!(!c.sort.name().is_empty() && Sort::named(c.sort.name()) == Some(c.sort), "{c:?}");
                 // Las cifras de lo que gasta, de más a menos. El número de proceso no es un gasto.
                 assert_eq!(c.sort.starts_up(), !c.figure || c.sort == Sort::Pid, "{c:?}");

@@ -149,7 +149,7 @@ fn values(c: Option<PDH_HCOUNTER>) -> Vec<(String, f64)> {
 }
 
 /// Las tarjetas que Windows tiene apuntadas, sin cargar DXGI: su número y su nombre.
-fn card_names() -> Vec<(u64, String)> {
+pub fn card_names() -> Vec<(u64, String)> {
     const KEY: &str = r"SOFTWARE\Microsoft\DirectX";
     let mut out = vec![];
     unsafe {
