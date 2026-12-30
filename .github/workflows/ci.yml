@@ -27,6 +27,7 @@ jobs:
       disco: ${{ steps.toca.outputs.disco }}
       calculadora: ${{ steps.toca.outputs.calculadora }}
       notas: ${{ steps.toca.outputs.notas }}
+      explorador: ${{ steps.toca.outputs.explorador }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,7 +44,7 @@ jobs:
           ANTES: ${{ github.event.before }}
           AHORA: ${{ github.event.after }}
         run: |
-          partes='tessera tareas fotos disco calculadora notas'
+          partes='tessera tareas fotos disco calculadora notas explorador'
           tocan=$partes
           if [ "$BORRADOR" = true ] && cambios=$(git diff --name-only "$ANTES" "$AHORA"); then
             codigo=$(grep -vE '^(docs/|README\.md$|LICENCIAS\.txt$)' <<< "$cambios" || true)
@@ -57,6 +58,9 @@ jobs:
             # `page.rs` y `shelf.rs` los usan las letras de todos.
             elif solo 'notas/|core/src/(notes\w*|pad|text|writer|find|seek|strip|docs|codec|paper|spell)\.rs$'; then
               tocan=notas
+            # `route.rs`, `deeds.rs`, `visit.rs` y `album.rs` los usan más programas.
+            elif solo 'explorador/|core/src/(browse\w*|tab|folder|pick|spread|dive|jumps|loose)\.rs$'; then
+              tocan=explorador
             fi
           fi
           for parte in $partes; do
@@ -68,7 +72,7 @@ jobs:
     needs: nucleo
     if: contains(join(needs.nucleo.outputs.*, ' '), 'si')
     runs-on: windows-2025
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -104,6 +108,11 @@ jobs:
         run: cargo test --locked --release -p tessera-notas --no-fail-fast -- --nocapture
         env:
           RUST_BACKTRACE: 1
+      - name: Pruebas del explorador de archivos
+        if: ${{ !cancelled() && steps.compilar.outcome == 'success' && needs.nucleo.outputs.explorador == 'si' }}
+        run: cargo test --locked --release -p tessera-explorador --no-fail-fast -- --nocapture
+        env:
+          RUST_BACKTRACE: 1
       - name: Pruebas en el escritorio
         if: ${{ !cancelled() && steps.compilar.outcome == 'success' && needs.nucleo.outputs.tessera == 'si' }}
         run: cargo test --locked --release -p tessera --no-fail-fast -- --nocapture
@@ -123,4 +132,5 @@ jobs:
             target/release/tessera-disco.exe
             target/release/tessera-calculadora.exe
             target/release/tessera-notas.exe
+            target/release/tessera-explorador.exe
           if-no-files-found: warn
