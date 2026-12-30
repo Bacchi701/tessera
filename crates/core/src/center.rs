@@ -17,6 +17,9 @@ use crate::ui::Scene;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
 
 /// Un botón. En la configuración se escribe con su nombre en inglés.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -384,6 +387,95 @@ impl Cover {
             return None;
         }
         self.dots.as_bytes().as_chunks().0.iter().map(byte).collect()
+    }
+}
+
+/// Las veces seguidas que se intenta algo que falla, y lo que se espera tras la primera: tras cada una, el doble.
+const TRIES: u32 = 5;
+const SOON: Duration = Duration::from_millis(100);
+
+/// Lo que ya se ha contado de lo que suena. La carátula cuesta más que todo lo demás, y solo se abre cuando puede
+/// ser otra o cuando falta: puede llegar más tarde que el título.
+pub struct Sleeve {
+    turned: Arc<AtomicBool>,
+    /// De qué es la última que se ha contado, y las veces que queda por intentar abrirla.
+    song: Option<[String; 3]>,
+    left: u32,
+    /// Las veces seguidas que no se ha podido saber lo que suena.
+    failed: u32,
+}
+
+impl Default for Sleeve {
+    fn default() -> Self {
+        Self { turned: Arc::new(AtomicBool::new(true)), song: None, left: 0, failed: 0 }
+    }
+}
+
+impl Sleeve {
+    /// Donde se apunta que el programa ha dicho que suena otra cosa.
+    pub fn turned(&self) -> Arc<AtomicBool> {
+        self.turned.clone()
+    }
+
+    /// Lee lo que suena con `read` y lo cuenta; y si hace falta, abre su carátula con `open`. Da por qué falla lo que
+    /// ya no se va a volver a intentar.
+    pub fn look<T, E>(
+        &mut self,
+        read: impl FnOnce() -> Result<Option<(Playing, Option<T>)>, E>,
+        open: impl FnOnce(T) -> Result<Cover, E>,
+        say: &mut dyn FnMut(Tell),
+    ) -> Option<E> {
+        // Antes de leer: de lo que cambie mientras se lee hay que ocuparse la próxima vez.
+        let turned = self.turned.swap(false, Relaxed);
+        let now = match read() {
+            Ok(now) => now,
+            // No por eso ha dejado de sonar: mientras quede alguna vez, sigue lo de antes.
+            Err(e) => {
+                if turned {
+                    self.turned.store(true, Relaxed);
+                }
+                let is_last = self.failed + 1 == TRIES;
+                self.failed = TRIES.min(self.failed + 1);
+                if self.failed == TRIES {
+                    (self.song, self.left) = (None, 0);
+                    say(Tell::Playing(None));
+                    say(Tell::Cover(None));
+                }
+                return is_last.then_some(e);
+            }
+        };
+        self.failed = 0;
+        let (playing, picture) = now.unzip();
+        let song = playing.as_ref().map(|p| [&p.title, &p.artist, &p.name].map(String::clone));
+        let picture = picture.flatten();
+        say(Tell::Playing(playing));
+        if turned || song != self.song {
+            (self.song, self.left) = (song, TRIES);
+        } else if self.left == 0 || picture.is_none() {
+            return None;
+        }
+        let Some(picture) = picture else {
+            say(Tell::Cover(None));
+            return None;
+        };
+        self.left -= 1;
+        match open(picture) {
+            Ok(cover) => {
+                self.left = 0;
+                say(Tell::Cover(Some(cover)));
+                None
+            }
+            Err(e) => {
+                say(Tell::Cover(None));
+                (self.left == 0).then_some(e)
+            }
+        }
+    }
+
+    /// Dentro de cuánto hay que volver a mirar aunque nadie avise, si algo ha fallado.
+    pub fn again(&self) -> Option<Duration> {
+        let tried = if self.failed > 0 { self.failed } else { TRIES - self.left };
+        (1..TRIES).contains(&tried).then(|| SOON * 2u32.pow(tried - 1))
     }
 }
 
@@ -1327,6 +1419,147 @@ pub(crate) mod tests {
         // Ajustar el volumen quita el silencio: el orden entre los dos cuenta.
         let both = [Ask::Level(Who::Mic, 4.0), Ask::Hush(Who::Mic, true)];
         assert_eq!(latest(both.to_vec()), both);
+    }
+
+    /// Lo que suena, de mentira: el título y el número de su carátula. Las que pasan de 90 no se dejan abrir.
+    #[derive(Default)]
+    struct Disc {
+        sleeve: Sleeve,
+        opened: usize,
+        /// Lo que ha dado por perdido la última vez.
+        lost: Option<&'static str>,
+    }
+
+    type Now<'a> = Option<(&'a str, Option<u32>)>;
+
+    impl Disc {
+        /// El programa dice que suena otra cosa.
+        fn turn(&self) {
+            self.sleeve.turned().store(true, Relaxed);
+        }
+
+        /// Lo que cuenta: el título, y detrás la carátula si dice algo de ella.
+        fn look(&mut self, now: Now) -> String {
+            self.look_and(Ok(now), |_| {})
+        }
+
+        /// Windows no contesta.
+        fn fails(&mut self) -> String {
+            self.look_and(Err("no contesta"), |_| {})
+        }
+
+        /// Cuándo hay que volver a mirar, en milésimas.
+        fn again(&self) -> Option<u128> {
+            self.sleeve.again().map(|t| t.as_millis())
+        }
+
+        /// Lo mismo, y `f` pasa después de leer y antes de contarlo.
+        fn look_and(&mut self, now: Result<Now, &'static str>, f: impl FnOnce(&AtomicBool)) -> String {
+            let (mut said, turned) = (String::new(), self.sleeve.turned());
+            let read = || {
+                f(&turned);
+                let song = |title: &str| Playing { title: title.into(), ..Default::default() };
+                now.map(|n| n.map(|(title, picture)| (song(title), picture)))
+            };
+            let open = |side| {
+                self.opened += 1;
+                if side <= 90 { Ok(Cover { side, ..Default::default() }) } else { Err("no se abre") }
+            };
+            self.lost = self.sleeve.look(read, open, &mut |t| match t {
+                Tell::Playing(p) => said += &p.map_or("-".into(), |p| p.title),
+                Tell::Cover(c) => said += &c.map_or(" -".into(), |c| format!(" {}", c.side)),
+                t => panic!("{t:?}"),
+            });
+            said
+        }
+    }
+
+    #[test]
+    fn la_caratula_solo_se_abre_cuando_puede_ser_otra() {
+        let mut d = Disc::default();
+        assert_eq!(d.look(None), "- -", "al empezar no se sabe ni que no hay");
+        assert_eq!((d.look(None).as_str(), d.again()), ("-", None));
+        let one = Some(("Una", Some(1)));
+        assert_eq!([d.look(one), d.look(one)], ["Una 1", "Una"]);
+        assert_eq!(d.again(), None);
+        assert_eq!([d.look(Some(("Otra", None))), d.look(Some(("Otra", None)))], ["Otra -", "Otra"]);
+        assert_eq!(d.again(), None, "la que no tiene no falta");
+        // La misma canción con otra imagen: avisa el programa.
+        let changed = Some(("Una", Some(2)));
+        assert_eq!([d.look(one), d.look(changed)], ["Una 1", "Una"]);
+        d.turn();
+        assert_eq!([d.look(changed), d.look(changed), d.look(None)], ["Una 2", "Una", "- -"]);
+        assert_eq!(d.opened, 3);
+    }
+
+    /// Los navegadores dicen primero el título, y la carátula un instante después: puede ser justo entonces.
+    #[test]
+    fn la_caratula_que_llega_mientras_se_mira() {
+        let mut d = Disc::default();
+        d.look(None);
+        let turn = |turned: &AtomicBool| turned.store(true, Relaxed);
+        assert_eq!(d.look_and(Ok(Some(("Una", None))), turn), "Una -");
+        assert_eq!(d.look(Some(("Una", Some(1)))), "Una 1");
+        // O seguir un momento la de antes.
+        assert_eq!(d.look_and(Ok(Some(("Otra", Some(1)))), turn), "Otra 1");
+        assert_eq!(d.look(Some(("Otra", Some(2)))), "Otra 2");
+    }
+
+    #[test]
+    fn la_caratula_que_falta_se_vuelve_a_buscar() {
+        let mut d = Disc::default();
+        d.look(None);
+        // Aunque nadie avise de que ya está.
+        assert_eq!([d.look(Some(("Una", None))), d.look(Some(("Una", Some(1))))], ["Una -", "Una 1"]);
+        // La que no se deja abrir, unas cuantas veces, cada vez más tarde; y no más hasta que cambie algo.
+        let broken = Some(("Rota", Some(91)));
+        d.opened = 0;
+        for again in [Some(100), Some(200), Some(400), Some(800), None] {
+            assert_eq!((d.look(broken).as_str(), d.again()), ("Rota -", again));
+            assert_eq!(d.lost, again.is_none().then_some("no se abre"), "se dice una vez, cuando ya no hay más");
+        }
+        assert_eq!((d.look(broken).as_str(), d.opened, d.again(), d.lost), ("Rota", 5, None, None));
+        d.turn();
+        assert_eq!((d.look(broken).as_str(), d.again()), ("Rota -", Some(100)));
+        assert_eq!((d.look(Some(("Rota", Some(3)))).as_str(), d.again()), ("Rota 3", None));
+    }
+
+    /// Windows puede no contestar a la primera, y no por eso ha dejado de sonar.
+    #[test]
+    fn lo_que_suena_y_no_se_puede_leer() {
+        let (mut d, one) = (Disc::default(), Some(("Una", Some(1))));
+        assert_eq!((d.again(), d.fails().as_str(), d.again()), (None, "", Some(100)), "tampoco al empezar");
+        assert_eq!((d.look(one).as_str(), d.fails().as_str(), d.again()), ("Una 1", "", Some(100)));
+        assert_eq!((d.look(one).as_str(), d.again(), d.opened), ("Una", None, 1), "la carátula era la misma");
+        // Si justo entonces había cambiado, no se olvida.
+        d.turn();
+        assert_eq!((d.fails(), d.look(Some(("Una", Some(2))))), (String::new(), "Una 2".into()));
+        // Si sigue sin contestar se da por callado, y se dice una vez; pero se sigue mirando.
+        for again in [Some(100), Some(200), Some(400), Some(800)] {
+            assert_eq!((d.fails().as_str(), d.again(), d.lost), ("", again, None));
+        }
+        assert_eq!((d.fails().as_str(), d.again(), d.lost), ("- -", None, Some("no contesta")));
+        assert_eq!((d.fails().as_str(), d.again(), d.lost), ("- -", None, None));
+        assert_eq!((d.look(Some(("Una", Some(2)))).as_str(), d.again()), ("Una 2", None));
+        // Y vuelve a haber las mismas veces.
+        assert_eq!((d.fails().as_str(), d.again()), ("", Some(100)));
+    }
+
+    /// Una carátula que no se abre no quita que se vuelva a preguntar por lo que suena.
+    #[test]
+    fn sin_caratula_y_sin_que_conteste() {
+        let (mut d, broken) = (Disc::default(), Some(("Rota", Some(91))));
+        assert_eq!([d.look(broken), d.look(broken), d.fails()], ["Rota -", "Rota -", ""]);
+        assert_eq!(d.again(), Some(100));
+        assert_eq!((d.look(broken).as_str(), d.again()), ("Rota -", Some(400)), "sigue por donde iba");
+        (0..3).for_each(|_| _ = d.look(broken));
+        assert_eq!((d.fails().as_str(), d.again()), ("", Some(100)));
+        assert_eq!((d.look(broken).as_str(), d.again()), ("Rota", None));
+        // La que se estaba intentando abrir se olvida al darlo todo por perdido.
+        d.turn();
+        d.look(broken);
+        (0..5).for_each(|_| _ = d.fails());
+        assert_eq!((d.look(None).as_str(), d.again()), ("-", None));
     }
 
     #[test]
