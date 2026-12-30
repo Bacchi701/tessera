@@ -67,7 +67,11 @@ impl Browse {
     }
 
     /// El texto que se ve, si es uno y tiene algo escrito.
-    pub fn sheet(&mut self) -> Option<&mut Pad> {
+    pub fn sheet(&self) -> Option<&Pad> {
+        self.peek.as_ref()?.sheet.as_deref()
+    }
+
+    pub(crate) fn sheet_mut(&mut self) -> Option<&mut Pad> {
         self.peek.as_mut()?.sheet.as_deref_mut()
     }
 
@@ -261,7 +265,7 @@ impl Browse {
 
     fn move_peek(&mut self, by: f32, seconds: f32, kit: &Kit) -> bool {
         self.fit(kit);
-        let Some(pad) = self.sheet() else { return false };
+        let Some(pad) = self.sheet_mut() else { return false };
         let moves = pad.view(kit.page).bar().is_some();
         if moves {
             pad.wheel(by, kit.now, kit.seconds(seconds));
@@ -533,13 +537,15 @@ mod tests {
     #[test]
     fn donde_no_se_mira() {
         let mut d = Desk::new(r"C:\uno", "a");
-        d.put(r"C:\uno\nube", Thing { bits: AWAY, ..Thing::default() });
+        for (name, is_folder, bits) in [("lejos", true, 0x4_0000), ("nube", false, 0x40_0000)] {
+            d.put(&route::join(r"C:\uno", name), Thing { is_folder, bits, ..Thing::default() });
+        }
         d.put(r"C:\uno\raro.", Thing { odd: true, ..Thing::default() });
         d.arrive();
-        d.keys("home space");
+        d.keys("home down space");
         assert_eq!((d.peeks(), d.b.seen_inside()), (vec![glance(r"C:\uno\a")], None));
-        for name in ["nube", "raro."] {
-            d.key("down");
+        for (key, name) in [("down", "nube"), ("down", "raro."), ("home", "lejos")] {
+            d.key(key);
             d.wait(1.0);
             assert_eq!((d.peeks(), seen(&d), d.b.seen_inside()), (vec![None], name, Some(&Inside::Nothing)));
         }

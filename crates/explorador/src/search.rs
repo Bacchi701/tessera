@@ -40,7 +40,7 @@ pub fn run(ask: &Search, names: &Names, spanish: bool, stop: impl Fn() -> bool, 
 
 /// No se entra en los accesos que llevan a otro sitio, que pueden dar vueltas sin fin, ni en lo que está solo en la nube,
 /// que se bajaría.
-fn is_shut(f: &WIN32_FIND_DATAW) -> bool {
+pub fn is_shut(f: &WIN32_FIND_DATAW) -> bool {
     let is = |what: FILE_FLAGS_AND_ATTRIBUTES| f.dwFileAttributes & what.0 != 0;
     is(FILE_ATTRIBUTE_RECALL_ON_OPEN) || is(FILE_ATTRIBUTE_REPARSE_POINT) && f.dwReserved0 & ELSEWHERE != 0
 }

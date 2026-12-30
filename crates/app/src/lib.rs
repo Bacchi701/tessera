@@ -36,6 +36,7 @@ pub mod letters;
 pub mod log;
 pub mod notify;
 pub mod openers;
+pub mod pages;
 pub mod paths;
 pub mod programs;
 pub mod progress;

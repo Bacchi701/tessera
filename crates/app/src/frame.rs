@@ -87,6 +87,8 @@ const GLIDE: f32 = 0.24;
 const BUSY: Duration = Duration::from_secs(2);
 /// Cada cuánto se mira si ya se puede acabar, en milisegundos, si no llega ningún aviso: [`stay_while`].
 const CHECK: u32 = 250;
+/// Lo que lleva una tecla que ya estaba apretada.
+const HELD: isize = 1 << 30;
 
 /// La otra copia abierta no contesta.
 pub const STUCK: i32 = 2;
@@ -1666,6 +1668,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 QUEUE.with(|q| q.borrow_mut().push_back((h.0 as isize, WM_HANDED, 0, 0)));
                 return LRESULT(1);
             }
+            // La barra espaciadora hace una sola cosa aunque se deje apretada. Lo que se escribe sí se repite.
+            WM_KEYDOWN if wp.0 as u16 == VK_SPACE.0 && lp.0 & HELD != 0 => return out,
             // Alt con una tecla lo atiende el programa: que Windows no pite. Con el espacio saca el menú
             // de la ventana.
             WM_SYSCHAR if wp.0 as u16 != VK_SPACE.0 => {}

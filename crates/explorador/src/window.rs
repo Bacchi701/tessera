@@ -20,6 +20,7 @@ use tessera_app::{clipboard, log, paths, region, win};
 use tessera_core::browse::{Art, Ask, Browse, Focus, Here, Kit, Picture, Piece};
 use tessera_core::browse_hand::Hover;
 use tessera_core::browse_menu::{Act, Menu};
+use tessera_core::browse_peek_view;
 use tessera_core::browse_prefs::{COLUMNS, Prefs};
 use tessera_core::browse_view;
 use tessera_core::command::Command;
@@ -30,6 +31,7 @@ use tessera_core::geom::Rect;
 use tessera_core::menu::{self, Item};
 use tessera_core::panels::Look;
 use tessera_core::tab::{Place, Tab};
+use tessera_core::text::Text;
 use tessera_core::ui::{RectF, Scene};
 use tessera_core::visit::{self, Visit};
 use windows::Win32::System::Threading::INFINITE;
@@ -163,8 +165,8 @@ fn with<T>(
     art: &dyn Art,
     f: impl FnOnce(&mut Browse, &Kit) -> T,
 ) -> T {
-    let font = browse_view::field_font(look);
-    let field = r.setter(&font, m.scale);
+    let (font, own) = (browse_view::field_font(look), browse_peek_view::page_font());
+    let (field, page) = (r.setter(&font, m.scale), r.setter(&own, m.scale));
     let local = |at| region::local(at).unwrap_or_default();
     let date = |at, day: bool| match region::at(at) {
         Some([hour, date]) if day => format!("{date} {hour}"),
@@ -173,6 +175,7 @@ fn with<T>(
     };
     let kit = Kit {
         field: &field,
+        page: &page,
         measure: r,
         look,
         art,
@@ -382,6 +385,7 @@ impl Desk {
                     self.known.insert(ext);
                     self.is_late = true;
                 }
+                News::Peek(turn, got) => self.b.peeked(turn, got),
             }
         }
         while let Some(done) = self.errands.done() {
@@ -572,7 +576,7 @@ impl Desk {
             }
             Ask::Menu(m) => self.menu(m, w),
             Ask::OpenWith(paths, app) => self.errands.shell(Task::With { paths, app }, w.hwnd()),
-            Ask::Peek(_) => {}
+            Ask::Peek(what) => self.reader.peek(what),
             Ask::Properties(paths) => self.errands.shell(Task::Properties(paths), w.hwnd()),
             Ask::Share { paths, title } => self.errands.shell(Task::Share { paths, title }, w.hwnd()),
             Ask::Forget { paths, stars } => {
@@ -969,6 +973,9 @@ impl Program for Desk {
         let field = |f| b.pad(f).map(|p| p.writer.text()).map(|t| t.read(0..t.len()).into_owned());
         let focus = if let Focus::Field(f) = b.focus { field(f) } else { None };
         let ([images, photos, missing], maker) = self.pictures.tally();
+        let start = |text: &Text| text.read(0..text.near(200.min(text.len()))).into_owned();
+        let sheet = b.sheet().map(|p| start(p.writer.text()));
+        let peek = |i| json!({"path": t.path(i), "inside": format!("{:?}", b.seen_inside()), "text": sheet});
         let over = self.under.as_ref().map(|(_, fate)| fate.as_ref().map(|f| f.says.replace("%1", &f.name)));
         json!({
             "title": b.title(), "at": b.at(), "tabs": b.tabs().iter().map(tab).collect::<Vec<_>>(),
@@ -981,7 +988,7 @@ impl Program for Desk {
             "caret": self.caret.map(|r| pixels(r, w)), "menu_of": self.open.as_ref().map(|m| format!("{m:?}")),
             "columns": COLUMNS.map(|by| b.prefs.columns.get(by).map(|c| c.wide)), "going": self.going,
             "drawn": !self.is_new, "images": images, "photos": photos, "missing": missing, "maker": maker,
-            "over": over.map(Option::unwrap_or_default),
+            "over": over.map(Option::unwrap_or_default), "peek": b.seen().map(peek),
             "buttons": self.acts.iter().enumerate().map(button).collect::<Vec<_>>(),
         })
     }

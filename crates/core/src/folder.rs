@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet};
 /// Lo que apunta Windows de cada archivo.
 pub const HIDDEN: u32 = 0x2;
 pub const SYSTEM: u32 = 0x4;
-/// Está solo en la nube.
-pub const AWAY: u32 = 0x40_0000;
+/// Está solo en la nube: lo que lleva dentro un archivo, y lo que hay en una carpeta.
+pub const AWAY: u32 = 0x40_0000 | 0x4_0000;
 /// Se ha pedido tenerlo siempre en el equipo.
 pub const KEPT: u32 = 0x8_0000;
 

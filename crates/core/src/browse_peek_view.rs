@@ -51,7 +51,7 @@ pub(crate) fn sheet(kit: &Kit) -> (RectF, RectF) {
 /// La marca de la barra. Si se ve todo, no mide nada.
 pub(crate) fn mark(b: &mut Browse, kit: &Kit) -> RectF {
     let all = sheet(kit).1;
-    let bar = b.sheet().and_then(|pad| pad.view(kit.page).bar());
+    let bar = b.sheet_mut().and_then(|pad| pad.view(kit.page).bar());
     let place = |bar| {
         let (y, h) = brush::mark(all.h, bar);
         RectF { y: all.y + y, h, ..all }
@@ -72,7 +72,7 @@ pub(crate) fn draw(v: &mut Brush<Act>, b: &mut Browse, kit: &Kit) {
     if b.is_bare(kit.now) {
         bare(v, b, i, &inner, kit);
     }
-    if let Some(pad) = b.sheet() {
+    if let Some(pad) = b.sheet_mut() {
         let ((r, all), font, text) = (sheet(kit), page_font(), kit.look.text);
         let ink = Ink { font: &font, text, picked: Color::default(), caret: None, found: None, wrong: None };
         pad.draw(&mut v.s, (r.x, r.y), &ink, kit.page);

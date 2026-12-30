@@ -4,6 +4,7 @@
 use crate::drives::Drives;
 use crate::fresh;
 use crate::names::{self, Names};
+use crate::peek;
 use crate::recents::{self, Files};
 use crate::search;
 use crate::shell;
@@ -18,6 +19,7 @@ use tessera_app::trash;
 use tessera_app::win::Signal;
 use tessera_core::browse::Drive;
 use tessera_core::browse_menu::{App, Fresh};
+use tessera_core::browse_peek::{Glance, Inside};
 use tessera_core::browse_seek::Search;
 use tessera_core::folder::{Draft, Listing, Raw};
 use tessera_core::route::{self, Wrong};
@@ -60,6 +62,8 @@ pub enum News {
     Fresh(Vec<Fresh>),
     /// Con qué se pueden abrir los que acaban así.
     Apps(String, Vec<App>),
+    /// Lo que hay dentro de lo que se ve en la vista rápida, con el número con el que se pidió mirarlo.
+    Peek(u64, Inside),
 }
 
 pub struct Reader {
@@ -67,8 +71,9 @@ pub struct Reader {
     heard: Receiver<(u64, News)>,
     /// La última carpeta pedida, con su número.
     now: Option<(u64, Arc<Call>)>,
-    /// Para dejar lo que se esté buscando.
+    /// Para dejar lo que se esté buscando, y lo que se esté mirando.
     hunt: Option<Arc<AtomicBool>>,
+    peek: Option<Arc<AtomicBool>>,
     finder: Arc<Errand<(u64, String, String)>>,
     drives: Arc<Drives>,
     files: Arc<Errand<()>>,
@@ -98,7 +103,8 @@ impl Reader {
         let (to, heard) = channel();
         let shared = Shared { to, changes: AtomicU64::new(0), names: Names::default(), wake: OnceLock::new() };
         let (finder, drives, files, fresh, apps) = Default::default();
-        Self { shared: Arc::new(shared), heard, now: None, hunt: None, finder, drives, files, fresh, apps }
+        let (now, hunt, peek) = (None, None, None);
+        Self { shared: Arc::new(shared), heard, now, hunt, peek, finder, drives, files, fresh, apps }
     }
 
     /// A quién se despierta cuando llega algo. Hasta entonces no se pierde nada.
@@ -136,20 +142,32 @@ impl Reader {
 
     /// Busca en las carpetas que hay dentro de otra. Lo que se estuviera buscando se deja.
     pub fn search(&mut self, what: Option<Search>, spanish: bool) {
-        if let Some(over) = self.hunt.take() {
-            over.store(true, SeqCst);
-        }
-        let Some(what) = what else { return };
-        let (over, shared, turn) = (Arc::new(AtomicBool::new(false)), self.shared.clone(), what.turn);
-        self.hunt = Some(over.clone());
+        let over = renew(&mut self.hunt, what.is_some());
+        let (Some(what), Some(over)) = (what, over) else { return };
+        let (shared, turn) = (self.shared.clone(), what.turn);
         let work = move || {
-            // Que lo demás vaya delante.
-            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            aside();
             let say = |got, stage| shared.say(0, News::Deep(turn, got, stage));
             search::run(&what, &shared.names, spanish, || over.load(SeqCst), say);
         };
         if std::thread::Builder::new().spawn(work).is_err() {
             self.shared.say(0, News::Deep(turn, Listing::default(), Stage::Done));
+        }
+    }
+
+    /// Mira dentro de algo para la vista rápida. Lo que se estuviera mirando se deja.
+    pub fn peek(&mut self, what: Option<Glance>) {
+        let over = renew(&mut self.peek, what.is_some());
+        let (Some(what), Some(over)) = (what, over) else { return };
+        let (shared, turn) = (self.shared.clone(), what.turn);
+        let work = move || {
+            if what.is_folder {
+                aside();
+            }
+            peek::run(&what, || over.load(SeqCst), |got| shared.say(0, News::Peek(turn, got)));
+        };
+        if std::thread::Builder::new().spawn(work).is_err() {
+            self.shared.say(0, News::Peek(turn, Inside::Nothing));
         }
     }
 
@@ -240,7 +258,8 @@ impl Reader {
         let good = |(own, n): &(u64, News)| match n {
             News::Read(t, _) => *own == changes && Some(*t) == turn,
             News::Files(_) => *own == changes,
-            News::Found(..) | News::Deep(..) | News::Drives(_) | News::Fresh(_) | News::Apps(..) => true,
+            News::Found(..) | News::Deep(..) | News::Drives(_) => true,
+            News::Fresh(_) | News::Apps(..) | News::Peek(..) => true,
         };
         let last = all.iter().rposition(|n| good(n) && matches!(n.1, News::Read(..)));
         let all = all.into_iter().enumerate();
@@ -252,7 +271,22 @@ impl Drop for Reader {
     fn drop(&mut self) {
         self.leave();
         self.search(None, false);
+        self.peek(None);
     }
+}
+
+/// Dice que se deje lo de antes. Si hay algo nuevo, con qué se le dirá a él.
+fn renew(over: &mut Option<Arc<AtomicBool>>, is_on: bool) -> Option<Arc<AtomicBool>> {
+    if let Some(over) = over.take() {
+        over.store(true, SeqCst);
+    }
+    *over = is_on.then(Arc::default);
+    over.clone()
+}
+
+/// Deja que lo demás vaya delante de este hilo.
+fn aside() {
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
 
 /// Un hilo que hace lo último que se le ha pedido, y se va cuando no le queda nada.

@@ -1286,7 +1286,7 @@ impl Browse {
         if let (Some(n), Some(r)) = (&mut self.naming, name) {
             n.pad.fit(shape(&r, kit.field, false));
         }
-        if let Some(pad) = self.sheet() {
+        if let Some(pad) = self.sheet_mut() {
             pad.fit(shape(&browse_peek_view::sheet(kit).0, kit.page, true));
         }
         p
@@ -1319,7 +1319,7 @@ impl Browse {
         for pad in pads.into_iter().flatten().chain(self.naming.as_mut().map(|n| &mut n.pad)) {
             goes_on |= pad.step(kit.now, kit.field);
         }
-        goes_on |= self.sheet().is_some_and(|pad| pad.step(kit.now, kit.page));
+        goes_on |= self.sheet_mut().is_some_and(|pad| pad.step(kit.now, kit.page));
         if self.note.as_ref().is_some_and(|n| kit.now >= n.until) {
             self.note = None;
         }

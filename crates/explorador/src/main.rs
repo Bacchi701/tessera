@@ -25,6 +25,8 @@ mod loose;
 #[cfg(windows)]
 mod names;
 #[cfg(windows)]
+mod peek;
+#[cfg(windows)]
 mod pictures;
 #[cfg(all(windows, test))]
 mod place;
