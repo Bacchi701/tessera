@@ -1,9 +1,11 @@
 //! Lo que se le puede pedir al explorador: con qué teclas y en qué menús sale.
 
-use crate::browse::Browse;
+use crate::album::What;
+use crate::browse::{Art, Browse, Piece};
 use crate::browse_prefs::COLUMNS;
 use crate::browse_view::icon;
-use crate::folder::By;
+use crate::deeds::Seed;
+use crate::folder::{By, Kind, turns};
 use crate::keys::{Chord, MOD_ALT, MOD_CTRL, MOD_SHIFT, parse};
 use crate::menu::{Does, Item};
 use crate::route;
@@ -57,6 +59,8 @@ pub enum Act {
     // Con los archivos.
     Folder,
     Text,
+    /// Crear uno de los de [`Fresh`], por su extensión.
+    Fresh(String),
     Cut,
     Copy,
     Paste,
@@ -125,6 +129,31 @@ pub enum Act {
     Field(Field),
     /// Una de las carpetas que completan lo escrito.
     Hint(usize),
+}
+
+/// Un tipo de archivo de los que se pueden crear.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fresh {
+    pub kind: Kind,
+    /// Cómo se llama uno nuevo, con su extensión.
+    pub name: String,
+    /// Lo que lleva dentro.
+    pub seed: Seed,
+}
+
+impl Fresh {
+    /// Uno nuevo se llama como diga su programa o, si no lo dice, como el tipo.
+    pub fn new(kind: Kind, called: Option<&str>, seed: Seed) -> Self {
+        let ext = &kind.ext;
+        let name = |text: &str| {
+            let own = text.replace(turns, "").replace(route::is_sign, "-");
+            let own = Some(route::tidy(&own)).filter(|own| !own.is_empty())?;
+            let name = if route::ext(own) == *ext { own.into() } else { format!("{own}.{ext}") };
+            route::wrong(&name).is_none().then_some(name)
+        };
+        let name = called.into_iter().chain([kind.name.as_str()]).find_map(name);
+        Self { name: name.unwrap_or_else(|| format!("{ext}.{ext}")), kind, seed }
+    }
 }
 
 /// Dónde se escribe.
@@ -333,7 +362,7 @@ const ORDERS: [By; 5] = [By::Name, By::Changed, By::Kind, By::Size, By::Made];
 
 impl Browse {
     /// Con la tecla que hace lo mismo, si la hay. Si ahora no sirve, sale apagado.
-    fn item(&self, icon: &'static str, text: &'static str, act: Act) -> Item<Act> {
+    fn item(&self, icon: &'static str, text: impl Into<String>, act: Act) -> Item<Act> {
         let (key, on) = (self.keys.iter().find(|k| k.1 == act), self.can(&act));
         let label = key.map(|k| k.0.label(self.here.spanish)).unwrap_or_default();
         Item::new(icon, text, act).keys(label).only_if(on)
@@ -344,21 +373,15 @@ impl Browse {
         Item::switch("", text, on, act).only_if(can)
     }
 
-    pub fn menu(&self, m: &Menu) -> Vec<Item<Act>> {
+    /// Lo que lleva un menú. Con `art`, los dibujos de lo que se puede crear.
+    pub fn menu(&self, m: &Menu, art: &dyn Art) -> Vec<Item<Act>> {
         let line = Item::line;
         let go = |place: &Place, act| Item::new(icon(self, place), self.called(place), act);
         match m {
-            Menu::New => vec![
-                self.item("newfolder", self.say("Carpeta", "Folder"), Act::Folder),
-                self.item("file", self.say("Documento de texto", "Text document"), Act::Text),
-            ],
+            Menu::New => self.makes(art),
             Menu::Sort => self.sorts(),
             Menu::View => self.views(),
-            Menu::Columns => {
-                let on = |by| self.prefs.columns.get(by).is_some_and(|c| c.on);
-                let column = |by| self.switch(by_name(by, self.here.spanish), on(by), Act::Column(by));
-                COLUMNS.map(column).to_vec()
-            }
+            Menu::Columns => self.columns(),
             Menu::More => {
                 let mut all = vec![
                     self.deed(false),
@@ -437,7 +460,7 @@ impl Browse {
                 Item::more("swap", self.say("Ordenar", "Sort"), self.sorts()),
                 self.item("refresh", self.say("Actualizar", "Refresh"), Act::Again),
                 line(),
-                Item::more("add", self.say("Nuevo", "New"), self.menu(&Menu::New)).only_if(self.can(&Act::Folder)),
+                Item::more("add", self.say("Nuevo", "New"), self.makes(art)).only_if(self.can(&Act::Folder)),
                 self.item("paste", self.say("Pegar", "Paste"), Act::Paste),
                 self.deed(false),
                 self.deed(true),
@@ -455,6 +478,38 @@ impl Browse {
                 self.item("", self.say("Cancelar", "Cancel"), Act::Land(None)),
             ],
         }
+    }
+
+    /// Un menú lleva los tipos de archivo que se pueden crear: antes hay que saber cuáles son.
+    pub fn offers(&self, m: &Menu) -> bool {
+        matches!(m, Menu::New | Menu::Folder) && self.can(&Act::Text)
+    }
+
+    /// Lo que se puede crear. Debajo de lo de siempre, lo que apuntan otros programas.
+    fn makes(&self, art: &dyn Art) -> Vec<Item<Act>> {
+        let image = |what, kind: &Kind| {
+            let own = Piece { folder: None, name: "", what, item: None, kind, side: 16.0 };
+            art.of(&own).map(|p| p.image)
+        };
+        let is_text = |f: &&Fresh| f.kind.ext == "txt";
+        let text = self.fresh.iter().find(is_text).and_then(|f| image(What::Kind, &f.kind));
+        let folder = image(What::Folder, &Kind::default());
+        let mut all = vec![
+            self.item("newfolder", self.say("Carpeta", "Folder"), Act::Folder).image(folder),
+            self.item("file", self.say("Documento de texto", "Text document"), Act::Text).image(text),
+            Item::line(),
+        ];
+        let rest = self.fresh.iter().filter(|f| !is_text(f)).take(MANY);
+        all.extend(rest.map(|f| {
+            let own = self.item("file", f.kind.name.as_str(), Act::Fresh(f.kind.ext.clone()));
+            own.image(image(What::Kind, &f.kind))
+        }));
+        all
+    }
+
+    fn columns(&self) -> Vec<Item<Act>> {
+        let on = |by| self.prefs.columns.get(by).is_some_and(|c| c.on);
+        COLUMNS.map(|by| self.switch(by_name(by, self.here.spanish), on(by), Act::Column(by))).to_vec()
     }
 
     fn sorts(&self) -> Vec<Item<Act>> {
@@ -499,7 +554,7 @@ impl Browse {
             side,
             self.switch(self.say("Archivos ocultos", "Hidden files"), show.hidden, Act::Hidden),
             exts,
-            Item::more("", self.say("Columnas", "Columns"), self.menu(&Menu::Columns)),
+            Item::more("", self.say("Columnas", "Columns"), self.columns()),
             Item::line(),
             self.switch(
                 self.say("Todas las carpetas así", "All folders like this"),
@@ -637,7 +692,8 @@ impl Browse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browse::tests::{Desk, Thing, at};
+    use crate::browse::Picture;
+    use crate::browse::tests::{Desk, Thing, at, fresh};
     use crate::browse_prefs::Prefs;
     use crate::deeds::Deeds;
     use crate::menu::tidy;
@@ -659,7 +715,7 @@ mod tests {
     }
 
     fn menu(d: &Desk, m: Menu) -> String {
-        shows(d.b.menu(&m))
+        shows(d.menu(&m))
     }
 
     /// Los de un menú que se pueden pulsar, con lo que hacen, y los de los que salen de él.
@@ -680,7 +736,7 @@ mod tests {
 
     /// Hace lo que dice un elemento de un menú.
     fn choose(d: &mut Desk, m: Menu, text: &str) {
-        let all = acts(d.b.menu(&m));
+        let all = acts(d.menu(&m));
         let own = all.into_iter().find(|a| a.0 == text).unwrap_or_else(|| panic!("no está «{text}»"));
         d.act(own.1);
     }
@@ -730,7 +786,7 @@ mod tests {
         // Mientras se va a otra carpeta, nada de esto vale.
         d.slow = true;
         d.go(r"C:\Users\yo");
-        assert!(d.b.menu(&Menu::Items).iter().all(|i| !i.active()), "{}", menu(&d, Menu::Items));
+        assert!(d.menu(&Menu::Items).iter().all(|i| !i.active()), "{}", menu(&d, Menu::Items));
     }
 
     #[test]
@@ -881,9 +937,9 @@ mod tests {
                    (Rehacer) [Ctrl+Y]; -; Abrir una consola aquí; -; Propiedades [Alt+Intro]; Más opciones [Mayús+F10]";
         assert_eq!(menu(&d, Menu::Folder), own);
         assert_eq!(menu(&d, Menu::New), "Carpeta [Ctrl+Mayús+N]; Documento de texto");
-        assert_eq!(inside(d.b.menu(&Menu::Folder), "Nuevo"), menu(&d, Menu::New));
-        assert_eq!(inside(d.b.menu(&Menu::Folder), "Ver"), menu(&d, Menu::View));
-        assert_eq!(inside(d.b.menu(&Menu::Folder), "Ordenar"), menu(&d, Menu::Sort));
+        assert_eq!(inside(d.menu(&Menu::Folder), "Nuevo"), menu(&d, Menu::New));
+        assert_eq!(inside(d.menu(&Menu::Folder), "Ver"), menu(&d, Menu::View));
+        assert_eq!(inside(d.menu(&Menu::Folder), "Ordenar"), menu(&d, Menu::Sort));
         d.b.set_copied(&[], true);
         d.b.deeds = Deeds::fake(["mover «a.txt»", "borrar 3"]);
         let then = own
@@ -895,7 +951,96 @@ mod tests {
         d.go("");
         let own = "Ver >; Actualizar [F5]; -; Deshacer: mover «a.txt» [Ctrl+Z]; Rehacer: borrar 3 [Ctrl+Y]";
         assert_eq!(menu(&d, Menu::Folder), own);
-        assert_eq!(inside(d.b.menu(&Menu::Folder), "Ver"), menu(&d, Menu::View));
+        assert_eq!(inside(d.menu(&Menu::Folder), "Ver"), menu(&d, Menu::View));
+    }
+
+    #[test]
+    fn como_se_llama_uno_nuevo() {
+        let name = |ext, kind: &str, called| Fresh::new(Kind::of(ext, kind), called, Seed::Empty).name;
+        assert_eq!(name("docx", "Documento de Word", None), "Documento de Word.docx");
+        assert_eq!(name("bmp", "Archivo BMP", Some("Nueva imagen")), "Nueva imagen.bmp");
+        // Si ya le pone la extensión su programa, no se repite.
+        assert_eq!(name("bmp", "Archivo BMP", Some("Nueva.imagen.BMP")), "Nueva.imagen.BMP");
+        // Lo que no puede llevar el nombre de un archivo, y lo que haría que se leyera otra cosa.
+        assert_eq!(name("ts", "Uno/Dos: tres?", None), "Uno-Dos- tres-.ts");
+        assert_eq!(name("ts", " Tipo\u{202e} raro. ", None), "Tipo raro.ts");
+        // Los que no valen.
+        let long = "x".repeat(253);
+        for called in ["", " . ", "CON", &long] {
+            assert_eq!(name("ts", "Tipo", Some(called)), "Tipo.ts", "{called}");
+        }
+        assert_eq!(name("ts", "Tipo", Some(&long[1..])), format!("{}.ts", &long[1..]));
+        assert_eq!(name("ts", "aux", None), "ts.ts");
+    }
+
+    /// Debajo de los de siempre, los que apuntan otros programas.
+    #[test]
+    fn el_de_crear_algo() {
+        let mut d = Desk::new(r"C:\uno", "a.txt");
+        let own = "Carpeta [Ctrl+Mayús+N]; Documento de texto";
+        assert_eq!(menu(&d, Menu::New), own);
+        let text = || fresh("txt", "Archivo de texto", "Nuevo.txt");
+        d.b.offer(vec![fresh("bmp", "Imagen", "Nueva.bmp"), text(), fresh("xlsx", "Hoja de cálculo", "Hoja.xlsx")]);
+        assert_eq!(menu(&d, Menu::New), format!("{own}; -; Imagen; Hoja de cálculo"));
+        assert_eq!(inside(d.menu(&Menu::Folder), "Nuevo"), menu(&d, Menu::New));
+        choose(&mut d, Menu::New, "Hoja de cálculo");
+        assert_eq!(d.field(Field::Name), "[Hoja].xlsx");
+        d.key("enter");
+        // Con muchos programas, los que caben.
+        let all = |n: usize| (0..n).map(|i| fresh(&format!("e{i}"), &format!("Tipo {i}"), "Nuevo"));
+        d.b.offer(all(MANY + 1).collect());
+        assert!(menu(&d, Menu::New).ends_with(&format!("; Tipo {}", MANY - 1)), "{}", menu(&d, Menu::New));
+        // El de texto no ocupa el sitio de otro.
+        d.b.offer([text()].into_iter().chain(all(MANY)).collect());
+        assert!(menu(&d, Menu::New).ends_with(&format!("; Tipo {}", MANY - 1)), "{}", menu(&d, Menu::New));
+        d.b.offer(vec![text()]);
+        assert_eq!(menu(&d, Menu::New), own);
+    }
+
+    /// Los que se pueden crear se leen al abrir un menú que los lleve, y solo si sirven de algo.
+    #[test]
+    fn que_menus_llevan_los_de_crear() {
+        let mut d = Desk::new(r"C:\uno", "a.txt");
+        d.key("home");
+        let has = |d: &Desk, m: Menu| {
+            let new = |a: &(String, Act)| a.1 == Act::Text;
+            assert_eq!(d.b.offers(&m), acts(d.menu(&m)).iter().any(new), "{m:?}");
+            d.b.offers(&m)
+        };
+        assert!(has(&d, Menu::New) && has(&d, Menu::Folder));
+        for m in [Menu::Items, Menu::View, Menu::Sort, Menu::More, Menu::Tab(d.id(0)), Menu::Place(at(r"D:\"))] {
+            assert!(!has(&d, m));
+        }
+        d.go("");
+        assert!(!has(&d, Menu::Folder));
+    }
+
+    #[test]
+    fn los_de_crear_llevan_su_dibujo() {
+        struct Own;
+        impl Art for Own {
+            fn of(&self, p: &Piece) -> Option<Picture> {
+                let image = match (p.what, p.kind.ext.as_str(), p.kind.name.as_str()) {
+                    (What::Folder, ..) => 100,
+                    (What::Kind, "txt", "Archivo de texto") => 200,
+                    (What::Kind, "bmp", "Imagen") => 300,
+                    _ => return None,
+                };
+                assert!(p.item.is_none() && p.folder.is_none() && p.name.is_empty());
+                Some(Picture { image: image + p.side as u64, photo: None, over: None })
+            }
+        }
+        let mut d = Desk::new(r"C:\uno", "");
+        d.art = &Own;
+        let images = |d: &Desk, m: Menu| tidy(d.menu(&m)).iter().map(|i| i.image).collect::<Vec<_>>();
+        assert_eq!(images(&d, Menu::New), [Some(116), None]);
+        let text = fresh("txt", "Archivo de texto", "Nuevo.txt");
+        d.b.offer(vec![fresh("bmp", "Imagen", "Nueva.bmp"), text, fresh("xlsx", "Hoja de cálculo", "Hoja.xlsx")]);
+        assert_eq!(images(&d, Menu::New), [Some(116), Some(216), None, Some(316), None]);
+        // Mientras no se tiene, y también si no llega nunca, su símbolo.
+        assert!(d.menu(&Menu::New).iter().all(|i| i.does == Does::Line || !i.icon.is_empty()));
+        // Los demás son como eran.
+        assert!(images(&d, Menu::Folder).iter().all(Option::is_none));
     }
 
     #[test]
@@ -933,25 +1078,25 @@ mod tests {
                    Agrupar por >";
         assert_eq!(menu(&d, Menu::Sort), own);
         let groups = "✓ Nada; · Nombre; · Modificado; · Tipo; · Tamaño; · Creado";
-        assert_eq!(inside(d.b.menu(&Menu::Sort), "Agrupar por"), groups);
+        assert_eq!(inside(d.menu(&Menu::Sort), "Agrupar por"), groups);
         choose(&mut d, Menu::Sort, "Tamaño");
         choose(&mut d, Menu::Sort, "De menos a más");
         d.act(Act::Group(Some(By::Kind)));
         assert!(menu(&d, Menu::Sort).starts_with("· Nombre; · Modificado; · Tipo; ✓ Tamaño; "));
         assert!(menu(&d, Menu::Sort).contains("✓ De menos a más; · De más a menos"));
         let groups = "· Nada; · Nombre; · Modificado; ✓ Tipo; · Tamaño; · Creado";
-        assert_eq!(inside(d.b.menu(&Menu::Sort), "Agrupar por"), groups);
+        assert_eq!(inside(d.menu(&Menu::Sort), "Agrupar por"), groups);
         choose(&mut d, Menu::Sort, "De más a menos");
         assert!(menu(&d, Menu::Sort).contains("· De menos a más; ✓ De más a menos"));
 
         assert_eq!(menu(&d, Menu::Columns), "✓ Modificado; ✓ Tipo; ✓ Tamaño; · Creado");
-        assert_eq!(inside(d.b.menu(&Menu::View), "Columnas"), menu(&d, Menu::Columns));
+        assert_eq!(inside(d.menu(&Menu::View), "Columnas"), menu(&d, Menu::Columns));
         choose(&mut d, Menu::Columns, "Creado");
         choose(&mut d, Menu::Columns, "Tipo");
         assert_eq!(menu(&d, Menu::Columns), "✓ Modificado; · Tipo; ✓ Tamaño; ✓ Creado");
         // El inicio es como es: solo se elige lo que se ve en él.
         d.go("");
-        let is_off = |m: Menu| d.b.menu(&m).iter().all(|i| !i.active() || matches!(i.does, Does::Line));
+        let is_off = |m: Menu| d.menu(&m).iter().all(|i| !i.active() || matches!(i.does, Does::Line));
         assert!(is_off(Menu::Sort) && is_off(Menu::Columns), "{}", menu(&d, Menu::Sort));
         let own = "✓ Panel de al lado; ✓ Extensiones de los nombres; ✓ Archivos recientes; -; Pantalla completa [F11]";
         assert_eq!(menu(&d, Menu::View), own);
@@ -1007,7 +1152,7 @@ mod tests {
         assert_eq!(place(r"C:\Users\yo\Documents"), format!("{open}; -; Quitar del panel; {more}"));
         assert_eq!(place(r"D:\"), format!("{open}; -; Poner en el panel; {more}"));
         assert_eq!(place(""), "Abrir [Alt+Inicio]; Abrir en otra pestaña; Abrir en otra ventana");
-        let acts = acts(d.b.menu(&Menu::Place(at(r"D:\"))));
+        let acts = acts(d.menu(&Menu::Place(at(r"D:\"))));
         let path = || r"D:\".to_string();
         let own = [
             Act::To(at(r"D:\")),
@@ -1037,7 +1182,7 @@ mod tests {
         assert_eq!(menu(&d, Menu::Tab(id)), own);
         assert!(menu(&d, Menu::Tab(d.id(1))).contains("(Cerrar las de la derecha)"));
         assert_eq!(menu(&d, Menu::Tabs), "· uno; ✓ uno; -; Nueva pestaña [Ctrl+T]");
-        let all = acts(d.b.menu(&Menu::Tabs));
+        let all = acts(d.menu(&Menu::Tabs));
         assert_eq!([&all[0].1, &all[1].1], [&Act::Tab(d.id(0)), &Act::Tab(d.id(1))]);
         // Con muchas, las de alrededor de la que se ve.
         for i in 0..38 {
@@ -1046,7 +1191,7 @@ mod tests {
             d.go(&format!(r"C:\uno\{i}"));
         }
         let some = |d: &Desk| {
-            let all = acts(d.b.menu(&Menu::Tabs));
+            let all = acts(d.menu(&Menu::Tabs));
             (all[0].0.clone(), all[all.len() - 2].0.clone(), all.len() - 1)
         };
         assert_eq!(some(&d), ("18".into(), "37".into(), MANY));
@@ -1088,7 +1233,7 @@ mod tests {
         let field = Menu::Field(Field::Seek);
         let all = [Menu::New, Menu::Sort, Menu::View, Menu::More, Menu::Tab(d.id(0)), place, Menu::Items];
         let rest = [Menu::Folder, Menu::Columns, field, Menu::Tabs, Menu::Past(false), Menu::Path];
-        all.into_iter().chain(rest).map(|m| (m.clone(), tidy(d.b.menu(&m)))).collect()
+        all.into_iter().chain(rest).map(|m| (m.clone(), tidy(d.menu(&m)))).collect()
     }
 
     #[test]

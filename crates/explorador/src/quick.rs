@@ -3,9 +3,10 @@
 
 use crate::items::bits;
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use tessera_core::browse_work::No;
-use tessera_core::deeds::{Job, Outcome, is_binned};
+use tessera_core::deeds::{Job, Outcome, Seed, is_binned};
 use tessera_core::route;
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::*;
@@ -36,7 +37,7 @@ pub fn run(job: Job, cloud: Option<&str>) -> Quick {
             all.drain(..done);
             Job::Put(all).tidy()
         }
-        Job::Make { path, is_folder } => (!hand.make(&path, is_folder)).then_some(Job::Make { path, is_folder }),
+        Job::Make { path, seed } => (!hand.make(&path, &seed)).then_some(Job::Make { path, seed }),
         Job::Copy { .. } | Job::Bin(_) | Job::Erase(_) | Job::Take { .. } => Some(job),
     };
     leave_bin(&hand.out.steps);
@@ -104,10 +105,25 @@ fn written(path: &str) -> Option<String> {
     Some(String::from_utf16_lossy(found.cFileName.split(|u| *u == 0).next()?))
 }
 
+/// Crea algo con lo que lleve dentro. Nunca encima de otro, y si no sale no deja nada.
+pub fn sow(path: &str, seed: &Seed) -> io::Result<()> {
+    let own = route::long(path);
+    let mut from: Box<dyn Read> = match seed {
+        Seed::Folder => return fs::create_dir(own),
+        Seed::Empty => Box::new(io::empty()),
+        Seed::Bytes(bytes) => Box::new(bytes.as_slice()),
+        Seed::Like(other) => Box::new(File::open(route::long(other))?),
+    };
+    let mut to = File::create_new(&own)?;
+    io::copy(&mut from, &mut to).map(drop).inspect_err(|_| {
+        drop(to);
+        let _ = fs::remove_file(&own);
+    })
+}
+
 impl Hand<'_> {
-    fn make(&mut self, path: &str, is_folder: bool) -> bool {
-        let own = route::long(path);
-        let done = if is_folder { fs::create_dir(own) } else { fs::File::create_new(own).map(drop) };
+    fn make(&mut self, path: &str, seed: &Seed) -> bool {
+        let done = sow(path, seed);
         let is_done = done.is_ok();
         match done {
             Ok(()) => self.out.steps.push((String::new(), path.into())),
@@ -273,10 +289,10 @@ mod tests {
     #[test]
     fn se_crea_vacio_y_sin_tocar_lo_que_hay() {
         let p = Place::new("crear al momento");
-        for (name, is_folder) in [("c", true), ("a.txt", false)] {
-            let job = || Job::Make { path: p.at(name), is_folder };
+        for (name, seed) in [("c", Seed::Folder), ("a.txt", Seed::Empty)] {
+            let job = || Job::Make { path: p.at(name), seed: seed.clone() };
             assert_eq!(run(job(), None), done(p.pairs(&[("", name)])));
-            if !is_folder {
+            if seed == Seed::Empty {
                 assert_eq!(fs::read(p.at(name)).unwrap(), b"");
                 p.file(name, "algo");
             }
@@ -284,6 +300,28 @@ mod tests {
             assert_eq!(again, Quick { out: Outcome::default(), rest: Some(job()), why: Some(No::There) });
         }
         assert_eq!(p.tree(), r"a.txt=algo | c\");
+    }
+
+    #[test]
+    fn se_crea_con_lo_que_lleva_dentro() {
+        let p = Place::new("crear con algo");
+        let model = p.file("modelo.dat", "del modelo");
+        mark(&model, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN);
+        for (name, seed) in [("a.dat", Seed::Bytes(b"de unos bytes".to_vec())), ("b.dat", Seed::Like(model.clone()))] {
+            let job = || Job::Make { path: p.at(name), seed: seed.clone() };
+            assert_eq!(run(job(), None), done(p.pairs(&[("", name)])));
+            // Es uno nuevo, y no tiene nada más del modelo.
+            assert_eq!(bits(&p.at(name)), Some(FILE_ATTRIBUTE_ARCHIVE));
+            let again = run(job(), None);
+            assert_eq!(again, Quick { out: Outcome::default(), rest: Some(job()), why: Some(No::There) });
+        }
+        // Si no se puede leer el modelo, no queda nada a medias.
+        for model in ["no está.dat", ""] {
+            let job = || Job::Make { path: p.at("c.dat"), seed: Seed::Like(p.at(model)) };
+            assert_eq!(run(job(), None), Quick { out: Outcome::default(), rest: Some(job()), why: None });
+        }
+        assert_eq!(p.tree(), "a.dat=de unos bytes | b.dat=del modelo | modelo.dat=del modelo");
+        mark(&model, FILE_ATTRIBUTE_NORMAL);
     }
 
     #[test]

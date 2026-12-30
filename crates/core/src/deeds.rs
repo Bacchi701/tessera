@@ -33,10 +33,10 @@ pub enum Job {
     /// A la Papelera, o para siempre.
     Bin(Vec<String>),
     Erase(Vec<String>),
-    /// Una carpeta, o un archivo vacío.
+    /// Algo nuevo.
     Make {
         path: String,
-        is_folder: bool,
+        seed: Seed,
     },
     /// A una carpeta, lo que trae otro programa y aún no es ningún archivo: lo que haya en el portapapeles con ese
     /// número o, si no lleva ninguno, lo que se acaba de soltar.
@@ -45,6 +45,19 @@ pub enum Job {
         moves: bool,
         clip: Option<u32>,
     },
+}
+
+/// Con qué empieza lo que se crea.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Seed {
+    /// Es una carpeta.
+    Folder,
+    /// Un archivo sin nada dentro.
+    Empty,
+    /// Con eso.
+    Bytes(Vec<u8>),
+    /// Con lo mismo que ese otro archivo.
+    Like(String),
 }
 
 /// En qué ha quedado un encargo.
@@ -872,7 +885,7 @@ mod tests {
         assert_eq!(Job::Erase(paths.clone()).reverse(&out), None);
         assert_eq!(Job::Bin(paths.clone()).reverse(&Outcome::default()), None);
         let made = Outcome { steps: pairs(&[("", r"C:\a\n")]), ..Outcome::default() };
-        let make = Job::Make { path: r"C:\a\n".into(), is_folder: true };
+        let make = Job::Make { path: r"C:\a\n".into(), seed: Seed::Folder };
         assert_eq!(make.reverse(&made), Some(Job::Bin(all(&[r"C:\a\n"]))));
 
         // De la Papelera se vuelve al sitio, y al rehacerlo se vuelve a ella.
@@ -983,7 +996,7 @@ mod tests {
     #[test]
     fn lo_que_solo_pone_un_nombre() {
         let put = |all: &[(&str, &str)]| Job::Put(pairs(all));
-        let make = Job::Make { path: r"C:\a\Nueva".into(), is_folder: true };
+        let make = Job::Make { path: r"C:\a\Nueva".into(), seed: Seed::Folder };
         assert_eq!(make.new_name(), Some("Nueva"));
         assert_eq!(put(&[(r"C:\a\x", r"C:\A\y")]).new_name(), Some("y"));
         for job in [
@@ -1177,7 +1190,7 @@ mod tests {
         let copy = |paths: &[&str]| Job::Copy { paths: all(paths), to: r"C:\Mis cosas".into() };
         let shift = |paths: &[&str]| Job::Move { paths: all(paths), to: r"D:\".into() };
         let rename = Job::Put(pairs(&[(r"C:\a\viejo.txt", r"C:\a\nuevo.txt")]));
-        let make = Job::Make { path: r"C:\a\Nueva carpeta".into(), is_folder: true };
+        let make = Job::Make { path: r"C:\a\Nueva carpeta".into(), seed: Seed::Folder };
         let two = [r"C:\a\x.txt", r"C:\a\y.txt"];
         let done = |n: usize| Outcome {
             steps: two[..n].iter().map(|p| (p.to_string(), "b".into())).collect(),
@@ -1488,8 +1501,8 @@ mod tests {
                     paths.iter().for_each(|p| self.all.retain(|q, _| !route::is_in(q, p)));
                     return Outcome::default();
                 }
-                Job::Make { path, is_folder } => {
-                    self.all.insert(path.clone(), (!is_folder).then_some(7));
+                Job::Make { path, seed } => {
+                    self.all.insert(path.clone(), (*seed != Seed::Folder).then_some(7));
                     return Outcome { steps: vec![(String::new(), path.clone())], ..Outcome::default() };
                 }
                 Job::Take { .. } => unreachable!(),
@@ -1583,7 +1596,10 @@ mod tests {
                         let new = free(&route::join(route::parent(&old).unwrap(), "n"));
                         Job::Put(vec![(old, new)])
                     }
-                    _ => Job::Make { path: free(&route::join(&to, "m")), is_folder: dice.below(2) == 0 },
+                    _ => {
+                        let seed = if dice.below(2) == 0 { Seed::Folder } else { Seed::Empty };
+                        Job::Make { path: free(&route::join(&to, "m")), seed }
+                    }
                 };
                 let Some(job) = job.tidy() else { continue };
                 let id = d.start(String::new(), job.clone(), 0.0);

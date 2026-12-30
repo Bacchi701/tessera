@@ -207,15 +207,15 @@ impl Album {
         }
         let ext = p.kind.ext.as_str();
         // Lo que está solo en la nube no se abre: habría que bajarlo.
-        let own = if p.what != What::Kind || p.item.odd || p.item.bits & AWAY != 0 {
-            None
-        } else if OWN.contains(&ext) {
-            Some(What::Own)
-        } else {
-            let is_seen = self.photos && p.side >= INSIDE && p.item.size > 0 && self.has_inside(ext, shelf);
+        let item = p.item.filter(|i| p.what == What::Kind && !i.odd && i.bits & AWAY == 0);
+        let own = item.and_then(|i| {
+            if OWN.contains(&ext) {
+                return Some(What::Own);
+            }
+            let is_seen = self.photos && p.side >= INSIDE && i.size > 0 && self.has_inside(ext, shelf);
             is_seen.then_some(What::Inside)
-        };
-        let stamp = (p.item.changed, p.item.size);
+        });
+        let stamp = p.item.map_or(Stamp::default(), |i| (i.changed, i.size));
         let own = own.map(|what| Key(what, p.folder.unwrap_or_default(), p.name));
         let mut found = own.and_then(|key| self.one(&key, side, stamp, shelf));
         let general = match p.what {
@@ -495,7 +495,7 @@ pub fn pack(mut all: Vec<(u64, u64, Rc<Pixels>)>, clock: u64) -> Vec<u8> {
 pub(crate) mod tests {
     use super::*;
     use crate::folder::tests::{file, folder, listing};
-    use crate::folder::{Listing, Raw};
+    use crate::folder::{Kind, Listing, Raw};
     use crate::text::tests::Dice;
     use std::cell::RefCell;
     use std::io::Cursor;
@@ -567,7 +567,7 @@ pub(crate) mod tests {
             let l = &self.list;
             let of = |i| {
                 let what = if l.is_folder(i) { What::Folder } else { What::Kind };
-                let (item, kind) = (l.at(i), l.kind(i));
+                let (item, kind) = (Some(l.at(i)), l.kind(i));
                 let p = Piece { folder: Some(self.folder), name: l.name(i), what, item, kind, side: self.side };
                 self.a.of(&p, self.scale, &mut *self.shelf)
             };
@@ -672,7 +672,7 @@ pub(crate) mod tests {
         let mut a = Album::new(true);
         let mut see = |what, name, side| {
             a.begin(NOW);
-            let p = Piece { folder: None, name, what, item: l.at(0), kind: l.kind(0), side };
+            let p = Piece { folder: None, name, what, item: Some(l.at(0)), kind: l.kind(0), side };
             (a.of(&p, 1.0, &mut Empty), a.asks(0.0))
         };
         let disk = What::Disk(Disk::Removable);
@@ -686,7 +686,7 @@ pub(crate) mod tests {
         a.answer(first[1].id, Got::Picture(None), 0.0);
         let mut see = |what| {
             a.begin(NOW);
-            let p = Piece { folder: None, name: "", what, item: l.at(0), kind: l.kind(0), side: 40.0 };
+            let p = Piece { folder: None, name: "", what, item: Some(l.at(0)), kind: l.kind(0), side: 40.0 };
             a.of(&p, 1.0, &mut Empty).map(|p| which(&a, p.image))
         };
         assert_eq!([see(disk), see(known)], [Some(first[1].id); 2]);
@@ -694,9 +694,25 @@ pub(crate) mod tests {
         assert_eq!(a_id(&mut a, &l, disk), Some(first[0].id));
     }
 
+    /// Sin ningún archivo de por medio, como en el menú de lo que se puede crear.
+    #[test]
+    fn la_de_un_tipo() {
+        let mut a = Album::new(true);
+        let mut see = |ext| {
+            a.begin(NOW);
+            let kind = &Kind::of(ext, "Un tipo");
+            let p = Piece { folder: None, name: "", what: What::Kind, item: None, kind, side: 48.0 };
+            a.of(&p, 1.0, &mut Empty);
+            a.asks(0.0).into_iter().map(|w| (w.what, w.of)).collect::<Vec<_>>()
+        };
+        for ext in ["exe", "jpg", "txt"] {
+            assert_eq!(see(ext), [(What::Kind, ext.to_string())]);
+        }
+    }
+
     fn a_id(a: &mut Album, l: &Listing, what: What) -> Option<u64> {
         a.begin(NOW);
-        let p = Piece { folder: None, name: "", what, item: l.at(0), kind: l.kind(0), side: 40.0 };
+        let p = Piece { folder: None, name: "", what, item: Some(l.at(0)), kind: l.kind(0), side: 40.0 };
         a.of(&p, 1.0, &mut Empty).map(|p| which(a, p.image))
     }
 

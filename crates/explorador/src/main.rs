@@ -11,6 +11,8 @@ mod drives;
 #[cfg(windows)]
 mod errands;
 #[cfg(windows)]
+mod fresh;
+#[cfg(windows)]
 mod here;
 #[cfg(windows)]
 mod items;

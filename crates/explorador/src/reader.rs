@@ -2,6 +2,7 @@
 //! ella hasta que se le pide otra.
 
 use crate::drives::Drives;
+use crate::fresh;
 use crate::names::{self, Names};
 use crate::recents::{self, Files};
 use crate::search;
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 use tessera_app::trash;
 use tessera_app::win::Signal;
 use tessera_core::browse::Drive;
+use tessera_core::browse_menu::Fresh;
 use tessera_core::browse_seek::Search;
 use tessera_core::folder::{Draft, Listing, Raw};
 use tessera_core::route::{self, Wrong};
@@ -53,6 +55,8 @@ pub enum News {
     Drives(Vec<Drive>),
     /// Los archivos del inicio.
     Files(Files),
+    /// Los tipos de archivo que se pueden crear.
+    Fresh(Vec<Fresh>),
 }
 
 pub struct Reader {
@@ -65,6 +69,7 @@ pub struct Reader {
     finder: Arc<Errand<(u64, String, String)>>,
     drives: Arc<Drives>,
     files: Arc<Errand<()>>,
+    fresh: Arc<Errand<()>>,
 }
 
 struct Shared {
@@ -88,8 +93,8 @@ impl Reader {
     pub fn new() -> Self {
         let (to, heard) = channel();
         let shared = Shared { to, changes: AtomicU64::new(0), names: Names::default(), wake: OnceLock::new() };
-        let (finder, drives, files) = Default::default();
-        Self { shared: Arc::new(shared), heard, now: None, hunt: None, finder, drives, files }
+        let (finder, drives, files, fresh) = Default::default();
+        Self { shared: Arc::new(shared), heard, now: None, hunt: None, finder, drives, files, fresh }
     }
 
     /// A quién se despierta cuando llega algo. Hasta entonces no se pierde nada.
@@ -206,6 +211,12 @@ impl Reader {
         });
     }
 
+    /// Mira qué tipos de archivo se pueden crear, y los cuenta.
+    pub fn fresh(&self) {
+        let shared = self.shared.clone();
+        self.fresh.ask((), move |()| shared.say(0, News::Fresh(fresh::all())));
+    }
+
     /// Lo que ha llegado, esperando como mucho `most` a que haya algo.
     pub fn news(&self, most: Duration) -> Vec<News> {
         let first = if most.is_zero() { None } else { self.heard.recv_timeout(most).ok() };
@@ -215,7 +226,7 @@ impl Reader {
         let good = |(own, n): &(u64, News)| match n {
             News::Read(t, _) => *own == changes && Some(*t) == turn,
             News::Files(_) => *own == changes,
-            News::Found(..) | News::Deep(..) | News::Drives(_) => true,
+            News::Found(..) | News::Deep(..) | News::Drives(_) | News::Fresh(_) => true,
         };
         let last = all.iter().rposition(|n| good(n) && matches!(n.1, News::Read(..)));
         let all = all.into_iter().enumerate();

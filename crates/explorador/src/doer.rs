@@ -13,7 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tessera_app::progress::{self, Follow};
 use tessera_app::{log, side, trash, win};
-use tessera_core::deeds::{End, Job, Outcome, Tally, is_binned};
+use tessera_core::deeds::{End, Job, Outcome, Seed, Tally, is_binned};
 use tessera_core::route;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
@@ -100,7 +100,7 @@ fn obey(order: Order, taken: &dyn Fn()) -> Result<Outcome> {
         Job::Put(all) => b.put(all),
         Job::Bin(paths) => b.bin(paths),
         Job::Erase(paths) => b.erase(paths),
-        Job::Make { path, is_folder } => b.make(&path, is_folder),
+        Job::Make { path, seed } => b.make(&path, &seed),
         Job::Take { to, moves, clip } => b.take(loose::open(gift.as_deref(), clip)?, &to, moves, taken),
     }?;
     quick::leave_bin(&b.out.steps);
@@ -331,7 +331,7 @@ impl Boss {
                 // Si no hace falta permiso, basta con esto, que hace también las de encima.
                 match fs::create_dir_all(route::long(&to)) {
                     Ok(()) => self.out.steps.push((from, to)),
-                    Err(_) => self.make(&to, true)?,
+                    Err(_) => self.make(&to, &Seed::Folder)?,
                 }
             } else if to.is_empty() {
                 if fs::remove_dir(route::long(&from)).is_ok() {
@@ -356,14 +356,34 @@ impl Boss {
         Ok(())
     }
 
-    /// Una carpeta o un archivo vacío.
-    fn make(&mut self, path: &str, is_folder: bool) -> Result<()> {
+    /// Algo nuevo.
+    fn make(&mut self, path: &str, seed: &Seed) -> Result<()> {
         let Some(folder) = route::parent(path).and_then(|up| self.folder(up)) else { return Ok(()) };
+        let name = route::name(path);
+        let what = match seed {
+            Seed::Folder => FILE_ATTRIBUTE_DIRECTORY,
+            Seed::Empty => FILE_ATTRIBUTE_NORMAL,
+            Seed::Bytes(_) | Seed::Like(_) => return self.plant(&folder, name, seed),
+        };
         let mut b = Batch::new(SENDS)?;
-        let what = if is_folder { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
-        unsafe { b.op.NewItem(&folder, what.0, &HSTRING::from(route::name(path)), PCWSTR::null(), None) }?;
+        unsafe { b.op.NewItem(&folder, what.0, &HSTRING::from(name), PCWSTR::null(), None) }?;
         b.asked.push(String::new());
         self.perform(b)?;
+        Ok(())
+    }
+
+    /// Un archivo con algo dentro. Windows no los crea: se hace en otra carpeta, y de ella se copia a la suya.
+    fn plant(&mut self, folder: &IShellItem, name: &str, seed: &Seed) -> Result<()> {
+        let nest = Nest::new().map_err(Error::from)?;
+        let own = route::join(&nest.path(), name);
+        quick::sow(&own, seed)?;
+        // Si ya hay uno con ese nombre, con otro, como con los vacíos.
+        let mut b = Batch { copies: true, ..Batch::new(SENDS | FOF_RENAMEONCOLLISION)? };
+        self.add(&mut b, own.clone(), |op, item| unsafe { op.CopyItem(item, folder, None, None) });
+        self.perform(b)?;
+        // Para quien lo ha pedido no viene de ninguna parte.
+        let from = self.out.steps.iter_mut().map(|s| &mut s.0).chain(&mut self.out.left);
+        from.filter(|path| **path == own).for_each(String::clear);
         Ok(())
     }
 
@@ -519,7 +539,7 @@ mod tests {
     /// Lo que se puede hacer de las dos maneras acaba igual, y se cuenta igual.
     #[test]
     fn da_igual_quien_lo_haga() {
-        let jobs: [fn(&Place) -> Job; 8] = [
+        let jobs: [fn(&Place) -> Job; 10] = [
             |p| Job::Put(p.pairs(&[("a.txt", "ñandú 日本.txt")])),
             // Varios nombres a la vez. Dos se quedan con el del otro, y lo de dentro va antes que su carpeta.
             |p| {
@@ -550,8 +570,10 @@ mod tests {
                     ("más", ""),
                 ]))
             },
-            |p| Job::Make { path: p.at("nueva"), is_folder: true },
-            |p| Job::Make { path: p.at("nuevo.txt"), is_folder: false },
+            |p| Job::Make { path: p.at("nueva"), seed: Seed::Folder },
+            |p| Job::Make { path: p.at("nuevo.txt"), seed: Seed::Empty },
+            |p| Job::Make { path: p.at("ñandú 日本.dat"), seed: Seed::Bytes(b"algo".to_vec()) },
+            |p| Job::Make { path: p.at("como el otro.dat"), seed: Seed::Like(p.at(r"d\x\uno.txt")) },
         ];
         for (i, job) in jobs.into_iter().enumerate() {
             let [(own, a), (windows, b)] = ["a mano", "con windows"].map(|name| {

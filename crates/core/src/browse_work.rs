@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(now(&d), is("[a.txt*] b.txt", "Deshecho: cambiar el nombre de «a.txt» | Rehacer"));
         d.key("ctrl+y");
         assert_eq!(now(&d), is("b.txt [z.txt*]", "Hecho otra vez: cambiar el nombre de «a.txt» | Deshacer"));
-        assert_eq!(d.b.menu(&Menu::Folder).iter().filter(|i| i.text.contains("«a.txt»")).count(), 1);
+        assert_eq!(d.menu(&Menu::Folder).iter().filter(|i| i.text.contains("«a.txt»")).count(), 1);
     }
 
     #[test]

@@ -71,13 +71,18 @@ fn asked(what: &str) -> [Option<String>; 2] {
     })
 }
 
-/// Un texto de los que hay apuntados de los tipos de archivo.
-fn value(key: &str, name: PCWSTR) -> Option<String> {
-    let (mut said, mut long) = ([0u16; 260], 520);
-    let to = Some(said.as_mut_ptr().cast());
-    unsafe { RegGetValueW(HKEY_CLASSES_ROOT, &HSTRING::from(key), name, RRF_RT_REG_SZ, None, to, Some(&mut long)) }
-        .ok()
-        .ok()?;
+/// Un texto del registro, con lo que valen sus variables si es de los que las llevan.
+pub fn value(root: HKEY, key: &str, name: PCWSTR) -> Option<String> {
+    let mut said = [0u16; 1024];
+    let (to, mut long) = (Some(said.as_mut_ptr().cast()), size_of_val(&said) as u32);
+    let got = unsafe { RegGetValueW(root, &HSTRING::from(key), name, RRF_RT_REG_SZ, None, to, Some(&mut long)) };
+    Some(text(&said)).filter(|t| got.is_ok() && !t.is_empty())
+}
+
+/// Un texto que puede estar en otro archivo, en la lengua de Windows: «@archivo.dll,-número».
+pub fn indirect(from: &str) -> Option<String> {
+    let mut said = [0; 260];
+    unsafe { SHLoadIndirectString(&HSTRING::from(from), &mut said, None) }.ok()?;
     Some(text(&said)).filter(|t| !t.is_empty())
 }
 
@@ -97,8 +102,9 @@ fn hides(ext: &str, class: Option<String>) -> bool {
         let how = w!("AlwaysShowExt");
         unsafe { RegGetValueW(HKEY_CLASSES_ROOT, &HSTRING::from(key), how, RRF_RT_ANY, None, None, None) }.is_ok()
     };
-    let alike = || value(ext, w!("PerceivedType")).or_else(|| value(ext, w!("Generic")));
-    class.or_else(|| value(ext, PCWSTR::null())).is_some_and(|c| is_there(&c) && !shows(&c))
+    let of = |name| value(HKEY_CLASSES_ROOT, ext, name);
+    let alike = || of(w!("PerceivedType")).or_else(|| of(w!("Generic")));
+    class.or_else(|| of(PCWSTR::null())).is_some_and(|c| is_there(&c) && !shows(&c))
         && !alike().is_some_and(|k| shows(&format!(r"SystemFileAssociations\{k}")))
 }
 
@@ -186,10 +192,7 @@ fn other(folder: &Path) -> Option<String> {
         // Lo que hace falta no lleva tildes.
         None => String::from_utf8_lossy(&bytes).into_owned(),
     };
-    let from = HSTRING::from(folder::other_name(&ini, &win::windows_dir().to_string_lossy())?);
-    let mut name = [0; 260];
-    unsafe { SHLoadIndirectString(&from, &mut name, None) }.ok()?;
-    Some(text(&name)).filter(|n| !n.is_empty())
+    indirect(&folder::other_name(&ini, &win::windows_dir().to_string_lossy())?)
 }
 
 #[cfg(test)]

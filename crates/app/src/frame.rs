@@ -447,30 +447,40 @@ impl Window {
         self.open_level(items, 0, screen, place);
     }
 
-    /// Cambia lo que lleva el menú abierto. Sigue marcado lo mismo, si aún está.
+    /// Cambia lo que lleva el menú abierto, con el submenú que tenga desplegado. Sigue marcado lo mismo, si aún está.
     pub fn change_menu(&mut self, items: Vec<Item<usize>>) {
-        self.menu.truncate(1);
-        let Some(l) = self.menu.first_mut() else { return };
-        let items = menu::tidy(items);
-        let was = l.selected.map(|n| &l.items[n].text);
-        l.selected = was.and_then(|t| items.iter().position(|i| i.text == *t));
-        l.items = items;
-        self.draw_level(0);
+        self.set_menu(items, menu::follow);
     }
 
-    /// Al atender [`Input::Chosen`]: el menú no se cierra, y enseña cómo queda ahora.
+    /// Al atender [`Input::Chosen`]: el menú no se cierra, y enseña cómo queda ahora. Lo elegido puede decir ya otra
+    /// cosa, y lo que se sigue es su puesto.
     pub fn keep_menu(&mut self, items: Vec<Item<usize>>) {
         self.menu = std::mem::take(&mut self.chosen);
+        self.set_menu(items, |_, now, n| (n < now.len()).then_some(n));
+    }
+
+    /// `follow` dice en qué puesto está ahora lo que estaba en otro.
+    fn set_menu(
+        &mut self,
+        items: Vec<Item<usize>>,
+        follow: impl Fn(&[Item<usize>], &[Item<usize>], usize) -> Option<usize>,
+    ) {
         let mut items = menu::tidy(items);
         for i in 0..self.menu.len() {
-            let next = self.menu.get(i + 1).map(|l| l.from);
-            let inner = next.and_then(|n| match items.get(n).map(|x| &x.does) {
-                Some(Does::More(v)) => Some(menu::tidy(v.clone())),
+            let deeper = self.menu.get(i + 1).and_then(|l| follow(&self.menu[i].items, &items, l.from));
+            let inner = deeper.and_then(|n| match &items[n].does {
+                Does::More(v) => Some((n, menu::tidy(v.clone()))),
                 _ => None,
             });
-            self.menu[i].items = items;
-            self.draw_level(i);
-            let Some(inner) = inner else { return self.menu.truncate(i + 1) };
+            let l = &mut self.menu[i];
+            let selected = l.selected.and_then(|n| follow(&l.items, &items, n));
+            let is_same = l.selected == selected && l.items == items;
+            (l.items, l.selected) = (items, selected);
+            if !is_same {
+                self.draw_level(i);
+            }
+            let Some((from, inner)) = inner else { return self.menu.truncate(i + 1) };
+            self.menu[i + 1].from = from;
             items = inner;
         }
     }
@@ -1240,7 +1250,7 @@ impl Window {
                         let on = if let Does::Switch(on, _) = i.does { Some(on) } else { None };
                         items.push(serde_json::json!({
                             "text": i.text, "level": level, "active": i.active(), "on": on,
-                            "picked": l.selected == Some(n),
+                            "picked": l.selected == Some(n), "image": i.image.is_some(),
                             "rect": l.surface.place_of(&Command::Pick(n)),
                         }));
                     }

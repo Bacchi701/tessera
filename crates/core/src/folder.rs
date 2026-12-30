@@ -78,6 +78,13 @@ pub struct Kind {
     rank: u32,
 }
 
+impl Kind {
+    /// El de una extensión, sin que haya ningún archivo con ella.
+    pub fn of(ext: &str, name: &str) -> Self {
+        Self { ext: ext.into(), name: name.into(), ..Self::default() }
+    }
+}
+
 /// Lo que hay en una carpeta, por orden de nombre. Detrás puede llevar lo que se ha encontrado en las de dentro, en el
 /// orden en que se ha encontrado: el nombre de cada uno de esos es su ruta desde ella.
 #[derive(Debug, Default)]

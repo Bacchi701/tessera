@@ -13,7 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tessera_app::win;
-use tessera_core::deeds::{Job, Outcome};
+use tessera_core::deeds::{Job, Outcome, Seed};
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 /// Un encargo, como lo pide la ventana.
@@ -144,9 +144,13 @@ fn windows_pregunta_y_se_sabe_en_que_queda() {
     }
 
     // Si ya hay uno con ese nombre, Windows le pone otro sin preguntar.
-    let e = Errand::new(owner, Job::Make { path: text("a.txt"), is_folder: false });
-    assert_eq!(e.end("crear"), Outcome { steps: vec![(String::new(), text("a (2).txt"))], ..none() });
-    assert_eq!((dir.read("a.txt").as_deref(), dir.read("a (2).txt").as_deref()), (Some("nuevo"), Some("")));
+    for (seed, other, inside) in
+        [(Seed::Empty, "a (2).txt", ""), (Seed::Bytes(b"algo".to_vec()), "a - Copy.txt", "algo")]
+    {
+        let e = Errand::new(owner, Job::Make { path: text("a.txt"), seed });
+        assert_eq!(e.end("crear"), Outcome { steps: vec![(String::new(), text(other))], ..none() });
+        assert_eq!((dir.read("a.txt").as_deref(), dir.read(other).as_deref()), (Some("nuevo"), Some(inside)));
+    }
 
     // Muchos, y se para. Windows cuenta primero la carpeta, y no dice que le falte nada.
     for i in 0..6000 {

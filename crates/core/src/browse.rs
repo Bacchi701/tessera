@@ -5,13 +5,13 @@
 use crate::album::{Disk, What};
 use crate::browse_drag::{Landed, Over};
 use crate::browse_hand::{Grip, Taps};
-use crate::browse_menu::{self, Act, Field, Menu, Verb};
+use crate::browse_menu::{self, Act, Field, Fresh, Menu, Verb};
 use crate::browse_name::Naming;
 use crate::browse_prefs::{Known, Prefs, Usual, zoom};
 use crate::browse_seek::{Hunt, Late, Search};
 use crate::browse_view::{self, Parts};
 use crate::browse_work::Work;
-use crate::deeds::{Deeds, Job};
+use crate::deeds::{Deeds, Job, Seed};
 use crate::folder::{By, Clock, Draft, Group, Item, Kind, Order, Raw, Show};
 use crate::keys::Chord;
 use crate::pad::Pad;
@@ -54,7 +54,8 @@ pub struct Piece<'a> {
     pub name: &'a str,
     /// La que le toca si no tiene una suya.
     pub what: What,
-    pub item: &'a Item,
+    /// Sin él, es la de su tipo y no la de un archivo.
+    pub item: Option<&'a Item>,
     pub kind: &'a Kind,
     /// Lo que mide de lado el hueco, en puntos.
     pub side: f32,
@@ -281,6 +282,8 @@ pub struct Browse {
     /// El último número que se ha dado.
     last: u64,
     pub(crate) drives: Vec<Drive>,
+    /// Los tipos de archivo que se pueden crear.
+    pub(crate) fresh: Vec<Fresh>,
     /// Lo que se ha cortado, en mayúsculas, y si hay algo que pegar.
     cut: HashSet<String>,
     pastes: bool,
@@ -418,6 +421,7 @@ impl Browse {
             turned: 0.0,
             last: 0,
             drives: vec![],
+            fresh: vec![],
             cut: HashSet::new(),
             pastes: false,
             works: vec![],
@@ -483,6 +487,11 @@ impl Browse {
     /// Las unidades que hay.
     pub fn set_drives(&mut self, drives: Vec<Drive>) {
         self.drives = drives;
+    }
+
+    /// Los tipos de archivo que se pueden crear, en el orden en que se enseñan. El de texto está siempre, se diga o no.
+    pub fn offer(&mut self, all: Vec<Fresh>) {
+        self.fresh = all;
     }
 
     /// Lo que se ha copiado: los archivos cortados, si los hay, y si se puede pegar.
@@ -862,7 +871,7 @@ impl Browse {
             // Una unidad entera no se copia de aquí a otro sitio. Solo las hay en el inicio, con toda su ruta.
             Copy => many > 0 && (is_folder || !t.pick.all().any(|i| route::is_root(t.name(i)))),
             Cut | Rename | Bin | Erase => inside && many > 0,
-            Folder | Text => inside,
+            Folder | Text | Fresh(_) => inside,
             Paste => inside && self.pastes,
             PasteIn => self.pastes && one() == Some(true),
             Undo | Redo => self.deeds.has(*a == Redo),
@@ -978,8 +987,16 @@ impl Browse {
             }
             Act::Windows(what) => self.asks.push(Ask::Windows(what)),
 
-            Act::Folder => self.make(true, kit),
-            Act::Text => self.make(false, kit),
+            Act::Folder => self.make(self.say("Nueva carpeta", "New folder"), Seed::Folder, kit),
+            Act::Text => {
+                let name = self.say("Nuevo documento de texto.txt", "New Text Document.txt");
+                self.make(name, Seed::Empty, kit);
+            }
+            Act::Fresh(ext) => {
+                if let Some(f) = self.fresh.iter().find(|f| f.kind.ext == ext).cloned() {
+                    self.make(&f.name, f.seed, kit);
+                }
+            }
             Act::Cut => self.with_picked(|paths| Ask::Files { paths, cut: true }, kit),
             Act::Copy => self.with_picked(|paths| Ask::Files { paths, cut: false }, kit),
             Act::Paste => self.asks.extend(folder().map(Ask::Paste)),
@@ -1525,21 +1542,17 @@ impl Browse {
 
     // ---------------------------------------------------------------- nombres
 
-    /// Crea una carpeta, o un archivo vacío, y deja que se le ponga nombre.
-    fn make(&mut self, is_folder: bool, kit: &Kit) {
-        let name = match is_folder {
-            true => self.say("Nueva carpeta", "New folder"),
-            false => self.say("Nuevo documento de texto.txt", "New Text Document.txt"),
-        };
+    /// Crea algo, y deja que se le ponga nombre.
+    fn make(&mut self, name: &str, seed: Seed, kit: &Kit) {
         let t = self.tab();
         let Some(folder) = t.place.path().map(String::from) else { return };
         let is_taken = |n: &str| self.is_taken(n, "") || self.is_coming(&route::join(&folder, n));
-        let name = route::free(name, is_folder, is_taken);
+        let name = route::free(name, seed == Seed::Folder, is_taken);
         self.focus = Focus::List;
         self.want(vec![name.clone()], kit);
         let path = route::join(&folder, &name);
         self.born = Some(name);
-        self.start(Job::Make { path, is_folder }, kit.now);
+        self.start(Job::Make { path, seed }, kit.now);
     }
 
     // ---------------------------------------------------------------- el teclado
@@ -1713,7 +1726,7 @@ pub(crate) mod tests {
     use crate::folder::tests::{clock, file, key, named};
     use crate::folder::{HIDDEN, SYSTEM, Wanted};
     use crate::keys;
-    use crate::menu::Does;
+    use crate::menu::{Does, Item};
     use crate::notes_view::tests::inside;
     use crate::page::tests::Eights;
     use crate::panels::tests::{Mono, look};
@@ -2102,14 +2115,15 @@ pub(crate) mod tests {
             let mut out = Outcome::default();
             let into = |p: &String, to: &str| (p.clone(), route::join(to, route::name(p)));
             let all: Vec<(String, String)> = match job {
-                Job::Make { path, is_folder } => {
+                Job::Make { path, seed } => {
+                    let is_folder = *seed == Seed::Folder;
                     let folder = route::parent(path).unwrap().to_string();
                     if !self.is_folder(&folder) {
                         return job.nothing();
                     }
                     let is_taken = |n: &str| self.get(&route::join(&folder, n)).is_some();
-                    let new = route::join(&folder, &route::free(route::name(path), *is_folder, is_taken));
-                    self.put(&new, Thing { is_folder: *is_folder, ..Thing::default() });
+                    let new = route::join(&folder, &route::free(route::name(path), is_folder, is_taken));
+                    self.put(&new, Thing { is_folder, ..Thing::default() });
                     out.steps.push((String::new(), new));
                     return out;
                 }
@@ -2303,6 +2317,10 @@ pub(crate) mod tests {
                 inside(self.room, &s);
             }
             (s, acts)
+        }
+
+        pub fn menu(&self, m: &Menu) -> Vec<Item<Act>> {
+            self.b.menu(m, self.art)
         }
 
         /// Lo que hay en un sitio de la ventana.
@@ -2535,8 +2553,10 @@ pub(crate) mod tests {
         d.write("a");
         let order = [Act::Sort(By::Size), Act::Rising(false), Act::Group(Some(By::Kind)), Act::Same];
         order.into_iter().for_each(|a| d.act(a));
-        let more = [Act::Folder, Act::Text, Act::PasteIn, Act::OpenWith, Act::Unpick, Act::Invert];
-        more.into_iter().for_each(|a| d.act(a));
+        d.b.offer(vec![fresh("bmp", "Imagen", "Imagen.bmp")]);
+        let new = [Act::Folder, Act::Text, Act::Fresh("bmp".into())];
+        let more = [Act::PasteIn, Act::OpenWith, Act::Unpick, Act::Invert];
+        new.into_iter().chain(more).for_each(|a| d.act(a));
         assert_eq!((d.path(), d.says(), d.asks()), (r"C:\uno\dos".into(), still.into(), vec![]));
         assert_eq!((d.names(), d.note()), ("[dos]".into(), ""));
         // Tampoco con el ratón.
@@ -3412,7 +3432,13 @@ pub(crate) mod tests {
     }
 
     pub fn made(folder: &str, name: &str, is_folder: bool) -> Ask {
-        Ask::Do(0, Job::Make { path: route::join(folder, name), is_folder })
+        let seed = if is_folder { Seed::Folder } else { Seed::Empty };
+        Ask::Do(0, Job::Make { path: route::join(folder, name), seed })
+    }
+
+    /// Un tipo de los que otro programa deja crear.
+    pub fn fresh(ext: &str, kind: &str, name: &str) -> Fresh {
+        Fresh { kind: Kind::of(ext, kind), name: name.into(), seed: Seed::Bytes(ext.into()) }
     }
 
     pub fn binned(paths: &[&str]) -> Ask {
@@ -3442,6 +3468,33 @@ pub(crate) mod tests {
         d.write("z");
         d.keys("enter ctrl+shift+n");
         assert_eq!((d.field(Field::Name), d.field(Field::Seek)), ("[Nueva carpeta (3)]".into(), "".into()));
+    }
+
+    #[test]
+    fn crear_uno_de_los_que_apuntan_otros_programas() {
+        let mut d = Desk::new(r"C:\uno", "a z");
+        let made = |name: &str| {
+            Ask::Do(0, Job::Make { path: route::join(r"C:\uno", name), seed: Seed::Bytes(b"xlsx".into()) })
+        };
+        let act = || Act::Fresh("xlsx".into());
+        d.b.offer(vec![
+            fresh("bmp", "Imagen", "Imagen nueva.bmp"),
+            fresh("xlsx", "Hoja de cálculo", "Hoja nueva.xlsx"),
+        ]);
+        d.act(act());
+        assert_eq!((d.asks(), d.says()), (vec![made("Hoja nueva.xlsx")], "a [Hoja nueva.xlsx*] z".into()));
+        assert_eq!(d.field(Field::Name), "[Hoja nueva].xlsx");
+        d.key("enter");
+        d.act(act());
+        assert_eq!(
+            (d.asks(), d.field(Field::Name)),
+            (vec![made("Hoja nueva (2).xlsx")], "[Hoja nueva (2)].xlsx".into())
+        );
+        // El programa se ha quitado con el menú abierto.
+        d.key("enter");
+        d.b.offer(vec![]);
+        d.act(act());
+        assert_eq!((d.asks(), d.field(Field::Name)), (vec![], "-".into()));
     }
 
     /// El que Windows no deja cambiar se sigue llamando como antes de pedirlo, y los demás, como estén.
@@ -4781,7 +4834,7 @@ pub(crate) mod tests {
 
         /// Elige una cosa de un menú, o de los que salen de él.
         fn choose(&mut self, menu: Option<Menu>) {
-            let Some(mut all) = menu.map(|m| self.d.b.menu(&m)) else { return };
+            let Some(mut all) = menu.map(|m| self.d.menu(&m)) else { return };
             while !self.is(6) && !all.is_empty() {
                 let n = self.dice.below(all.len());
                 match all.swap_remove(n).does {

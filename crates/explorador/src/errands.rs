@@ -241,7 +241,7 @@ fn start(exe: &Path, args: &str, folder: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::place;
-    use tessera_core::deeds::Job;
+    use tessera_core::deeds::{Job, Seed};
 
     fn order(job: Job) -> doer::Order {
         doer::Order { job, gift: None, owner: 0, spanish: true }
@@ -278,7 +278,7 @@ mod tests {
         for (job, out, why) in [
             (rename("b"), left(&["a"]), No::There),
             (rename("b?"), left(&["a"]), No::Name),
-            (Job::Make { path: p.at("a"), is_folder: true }, left(&[]), No::There),
+            (Job::Make { path: p.at("a"), seed: Seed::Folder }, left(&[]), No::There),
         ] {
             e.carry(1, order(job), None);
             assert_eq!(wait(&e), Done::Did(1, out, Some(why)));

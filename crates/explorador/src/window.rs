@@ -47,6 +47,8 @@ const PAUSE: f64 = 0.5;
 const AGAIN: f64 = 10.0;
 /// Lo más que se espera a lo que se va a ver antes de enseñar la ventana.
 const FIRST: Duration = Duration::from_millis(100);
+/// Y a saber qué se puede crear, antes de enseñar la primera vez el menú que lo lleva: es peor que crezca a la vista.
+const FRESH: Duration = Duration::from_millis(60);
 /// Lo más largo que se pega en un campo.
 const LONGEST: usize = 1 << 16;
 /// Dónde va el puntero respecto a la tarjeta de lo que se lleva, en puntos: desde su izquierda, y por debajo de
@@ -98,6 +100,9 @@ pub struct Desk {
     open: Option<Menu>,
     /// Dónde ha salido, en la pantalla.
     opened: Option<(i32, i32)>,
+    /// Ya se sabe qué se puede crear, y si se ha sabido después de abrirlo.
+    has_fresh: bool,
+    is_late: bool,
     /// Qué se ha pulsado, para poner su menú al lado.
     clicked: Option<usize>,
     /// Qué menú sale al soltar el botón derecho, si se ha apretado sobre algo.
@@ -242,6 +247,8 @@ impl Desk {
             items: vec![],
             open: None,
             opened: None,
+            has_fresh: false,
+            is_late: false,
             clicked: None,
             aimed: None,
             at: None,
@@ -360,6 +367,10 @@ impl Desk {
                     self.going_away.iter().for_each(|(paths, stars)| all.forget(paths, *stars));
                     self.files = Some(all);
                     self.fill_home(w);
+                }
+                News::Fresh(all) => {
+                    self.b.offer(all);
+                    (self.has_fresh, self.is_late) = (true, true);
                 }
             }
         }
@@ -584,7 +595,7 @@ impl Desk {
     /// Abre un menú al lado de su botón o, si no se ve, de donde se esté.
     fn menu(&mut self, m: Menu, w: &mut Window) {
         if let Some((x, y)) = self.landed.take_if(|_| m == Menu::Land) {
-            let ((left, top), items) = (w.origin(), self.items_of(m));
+            let ((left, top), items) = (w.origin(), self.items_of(m, w));
             return w.menu(items, (left + x, top + y));
         }
         let own = Act::Menu(m.clone());
@@ -602,7 +613,7 @@ impl Desk {
     }
 
     fn menu_by(&mut self, m: Menu, r: Rect, up: bool, w: &mut Window) {
-        let items = self.items_of(m);
+        let items = self.items_of(m, w);
         self.opened = Some(below(r));
         w.menu_by(items, r, up);
     }
@@ -612,9 +623,23 @@ impl Desk {
         pixels(self.with(w, browse_view::focused), w)
     }
 
-    fn items_of(&mut self, m: Menu) -> Vec<Item<usize>> {
-        let (items, acts) = menu::numbered(self.b.menu(&m));
-        (self.items, self.open) = (acts, Some(m));
+    /// Lo que lleva un menú que se va a abrir. Si se puede crear algo en él se mira qué: pueden haber instalado un programa.
+    fn items_of(&mut self, m: Menu, w: &Window) -> Vec<Item<usize>> {
+        if self.b.offers(&m) {
+            self.reader.fresh();
+            let end = Instant::now() + FRESH;
+            while m == Menu::New && !self.has_fresh && Instant::now() < end {
+                self.hear(w, end.saturating_duration_since(Instant::now()));
+            }
+        }
+        self.list(m, w)
+    }
+
+    /// Lo que lleva ahora mismo.
+    fn list(&mut self, m: Menu, w: &Window) -> Vec<Item<usize>> {
+        let items = self.pictures.sketch(w.scale(), w.renderer(), |art| self.b.menu(&m, art));
+        let (items, acts) = menu::numbered(items);
+        (self.items, self.open, self.is_late) = (acts, Some(m), false);
         items
     }
 
@@ -669,8 +694,12 @@ impl Desk {
 
 impl Program for Desk {
     fn draw(&mut self, room: (f32, f32), _: f32, look: &Look, r: &Renderer) -> Scene {
-        let (b, m) = (&mut self.b, self.m);
-        let draw = |art: &dyn Art| with(b, m, room, look, r, art, browse_view::draw);
+        let (b, m, open) = (&mut self.b, self.m, &self.open);
+        let draw = |art: &dyn Art| {
+            // Los dibujos del menú abierto también se ven, y los que falten se piden.
+            open.iter().filter(|m| b.offers(m)).for_each(|m| _ = b.menu(m, art));
+            with(b, m, room, look, r, art, browse_view::draw)
+        };
         let (scene, acts) = self.pictures.draw(m.scale, m.now, r, draw);
         self.acts = acts;
         scene
@@ -733,7 +762,7 @@ impl Program for Desk {
                     if Mods::held().shift && matches!(m, Menu::Items | Menu::Folder) {
                         self.act(Act::More, w);
                     } else {
-                        let items = self.items_of(m);
+                        let items = self.items_of(m, w);
                         w.menu(items, at);
                     }
                 }
@@ -805,15 +834,21 @@ impl Program for Desk {
             drag::receive(w.hwnd());
         }
         // Se ha cerrado sin elegir nada, o ya se ha hecho lo elegido.
-        if self.open == Some(Menu::Land) && !w.has_menu() {
-            self.open = None;
+        if !w.has_menu() && self.open.take() == Some(Menu::Land) {
             self.b.forget();
         }
         self.gift = self.gift.take().filter(|_| self.open == Some(Menu::Land));
         // El botón derecho se ha soltado en otro sitio, y no ha salido ningún menú.
         self.aimed = self.aimed.take().filter(|_| self.pressed);
         self.hear(w, Duration::ZERO);
-        self.is_new |= self.pictures.hear(now, w.renderer());
+        let has_pictures = self.pictures.hear(now, w.renderer());
+        self.is_new |= has_pictures;
+        if (has_pictures || self.is_late)
+            && let Some(m) = self.open.clone().filter(|m| self.b.offers(m))
+        {
+            let items = self.list(m, w);
+            w.change_menu(items);
+        }
         self.serve(w);
         let moved = self.moved;
         self.drag(w);

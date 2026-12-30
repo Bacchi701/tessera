@@ -541,7 +541,7 @@ fn face(v: &mut Brush<Act>, b: &Browse, i: usize, r: RectF, is_low: bool, faint:
     let (t, k, side) = (b.tab(), kit.look, cell(b, i, 0.0).icon.w);
     let n = t.shown.all[i];
     let (item, kind, is_folder) = (t.list.at(n), t.list.kind(n), t.list.is_folder(n));
-    let own = Piece { folder: t.source().path(), name: t.name(i), what: what(b, i), item, kind, side };
+    let own = Piece { folder: t.source().path(), name: t.name(i), what: what(b, i), item: Some(item), kind, side };
     if let Some(a) = kit.art.of(&own) {
         return picture(v, &r, &a, is_low, faint, kit);
     }

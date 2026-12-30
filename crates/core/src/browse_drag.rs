@@ -833,7 +833,7 @@ mod tests {
         let n = drop_on(&mut d, &own, &Act::Item(0)).unwrap();
         assert_eq!(d.asks(), [Ask::Menu(Menu::Land)]);
         let menu = |d: &Desk| -> Vec<(String, bool)> {
-            let all = d.b.menu(&Menu::Land);
+            let all = d.menu(&Menu::Land);
             all.into_iter().map(|i| (i.text.clone(), i.active())).filter(|i| !i.0.is_empty()).collect()
         };
         let is = |copies, moves| {
