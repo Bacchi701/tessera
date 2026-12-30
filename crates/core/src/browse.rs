@@ -8,6 +8,7 @@ use crate::browse_hand::{Grip, Taps};
 use crate::browse_menu::{self, Act, App, Field, Fresh, Menu, Verb};
 use crate::browse_name::Naming;
 use crate::browse_peek::{Glance, Peek};
+use crate::browse_peek_view;
 use crate::browse_prefs::{Known, Prefs, Usual, zoom};
 use crate::browse_seek::{Hunt, Late, Search};
 use crate::browse_view::{self, Parts};
@@ -79,8 +80,9 @@ pub trait Art {
 
 /// Con qué se mide y se escribe, y qué hora es.
 pub struct Kit<'a> {
-    /// Quien coloca las letras de los campos.
+    /// Quien coloca las letras de los campos, y las de los textos que se ven en la vista rápida.
     pub field: &'a dyn Typist,
+    pub page: &'a dyn Typist,
     pub measure: &'a dyn Measure,
     pub look: &'a Look,
     pub art: &'a dyn Art,
@@ -1131,7 +1133,7 @@ impl Browse {
             }
             Act::CloseOthers(_) | Act::OpenWith(_) => {}
             Act::List | Act::Item(_) | Act::Edge(_) | Act::SideEdge | Act::Bar | Act::SideBar => {}
-            Act::Strip | Act::Blank | Act::Field(_) | Act::Peeked => {}
+            Act::Strip | Act::Blank | Act::Field(_) | Act::Peeked | Act::PeekBar => {}
         }
     }
 
@@ -1272,18 +1274,20 @@ impl Browse {
         {
             self.focus = Focus::List;
         }
-        let (row, letter) = kit.field.size();
-        let shape = |r: &RectF| {
-            let high = (r.h * kit.scale).round() as i32;
-            Shape { wide: r.w, letter, high, row, scale: kit.scale, wrap: false, font: 0 }
+        let shape = |r: &RectF, t: &dyn Typist, wrap| {
+            let ((row, letter), high) = (t.size(), (r.h * kit.scale).round() as i32);
+            Shape { wide: r.w, letter, high, row, scale: kit.scale, wrap, font: 0 }
         };
         if let Some(g) = &mut self.going {
-            g.pad.fit(shape(&p.address));
+            g.pad.fit(shape(&p.address, kit.field, false));
         }
-        self.seek.fit(shape(&p.seek));
+        self.seek.fit(shape(&p.seek, kit.field, false));
         let name = browse_view::name_line(self, &p, kit);
         if let (Some(n), Some(r)) = (&mut self.naming, name) {
-            n.pad.fit(shape(&r));
+            n.pad.fit(shape(&r, kit.field, false));
+        }
+        if let Some(pad) = self.sheet() {
+            pad.fit(shape(&browse_peek_view::sheet(kit).0, kit.page, true));
         }
         p
     }
@@ -1315,6 +1319,7 @@ impl Browse {
         for pad in pads.into_iter().flatten().chain(self.naming.as_mut().map(|n| &mut n.pad)) {
             goes_on |= pad.step(kit.now, kit.field);
         }
+        goes_on |= self.sheet().is_some_and(|pad| pad.step(kit.now, kit.page));
         if self.note.as_ref().is_some_and(|n| kit.now >= n.until) {
             self.note = None;
         }
@@ -1773,7 +1778,7 @@ pub(crate) mod tests {
     use crate::keys;
     use crate::menu::{Does, Item};
     use crate::notes_view::tests::inside;
-    use crate::page::tests::Eights;
+    use crate::page::tests::{Eights, Tens};
     use crate::panels::tests::{Mono, look};
     use crate::tab::{self, Sought, Stage, View};
     use crate::text::tests::Dice;
@@ -1993,8 +1998,8 @@ pub(crate) mod tests {
 
         pub fn kit(&self) -> Kit<'static> {
             let Self { look, art, room, scale, now, moves, .. } = *self;
-            let (field, measure, date) = (&Eights, &Mono, &date);
-            Kit { field, measure, look, art, clock: clock(), date, scale, room, now, moves }
+            let (field, page, measure, date) = (&Eights, &Tens, &Mono, &date);
+            Kit { field, page, measure, look, art, clock: clock(), date, scale, room, now, moves }
         }
 
         pub fn step(&mut self) -> bool {

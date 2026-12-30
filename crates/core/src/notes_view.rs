@@ -1,7 +1,7 @@
 //! Cómo se ve el bloc de notas y qué se puede pulsar en él, en puntos. Lo que hace cada cosa está en
 //! [`crate::notes`].
 
-use crate::brush::{Brush, Face, ROUND, SHORT};
+use crate::brush::{Brush, Face, ROUND, mark};
 use crate::docs::{Answer, Doubt, Notice, Question, Trouble};
 use crate::notes::{Kit, Notes, name_of};
 use crate::notes_menu::{self, Act, Menu};
@@ -171,16 +171,12 @@ fn label_wide(n: &Notes, kit: &Kit) -> f32 {
 
 /// Las marcas de las dos barras. La que no haga falta no mide nada.
 pub(crate) fn marks(p: &Parts, down: Option<(f32, f32)>, across: Option<(f32, f32)>) -> (RectF, RectF) {
-    let place = |long: f32, (at, part): (f32, f32)| {
-        let own = (long * part).max(SHORT).min(long);
-        ((long - own) * at, own)
-    };
     let down = down.map(|bar| {
-        let (y, h) = place(p.down.h, bar);
+        let (y, h) = mark(p.down.h, bar);
         RectF::new(p.down.x, p.down.y + y, p.down.w, h)
     });
     let across = across.map(|bar| {
-        let (x, w) = place(p.across.w, bar);
+        let (x, w) = mark(p.across.w, bar);
         RectF::new(p.across.x + x, p.across.y, w, p.across.h)
     });
     (down.unwrap_or_default(), across.unwrap_or_default())

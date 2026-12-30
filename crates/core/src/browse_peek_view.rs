@@ -4,13 +4,14 @@
 use crate::browse::{Browse, Kit};
 use crate::browse_menu::Act;
 use crate::browse_peek::Inside;
-use crate::browse_view::{CAP, GAP, above, cap, face, free, piece, when};
-use crate::brush::{Brush, Face};
+use crate::browse_view::{BAR, CAP, GAP, above, bar, cap, face, free, piece, when};
+use crate::brush::{self, Brush, Face};
 use crate::disk_view::amount;
 use crate::folder::AWAY;
 use crate::notes_view::grouped;
+use crate::pad::Ink;
 use crate::route;
-use crate::ui::{Align, RectF};
+use crate::ui::{Align, Color, Font, RectF};
 
 /// Lo que se ve de la ventana alrededor de la tarjeta.
 const FAR: f32 = 24.0;
@@ -22,6 +23,14 @@ const PAD: f32 = 14.0;
 const ICON: f32 = 128.0;
 const APART: f32 = 16.0;
 const LINE: f32 = 20.0;
+/// A cuánto de la orilla y de las rayas va un texto.
+const SIDE: f32 = 16.0;
+const TOP: f32 = 10.0;
+
+/// La letra de los textos, para [`Kit::page`].
+pub fn page_font() -> Font {
+    Font::new("Consolas", 13.0, 400)
+}
 
 /// La tarjeta y, dentro de ella, el hueco de lo que se enseña.
 pub(crate) fn places((w, h): (f32, f32)) -> (RectF, RectF) {
@@ -30,8 +39,28 @@ pub(crate) fn places((w, h): (f32, f32)) -> (RectF, RectF) {
     (card, RectF { y: card.y + HEAD, h: card.h - HEAD - FOOT, ..card })
 }
 
+/// Dónde se lee un texto y, a su derecha, la barra.
+pub(crate) fn sheet(kit: &Kit) -> (RectF, RectF) {
+    let inner = places(kit.room).1;
+    let bar = RectF { x: inner.right() - BAR, w: BAR, ..inner };
+    let (x, y) = (kit.snap(inner.x + SIDE), kit.snap(inner.y + TOP));
+    let (right, bottom) = (kit.snap(bar.x - SIDE / 2.0), kit.snap(inner.bottom() - TOP));
+    (RectF::new(x, y, right - x, bottom - y), bar)
+}
+
+/// La marca de la barra. Si se ve todo, no mide nada.
+pub(crate) fn mark(b: &mut Browse, kit: &Kit) -> RectF {
+    let all = sheet(kit).1;
+    let bar = b.sheet().and_then(|pad| pad.view(kit.page).bar());
+    let place = |bar| {
+        let (y, h) = brush::mark(all.h, bar);
+        RectF { y: all.y + y, h, ..all }
+    };
+    bar.map(place).unwrap_or_default()
+}
+
 /// Por encima de la ventana, que se ve apagada. Al pulsar fuera de la tarjeta se cierra.
-pub(crate) fn draw(v: &mut Brush<Act>, b: &Browse, kit: &Kit) {
+pub(crate) fn draw(v: &mut Brush<Act>, b: &mut Browse, kit: &Kit) {
     let Some(i) = b.seen() else { return };
     let (card, inner) = places(kit.room);
     let all = RectF::new(0.0, 0.0, kit.room.0, kit.room.1);
@@ -42,6 +71,12 @@ pub(crate) fn draw(v: &mut Brush<Act>, b: &Browse, kit: &Kit) {
     head(v, b, i, &card, kit);
     if b.is_bare(kit.now) {
         bare(v, b, i, &inner, kit);
+    }
+    if let Some(pad) = b.sheet() {
+        let ((r, all), font, text) = (sheet(kit), page_font(), kit.look.text);
+        let ink = Ink { font: &font, text, picked: Color::default(), caret: None, found: None, wrong: None };
+        pad.draw(&mut v.s, (r.x, r.y), &ink, kit.page);
+        bar(v, all, mark(b, kit), Act::PeekBar);
     }
     foot(v, b, i, &card, kit);
 }
@@ -88,7 +123,9 @@ fn foot(v: &mut Brush<Act>, b: &Browse, i: usize, card: &RectF, kit: &Kit) {
     let (item, is_drive) = (t.list.at(n), drive(b, i).is_some());
     let size = (!t.list.is_folder(n)).then(|| amount(item.size, b.here.spanish));
     let kind = (!is_drive).then(|| t.list.kind(n).name.clone());
-    let all = [kind, size, Some(when(item.changed, b, kit))].into_iter().flatten();
+    let goes_on = matches!(b.seen_inside(), Some(Inside::Text { goes_on: true, .. }));
+    let part = goes_on.then(|| b.say("Solo se ve el principio", "Only the beginning is shown").into());
+    let all = [kind, size, Some(when(item.changed, b, kit)), part].into_iter().flatten();
     let all: Vec<_> = all.filter(|text| !text.is_empty()).collect();
     v.text(RectF { w: wide, ..r }, &all.join("  ·  "), 12.0, k.dim, Align::Left);
 }
@@ -108,7 +145,7 @@ fn drive(b: &Browse, i: usize) -> Option<&crate::browse::Drive> {
     b.drives.iter().find(|d| route::is_same(&d.path, &path))
 }
 
-/// De una unidad, lo que le queda; de una carpeta, lo que lleva dentro.
+/// De una unidad, lo que le queda; de una carpeta, lo que lleva dentro; de un archivo, si está vacío.
 fn known(b: &Browse, i: usize) -> String {
     let t = b.tab();
     if let Some(d) = drive(b, i) {
@@ -117,7 +154,12 @@ fn known(b: &Browse, i: usize) -> String {
     if t.list.at(t.shown.all[i]).bits & AWAY != 0 {
         return b.say("Solo en la nube", "Only in the cloud").into();
     }
-    let Some(Inside::Folder { folders, files, bytes, is_over }) = b.seen_inside() else { return String::new() };
+    let (folders, files, bytes, is_over) = match b.seen_inside() {
+        Some(Inside::Folder { folders, files, bytes, is_over }) => (folders, files, bytes, is_over),
+        // Un texto que no se lee.
+        Some(Inside::Text { .. }) => return b.say("Está vacío", "Empty").into(),
+        _ => return String::new(),
+    };
     let part = |n: usize, (one, many): (&str, &str)| {
         (n > 0).then(|| format!("{} {}", grouped(n, b.here.group), if n == 1 { one } else { many }))
     };
@@ -143,8 +185,9 @@ mod tests {
     use crate::browse_view::MIN;
     use crate::browse_view::tests::*;
     use crate::panels::tests::paints;
+    use crate::slide::tests::Sheet;
     use crate::tab::View;
-    use crate::ui::{Align, Color, Op, Scene};
+    use crate::ui::{Align, Color, Flow, Op, Scene};
 
     fn window(d: &Desk) -> RectF {
         RectF::new(0.0, 0.0, d.room.0, d.room.1)
@@ -210,12 +253,43 @@ mod tests {
         Inside::Folder { folders, files, bytes, is_over }
     }
 
+    /// Un texto de tantas líneas: «línea 0», «línea 1»…
+    fn text(lines: usize, goes_on: bool) -> Inside {
+        Inside::Text { start: (0..lines).map(|i| format!("línea {i}\n")).collect(), goes_on }
+    }
+
+    /// Con un texto de cien líneas.
+    fn long() -> Desk {
+        let mut d = with("acta.docx");
+        d.tells(text(100, false));
+        d
+    }
+
+    /// Los renglones que se leen: el primero, el último y cuántos son.
+    fn lines(d: &mut Desk) -> (String, String, usize) {
+        let own = |o: &Op| match o {
+            Op::Text { text, font, .. } if font.family == "Consolas" => Some(text.clone()),
+            _ => None,
+        };
+        let all: Vec<_> = card(d).ops.iter().filter_map(own).collect();
+        (all.first().cloned().unwrap_or_default(), all.last().cloned().unwrap_or_default(), all.len())
+    }
+
+    fn first(d: &mut Desk) -> String {
+        lines(d).0
+    }
+
     /// Nada se sale de la tarjeta ni se tapa, en todos los tamaños.
     #[test]
     fn todo_cabe_en_la_tarjeta() {
         type Ready = fn() -> Desk;
-        let all: [(&str, Ready); 6] = [
+        let all: [(&str, Ready); 7] = [
             ("un archivo", || with("acta.docx")),
+            ("un texto", || {
+                let mut d = with("acta.docx");
+                d.tells(Inside::Text { start: "Un renglón de los largos. ".repeat(12), goes_on: true });
+                d
+            }),
             ("un nombre largo", || {
                 with("un nombre larguísimo que no cabe en la columna del nombre de ninguna manera.mp3")
             }),
@@ -420,6 +494,183 @@ mod tests {
         assert_eq!(says(&mut d)[1], "40.0 GB free of 100 GB");
         d.key("home");
         assert_eq!(says(&mut d), ["Descargas | Open", "", "Carpeta de archivos"]);
+    }
+
+    /// Con letra de máquina y en renglones que caben. Empieza un poco por debajo de la raya.
+    #[test]
+    fn un_texto_se_lee_en_ella() {
+        let mut d = with("acta.docx");
+        d.tells(Inside::Text { start: "hola\n\n\tadiós\n".into(), goes_on: false });
+        let (_, inner) = places(d.room);
+        let own = |o: &Op| match o {
+            Op::Text { rect, text, font, color, flow } if font.family == "Consolas" => {
+                assert_eq!((font.size, *color), (13.0, d.look.text));
+                Some((*rect, text.clone(), *flow))
+            }
+            _ => None,
+        };
+        let all: Vec<_> = card(&mut d).ops.iter().filter_map(own).collect();
+        let (x, y, w) = (inner.x + 16.0, inner.y + 10.0, inner.w - 16.0 - 12.0 - 8.0);
+        let flow = Flow::Rows(Some(w));
+        assert_eq!(
+            all,
+            [
+                (RectF::new(x, y, w, 20.0), "hola".into(), flow),
+                (RectF::new(x, y + 40.0, w, 20.0), "\tadiós".into(), flow)
+            ]
+        );
+        assert_eq!((icons(&mut d), d.find(&Act::PeekBar)), (vec![], None));
+        let own = says(&mut d)[2].clone();
+        assert_eq!(own, "Archivo DOCX  ·  48 KB  ·  Hoy, 8:00");
+        // De los muy largos no se lee todo.
+        d.tells(text(3, true));
+        assert_eq!(says(&mut d)[2], own.clone() + "  ·  Solo se ve el principio");
+        d.b.here.spanish = false;
+        assert!(says(&mut d)[2].ends_with("  ·  Only the beginning is shown"));
+        // Si no hay nada escrito, se dice.
+        d.tells(Inside::Text { start: String::new(), goes_on: false });
+        assert_eq!((says(&mut d)[1].as_str(), lines(&mut d).2), ("Empty", 0));
+        d.b.here.spanish = true;
+        assert_eq!(says(&mut d)[1], "Está vacío");
+        d.art = &All;
+        assert_eq!(icons(&mut d).len(), 1);
+    }
+
+    /// Con la rueda, esté donde esté el ratón, y con las teclas de página. Las flechas llevan a otro archivo.
+    #[test]
+    fn un_texto_largo_se_mueve() {
+        let mut d = long();
+        // Caben 504 puntos: veinticinco renglones y un poco de otro.
+        assert_eq!(lines(&mut d), ("línea 0".into(), "línea 25".into(), 26));
+        for (at, turns, line) in [((5.0, 5.0), -1.0, 3), ((500.0, 300.0), -2.0, 9), ((980.0, 300.0), 1.0, 6)] {
+            d.b.wheel(turns, 3.0, false, at, &d.kit());
+            d.wait(1.0);
+            assert_eq!(first(&mut d), format!("línea {line}"), "{at:?}");
+        }
+        d.b.wheel(-1.0, 3.0, true, (500.0, 300.0), &d.kit());
+        d.wait(1.0);
+        assert_eq!(first(&mut d), "línea 6", "con Ctrl no hace nada");
+        d.b.wheel(9.0, 3.0, false, (500.0, 300.0), &d.kit());
+        d.wait(1.0);
+        assert_eq!(first(&mut d), "línea 0");
+        // Una página menos un renglón: 484 puntos.
+        for (key, line) in [("pagedown", 24), ("pagedown", 48), ("pageup", 24), ("pageup", 0), ("pageup", 0)] {
+            d.key(key);
+            d.wait(1.0);
+            assert_eq!(first(&mut d), format!("línea {line}"), "{key}");
+        }
+        d.keys("pagedown pagedown pagedown pagedown pagedown pagedown");
+        d.wait(1.0);
+        assert_eq!((lines(&mut d).1, d.b.seen()), ("línea 99".into(), d.b.find("acta.docx")));
+        assert_eq!(d.b.tab().roll.goal(), 0.0);
+        // Poco a poco, si las cosas se mueven.
+        let mut d = long();
+        d.moves = true;
+        d.key("pagedown");
+        assert!(d.step());
+        d.now += 0.05;
+        assert!(d.step());
+        let line: usize = first(&mut d)["línea ".len()..].parse().unwrap();
+        assert!((1..24).contains(&line), "{line}");
+        d.wait(1.0);
+        assert!(!d.step() && first(&mut d) == "línea 24");
+        // A otro archivo. El de vuelta empieza por el principio.
+        d.key("up");
+        assert_eq!((d.b.seen(), lines(&mut d).2), (d.b.find("Proyecto"), 0));
+        d.wait(1.0);
+        d.key("down");
+        d.tells(text(100, false));
+        assert_eq!(first(&mut d), "línea 0");
+        // Si cabe entero, las de página son las de la lista.
+        d.tells(text(3, false));
+        d.key("pagedown");
+        assert_eq!(d.b.seen(), Some(d.b.tab().shown.all.len() - 1));
+    }
+
+    #[test]
+    fn la_barra_de_un_texto() {
+        let mut d = long();
+        let (_, inner) = places(d.room);
+        let bar = RectF { x: inner.right() - 12.0, w: 12.0, ..inner };
+        assert_eq!(d.find(&Act::PeekBar), Some(bar));
+        // Se ve una cuarta parte, más o menos.
+        let mark = |d: &mut Desk| {
+            let own = |o: &Op| matches!(o, Op::Rect { rect, radius: 3.0, .. } if bar.contains(rect.x, rect.y));
+            card(d).ops.iter().find(|o| own(o)).unwrap().bounds().inset(1.0)
+        };
+        let own = mark(&mut d);
+        assert_eq!((own.x, own.y, own.w), (bar.x + 3.0, bar.y + 2.0, 6.0));
+        assert!((0.2..0.3).contains(&((own.h + 4.0) / bar.h)), "{own:?}");
+        let x = bar.x + 6.0;
+        // Cogida por donde sea, va con el ratón.
+        d.down((x, own.y + 20.0), false, false);
+        assert_eq!(mark(&mut d), own);
+        d.to((x, own.y + 60.0));
+        assert!((mark(&mut d).y - own.y - 40.0).abs() < 1.0);
+        d.to((x + 300.0, 2000.0));
+        assert_eq!(lines(&mut d).1, "línea 99");
+        d.to((x, 0.0));
+        assert_eq!(first(&mut d), "línea 0");
+        d.up();
+        d.to((x, 2000.0));
+        assert_eq!(first(&mut d), "línea 0");
+        // Fuera de la marca, la marca va al ratón.
+        d.click_at((x, bar.y + 300.0), false, false);
+        assert!((mark(&mut d).y + own.h / 2.0 - bar.y - 300.0).abs() < 1.0);
+        // Sigue abierta, y elegido lo mismo.
+        assert_eq!((d.b.seen(), d.b.tab().pick.many()), (d.b.find("acta.docx"), 1));
+        // Si deja de haber texto con ella cogida, no pasa nada.
+        d.down((x, bar.y + 300.0), false, false);
+        d.tells(Inside::Nothing);
+        d.to((x, bar.y + 100.0));
+        d.up();
+        assert_eq!(d.find(&Act::PeekBar), None);
+    }
+
+    /// Si el archivo cambia mientras se lee, se sigue por donde se iba.
+    #[test]
+    fn el_texto_que_cambia() {
+        let mut d = long();
+        d.key("pagedown");
+        d.wait(1.0);
+        d.tells(text(200, false));
+        assert_eq!((first(&mut d), lines(&mut d).2), ("línea 24".into(), 26));
+        d.tells(text(10, false));
+        assert_eq!(lines(&mut d), ("línea 0".into(), "línea 9".into(), 10));
+        // Al cambiar de tamaño la ventana, también.
+        let mut d = long();
+        d.key("pagedown");
+        d.wait(1.0);
+        d.room = (700.0, 500.0);
+        d.step();
+        assert_eq!(first(&mut d), "línea 24");
+    }
+
+    /// Al moverlo solo se pinta lo que asoma: ni él entero ni lo que tapa la tarjeta.
+    #[test]
+    fn mover_un_texto_cuesta_poco() {
+        let mut d = long();
+        d.moves = true;
+        let mut s = Sheet::new((1000, 640), 1.0);
+        s.show(d.draw().0.ops, "al empezar");
+        d.b.wheel(-3.0, 3.0, false, (500.0, 300.0), &d.kit());
+        let mut before = 0.0;
+        for n in 0.. {
+            let goes_on = d.step();
+            let s1 = d.draw().0;
+            let own = |o: &Op| if let Op::Scroll(Some(s)) = o { Some(s.by) } else { None };
+            let by = s1.ops.iter().rev().find_map(own).unwrap();
+            let far = by - before;
+            before = by;
+            s.show(s1.ops, &format!("cuadro {n}"));
+            // La franja, el renglón que asoma y la barra.
+            assert!(s.painted as f32 <= (far + 30.0) * 930.0 + 12.0 * 200.0, "{n}: {far}, {}", s.painted);
+            if !goes_on {
+                break;
+            }
+            d.now += 0.01;
+        }
+        assert_eq!(first(&mut d), "línea 9");
     }
 
     /// De un archivo, solo cuando se sabe que no hay más que enseñar, o si tarda en saberse.

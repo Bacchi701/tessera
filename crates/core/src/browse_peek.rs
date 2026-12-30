@@ -3,8 +3,12 @@
 //! [`Browse::peeked`].
 
 use crate::browse::{Ask, Browse, DOWN, END, ESC, F6, Focus, HOME, Kit, LEFT, PAGE_DOWN, PAGE_UP, RIGHT, TAB, UP};
+use crate::browse_peek_view;
 use crate::folder::AWAY;
+use crate::pad::Pad;
+use crate::roll::GLIDE;
 use crate::route;
+use crate::text::{Eol, Text};
 
 /// En qué hay que mirar.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +44,8 @@ pub(crate) struct Peek {
     since: f64,
     at: Option<f64>,
     inside: Option<Inside>,
+    /// El texto, si es uno y tiene algo escrito.
+    sheet: Option<Box<Pad>>,
 }
 
 /// Si lo de antes se ha visto menos de esto, es que se va deprisa: hasta que no se para un poco, no se mira dentro. En
@@ -55,9 +61,14 @@ impl Browse {
         self.peek.as_ref().and(self.tab().pick.focus())
     }
 
-    /// Lo que se sabe de lo que hay dentro.
+    /// Lo que se sabe de lo que hay dentro. De un texto, lo que dice está en [`Browse::sheet`].
     pub fn seen_inside(&self) -> Option<&Inside> {
         self.peek.as_ref().and_then(|p| p.inside.as_ref())
+    }
+
+    /// El texto que se ve, si es uno y tiene algo escrito.
+    pub fn sheet(&mut self) -> Option<&mut Pad> {
+        self.peek.as_mut()?.sheet.as_deref_mut()
     }
 
     /// Los elegidos. Con la vista rápida, solo el que se ve: lo que se haga es de él.
@@ -86,7 +97,8 @@ impl Browse {
         } else {
             pick.go(first, false, false)
         }
-        self.peek = Some(Peek { tab, of: None, picks: 0, turn: 0, since: f64::MIN, at: None, inside: None });
+        let (of, at, inside, sheet) = (None, None, None, None);
+        self.peek = Some(Peek { tab, of, picks: 0, turn: 0, since: f64::MIN, at, inside, sheet });
         self.bring(first, kit);
     }
 
@@ -112,6 +124,9 @@ impl Browse {
     pub(crate) fn key_in_peek(&mut self, vk: u16, ctrl: bool, shift: bool, kit: &Kit) -> bool {
         if self.peek.is_none() || ctrl || shift && !matches!(vk, TAB | F6) {
             return false;
+        }
+        if matches!(vk, PAGE_UP | PAGE_DOWN) && self.page_peek(vk == PAGE_DOWN, kit) {
+            return true;
         }
         let pick = &self.tab().pick;
         let are_many = pick.many() > 1;
@@ -165,7 +180,7 @@ impl Browse {
                 // El mismo, que ha cambiado. Puede que no pare.
                 p.at.get_or_insert(when);
             } else {
-                (p.at, p.inside) = (Some(when), None);
+                (p.at, p.inside, p.sheet) = (Some(when), None, None);
             }
             (p.of, p.turn, p.since) = (of, turn, now);
         }
@@ -207,16 +222,51 @@ impl Browse {
     pub(crate) fn is_bare(&self, now: f64) -> bool {
         let (Some(p), Some(i)) = (&self.peek, self.seen()) else { return false };
         match &p.inside {
-            Some(got) => matches!(got, Inside::Folder { .. } | Inside::Nothing),
+            Some(Inside::Picture) => false,
+            Some(_) => p.sheet.is_none(),
             None => now >= p.since + LATE || self.glance(i, 0).is_none_or(|own| own.is_folder),
         }
     }
 
     /// Lo que hay dentro de lo que se ha pedido mirar.
-    pub fn peeked(&mut self, turn: u64, got: Inside) {
-        if let Some(p) = self.peek.as_mut().filter(|p| p.turn == turn) {
-            p.inside = Some(got);
+    pub fn peeked(&mut self, turn: u64, mut got: Inside) {
+        let Some(p) = self.peek.as_mut().filter(|p| p.turn == turn) else { return };
+        p.sheet = match &mut got {
+            Inside::Text { start, .. } if !start.is_empty() => {
+                let text = Text::new(std::mem::take(start));
+                // Si es el mismo, que ha cambiado, se sigue por donde se iba.
+                let was = p.sheet.take().map(|mut pad| {
+                    pad.renew(text.clone());
+                    pad
+                });
+                Some(was.unwrap_or_else(|| Box::new(Pad::new(text, Eol::default()))))
+            }
+            _ => None,
+        };
+        p.inside = Some(got);
+    }
+
+    /// Mueve el texto con la rueda.
+    pub(crate) fn wheel_peek(&mut self, turns: f32, lines: f32, kit: &Kit) {
+        let row = kit.page.size().0 as f32 / kit.scale;
+        let by = -turns * (lines * row).min(browse_peek_view::sheet(kit).0.h);
+        self.move_peek(by, if turns.abs() < 1.0 { GLIDE / 4.0 } else { GLIDE }, kit);
+    }
+
+    /// Lo mueve una página, menos un renglón. Falso si cabe entero.
+    fn page_peek(&mut self, down: bool, kit: &Kit) -> bool {
+        let by = browse_peek_view::sheet(kit).0.h - kit.page.size().0 as f32 / kit.scale;
+        self.move_peek(if down { by } else { -by }, GLIDE, kit)
+    }
+
+    fn move_peek(&mut self, by: f32, seconds: f32, kit: &Kit) -> bool {
+        self.fit(kit);
+        let Some(pad) = self.sheet() else { return false };
+        let moves = pad.view(kit.page).bar().is_some();
+        if moves {
+            pad.wheel(by, kit.now, kit.seconds(seconds));
         }
+        moves
     }
 }
 

@@ -135,6 +135,7 @@ pub enum Act {
     Hint(usize),
     /// La vista rápida, donde no hay nada que pulsar.
     Peeked,
+    PeekBar,
 }
 
 /// Un programa que sabe abrir un tipo de archivo.

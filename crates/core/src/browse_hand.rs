@@ -2,6 +2,7 @@
 
 use crate::browse::{Ask, Browse, Focus, Kit, SLIDE};
 use crate::browse_menu::{Act, Field, Menu};
+use crate::browse_peek_view;
 use crate::browse_prefs::WIDE;
 use crate::browse_view::{self, NAME, Parts};
 use crate::folder::By;
@@ -49,6 +50,7 @@ pub(crate) enum Grip {
     /// La marca de una barra, y a cuánto de su principio.
     Down(f32),
     SideDown(f32),
+    PeekDown(f32),
     Tab,
     /// La raya que hay a la izquierda de una columna: dónde estaba, y lo que medían ella y la de ese lado.
     Edge {
@@ -89,6 +91,16 @@ pub enum Hover {
 
 fn within(r: &RectF, at: (f32, f32)) -> (f32, f32) {
     (at.0 - r.x, at.1 - r.y)
+}
+
+/// Por dónde se coge la marca de una barra. Si se ha pulsado fuera de ella, por el medio.
+fn held(mark: &RectF, at: (f32, f32)) -> f32 {
+    if mark.contains(mark.x, at.1) { at.1 - mark.y } else { mark.h / 2.0 }
+}
+
+/// Por dónde va una barra si su marca empieza ahí, de 0 a 1.
+fn along(all: &RectF, mark: &RectF, y: f32) -> f32 {
+    (y - all.y) / (all.h - mark.h).max(1.0)
 }
 
 impl Browse {
@@ -142,9 +154,12 @@ impl Browse {
             Act::Blank => self.write_address(kit),
             Act::Bar | Act::SideBar => {
                 let (all, roll) = self.bar(*on == Act::SideBar, &p);
-                let mark = browse_view::mark(roll, &all, kit);
-                let hold = if mark.contains(mark.x, at.1) { at.1 - mark.y } else { mark.h / 2.0 };
+                let hold = held(&browse_view::mark(roll, &all, kit), at);
                 self.grip = if *on == Act::Bar { Grip::Down(hold) } else { Grip::SideDown(hold) };
+                self.moved(at, kit);
+            }
+            Act::PeekBar => {
+                self.grip = Grip::PeekDown(held(&browse_peek_view::mark(self, kit), at));
                 self.moved(at, kit);
             }
             Act::Tab(id) => {
@@ -234,9 +249,14 @@ impl Browse {
             }
             Grip::Down(hold) | Grip::SideDown(hold) => {
                 let (all, roll) = self.bar(matches!(self.grip, Grip::SideDown(_)), &p);
-                let mark = browse_view::mark(roll, &all, kit);
-                let part = (at.1 - hold - all.y) / (all.h - mark.h).max(1.0);
+                let part = along(&all, &browse_view::mark(roll, &all, kit), at.1 - hold);
                 roll.go(part * roll.most(), kit.now, 0.0);
+            }
+            Grip::PeekDown(hold) => {
+                let part = along(&browse_peek_view::sheet(kit).1, &browse_peek_view::mark(self, kit), at.1 - hold);
+                if let Some(pad) = self.sheet() {
+                    pad.jump(part, kit.page);
+                }
             }
             Grip::Tab => {
                 if let Some((from, to)) = self.strip.drag(at.0 - p.strip.x, kit.now) {
@@ -410,6 +430,9 @@ impl Browse {
     /// La rueda, hacia delante en positivo. `lines` son los renglones que mueve cada muesca.
     pub fn wheel(&mut self, turns: f32, lines: f32, ctrl: bool, at: (f32, f32), kit: &Kit) {
         if self.peek.is_some() {
+            if !ctrl {
+                self.wheel_peek(turns, lines, kit);
+            }
             return;
         }
         if ctrl {

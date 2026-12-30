@@ -7,7 +7,7 @@ use crate::browse_menu::{Act, Field, Menu, by_name};
 use crate::browse_name::{Fate, Naming};
 use crate::browse_peek_view;
 use crate::browse_prefs::{COLUMNS, Known};
-use crate::brush::{Brush, Face, ROUND, SHORT};
+use crate::brush::{self, Brush, Face, ROUND};
 use crate::dates::Date;
 use crate::disk_view::amount;
 use crate::folder::{AWAY, By};
@@ -47,7 +47,7 @@ pub(crate) const NAME: f32 = 180.0;
 /// Lo más ancho que es el nombre de lo que se lleva con el ratón.
 const NAMED: f32 = 220.0;
 const STATUS: f32 = 28.0;
-const BAR: f32 = 12.0;
+pub(crate) const BAR: f32 = 12.0;
 pub(crate) const GAP: f32 = 8.0;
 /// El icono de una fila y el de una tarjeta del inicio, y dónde empieza el nombre en cada una.
 const SMALL: f32 = 16.0;
@@ -151,8 +151,8 @@ pub(crate) fn mark(roll: &Roll, all: &RectF, kit: &Kit) -> RectF {
     if most <= 0.0 {
         return RectF::default();
     }
-    let own = (all.h * all.h / (all.h + most)).max(SHORT).min(all.h);
-    RectF::new(all.x, all.y + (all.h - own) * roll.at(kit.now, kit.scale) / most, all.w, own)
+    let (y, h) = brush::mark(all.h, (roll.at(kit.now, kit.scale) / most, all.h / (all.h + most)));
+    RectF { y: all.y + y, h, ..*all }
 }
 
 // -------------------------------------------------------------------------- lo que hay en la lista
@@ -467,7 +467,7 @@ fn write(v: &mut Brush<Act>, b: &mut Browse, field: Field, p: &Parts, kit: &Kit)
     }
 }
 
-fn bar(v: &mut Brush<Act>, all: RectF, mark: RectF, act: Act) {
+pub(crate) fn bar(v: &mut Brush<Act>, all: RectF, mark: RectF, act: Act) {
     v.bar(all, mark, RectF::new(mark.x + 3.0, mark.y + 2.0, mark.w - 6.0, mark.h - 4.0), act);
 }
 
@@ -2702,7 +2702,7 @@ pub(crate) mod tests {
         d.arrive();
         let down = whole(&d).down;
         // Por muchos que haya, se puede coger.
-        assert_eq!((mark(&d).h, mark(&d).y), (SHORT, down.y));
+        assert_eq!((mark(&d).h, mark(&d).y), (brush::SHORT, down.y));
         d.key("end");
         d.wait(1.0);
         // La lista corre por píxeles enteros.
