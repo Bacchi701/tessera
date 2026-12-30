@@ -3,6 +3,7 @@
 
 use crate::book::Book;
 use crate::browse::{Browse, Kit, Large};
+use crate::browse_facts::{lasts, measures};
 use crate::browse_menu::Act;
 use crate::browse_peek::Inside;
 use crate::browse_view::{self, BAR, CAP, GAP, above, bar, cap, face, free, piece, rim, when};
@@ -12,7 +13,6 @@ use crate::folder::AWAY;
 use crate::notes_view::grouped;
 use crate::pad::Ink;
 use crate::photo_view::SHEER;
-use crate::route;
 use crate::ui::{Align, Color, Font, Op, RectF, Scroll};
 
 /// Lo que se ve de la ventana alrededor de la tarjeta.
@@ -162,13 +162,17 @@ fn foot(v: &mut Brush<Act>, b: &Browse, i: usize, card: &RectF, kit: &Kit) {
             _ => format!("{} {}", number(many), b.say("páginas", "pages")),
         })
     });
-    let all = [kind, size, Some(when(item.changed, b, kit)), part].into_iter().flatten();
+    let is_picture = b.seen_inside() == Some(&Inside::Picture);
+    let facts = is_picture.then(|| kit.art.facts(&piece(b, i, 0.0), true)).flatten().unwrap_or_default();
+    let own = [measures(&facts), lasts(&facts).map(String::from)];
+    let all = [kind, size, Some(when(item.changed, b, kit)), part].into_iter().chain(own).flatten();
     let all: Vec<_> = all.filter(|text| !text.is_empty()).collect();
     v.text(RectF { w: wide, ..r }, &all.join("  ·  "), 12.0, k.dim, Align::Left);
 }
 
-/// Una imagen de ese tamaño en medio, en píxeles enteros. Solo es esa parte de la que se pinta; el resto no se ve.
-fn large(v: &mut Brush<Act>, r: &RectF, image: u64, (w, h): (f32, f32), part: (f32, f32), kit: &Kit) {
+/// Dónde va, en píxeles enteros, lo de ese tamaño en medio de un hueco. Solo es esa parte de una imagen; lo segundo, dónde
+/// va ella entera.
+pub(crate) fn middle(r: &RectF, (w, h): (f32, f32), part: (f32, f32), kit: &Kit) -> (RectF, RectF) {
     let place = |x: f32, y: f32, w: f32, h: f32| {
         let [x, y, w, h] = [x, y, w, h].map(|v| v / kit.scale);
         RectF::new(x, y, w, h)
@@ -176,10 +180,14 @@ fn large(v: &mut Brush<Act>, r: &RectF, image: u64, (w, h): (f32, f32), part: (f
     let middle = |at: f32, long: f32, own: f32| ((at + long / 2.0) * kit.scale - own / 2.0).round();
     let (x, y) = (middle(r.x, r.w, w), middle(r.y, r.h, h));
     let (wide, high) = ((w / part.0).round(), (h / part.1).round());
-    let own = place(x, y, w, h);
+    (place(x, y, w, h), place(x - ((wide - w) / 2.0).floor(), y - ((high - h) / 2.0).floor(), wide, high))
+}
+
+/// Una imagen en medio. Solo se ve esa parte de ella.
+fn large(v: &mut Brush<Act>, r: &RectF, image: u64, size: (f32, f32), part: (f32, f32), kit: &Kit) {
+    let (own, rect) = middle(r, size, part, kit);
     v.s.rect(own, 0.0, SHEER);
     v.s.list(Scroll { clip: own, by: 0.0, long: 0.0 });
-    let rect = place(x - ((wide - w) / 2.0).floor(), y - ((high - h) / 2.0).floor(), wide, high);
     v.s.ops.push(Op::Image { rect, image, alpha: 1.0 });
     v.s.end_list(Color::default());
     rim(v, own, 1.0, kit);
@@ -216,8 +224,7 @@ fn bare(v: &mut Brush<Act>, b: &Browse, i: usize, r: &RectF, kit: &Kit) {
 
 /// La unidad que es, si es una.
 fn drive(b: &Browse, i: usize) -> Option<&crate::browse::Drive> {
-    let path = b.tab().path(i).filter(|path| route::is_root(path))?;
-    b.drives.iter().find(|d| route::is_same(&d.path, &path))
+    b.drive(&b.tab().path(i)?)
 }
 
 /// De una unidad, lo que le queda; de una carpeta, lo que lleva dentro; de un archivo, si está vacío.
@@ -238,6 +245,17 @@ fn known(b: &Browse, i: usize) -> String {
         }
         _ => return String::new(),
     };
+    let all = tally(b, *folders, *files);
+    let size = if *files > 0 { format!("  ·  {}", amount(*bytes, b.here.spanish)) } else { String::new() };
+    match (all.is_empty(), is_over) {
+        (true, true) => b.say("Está vacía", "Empty").into(),
+        (true, false) => String::new(),
+        (false, _) => format!("{all}{size}{}", if *is_over { "" } else { "…" }),
+    }
+}
+
+/// Tantos archivos y tantas carpetas, sin los que no haya.
+pub(crate) fn tally(b: &Browse, folders: usize, files: usize) -> String {
     let part = |n: usize, (one, many): (&str, &str)| {
         (n > 0).then(|| format!("{} {}", grouped(n, b.here.group), if n == 1 { one } else { many }))
     };
@@ -245,20 +263,16 @@ fn known(b: &Browse, i: usize) -> String {
         true => (("archivo", "archivos"), ("carpeta", "carpetas")),
         false => (("file", "files"), ("folder", "folders")),
     };
-    let all: Vec<_> = [part(*files, file), part(*folders, folder)].into_iter().flatten().collect();
-    let size = if *files > 0 { format!("  ·  {}", amount(*bytes, b.here.spanish)) } else { String::new() };
-    match (all.is_empty(), is_over) {
-        (true, true) => b.say("Está vacía", "Empty").into(),
-        (true, false) => String::new(),
-        (false, _) => format!("{}{size}{}", all.join(", "), if *is_over { "" } else { "…" }),
-    }
+    [part(files, file), part(folders, folder)].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::album::What;
     use crate::browse::tests::{Desk, all};
     use crate::browse::{Art, Ask, Pages, Picture, Piece};
+    use crate::browse_facts::Fact;
     use crate::browse_peek::Inside;
     use crate::browse_view::MIN;
     use crate::browse_view::tests::*;
@@ -268,6 +282,7 @@ mod tests {
     use crate::ui::{Align, Color, Flow, Op, Scene};
     use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, HashSet};
+    use std::rc::Rc;
 
     fn window(d: &Desk) -> RectF {
         RectF::new(0.0, 0.0, d.room.0, d.room.1)
@@ -758,22 +773,42 @@ mod tests {
     /// Quien tiene las imágenes en grande, lo que se le ha pedido y el hueco que se le dijo la última vez. De los
     /// documentos, lo que sabe de sus páginas y si están hechas.
     #[derive(Default)]
-    struct Wall {
+    pub struct Wall {
         here: RefCell<HashMap<String, Large>>,
-        asked: RefCell<Vec<String>>,
-        room: Cell<(u32, u32)>,
+        pub asked: RefCell<Vec<String>>,
+        pub room: Cell<(u32, u32)>,
         papers: RefCell<HashMap<String, Pages>>,
+        /// Lo que sabe Windows de cada uno, y de cuáles se le ha preguntado.
+        facts: RefCell<HashMap<String, Rc<[Fact]>>>,
+        pub doubts: RefCell<Vec<String>>,
         made: RefCell<HashSet<u32>>,
         /// La primera de todas. Las demás van detrás.
         all: Cell<Option<u64>>,
     }
 
     /// La que se ve en grande.
-    const LARGE: u64 = 7;
+    pub const LARGE: u64 = 7;
+    /// La de un archivo, y las que valen para muchos: la de su tipo, las de las carpetas y las de las unidades.
+    pub const FILE: u64 = 1;
+    pub const KIND: u64 = 2;
+    pub const FOLDER: u64 = 3;
+    pub const KNOWN: u64 = 4;
+    pub const DISK: u64 = 5;
 
     impl Art for Wall {
-        fn of(&self, _: &Piece) -> Option<Picture> {
-            Some(Picture { image: 1, photo: None, over: None })
+        fn of(&self, p: &Piece) -> Option<Picture> {
+            let image = match p.what {
+                What::Folder => FOLDER,
+                What::Known(_) => KNOWN,
+                What::Disk(_) => DISK,
+                _ if p.item.is_none() => KIND,
+                _ => FILE,
+            };
+            Some(Picture { image, photo: None, over: None })
+        }
+
+        fn shows(&self, p: &Piece) -> bool {
+            p.item.is_some() && matches!(p.kind.ext.as_str(), "jpg" | "png")
         }
 
         fn large(&self, p: &Piece, (w, h): (u32, u32), asks: bool) -> Large {
@@ -783,6 +818,14 @@ mod tests {
             let is_over = matches!(got, Large::Never | Large::Here { is_own: true, .. });
             if asks && !is_over && !self.asked.borrow().contains(&says) {
                 self.asked.borrow_mut().push(says);
+            }
+            got
+        }
+
+        fn facts(&self, p: &Piece, asks: bool) -> Option<Rc<[Fact]>> {
+            let got = self.facts.borrow().get(p.name).cloned();
+            if asks && got.is_none() {
+                self.doubts.replace(vec![p.name.into()]);
             }
             got
         }
@@ -810,24 +853,34 @@ mod tests {
             self.papers.borrow_mut().insert(name.into(), what);
         }
 
-        fn put(&self, name: &str, what: Large) {
+        /// Lo que sabe Windows: lo que es cada cosa, como lo llama él por dentro y como se lee, y lo que dice.
+        pub fn tells(&self, name: &str, all: &[[&str; 3]]) {
+            let own = |[key, name, text]: &[&str; 3]| Fact {
+                key: format!("System.{key}"),
+                name: name.to_string(),
+                text: text.to_string(),
+            };
+            self.facts.borrow_mut().insert(name.into(), all.iter().map(own).collect());
+        }
+
+        pub fn put(&self, name: &str, what: Large) {
             self.here.borrow_mut().insert(name.into(), what);
         }
 
         /// La suya, de ese tamaño.
-        fn has(&self, name: &str, w: f32, h: f32) {
+        pub fn has(&self, name: &str, w: f32, h: f32) {
             self.put(name, Large::Here { image: LARGE, size: (w, h), part: (1.0, 1.0), is_own: true });
         }
     }
 
     /// Lo que se ha pedido en grande desde la última vez, si se dibuja ahora.
-    fn asked(d: &mut Desk, wall: &Wall) -> Vec<String> {
+    pub fn asked(d: &mut Desk, wall: &Wall) -> Vec<String> {
         d.draw();
         wall.asked.take()
     }
 
     /// Una carpeta con fotos y algo más.
-    fn photos() -> (Desk, &'static Wall) {
+    pub fn photos() -> (Desk, &'static Wall) {
         let mut d = Desk::new(r"C:\uno", "a.jpg b.jpg c.txt d.jpg e.png f.png");
         let wall: &Wall = Box::leak(Box::default());
         (d.look, d.art) = (Box::leak(Box::new(paints())), wall);
@@ -956,6 +1009,28 @@ mod tests {
         see(&mut d, "a.jpg");
         d.tells(Inside::Picture);
         assert_eq!(asked(&mut d, wall), ["a.jpg 582×300"]);
+    }
+
+    /// Abajo, también lo que mide y lo que dura, cuando se sabe que es una imagen.
+    #[test]
+    fn lo_que_mide_y_lo_que_dura() {
+        let (mut d, wall) = photos();
+        see(&mut d, "a.jpg");
+        d.draw();
+        assert_eq!(wall.doubts.take(), Vec::<String>::new());
+        d.tells(Inside::Picture);
+        let foot = |d: &mut Desk| says(d)[2].clone();
+        assert_eq!(foot(&mut d), "Archivo JPG  ·  0 KB");
+        assert_eq!(wall.doubts.take(), ["a.jpg"]);
+        wall.tells("a.jpg", &[["Title", "Título", "Una"], ["Image.Dimensions", "Dimensiones", "3840 x 2400"]]);
+        assert_eq!(foot(&mut d), "Archivo JPG  ·  0 KB  ·  3840 × 2400");
+        // De un vídeo.
+        let (wide, high) = (["Video.FrameWidth", "Ancho", "1920"], ["Video.FrameHeight", "Alto", "1080"]);
+        wall.tells("a.jpg", &[["Media.Duration", "Duración", "00:00:10"], wide, high]);
+        assert_eq!(foot(&mut d), "Archivo JPG  ·  0 KB  ·  1920 × 1080  ·  00:00:10");
+        // Con uno de los dos no se sabe.
+        wall.tells("a.jpg", &[wide]);
+        assert_eq!(foot(&mut d), "Archivo JPG  ·  0 KB");
     }
 
     /// Mientras cambia el tamaño de la ventana se estira la que haya. La de ese tamaño se pide cuando se para.

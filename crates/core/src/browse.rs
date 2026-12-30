@@ -4,7 +4,7 @@
 
 use crate::album::{Disk, What};
 use crate::browse_drag::{Landed, Over};
-use crate::browse_facts::Facts;
+use crate::browse_facts::{Fact, Facts};
 use crate::browse_hand::{Grip, Taps};
 use crate::browse_menu::{self, Act, App, Field, Fresh, Menu, Verb};
 use crate::browse_name::Naming;
@@ -104,9 +104,19 @@ pub enum Pages {
 pub trait Art {
     fn of(&self, p: &Piece) -> Option<Picture>;
 
+    /// Lo que hay en un archivo se puede enseñar como una imagen.
+    fn shows(&self, _: &Piece) -> bool {
+        false
+    }
+
     /// Lo que hay en un archivo, en un hueco de tantos píxeles. Solo se pide con `asks`; si no, es lo que haya.
     fn large(&self, _: &Piece, _room: (u32, u32), _asks: bool) -> Large {
         Large::Never
+    }
+
+    /// Lo que sabe Windows de un archivo. Nada mientras no ha llegado, y solo se pide con `asks`.
+    fn facts(&self, _: &Piece, _asks: bool) -> Option<Rc<[Fact]>> {
+        None
     }
 
     /// Lo que miden las páginas de un documento.
@@ -590,9 +600,14 @@ impl Browse {
     pub fn called(&self, place: &Place) -> String {
         let Some(path) = place.path() else { return self.say("Inicio", "Home").into() };
         let usual = self.here.usual.iter().find(|u| route::is_same(&u.path, path)).map(|u| &u.name);
-        let drive = || self.drives.iter().find(|d| route::is_same(&d.path, path)).map(|d| &d.name);
+        let drive = || self.drive(path).map(|d| &d.name);
         let name = usual.or_else(drive).or_else(|| self.names.get(&route::key(path)));
         name.map_or_else(|| route::name(path).into(), String::clone)
+    }
+
+    /// La unidad que está en esa ruta.
+    pub(crate) fn drive(&self, path: &str) -> Option<&Drive> {
+        self.drives.iter().find(|d| route::is_same(&d.path, path))
     }
 
     pub fn title(&self) -> String {
@@ -1366,6 +1381,7 @@ impl Browse {
         self.mind_peek(kit);
         self.spring(kit);
         let p = self.fit(kit);
+        self.mind_facts(&p, kit);
         let mut goes_on = self.stretch(&p, kit) | self.drift(&p, kit);
         self.lay_tabs(&p, kit);
         let mut roll = |r: &mut Roll| goes_on |= r.step(kit.now, kit.scale).is_some_and(|s| s.1);
@@ -1402,8 +1418,9 @@ impl Browse {
         let blink = blinks.map(|b| self.awake + (((long / b).floor() + 1.0) * b).min(REST));
         let undo = self.deeds.due().filter(|t| *t > now);
         let note = self.note.as_ref().map(|n| n.until);
-        let all = [blink, self.tab().due(now), self.due_hunt(), self.due_peek(now), note, undo, self.due_over(now)];
-        all.into_iter().flatten().min_by(f64::total_cmp)
+        let own = [self.due_hunt(), self.due_peek(now), self.due_facts(now), self.due_over(now)];
+        let all = [blink, self.tab().due(now), note, undo].into_iter().chain(own);
+        all.flatten().min_by(f64::total_cmp)
     }
 
     // ---------------------------------------------------------------- escribir

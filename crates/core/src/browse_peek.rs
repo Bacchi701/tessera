@@ -67,13 +67,13 @@ pub(crate) struct Peek {
 
 /// Si lo de antes se ha visto menos de esto, es que se va deprisa: hasta que no se para un poco, no se mira dentro. En
 /// segundos.
-const CALM: f64 = 0.3;
-const STILL: f64 = 0.12;
+pub(crate) const CALM: f64 = 0.3;
+pub(crate) const STILL: f64 = 0.12;
 /// Lo que se espera a saber lo que hay dentro sin enseñar otra cosa, y a que esté una imagen: la primera tarda más.
 const LATE: f64 = 0.15;
-const SLOW: f64 = 0.5;
+pub(crate) const SLOW: f64 = 0.5;
 /// Lo que tiene que llevar sin cambiar el tamaño de la ventana para pedir las imágenes de ese tamaño.
-const STEADY: f64 = 0.2;
+pub(crate) const STEADY: f64 = 0.2;
 /// El tipo de los documentos que se ven por páginas.
 pub const PAPER: &str = "pdf";
 
@@ -270,7 +270,7 @@ impl Browse {
     }
 
     /// Lo que dice si es el mismo, y si ha cambiado.
-    fn identity(&self, i: usize) -> Option<(String, i64, u64)> {
+    pub(crate) fn identity(&self, i: usize) -> Option<(String, i64, u64)> {
         let t = self.tab();
         let item = t.list.at(*t.shown.all.get(i)?);
         Some((t.path(i)?, item.changed, item.size))

@@ -550,8 +550,13 @@ fn what(b: &Browse, i: usize) -> What {
         return What::Kind;
     }
     let path = t.source().path().map_or_else(|| t.name(i).into(), |folder| route::join(folder, t.name(i)));
-    let disk = || b.drives.iter().find(|d| route::is_same(&d.path, &path)).map(|d| What::Disk(d.disk));
-    b.known(&path).map(What::Known).or_else(disk).unwrap_or(What::Folder)
+    folder(b, &path)
+}
+
+/// Y la de una carpeta.
+pub(crate) fn folder(b: &Browse, path: &str) -> What {
+    let disk = || b.drive(path).map(|d| What::Disk(d.disk));
+    b.known(path).map(What::Known).or_else(disk).unwrap_or(What::Folder)
 }
 
 /// De lo que hace falta la imagen para enseñar uno, con ese lado.
@@ -685,7 +690,7 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
 /// Lo que se lee en una tarjeta del inicio: de una unidad, lo que queda libre; de lo demás, dónde está.
 fn card(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, label: &str) {
     let (k, path) = (v.look, b.tab().name(i));
-    let drive = b.drives.iter().find(|d| d.total > 0 && route::is_same(&d.path, path));
+    let drive = b.drive(path).filter(|d| d.total > 0);
     let below = |y: f32, h: f32| RectF::new(c.name.x, c.name.y + y, c.name.w, h);
     v.text(
         if drive.is_some() { RectF { y: c.name.y - 3.0, ..c.name } } else { c.name },
@@ -709,7 +714,7 @@ pub(crate) fn free(b: &Browse, d: &Drive) -> String {
 }
 
 /// Cuánto hay ocupado de una unidad.
-fn used(v: &mut Brush<Act>, r: RectF, part: f32) {
+pub(crate) fn used(v: &mut Brush<Act>, r: RectF, part: f32) {
     let k = v.look;
     v.s.rect(r, r.h / 2.0, k.text.faded(0.16));
     let color = if part > 0.9 { k.danger } else { k.accent };
@@ -1181,7 +1186,7 @@ pub(crate) mod tests {
     }
 
     /// Lo que se lee en un sitio, un renglón por altura.
-    fn lines(d: &mut Desk, r: RectF) -> Vec<String> {
+    pub fn lines(d: &mut Desk, r: RectF) -> Vec<String> {
         let mut out: Vec<(f32, String)> = vec![];
         for w in words(d).into_iter().filter(|w| r.contains(w.at.x + 1.0, w.at.y + w.at.h / 2.0)) {
             let y = w.at.y + w.at.h / 2.0;
@@ -1206,6 +1211,19 @@ pub(crate) mod tests {
             match o {
                 Op::Scroll(l) => within = *l,
                 Op::Rect { rect, color, .. } if *color == c => out.extend(seen(&within, rect)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Las imágenes que se ven, aunque sea en parte, y por dónde.
+    pub fn pictures(d: &mut Desk) -> Vec<(RectF, u64)> {
+        let (s, mut within, mut out) = (d.draw().0, None::<Scroll>, vec![]);
+        for o in &s.ops {
+            match o {
+                Op::Scroll(l) => within = *l,
+                Op::Image { rect, image, .. } => out.extend(seen(&within, rect).map(|at| (at, *image))),
                 _ => {}
             }
         }
