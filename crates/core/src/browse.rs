@@ -1339,7 +1339,7 @@ impl Browse {
         let blink = blinks.map(|b| self.awake + (((long / b).floor() + 1.0) * b).min(REST));
         let undo = self.deeds.due().filter(|t| *t > now);
         let note = self.note.as_ref().map(|n| n.until);
-        let all = [blink, self.tab().due(now), self.due_hunt(), self.due_peek(), note, undo, self.due_over(now)];
+        let all = [blink, self.tab().due(now), self.due_hunt(), self.due_peek(now), note, undo, self.due_over(now)];
         all.into_iter().flatten().min_by(f64::total_cmp)
     }
 

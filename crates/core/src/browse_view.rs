@@ -2,9 +2,10 @@
 //! en [`crate::browse`].
 
 use crate::album::What;
-use crate::browse::{Browse, Focus, HINTS, Kit, Picture, Piece, Spot};
+use crate::browse::{Browse, Drive, Focus, HINTS, Kit, Picture, Piece, Spot};
 use crate::browse_menu::{Act, Field, Menu, by_name};
 use crate::browse_name::{Fate, Naming};
+use crate::browse_peek_view;
 use crate::browse_prefs::{COLUMNS, Known};
 use crate::brush::{Brush, Face, ROUND, SHORT};
 use crate::dates::Date;
@@ -26,7 +27,7 @@ pub const SIZE: (f32, f32) = (1000.0, 640.0);
 const HEAD: f32 = 40.0;
 const WAY: f32 = 40.0;
 const TOOLS: f32 = 40.0;
-const CAP: f32 = 30.0;
+pub(crate) const CAP: f32 = 30.0;
 /// Lo que dejan las pestañas a su derecha: el botón de una nueva y el de verlas todas.
 const ENDS: f32 = 72.0;
 /// Lo que mide una pestaña además de su nombre: su símbolo y la «x».
@@ -47,7 +48,7 @@ pub(crate) const NAME: f32 = 180.0;
 const NAMED: f32 = 220.0;
 const STATUS: f32 = 28.0;
 const BAR: f32 = 12.0;
-const GAP: f32 = 8.0;
+pub(crate) const GAP: f32 = 8.0;
 /// El icono de una fila y el de una tarjeta del inicio, y dónde empieza el nombre en cada una.
 const SMALL: f32 = 16.0;
 const LARGE: f32 = 40.0;
@@ -294,7 +295,7 @@ pub fn focused(b: &mut Browse, kit: &Kit) -> RectF {
 // -------------------------------------------------------------------------- lo que se dice
 
 /// Cuándo fue. Lo de hoy y lo de ayer, con palabras.
-fn when(at: i64, b: &Browse, kit: &Kit) -> String {
+pub(crate) fn when(at: i64, b: &Browse, kit: &Kit) -> String {
     if at == 0 {
         return String::new();
     }
@@ -446,6 +447,7 @@ pub fn draw(b: &mut Browse, kit: &Kit) -> (Scene, Vec<Act>) {
     way(&mut v, b, &p, kit);
     tools(&mut v, b, &p, kit.now);
     status(&mut v, b, &p, kit.now);
+    browse_peek_view::draw(&mut v, b, kit);
     note(&mut v, b, &p);
     hints(&mut v, b, &p);
     (v.s, v.acts)
@@ -536,22 +538,25 @@ fn what(b: &Browse, i: usize) -> What {
     b.known(&path).map(What::Known).or_else(disk).unwrap_or(What::Folder)
 }
 
-/// El icono de uno, el mismo que en la lista, puesto en un hueco.
-fn face(v: &mut Brush<Act>, b: &Browse, i: usize, r: RectF, is_low: bool, faint: f32, kit: &Kit) {
-    let (t, k, side) = (b.tab(), kit.look, cell(b, i, 0.0).icon.w);
+/// De lo que hace falta la imagen para enseñar uno, con ese lado.
+pub(crate) fn piece(b: &Browse, i: usize, side: f32) -> Piece<'_> {
+    let (t, what) = (b.tab(), what(b, i));
     let n = t.shown.all[i];
-    let (item, kind, is_folder) = (t.list.at(n), t.list.kind(n), t.list.is_folder(n));
-    let own = Piece { folder: t.source().path(), name: t.name(i), what: what(b, i), item: Some(item), kind, side };
-    if let Some(a) = kit.art.of(&own) {
+    let (item, kind) = (Some(t.list.at(n)), t.list.kind(n));
+    Piece { folder: t.source().path(), name: t.name(i), what, item, kind, side }
+}
+
+/// El icono de uno, puesto en un hueco.
+pub(crate) fn face(v: &mut Brush<Act>, own: &Piece, r: RectF, is_low: bool, faint: f32, kit: &Kit) {
+    if let Some(a) = kit.art.of(own) {
         return picture(v, &r, &a, is_low, faint, kit);
     }
-    let name = match is_folder {
+    let (name, color) = match own.what {
+        What::Kind => ("file", kit.look.dim),
         // Solo las hay en el inicio, con toda su ruta.
-        true if own.folder.is_none() && route::is_root(own.name) => "disk",
-        true => "folder",
-        false => "file",
+        _ if own.folder.is_none() && route::is_root(own.name) => ("disk", kit.look.accent),
+        _ => ("folder", kit.look.accent),
     };
-    let color = if is_folder { k.accent } else { k.dim };
     v.symbol(r, name, (r.w * 0.88).round(), color.faded(faint));
 }
 
@@ -599,7 +604,7 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
     }
     // Lo cortado y lo oculto, más apagados.
     let faint = if b.is_cut(i) || t.list.is_hidden(n) { 0.5 } else { 1.0 };
-    face(v, b, i, c.icon, c.name.y >= c.icon.bottom(), faint, kit);
+    face(v, &piece(b, i, c.icon.w), c.icon, c.name.y >= c.icon.bottom(), faint, kit);
     let (text, dim) = (k.text.faded(faint), k.dim.faded(faint));
     let mut name = c.name;
     let is_away = item.bits & AWAY != 0;
@@ -674,10 +679,13 @@ fn card(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, label: &str) {
         return v.text(below(22.0, 18.0), &folder, 12.0, k.dim, Align::Left);
     };
     used(v, below(20.0, 4.0), d.used as f32 / d.total as f32);
-    let (free, all) = (d.total.saturating_sub(d.used), d.total);
-    let (free, all) = (amount(free, b.here.spanish), amount(all, b.here.spanish));
-    let says = if b.here.spanish { format!("{free} libres de {all}") } else { format!("{free} free of {all}") };
-    v.text(below(28.0, 18.0), &says, 12.0, k.dim, Align::Left);
+    v.text(below(28.0, 18.0), &free(b, d), 12.0, k.dim, Align::Left);
+}
+
+/// Lo que le queda libre a una unidad.
+pub(crate) fn free(b: &Browse, d: &Drive) -> String {
+    let [free, all] = [d.total.saturating_sub(d.used), d.total].map(|n| amount(n, b.here.spanish));
+    if b.here.spanish { format!("{free} libres de {all}") } else { format!("{free} free of {all}") }
 }
 
 /// Cuánto hay ocupado de una unidad.
@@ -707,7 +715,7 @@ pub fn parcel(b: &Browse, many: usize, kit: &Kit) -> (Scene, (f32, f32)) {
     let whole = RectF::new(0.0, 0.0, badge.map_or(name.right(), |r| r.right()) + GAP, high);
     v.s.rect(whole, ROUND, k.solid());
     v.s.edge(whole, ROUND, 1.0, [k.text.faded(0.16); 4]);
-    face(&mut v, b, i, RectF::new(GAP, (high - side) / 2.0, side, side), false, 1.0, kit);
+    face(&mut v, &piece(b, i, own), RectF::new(GAP, (high - side) / 2.0, side, side), false, 1.0, kit);
     v.text(name, label, 13.0, k.text, Align::Left);
     if let (Some(count), Some(r)) = (count, badge) {
         v.s.rect(r, r.h / 2.0, k.accent.faded(0.28));
@@ -821,7 +829,7 @@ fn head(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
 }
 
 /// Un botón con un símbolo. Si ahora no sirve, se ve apagado y no se puede pulsar.
-fn cap(v: &mut Brush<Act>, b: &Browse, now: f64, r: RectF, name: &str, act: Act) {
+pub(crate) fn cap(v: &mut Brush<Act>, b: &Browse, now: f64, r: RectF, name: &str, act: Act) {
     if b.seems(&act, now) {
         v.cap(r, Face::Symbol(name), act, false);
     } else {
@@ -991,7 +999,7 @@ fn status(v: &mut Brush<Act>, b: &Browse, p: &Parts, now: f64) {
 }
 
 /// Una caja por encima de lo demás.
-fn above(v: &mut Brush<Act>, r: RectF) {
+pub(crate) fn above(v: &mut Brush<Act>, r: RectF) {
     let k = v.look;
     v.s.rect(r, ROUND, k.solid());
     v.s.rect(r, ROUND, k.card);
@@ -1038,7 +1046,7 @@ fn hints(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::album::Disk;
     use crate::browse::Art;
@@ -1052,13 +1060,13 @@ mod tests {
     use crate::slide::tests::Sheet;
     use crate::ui::{Flow, Hit};
 
-    const ROOMS: [(f32, f32); 6] = [MIN, (519.0, 400.0), (520.0, 900.0), (760.0, 330.0), SIZE, (1920.0, 1040.0)];
+    pub const ROOMS: [(f32, f32); 6] = [MIN, (519.0, 400.0), (520.0, 900.0), (760.0, 330.0), SIZE, (1920.0, 1040.0)];
     const DAY: i64 = 864_000_000_000;
-    const TREE: &str = r"C:\Users\yo\Documents\Trabajo";
+    pub const TREE: &str = r"C:\Users\yo\Documents\Trabajo";
 
     /// Una carpeta con un poco de todo. De cada cosa: cómo se llama, lo que mide, hace cuántos días que se
     /// cambió y sus marcas.
-    fn full() -> Desk {
+    pub fn full() -> Desk {
         let mut d = Desk::new(TREE, "");
         // Con un color distinto en cada cosa.
         d.look = Box::leak(Box::new(Look { danger: Color { r: 250, g: 0, b: 0, a: 255 }, ..paints() }));
@@ -1086,11 +1094,11 @@ mod tests {
 
     /// Un texto que se ve, por dónde y de qué color. Lo que corta una lista, ya cortado.
     #[derive(Clone, Debug)]
-    struct Word {
-        text: String,
-        at: RectF,
-        color: Color,
-        align: Align,
+    pub struct Word {
+        pub text: String,
+        pub at: RectF,
+        pub color: Color,
+        pub align: Align,
     }
 
     /// Por dónde se ve algo. Lo de una lista está contado desde su principio.
@@ -1099,7 +1107,7 @@ mod tests {
     }
 
     /// Lo que se lee, y los símbolos por su nombre.
-    fn read(s: &Scene) -> (Vec<Word>, Vec<Word>) {
+    pub fn read(s: &Scene) -> (Vec<Word>, Vec<Word>) {
         const SIGNS: [&str; 39] = [
             "add", "above", "back", "close", "cloud", "copy", "cut", "delete", "desktop", "details", "disk", "down",
             "download", "file", "folder", "forward", "home", "layout", "left", "more", "music", "network", "paste",
@@ -1144,7 +1152,7 @@ mod tests {
         own.unwrap_or_else(|| panic!("no se lee «{text}» en {:?}", texts(&all))).clone()
     }
 
-    fn texts(all: &[Word]) -> Vec<&str> {
+    pub fn texts(all: &[Word]) -> Vec<&str> {
         all.iter().map(|w| w.text.as_str()).collect()
     }
 
@@ -1168,7 +1176,7 @@ mod tests {
     }
 
     /// Los recuadros de un color, por donde se ven.
-    fn boxes(d: &mut Desk, c: Color) -> Vec<RectF> {
+    pub fn boxes(d: &mut Desk, c: Color) -> Vec<RectF> {
         let (s, mut within, mut out) = (d.draw().0, None::<Scroll>, vec![]);
         for o in &s.ops {
             match o {
@@ -1194,18 +1202,18 @@ mod tests {
     }
 
     /// Si ahí hay una caja que no deja ver lo de debajo, con su borde.
-    fn is_above(d: &mut Desk, r: RectF) -> bool {
+    pub fn is_above(d: &mut Desk, r: RectF) -> bool {
         let k = d.look;
         is_solid(d, r) && boxes(d, k.card).contains(&r) && edges(d, k.text.faded(0.16)) == [r]
     }
 
     /// Sobre vidrio, donde el fondo apenas tapa.
-    fn over_glass(d: &mut Desk) {
+    pub fn over_glass(d: &mut Desk) {
         d.look = Box::leak(Box::new(d.look.over_glass(0.2)));
     }
 
     /// Lo que se puede pulsar en un sitio, sin lo que esté debajo de otra cosa.
-    fn acts(d: &mut Desk, r: RectF) -> Vec<Act> {
+    pub fn acts(d: &mut Desk, r: RectF) -> Vec<Act> {
         let (s, acts) = d.draw();
         let own = |(i, h): (usize, &Hit)| {
             let at = h.seen()?;
@@ -1652,7 +1660,7 @@ mod tests {
 
     /// Todo tiene la suya. En el número va por quién se ha preguntado: lo que es, si se sabe su carpeta, lo que
     /// mide y lo largo de su nombre. Los accesos directos llevan la flecha encima, y las fotos son apaisadas.
-    struct All;
+    pub struct All;
 
     impl Art for All {
         fn of(&self, p: &Piece) -> Option<Picture> {

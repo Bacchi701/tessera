@@ -409,6 +409,9 @@ impl Browse {
 
     /// La rueda, hacia delante en positivo. `lines` son los renglones que mueve cada muesca.
     pub fn wheel(&mut self, turns: f32, lines: f32, ctrl: bool, at: (f32, f32), kit: &Kit) {
+        if self.peek.is_some() {
+            return;
+        }
         if ctrl {
             self.turned += turns;
             let steps = self.turned.trunc();

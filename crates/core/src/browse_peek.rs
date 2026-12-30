@@ -46,6 +46,8 @@ pub(crate) struct Peek {
 /// segundos.
 const CALM: f64 = 0.3;
 const STILL: f64 = 0.12;
+/// Lo que se espera a saber lo que hay dentro sin enseñar otra cosa.
+const LATE: f64 = 0.15;
 
 impl Browse {
     /// Cuál se ve en la vista rápida, si está abierta.
@@ -194,9 +196,20 @@ impl Browse {
         Some(Glance { turn, path, is_folder: t.list.is_folder(n) })
     }
 
-    /// Cuándo toca mirar dentro.
-    pub(crate) fn due_peek(&self) -> Option<f64> {
-        self.peek.as_ref().and_then(|p| p.at)
+    /// Cuándo toca mirar dentro, o dejar de esperar a que se sepa.
+    pub(crate) fn due_peek(&self, now: f64) -> Option<f64> {
+        let p = self.peek.as_ref()?;
+        let late = p.inside.is_none().then_some(p.since + LATE).filter(|at| *at > now);
+        p.at.into_iter().chain(late).min_by(f64::total_cmp)
+    }
+
+    /// Se enseña su icono: lo que hay dentro no se puede ver, o tarda en saberse.
+    pub(crate) fn is_bare(&self, now: f64) -> bool {
+        let (Some(p), Some(i)) = (&self.peek, self.seen()) else { return false };
+        match &p.inside {
+            Some(got) => matches!(got, Inside::Folder { .. } | Inside::Nothing),
+            None => now >= p.since + LATE || self.glance(i, 0).is_none_or(|own| own.is_folder),
+        }
     }
 
     /// Lo que hay dentro de lo que se ha pedido mirar.
