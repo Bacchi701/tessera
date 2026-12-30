@@ -280,7 +280,8 @@ Es un programa aparte, con la misma ventana (`frame.rs`) que el Administrador de
   bibliotecas. Lo pide el mismo ejecutable con otra orden, que termina con ello.
 - **Con cuál se abren tus fotos** (`openers.rs`) lo eliges tú en la Configuración de Windows, que no
   deja que un programa lo cambie. Tessera solo se apunta en esa lista, en tu cuenta y sin permisos
-  de administrador, y se borra de ella con `photos = false` o al dejar Windows como estaba.
+  de administrador, y se borra de ella con `photos = false` o al dejar Windows como estaba. Mientras
+  no elijas, cada tipo se abre con lo de siempre, y con el de Tessera los que no abría nadie.
 - **Límites comprobados** (`crates/fotos/tests/consumo.rs`): 8 MB y 0,03 % de un núcleo con una foto
   de 24 megapíxeles a la vista, y lo mismo minimizado.
 

@@ -12,10 +12,12 @@ path = "src/lib.rs"
 [[bin]]
 name = "tessera"
 path = "src/main.rs"
+test = false
 
 [[bin]]
 name = "tesserac"
 path = "src/bin/tesserac.rs"
+test = false
 
 [dependencies]
 tessera-core = { path = "../core" }

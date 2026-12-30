@@ -142,7 +142,7 @@ fn abrir_con(e: &Aparte, own: &Place) {
     }
     // El suyo, para comparar.
     let (p, pid) = windows_menu(e, over(e, "a.txt"));
-    let h = asks_with(e, own, "a.txt", || p.press("Open with..."));
+    let h = asks_with(e, own, "a.txt", || p.open_with());
     capture("m-abrir-con-suyo");
     tap(VK_DOWN);
     tap(VK_DOWN);
@@ -202,17 +202,27 @@ struct Popup {
     menu: HMENU,
 }
 
+/// Las ventanas de los menús de Windows que se ven: la de cada menú y la de cada submenú.
+fn popups() -> Vec<isize> {
+    win::top_level().into_iter().filter(|h| win::class(*h) == "#32768" && visible(id(*h))).map(id).collect()
+}
+
+/// El menú que hay en esa ventana, si quien lo enseña contesta.
+fn menu_of(h: isize) -> Option<HMENU> {
+    const MN_GETHMENU: u32 = 0x1E1;
+    let (mut menu, none) = (0, (WPARAM(0), LPARAM(0)));
+    unsafe { SendMessageTimeoutW(hwnd(h), MN_GETHMENU, none.0, none.1, SMTO_ABORTIFHUNG, 2000, Some(&mut menu)) };
+    (menu != 0).then_some(HMENU(menu as _))
+}
+
 impl Popup {
     fn new() -> Self {
         let mut found = None;
         until_ms(20_000, "el menú de Windows", || {
-            found = win::top_level().into_iter().find(|h| win::class(*h) == "#32768" && visible(id(*h))).map(id);
+            found = popups().first().and_then(|h| Some(Self { window: *h, menu: menu_of(*h)? }));
             found.is_some()
         });
-        let window = found.unwrap();
-        const MN_GETHMENU: u32 = 0x1E1;
-        let menu = unsafe { SendMessageW(hwnd(window), MN_GETHMENU, None, None) };
-        Self { window, menu: HMENU(menu.0 as _) }
+        found.unwrap()
     }
 
     /// Lo que se lee en él, sin las rayas, y dónde.
@@ -233,10 +243,10 @@ impl Popup {
         self.parts().into_iter().map(|p| p.0).collect()
     }
 
-    /// Tiene todo eso y nada de lo otro.
+    /// Tiene todo eso y nada de lo otro. «Open with» acaba en puntos si no hay varios programas donde elegir.
     fn offers(&self, all: &[&str], none: &[&str]) {
         let reads = self.reads();
-        let has = |t: &&str| reads.iter().any(|r| r == t);
+        let has = |t: &&str| reads.iter().any(|r| r.trim_end_matches("...") == *t);
         assert!(all.iter().all(has) && !none.iter().any(has), "{reads:?}");
     }
 
@@ -245,6 +255,18 @@ impl Popup {
         let r = all.iter().find(|p| p.0 == text).unwrap_or_else(|| panic!("no está «{text}» en {all:?}")).1;
         let (x, y) = r.center();
         click(x, y);
+    }
+
+    /// «Open with...». Si hay varios programas donde elegir es un submenú, y lo que abre la ventana es lo último de él.
+    fn open_with(&self) {
+        let alone = "Open with...";
+        if self.reads().iter().any(|t| t == alone) {
+            return self.press(alone);
+        }
+        self.press("Open with");
+        until("el submenú", || popups().len() == 2);
+        tap(VK_UP);
+        tap(VK_RETURN);
     }
 
     fn is_gone(&self) {
@@ -269,7 +291,7 @@ fn el_menu(e: &Aparte, own: &Place) {
     let (p, pid) = windows_menu(e, at);
     wait(300);
     capture("m-menu");
-    p.offers(&["Open", "Open with...", "Share", "Send to", "Cut", "Copy", "Delete", "Rename", "Properties"], &[]);
+    p.offers(&["Open", "Open with", "Share", "Send to", "Cut", "Copy", "Delete", "Rename", "Properties"], &[]);
     // Sale donde estaba el nuestro.
     let corner = |p: &Popup| win::window_rect(hwnd(p.window)).map(|r| (r.x, r.y));
     assert_eq!(corner(&p), Some(at));
@@ -326,7 +348,7 @@ fn el_menu(e: &Aparte, own: &Place) {
 
     // De una carpeta, y de varios.
     let (p, pid) = windows_menu(e, over(e, "alfa"));
-    p.offers(&["Open", "Send to", "Cut", "Copy", "Delete", "Rename", "Properties"], &["Open with...", "Share"]);
+    p.offers(&["Open", "Send to", "Cut", "Copy", "Delete", "Rename", "Properties"], &["Open with", "Share"]);
     tap(VK_ESCAPE);
     p.is_gone();
     is_over(e, pid);
@@ -334,7 +356,7 @@ fn el_menu(e: &Aparte, own: &Place) {
     chord(&[VK_SHIFT, VK_END]);
     e.when("todos", |v| list(v, "picked").len() == ALL.len());
     let (p, pid) = windows_menu(e, over(e, "b.txt"));
-    p.offers(&["Open", "Send to", "Cut", "Copy", "Delete", "Rename", "Properties"], &["Open with...", "Share"]);
+    p.offers(&["Open", "Send to", "Cut", "Copy", "Delete", "Rename", "Properties"], &["Open with", "Share"]);
     tap(VK_ESCAPE);
     p.is_gone();
     is_over(e, pid);

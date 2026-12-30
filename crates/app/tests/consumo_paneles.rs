@@ -180,8 +180,9 @@ fn fill(each: u32) {
     all().into_iter().for_each(|n| own.RemoveNotification(n.Id().unwrap()).unwrap());
     until("sin avisos", || all().Size().unwrap() == 0);
     for i in 0..each {
-        notify("MSEdge", &format!("<text>Aviso {i}</text><text>Lo que dice el aviso número {i}</text>"));
-        notify("Microsoft.Windows.Explorer", &format!("<text>Otro {i}</text><text>De otro programa</text>"));
+        notify_quietly("MSEdge", &format!("<text>Aviso {i}</text><text>Lo que dice el aviso número {i}</text>"));
+        let other = format!("<text>Otro {i}</text><text>De otro programa</text>");
+        notify_quietly("Microsoft.Windows.Explorer", &other);
     }
     until_ms(60_000, "todos los avisos", || all().Size().unwrap() == 2 * each);
 }

@@ -124,7 +124,8 @@ fn los_que_valen_para_muchos() {
     let disks = [Disk::Windows, Disk::Fixed, Disk::Removable, Disk::Net, Disk::Disc, Disk::Memory];
     let mut all: Vec<_> = known.map(What::Known).into_iter().chain(disks.map(What::Disk)).map(|w| (w, "")).collect();
     all.extend([(What::Folder, ""), (What::Arrow, "")]);
-    all.extend(["", "txt", "exe", "dll", "zip", "jpg", "ini", "html"].map(|ext| (What::Kind, ext)));
+    // De los que no abre el bloc de notas de Tessera, salvo uno: con él en las listas de Windows comparten dibujo.
+    all.extend(["", "txt", "exe", "dll", "zip", "jpg", "bat", "html"].map(|ext| (What::Kind, ext)));
     let mut seen = HashSet::new();
     for (what, of) in &all {
         for side in [16, 20, 24, 32, 48, 72, 96, 128, 256] {

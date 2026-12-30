@@ -391,11 +391,20 @@ impl Drop for Aparte {
         wait(500);
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // Si la prueba ha fallado con un menú o una ventana de Windows delante, quien los enseña no acabaría nunca.
+        if std::thread::panicking() {
+            win::top_level().into_iter().filter(|h| win::class(*h) == "TesseraAbrir").map(win::pid).for_each(finish);
+        }
         if self.own {
             eprintln!("--- registro\n{}", std::fs::read_to_string(self.dir.join("tessera.log")).unwrap_or_default());
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
+}
+
+/// Acaba con un proceso de Tessera que se ha quedado a medias.
+fn finish(pid: u32) {
+    let _ = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid).and_then(|p| TerminateProcess(p, 1)) };
 }
 
 /// Lo que enseña uno de los programas que van aparte, con esa carpeta.
@@ -1136,12 +1145,22 @@ fn shot() -> (BITMAPINFOHEADER, Vec<u8>) {
 /// Windows que ponga los efectos de todas formas, para poder ver el vidrio.
 /// Solo al mirar las capturas: con `--nocapture`.
 pub fn force_effects() {
-    if std::env::var_os("CI").is_none() || !std::env::args().any(|a| a == "--nocapture") {
+    if std::env::args().any(|a| a == "--nocapture") {
+        effects("New-Item $k -Force -ErrorAction SilentlyContinue | Out-Null; Set-ItemProperty $k ForceEffectMode 2");
+    }
+}
+
+/// Como viene Windows en un equipo sin tarjeta gráfica, sin efectos: los de otra prueba siguen puestos al acabar.
+pub fn usual_effects() {
+    effects("Remove-ItemProperty $k ForceEffectMode -ErrorAction SilentlyContinue");
+}
+
+fn effects(change: &str) {
+    if std::env::var_os("CI").is_none() {
         return;
     }
-    let s = "New-Item 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm' -Force -ErrorAction SilentlyContinue | Out-Null; \
-        Set-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm' ForceEffectMode 2 -Type DWord; \
-        Stop-Process -Name dwm -Force; Start-Sleep 4";
-    let _ = Command::new("powershell").args(["-NoProfile", "-Command", s]).status();
+    let key = r"$k = 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm'";
+    let script = format!("{key}; {change}; Stop-Process -Name dwm -Force; Start-Sleep 4");
+    let _ = Command::new("powershell").args(["-NoProfile", "-Command", &script]).status();
     wait(1000);
 }
