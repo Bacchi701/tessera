@@ -70,7 +70,7 @@ fn crear(e: &Aparte, own: &Place) {
     e.when("con el nombre por escribir", |v| writing(v, "Nuevo documento de texto"));
     write("a");
     tap(VK_RETURN);
-    says(e, "Aquí ya hay uno que se llama «a.txt»");
+    says(e, "Ya hay otro que se llama «a.txt» en la misma carpeta");
     assert!(writing(&e.view(), "a"));
     wait(200);
     capture("a-cogido");

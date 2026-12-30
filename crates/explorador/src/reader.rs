@@ -3,6 +3,7 @@
 
 use crate::drives::Drives;
 use crate::names::{self, Names};
+use crate::search;
 use crate::watch::{State, Watch};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
@@ -13,12 +14,15 @@ use std::time::{Duration, Instant};
 use tessera_app::trash;
 use tessera_app::win::Signal;
 use tessera_core::browse::Drive;
-use tessera_core::folder::{Draft, Raw};
+use tessera_core::browse_seek::Search;
+use tessera_core::folder::{Draft, Listing, Raw};
 use tessera_core::route::{self, Wrong};
-use tessera_core::tab::{Contents, Trouble};
+use tessera_core::tab::{Contents, Stage, Trouble};
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, WaitForMultipleObjects,
+};
 use windows::Win32::System::WindowsProgramming::{DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, DRIVE_UNKNOWN};
 use windows::core::{Error, HSTRING};
 
@@ -32,7 +36,7 @@ const MOST: Duration = Duration::from_secs(10);
 const GONE: Duration = Duration::from_secs(1);
 const TRIES: u32 = 5;
 /// Cada cuántos elementos se mira si hay que dejarlo.
-const PART: u32 = 256;
+pub const PART: u32 = 256;
 /// Las carpetas que se miran para completar lo que se escribe.
 const FOUND: usize = 1000;
 
@@ -42,6 +46,8 @@ pub enum News {
     Read(u64, Result<Contents, Trouble>),
     /// Las carpetas que empiezan como lo que se está escribiendo, con su ruta entera.
     Found(u64, Vec<String>),
+    /// Lo que se va encontrando en las carpetas de dentro, con el número con el que se pidió buscarlo.
+    Deep(u64, Listing, Stage),
     /// Las unidades del equipo, si no son las que ya se habían contado.
     Drives(Vec<Drive>),
 }
@@ -51,6 +57,8 @@ pub struct Reader {
     heard: Receiver<(u64, News)>,
     /// La última carpeta pedida, con su número.
     now: Option<(u64, Arc<Call>)>,
+    /// Para dejar lo que se esté buscando.
+    hunt: Option<Arc<AtomicBool>>,
     finder: Arc<Errand<(u64, String, String)>>,
     drives: Arc<Drives>,
 }
@@ -76,7 +84,8 @@ impl Reader {
     pub fn new() -> Self {
         let (to, heard) = channel();
         let shared = Shared { to, changes: AtomicU64::new(0), names: Names::default(), wake: OnceLock::new() };
-        Self { shared: Arc::new(shared), heard, now: None, finder: Arc::default(), drives: Arc::default() }
+        let (finder, drives) = (Arc::default(), Arc::default());
+        Self { shared: Arc::new(shared), heard, now: None, hunt: None, finder, drives }
     }
 
     /// A quién se despierta cuando llega algo. Hasta entonces no se pierde nada.
@@ -109,6 +118,25 @@ impl Reader {
         if let Some((_, call)) = self.now.take() {
             call.over.store(true, SeqCst);
             call.bell.raise();
+        }
+    }
+
+    /// Busca en las carpetas que hay dentro de otra. Lo que se estuviera buscando se deja.
+    pub fn search(&mut self, what: Option<Search>, spanish: bool) {
+        if let Some(over) = self.hunt.take() {
+            over.store(true, SeqCst);
+        }
+        let Some(what) = what else { return };
+        let (over, shared, turn) = (Arc::new(AtomicBool::new(false)), self.shared.clone(), what.turn);
+        self.hunt = Some(over.clone());
+        let work = move || {
+            // Que lo demás vaya delante.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            let say = |got, stage| shared.say(0, News::Deep(turn, got, stage));
+            search::run(&what, &shared.names, spanish, || over.load(SeqCst), say);
+        };
+        if std::thread::Builder::new().spawn(work).is_err() {
+            self.shared.say(0, News::Deep(turn, Listing::default(), Stage::Done));
         }
     }
 
@@ -168,7 +196,7 @@ impl Reader {
         // De una carpeta solo vale lo último, y si se ha leído después de lo último que ha hecho la ventana.
         let good = |(own, n): &(u64, News)| match n {
             News::Read(t, _) => *own == changes && Some(*t) == turn,
-            News::Found(..) | News::Drives(_) => true,
+            News::Found(..) | News::Deep(..) | News::Drives(_) => true,
         };
         let last = all.iter().rposition(|n| good(n) && matches!(n.1, News::Read(..)));
         let all = all.into_iter().enumerate();
@@ -179,6 +207,7 @@ impl Reader {
 impl Drop for Reader {
     fn drop(&mut self) {
         self.leave();
+        self.search(None, false);
     }
 }
 
@@ -254,12 +283,16 @@ struct Look {
 
 impl Look {
     fn new(turn: u64, path: String, spanish: bool) -> Self {
-        let long = HSTRING::from(route::long(&path));
-        let is_near = !path.starts_with(r"\\") && {
-            let root = HSTRING::from(route::crumbs(&path).swap_remove(0).path);
-            ![DRIVE_REMOTE, DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR].contains(&unsafe { GetDriveTypeW(&root) })
-        };
+        let (long, is_near) = (HSTRING::from(route::long(&path)), is_near(&path));
         Self { turn, path, spanish, long, is_near }
+    }
+}
+
+/// Está en una unidad de este equipo, y no en la red.
+pub fn is_near(path: &str) -> bool {
+    !path.starts_with(r"\\") && {
+        let root = HSTRING::from(route::crumbs(path).swap_remove(0).path);
+        ![DRIVE_REMOTE, DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR].contains(&unsafe { GetDriveTypeW(&root) })
     }
 }
 
@@ -347,18 +380,10 @@ fn read(look: &Look, names: &Names, stop: impl Fn() -> bool) -> Option<(Result<C
     let (mut all, mut mark) = (Draft::new(&names.folder(look.spanish)), DefaultHasher::new());
     let mut n = 0;
     let done = each(&within(&look.path, "*"), FindExSearchNameMatch, |f, name| {
-        let bits = f.dwFileAttributes & SEEN;
-        let size = (u64::from(f.nFileSizeHigh) << 32) | u64::from(f.nFileSizeLow);
-        let [changed, made] = [f.ftLastWriteTime, f.ftCreationTime]
-            .map(|t| (i64::from(t.dwHighDateTime) << 32) | i64::from(t.dwLowDateTime));
-        (name, bits, size, changed, made).hash(&mut mark);
-        let folder = bits & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
-        let (name, whole) =
-            String::from_utf16(name).map_or_else(|_| (String::from_utf16_lossy(name), false), |n| (n, true));
-        let path = route::join(&look.path, &name);
-        let given = (folder && look.is_near).then(|| names.other(&path, bits)).flatten();
-        let odd = !whole || is_odd(&name, &path);
-        all.add(Raw { name: &name, given: given.as_deref(), odd, folder, bits, size, changed, made });
+        as_raw(&look.path, f, name, look.is_near.then_some(names), |r| {
+            (name, r.bits, r.size, r.changed, r.made).hash(&mut mark);
+            all.add(r);
+        });
         n += 1;
         n % PART != 0 || !stop()
     });
@@ -386,6 +411,28 @@ const SEEN: u32 = FILE_ATTRIBUTE_DIRECTORY.0
     | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
 
+/// Un elemento de una carpeta, como lo quiere el núcleo. Con `names` se mira si Windows le da otro nombre, que en la red
+/// sería ir a por ello.
+pub fn as_raw<T>(
+    folder: &str,
+    f: &WIN32_FIND_DATAW,
+    name: &[u16],
+    names: Option<&Names>,
+    go: impl FnOnce(Raw) -> T,
+) -> T {
+    let bits = f.dwFileAttributes & SEEN;
+    let size = (u64::from(f.nFileSizeHigh) << 32) | u64::from(f.nFileSizeLow);
+    let [changed, made] =
+        [f.ftLastWriteTime, f.ftCreationTime].map(|t| (i64::from(t.dwHighDateTime) << 32) | i64::from(t.dwLowDateTime));
+    let is_folder = bits & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+    let (name, whole) =
+        String::from_utf16(name).map_or_else(|_| (String::from_utf16_lossy(name), false), |n| (n, true));
+    let path = route::join(folder, &name);
+    let given = names.filter(|_| is_folder).and_then(|names| names.other(&path, bits));
+    let odd = !whole || is_odd(&name, &path);
+    go(Raw { name: &name, given: given.as_deref(), odd, folder: is_folder, bits, size, changed, made })
+}
+
 /// Con ese nombre Windows no encontraría el archivo, o encontraría otro.
 fn is_odd(name: &str, path: &str) -> bool {
     match route::wrong(name) {
@@ -396,12 +443,12 @@ fn is_odd(name: &str, path: &str) -> bool {
     }
 }
 
-fn within(folder: &str, what: &str) -> HSTRING {
+pub fn within(folder: &str, what: &str) -> HSTRING {
     HSTRING::from(route::long(&route::join(folder, what)))
 }
 
 /// Pasa por lo que hay en una carpeta, con sus nombres, hasta que se le diga que no. Dice si ha llegado al final.
-fn each(
+pub fn each(
     what: &HSTRING,
     how: FINDEX_SEARCH_OPS,
     mut go: impl FnMut(&WIN32_FIND_DATAW, &[u16]) -> bool,
@@ -498,7 +545,8 @@ mod tests {
     use std::os::windows::io::AsRawHandle;
     use std::process::Command;
     use tessera_app::win;
-    use tessera_core::folder::{HIDDEN, Listing, Show};
+    use tessera_core::folder::{HIDDEN, Show, Wanted};
+    use tessera_core::tab::Sought;
     use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::System::Ioctl::FSCTL_LOCK_VOLUME;
 
@@ -901,6 +949,60 @@ mod tests {
         }
         println!("{} contestadas", all.len());
         assert_eq!(all.last(), Some(&9));
+    }
+
+    #[test]
+    fn busca_y_deja_lo_de_antes() {
+        let (p, mut eyes) = (Place::new("buscar dos veces"), Eyes::new());
+        p.file(r"a\uno.txt", "");
+        p.file(r"a\dos.txt", "");
+        let ask = |turn, text: &str| {
+            let what = Sought { text: Wanted::new(text), hidden: false, guarded: false };
+            Some(Search { turn, folder: p.at(""), what })
+        };
+        // Lo que se cuenta de una, hasta que acaba.
+        let hears = |eyes: &Eyes, own: u64| {
+            let end = Instant::now() + Duration::from_secs(10);
+            let mut all = vec![];
+            while Instant::now() < end {
+                for n in eyes.reader.news(Duration::from_millis(100)) {
+                    if let News::Deep(turn, got, stage) = n {
+                        all.extend(names(&got).iter().map(|name| (turn, name.to_string())));
+                        if turn == own && stage == Stage::Done {
+                            return all;
+                        }
+                    }
+                }
+            }
+            panic!("no acaba");
+        };
+        eyes.reader.search(ask(3, "uno"), true);
+        assert_eq!(hears(&eyes, 3), [(3, r"a\uno.txt".to_string())]);
+        // En una enorme, y a la vez en otra: de la primera ya no se cuenta nada.
+        let windows = win::windows_dir().to_string_lossy().into_owned();
+        let huge = |turn, text: &str| ask(turn, text).map(|s| Search { folder: windows.clone(), ..s });
+        eyes.reader.search(huge(4, "a"), true);
+        eyes.reader.search(ask(5, "dos"), true);
+        assert_eq!(hears(&eyes, 5), [(5, r"a\dos.txt".to_string())]);
+        assert!(eyes.reader.news(Duration::from_millis(500)).is_empty());
+        // Y se deja del todo.
+        eyes.reader.search(huge(6, "a"), true);
+        eyes.reader.search(None, true);
+        assert!(eyes.reader.news(Duration::from_millis(500)).is_empty());
+        // Lo que haga la propia ventana en su carpeta no quita lo que se vaya encontrando.
+        eyes.reader.search(ask(7, "uno"), true);
+        eyes.reader.changed();
+        assert_eq!(hears(&eyes, 7), [(7, r"a\uno.txt".to_string())]);
+        // Al cerrar no se queda nadie buscando.
+        eyes.reader.search(huge(8, "nada se llama así"), true);
+        let shared = eyes.reader.shared.clone();
+        assert!(Arc::strong_count(&shared) > 2);
+        drop(eyes);
+        let end = Instant::now() + Duration::from_secs(1);
+        while Arc::strong_count(&shared) > 1 {
+            assert!(Instant::now() < end, "sigue buscando");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

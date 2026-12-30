@@ -33,7 +33,7 @@ pub(crate) struct Work {
 /// Un nombre que se ha cambiado, mientras no se vuelva a leer la carpeta.
 pub(crate) struct Renamed {
     pub tab: u64,
-    /// El que lleva en la lista, y el que tiene ahora.
+    /// El que lleva en la lista, y el que tiene ahora. De uno de las carpetas de dentro, por dónde se va hasta él.
     pub old: String,
     pub new: String,
     /// El encargo que se lo está poniendo, si no ha acabado.
@@ -129,7 +129,7 @@ impl Browse {
             // Se llama como haya quedado, que puede ser como antes.
             let now = out.steps.first().map(|s| &s.1).or(all.first().map(|a| &a.0));
             for r in self.renamed.iter_mut().filter(|r| r.work == Some(id)) {
-                (r.new, r.work) = (now.map(|p| route::name(p).into()).unwrap_or_default(), None);
+                (r.new, r.work) = (route::beside(&r.new, now.map_or("", |p| route::name(p))), None);
             }
         }
         if let Some(i) = self.works.iter().position(|w| w.id == id) {
@@ -141,10 +141,16 @@ impl Browse {
             }
             // Si entretanto no se ha elegido otra cosa, queda elegido lo que haya dejado.
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == w.tab && t.picks == w.picks) {
-                let names = t.place.path().map(|folder| out.landed(folder));
-                t.expect(names.unwrap_or_default());
+                let folder = t.place.path().unwrap_or_default();
+                let mut names = out.landed(folder);
+                if let (Job::Put(_), true) = (&deed.job, names.is_empty()) {
+                    // Lo que se ha cambiado, o ha vuelto a donde estaba, en las carpetas de dentro.
+                    names.extend(out.steps.iter().filter_map(|s| Some(route::below(&s.1, folder)?.into())));
+                }
+                t.expect(names);
             }
         }
+        self.trace(&deed.job, out, kit);
         // Un botón de antes haría ahora otra cosa.
         let was = self.note.as_ref().and_then(|n| n.act.as_ref()).map(|a| a.1.clone());
         if let Some(a @ (Act::Undo | Act::Redo)) = was
@@ -169,10 +175,11 @@ impl Browse {
         }
     }
 
-    /// Ya se lo están llevando de donde está.
+    /// Ya se lo están llevando de donde está, solo o con la carpeta en la que está.
     pub(crate) fn is_going(&self, path: &str) -> bool {
         let key = route::key(path);
-        self.works.iter().any(|w| w.away.contains(&key))
+        let mut all = std::iter::successors(Some(key.as_str()), |path| route::parent(path));
+        all.any(|path| self.works.iter().any(|w| w.away.contains(path)))
     }
 
     /// Se está creando.
@@ -183,8 +190,8 @@ impl Browse {
     /// Por qué no se puede llamar así.
     pub(crate) fn why_not(&self, no: No, name: &str) -> String {
         match (no, self.here.spanish) {
-            (No::There, true) => format!("Aquí ya hay uno que se llama «{name}»"),
-            (No::There, false) => format!("There is already one called “{name}” here"),
+            (No::There, true) => format!("Ya hay otro que se llama «{name}» en la misma carpeta"),
+            (No::There, false) => format!("There is already another one called “{name}” in the same folder"),
             (No::Name, true) => format!("Windows no admite el nombre «{name}»"),
             (No::Name, false) => format!("Windows does not accept the name “{name}”"),
             (No::Long, true) => "El nombre es demasiado largo".into(),
@@ -427,7 +434,11 @@ mod tests {
         let mut d = Desk::new(r"C:\uno", "a b");
         d.frozen = true;
         for (no, es, en) in [
-            (No::There, "Aquí ya hay uno que se llama «z»", "There is already one called “z” here"),
+            (
+                No::There,
+                "Ya hay otro que se llama «z» en la misma carpeta",
+                "There is already another one called “z” in the same folder",
+            ),
             (No::Name, "Windows no admite el nombre «z»", "Windows does not accept the name “z”"),
             (No::Long, "El nombre es demasiado largo", "The name is too long"),
         ] {
@@ -443,7 +454,7 @@ mod tests {
         d.b.here.spanish = true;
         d.key("ctrl+shift+n");
         d.refuse(No::There);
-        assert_eq!(now(&d), is("[a*] b", "Aquí ya hay uno que se llama «Nueva carpeta»"));
+        assert_eq!(now(&d), is("[a*] b", "Ya hay otro que se llama «Nueva carpeta» en la misma carpeta"));
         d.add(r"C:\uno", "Nueva_carpeta/");
         d.arrive();
         assert_eq!(d.field(Field::Name), "-");

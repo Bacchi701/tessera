@@ -317,13 +317,6 @@ impl Browse {
         self.catch_up(kit);
     }
 
-    /// Atiende lo que haya llegado mientras la lista no podía cambiar.
-    pub(crate) fn catch_up(&mut self, kit: &Kit) {
-        if let Some((turn, got)) = self.held.take() {
-            self.read(turn, got, kit);
-        }
-    }
-
     /// Lo mismo, y lo deja como estaba.
     pub(crate) fn cancel(&mut self, kit: &Kit) {
         match self.grip.clone() {

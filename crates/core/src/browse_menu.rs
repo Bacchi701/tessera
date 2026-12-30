@@ -541,7 +541,9 @@ impl Browse {
             if !is_folder {
                 all.push(self.item("", self.say("Abrir con…", "Open with…"), Act::OpenWith));
             }
-            if t.place == Place::Home && !route::is_root(path) {
+            // Lo que se ve está en más de una carpeta: en el inicio y al buscar.
+            let is_deep = t.pick.all().any(|i| t.list.is_deep(t.shown.all[i]));
+            if is_deep || t.place == Place::Home && !route::is_root(path) {
                 all.push(self.item(
                     "folder",
                     self.say("Ver en su carpeta", "Show in its folder"),
@@ -605,6 +607,7 @@ impl Browse {
 mod tests {
     use super::*;
     use crate::browse::tests::{Desk, Thing, at};
+    use crate::browse_prefs::Prefs;
     use crate::deeds::Deeds;
     use crate::menu::tidy;
 
@@ -805,6 +808,30 @@ mod tests {
         d.add(r"C:\uno", "a.txt b.txt");
         choose(&mut d, Menu::Items, "Ver en su carpeta");
         assert_eq!((d.path(), d.says()), (r"C:\uno".into(), "[a.txt*] b.txt".into()));
+    }
+
+    /// Lo que se encuentra en las carpetas de dentro se puede ir a ver a la suya.
+    #[test]
+    fn los_de_las_carpetas_de_dentro() {
+        let files = [(r"C:\uno", "dos/ a.txt"), (r"C:\uno\dos", "tres/ a.txt b.txt")];
+        let mut d = Desk::with(Prefs::default(), &files, &[r"C:\uno"]);
+        d.key("ctrl+f");
+        d.write("a.t");
+        d.wait(0.3);
+        d.key("enter");
+        assert!(!menu(&d, Menu::Items).contains("Ver en su carpeta"));
+        d.key("down");
+        assert!(
+            menu(&d, Menu::Items).starts_with("Abrir [Intro]; Abrir con…; Ver en su carpeta; -; Cortar [Ctrl+X]; ")
+        );
+        d.key("shift+up");
+        assert!(!menu(&d, Menu::Items).contains("Ver en su carpeta"));
+        d.key("end");
+        choose(&mut d, Menu::Items, "Ver en su carpeta");
+        assert_eq!((d.path(), d.says()), (r"C:\uno\dos".into(), "tres [a.txt*] b.txt".into()));
+        // Al volver, lo encontrado sigue como estaba.
+        d.key("alt+left");
+        assert_eq!(d.says(), r"a.txt [dos\a.txt*]");
     }
 
     #[test]

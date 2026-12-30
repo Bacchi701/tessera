@@ -6,7 +6,8 @@
 use crate::folder::turns;
 use crate::route;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Lo que se recuerda para deshacerlo: tantas cosas y, entre todas, tantos archivos.
 const DEEDS: usize = 50;
@@ -86,6 +87,55 @@ impl Outcome {
 
     fn is_nothing(&self) -> bool {
         self.steps.is_empty() && self.over.is_empty()
+    }
+}
+
+/// Dónde está ahora lo que había en las carpetas de dentro de una, después de un encargo. Todo son rutas desde ella.
+#[derive(Default)]
+pub struct Trail {
+    /// Dónde está lo que ha cambiado de sitio, si sigue dentro.
+    to: HashMap<String, Option<String>>,
+    /// Hay algo en ellas que antes no estaba.
+    pub brings: bool,
+}
+
+impl Trail {
+    pub fn new(folder: &str, job: &Job, out: &Outcome) -> Self {
+        let is_deep = |path: &str| route::below(path, folder).is_some_and(|rest| rest.contains('\\'));
+        let is_new = |(from, to): &(String, String)| is_deep(to) && !is_deep(from);
+        let brings = out.stopped || out.steps.iter().any(is_new) || out.over.iter().any(|to| is_deep(to));
+        let stays: HashSet<_> = out.left.iter().chain(&out.odd).collect();
+        // Lo que se ha borrado sin pasar por la Papelera no lo dice nadie.
+        let gone = match job {
+            Job::Bin(paths) | Job::Erase(paths) => paths.as_slice(),
+            _ => &[],
+        };
+        let gone = gone.iter().filter(|p| !stays.contains(p)).chain(&out.gone).map(|p| (p, None));
+        let copies = matches!(job, Job::Copy { .. });
+        let moved = out.steps.iter().filter(|_| !copies).map(|(from, to)| (from, route::below(to, folder)));
+        let own = |(from, to): (&String, Option<&str>)| {
+            Some((route::key(route::below(from, folder).filter(|rest| !rest.is_empty())?), to.map(String::from)))
+        };
+        Self { to: gone.chain(moved).filter_map(own).collect(), brings }
+    }
+
+    /// Todo sigue donde estaba.
+    pub fn is_empty(&self) -> bool {
+        self.to.is_empty()
+    }
+
+    /// Dónde está ahora uno de los de dentro, si sigue en alguna de ellas.
+    pub fn of<'a>(&self, name: &'a str) -> Option<Cow<'a, str>> {
+        let key = route::key(name);
+        let ends = |text: &str| text.match_indices('\\').map(|(i, _)| i).chain([text.len()]).collect::<Vec<_>>();
+        // Lo que haya pasado con él, o si no con la carpeta más cercana que lo lleva.
+        for (end, own) in ends(&key).into_iter().zip(ends(name)).rev() {
+            if let Some(to) = self.to.get(&key[..end]) {
+                let new = format!("{}{}", to.as_ref()?, &name[own..]);
+                return new.contains('\\').then_some(new.into());
+            }
+        }
+        Some(name.into())
     }
 }
 
@@ -537,6 +587,66 @@ mod tests {
 
     fn pairs(all: &[(&str, &str)]) -> Vec<(String, String)> {
         all.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    /// Dónde está ahora lo que había en las carpetas de dentro de una.
+    #[test]
+    fn a_donde_ha_ido_cada_cosa() {
+        let paths = || all(&[r"C:\uno\a\x.txt", r"C:\uno\b"]);
+        let of = |job: &Job, out: &Outcome, names: &[&str]| -> Vec<String> {
+            let trail = Trail::new(r"c:\Uno", job, out);
+            assert!(!trail.is_empty());
+            names.iter().map(|n| trail.of(n).map_or("-".into(), |n| n.into_owned())).collect()
+        };
+        let put = |all: &[(&str, &str)]| (Job::Put(pairs(all)), Outcome { steps: pairs(all), ..Outcome::default() });
+        // Otro nombre, y con una carpeta va lo que lleva dentro. No importan las mayúsculas.
+        let (job, out) = put(&[(r"C:\uno\a", r"C:\uno\ñu"), (r"C:\uno\B\c", r"C:\uno\B\d e")]);
+        let names = [r"a\x", r"A\y\z", r"ab\x", r"b\c", r"b\c\f", r"b\cd", "a"];
+        assert_eq!(of(&job, &out, &names), [r"ñu\x", r"ñu\y\z", r"ab\x", r"B\d e", r"B\d e\f", r"b\cd", "-"]);
+        // Manda lo más cercano: lo que ha ido aparte no va con su carpeta.
+        let (job, out) = put(&[(r"C:\uno\a", r"C:\uno\z"), (r"C:\uno\a\b", r"C:\uno\y\b"), (r"C:\uno\a\c", "")]);
+        assert_eq!(of(&job, &out, &[r"a\b\c", r"a\c", r"a\c\d", r"a\d"]), [r"y\b\c", "-", "-", r"z\d"]);
+        // Lo que sale de ella, o queda suelto en ella, ya no es de las de dentro.
+        let (job, out) = put(&[(r"C:\uno\a\b", r"C:\uno\b"), (r"C:\uno\a\c", r"D:\c")]);
+        assert_eq!(of(&job, &out, &[r"a\b", r"a\b\x", r"a\c", r"a\c\x", r"a\d"]), ["-", r"b\x", "-", "-", r"a\d"]);
+        // Lo que se borra para siempre no deja dicho a dónde ha ido. Lo que se queda, sí.
+        for job in [Job::Bin(paths()), Job::Erase(paths())] {
+            assert_eq!(of(&job, &Outcome::default(), &[r"a\x.txt", r"a\y", r"b\c"]), ["-", r"a\y", "-"]);
+            let out = Outcome { left: all(&[r"C:\uno\b"]), ..Outcome::default() };
+            assert_eq!(of(&job, &out, &[r"a\x.txt", r"b\c"]), ["-", r"b\c"]);
+            let out = Outcome { odd: all(&[r"C:\uno\a\x.txt"]), ..Outcome::default() };
+            assert_eq!(of(&job, &out, &[r"a\x.txt", r"b\c"]), [r"a\x.txt", "-"]);
+        }
+        let job = Job::Move { paths: paths(), to: r"D:\".into() };
+        let gone = Outcome { gone: all(&[r"C:\uno\b"]), ..Outcome::default() };
+        assert_eq!(of(&job, &gone, &[r"a\x.txt", r"b\c"]), [r"a\x.txt", "-"]);
+
+        // Si ha llegado algo a las de dentro que antes no estaba en ellas, hay que volver a mirar.
+        let comes = |from: &str, to: &str| {
+            let (job, out) = put(&[(from, to)]);
+            Trail::new(r"C:\uno", &job, &out).brings
+        };
+        for (from, to, is) in [
+            (r"C:\uno\a\x", r"C:\uno\b\x", false),
+            (r"C:\uno\a\x", r"C:\uno\x", false),
+            (r"C:\uno\a", r"C:\uno\b", false),
+            (r"C:\uno\a", r"C:\uno\b\a", true),
+            (r"D:\a", r"C:\uno\b\a", true),
+            (r"D:\a", r"C:\uno\a", false),
+            ("", r"C:\uno\b\a", true),
+            (r"C:\uno\a\x", "", false),
+        ] {
+            assert_eq!(comes(from, to), is, "de {from} a {to}");
+        }
+        let copy = Job::Copy { paths: paths(), to: r"D:\".into() };
+        let elsewhere = Outcome { steps: pairs(&[(r"C:\uno\b", r"D:\b")]), ..Outcome::default() };
+        assert!(Trail::new(r"C:\uno", &copy, &elsewhere).is_empty(), "lo que se copia sigue donde estaba");
+        let over = Outcome { over: all(&[r"C:\uno\b\x.txt"]), ..Outcome::default() };
+        assert!(Trail::new(r"C:\uno", &copy, &over).brings);
+        // De una carpeta que se ha quedado a medias no se sabe qué hay dónde.
+        let half = Outcome { stopped: true, ..Outcome::default() };
+        assert!(Trail::new(r"C:\uno", &job, &half).brings);
+        assert!(!Trail::new(r"C:\uno", &job, &Outcome::default()).brings);
     }
 
     /// Lo que cuenta Windows de un encargo: cada cosa, a dónde va, si ahí hay un archivo (`f`), una carpeta (`c`) o

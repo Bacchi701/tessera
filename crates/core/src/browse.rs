@@ -7,6 +7,7 @@ use crate::browse_drag::{Landed, Over};
 use crate::browse_hand::{Grip, Taps};
 use crate::browse_menu::{self, Act, Field, Menu, Verb};
 use crate::browse_prefs::{Known, Prefs, Usual, zoom};
+use crate::browse_seek::{Hunt, Late, Search};
 use crate::browse_view::{self, Parts};
 use crate::browse_work::{No, Renamed, Work};
 use crate::deeds::{Deeds, Job};
@@ -21,7 +22,7 @@ use crate::route::{self, Typed, Wrong};
 use crate::seek::only;
 use crate::spread::Step;
 use crate::strip::Strip;
-use crate::tab::{Contents, Next, Place, Sight, Tab, Trouble};
+use crate::tab::{Contents, Next, Place, Sight, Tab, Trouble, is_deep};
 use crate::text::{Eol, Text};
 use crate::ui::{Measure, RectF};
 use std::collections::{HashMap, HashSet};
@@ -139,6 +140,9 @@ pub enum Ask {
         place: Place,
         fresh: bool,
     },
+    /// Buscar en las carpetas que hay dentro de una y contar lo que se vaya encontrando, con [`Browse::found`]. Lo que
+    /// se estuviera buscando antes ya no hace falta, y puede que ahora nada.
+    Search(Option<Search>),
     /// Abrir archivos con su programa, o preguntar con cuál.
     Open(Vec<String>),
     OpenWith(String),
@@ -221,9 +225,9 @@ pub(crate) struct Going {
 
 /// El nombre que se está cambiando.
 pub(crate) struct Naming {
-    /// El que lleva en la lista, y el que tiene ahora.
+    /// El que lleva en la lista, y el que tiene ahora. De uno de las carpetas de dentro, por dónde se va hasta él.
     pub name: String,
-    old: String,
+    pub old: String,
     pub pad: Pad,
     /// Su extensión, si no se enseña.
     tail: String,
@@ -290,8 +294,11 @@ pub struct Browse {
     pub(crate) born: Option<String>,
     /// Los nombres que se han cambiado y aún no se han vuelto a leer.
     pub(crate) renamed: Vec<Renamed>,
-    /// Lo que ha llegado mientras el ratón tenía algo cogido o llevaba algo.
+    /// Lo que se está buscando en las carpetas de dentro.
+    pub(crate) hunt: Option<Hunt>,
+    /// Lo que se ha leído mientras el ratón tenía algo cogido o llevaba algo, y lo demás que ha pasado.
     pub(crate) held: Option<(u64, Result<Contents, Trouble>)>,
+    pub(crate) late: Vec<Late>,
     /// Cuándo se hizo algo por última vez.
     pub(crate) awake: f64,
 }
@@ -421,7 +428,9 @@ impl Browse {
             note: None,
             born: None,
             renamed: vec![],
+            hunt: None,
             held: None,
+            late: vec![],
             awake: now,
         };
         let places = if places.is_empty() { vec![Place::Home] } else { places };
@@ -536,8 +545,10 @@ impl Browse {
     pub(crate) fn label(&self, i: usize) -> &str {
         let (n, show, list) = (self.tab().shown.all[i], self.show(), &self.tab().list);
         match self.new_name(i) {
-            Some(new) if list.hides(n, show) => &new[..route::stem(new)],
-            Some(new) => new,
+            Some(new) => {
+                let new = route::last(new);
+                if list.hides(n, show) { &new[..route::stem(new)] } else { new }
+            }
             None => list.label(n, show),
         }
     }
@@ -625,6 +636,7 @@ impl Browse {
         self.tab_mut().wait(kit.now);
         self.load(false);
         self.sync(kit);
+        self.hunt(false, kit);
     }
 
     /// Abre un sitio que piden desde fuera, con esos elegidos. Si ya hay una pestaña en él, la enseña.
@@ -694,7 +706,7 @@ impl Browse {
     // ---------------------------------------------------------------- ir y leer
 
     /// Pide leer lo que se ve.
-    fn load(&mut self, fresh: bool) {
+    pub(crate) fn load(&mut self, fresh: bool) {
         let turn = self.number();
         let t = self.tab_mut();
         t.turn = turn;
@@ -724,11 +736,15 @@ impl Browse {
         }
     }
 
+    /// Mientras se eligen o se llevan con el ratón, los de la lista no se mueven de su sitio.
+    pub(crate) fn is_held(&self) -> bool {
+        self.grip.holds_list() || self.over.is_some() && !self.tab().is_stale()
+    }
+
     /// Lo que se ha leído, o por qué no se ha podido.
     pub fn read(&mut self, turn: u64, got: Result<Contents, Trouble>, kit: &Kit) {
         let Some(i) = self.tabs.iter().position(|t| t.turn == turn) else { return };
-        if (self.grip.holds_list() || self.over.is_some() && !self.tab().is_stale()) && i == self.at {
-            // Mientras se eligen o se llevan con el ratón, no se mueven de su sitio.
+        if i == self.at && self.is_held() {
             return self.held = Some((turn, got));
         }
         if let Ok(got) = &got {
@@ -745,7 +761,8 @@ impl Browse {
             n.name.clone_from(&r.new);
             Some(r.new.clone())
         });
-        self.renamed.retain(|r| r.tab != t.id || is_same && r.work.is_some() && has(&r.old));
+        let is_there = |r: &Renamed| r.work.is_some() && (is_deep(&r.old) || has(&r.old));
+        self.renamed.retain(|r| r.tab != t.id || is_same && is_there(r));
         if let Some(new) = follows {
             t.expect(vec![new]);
         }
@@ -778,7 +795,7 @@ impl Browse {
     }
 
     /// La lista que se ve es otra.
-    fn arrived(&mut self, kit: &Kit) {
+    pub(crate) fn arrived(&mut self, kit: &Kit) {
         self.sync(kit);
         let is_stale = self.tab().is_stale();
         if is_stale {
@@ -796,6 +813,7 @@ impl Browse {
                 self.born = Some(name);
             }
         }
+        self.hunt(false, kit);
     }
 
     /// Pone en el campo de buscar lo que se busca en la pestaña que se ve.
@@ -933,7 +951,7 @@ impl Browse {
                     self.go(up, kit);
                 }
             }
-            Act::Again => self.load(true),
+            Act::Again => self.again(),
             Act::To(place) => self.go(place, kit),
             Act::Show(path) => {
                 if let Some(folder) = route::parent(&path) {
@@ -1092,7 +1110,7 @@ impl Browse {
         if !self.is_odd(i) {
             return false;
         }
-        let name = self.tab().name(i);
+        let name = route::last(self.tab().name(i));
         let text = match (is_whole(name), self.here.spanish) {
             (true, true) => format!("Windows no admite el nombre de «{name}». Cámbiaselo para poder usarlo"),
             (true, false) => format!("Windows does not accept the name “{name}”. Rename it to use it"),
@@ -1155,6 +1173,7 @@ impl Browse {
     fn arrange(&mut self, kit: &Kit) {
         let sight = self.sight(kit);
         self.tab_mut().arrange(&sight, kit.now);
+        self.hunt(false, kit);
     }
 
     fn look(&mut self, view: crate::tab::View, kit: &Kit) {
@@ -1215,6 +1234,7 @@ impl Browse {
     /// Lo que se mueve en un cuadro. Devuelve si aún queda.
     pub fn step(&mut self, kit: &Kit) -> bool {
         self.go_back(kit.now);
+        self.set_off(kit.now);
         self.spring(kit);
         let p = self.fit(kit);
         let mut goes_on = self.stretch(&p, kit) | self.drift(&p, kit);
@@ -1249,7 +1269,8 @@ impl Browse {
         let blinks = self.here.blink.filter(|_| self.has_caret() && long < REST);
         let blink = blinks.map(|b| self.awake + (((long / b).floor() + 1.0) * b).min(REST));
         let undo = self.deeds.due().filter(|t| *t > now);
-        let all = [blink, self.tab().due(now), self.note.as_ref().map(|n| n.until), undo, self.due_over(now)];
+        let note = self.note.as_ref().map(|n| n.until);
+        let all = [blink, self.tab().due(now), self.due_hunt(), note, undo, self.due_over(now)];
         all.into_iter().flatten().min_by(f64::total_cmp)
     }
 
@@ -1379,6 +1400,7 @@ impl Browse {
         let t = self.tab_mut();
         if t.sought() != text {
             t.sift(&text, &sight, kit.now);
+            self.hunt(true, kit);
         }
     }
 
@@ -1470,7 +1492,7 @@ impl Browse {
         self.let_go(kit);
         let here = self.tab().place.path().map(String::from);
         match route::typed(&said(&g.pad), here.as_deref(), self.here.var) {
-            Some(Typed::Path(path)) if here.as_ref().is_some_and(|h| route::is_same(h, &path)) => self.load(true),
+            Some(Typed::Path(path)) if here.as_ref().is_some_and(|h| route::is_same(h, &path)) => self.again(),
             Some(Typed::Path(path)) => self.go(Place::Folder(path), kit),
             Some(Typed::Windows(what)) => self.asks.push(Ask::Windows(what)),
             Some(Typed::Console(kind)) => {
@@ -1495,7 +1517,8 @@ impl Browse {
         }
         self.choose();
         let t = self.tab();
-        let (n, name) = (t.shown.all[i], self.new_name(i).unwrap_or(t.name(i)));
+        let (n, old) = (t.shown.all[i], self.new_name(i).unwrap_or(t.name(i)));
+        let name = route::last(old);
         // Si no se le ve la extensión, se queda la que tiene.
         let own = if t.list.hides(n, show) { route::stem(name) } else { name.len() };
         let (text, tail) = name.split_at(own);
@@ -1503,7 +1526,7 @@ impl Browse {
         let mut pad = blank();
         pad.load(Text::new(text.into()));
         pad.pick(0..picked, kit.field);
-        self.naming = Some(Naming { name: t.name(i).into(), old: name.into(), pad, tail: tail.into() });
+        self.naming = Some(Naming { name: t.name(i).into(), old: old.into(), pad, tail: tail.into() });
         self.focus = Focus::Field(Field::Name);
         self.tab_mut().reveal(i, kit.now, false);
     }
@@ -1515,11 +1538,12 @@ impl Browse {
         self.focus = Focus::List;
         let t = self.tab();
         let own = said(&n.pad);
-        let new = format!("{}{}", route::tidy(&own), n.tail);
-        if route::tidy(&own).is_empty() || new == n.old || format!("{own}{}", n.tail) == n.old {
+        let (old, new) = (route::last(&n.old), format!("{}{}", route::tidy(&own), n.tail));
+        if route::tidy(&own).is_empty() || new == old || format!("{own}{}", n.tail) == old {
             return true;
         }
-        let is_taken = self.is_taken(&new, &n.name);
+        let to = route::beside(&n.old, &new);
+        let is_taken = self.is_taken(&to, &n.name);
         let why = match (route::wrong(&new), self.here.spanish) {
             (Some(Wrong::Taken), true) => Some(format!("Windows se reserva el nombre «{new}»")),
             (Some(Wrong::Taken), false) => Some(format!("Windows keeps the name “{new}” for itself")),
@@ -1534,11 +1558,11 @@ impl Browse {
             return !stays;
         }
         let Some(folder) = t.place.path() else { return true };
-        let (tab, from, to) = (t.id, route::join(folder, &n.old), route::join(folder, &new));
+        let (tab, step) = (t.id, (route::join(folder, &n.old), route::join(folder, &to)));
         self.renamed.retain(|r| r.tab != tab || r.old != n.name);
-        self.tab_mut().want(vec![new.clone()], kit.now);
-        let work = self.start(Job::Put(vec![(from, to)]), kit.now);
-        self.renamed.push(Renamed { tab, old: n.name, new, work });
+        self.tab_mut().want(vec![to.clone()], kit.now);
+        let work = self.start(Job::Put(vec![step]), kit.now);
+        self.renamed.push(Renamed { tab, old: n.name, new: to, work });
         true
     }
 
@@ -1749,13 +1773,13 @@ pub(crate) mod tests {
     use crate::deeds::Outcome;
     use crate::drag::{Held, Load};
     use crate::folder::tests::{clock, file, key, named};
-    use crate::folder::{HIDDEN, SYSTEM};
+    use crate::folder::{HIDDEN, SYSTEM, Wanted};
     use crate::keys;
     use crate::menu::Does;
     use crate::notes_view::tests::inside;
     use crate::page::tests::Eights;
     use crate::panels::tests::{Mono, look};
-    use crate::tab::{self, View};
+    use crate::tab::{self, Sought, Stage, View};
     use crate::text::tests::Dice;
     use crate::ui::Scene;
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1834,13 +1858,19 @@ pub(crate) mod tests {
         cut: Option<u64>,
         /// Lo que ha ido a la Papelera.
         binned: usize,
-        /// Lo último que se ha pedido leer.
+        /// Lo último que se ha pedido leer, y si aún no se ha contado.
         pub watched: Option<(u64, Place)>,
+        is_reading: bool,
         reads: Vec<String>,
+        /// Lo que se ha pedido buscar en las carpetas de dentro, y lo que aún se busca.
+        hunts: Vec<Option<Search>>,
+        pub hunted: Option<Search>,
         done: Vec<Ask>,
         /// Lo que se ha pedido hacer con algo que no está, sin contar lo que ya no está donde estaba.
         pub lost: Vec<Ask>,
         gone: BTreeSet<String>,
+        /// Lo que ha quitado otro, y a dónde ha ido después la carpeta en la que estaba.
+        vanished: BTreeSet<String>,
     }
 
     impl Desk {
@@ -1877,10 +1907,14 @@ pub(crate) mod tests {
                 cut: None,
                 binned: 0,
                 watched: None,
+                is_reading: false,
                 reads: vec![],
+                hunts: vec![],
+                hunted: None,
                 done: vec![],
                 lost: vec![],
                 gone: BTreeSet::new(),
+                vanished: BTreeSet::new(),
             };
             d.add(r"C:\Users\yo", "Downloads/ Documents/ Pictures/ Videos/ OneDrive/");
             d.add(r"D:\", "");
@@ -1927,6 +1961,7 @@ pub(crate) mod tests {
         /// Lo borra. Puede que en la lista aún se vea.
         pub fn drop(&mut self, path: &str) {
             let gone = self.take(path);
+            self.vanished.extend(gone.iter().map(|f| f.0.clone()));
             self.gone.extend(gone.into_iter().map(|f| f.0));
         }
 
@@ -1987,9 +2022,18 @@ pub(crate) mod tests {
             match a.clone() {
                 Ask::Read { turn, place, fresh } => {
                     self.reads.push(format!("{}{}", place.path().unwrap_or("inicio"), if fresh { "!" } else { "" }));
-                    self.watched = Some((turn, place));
+                    (self.watched, self.is_reading) = (Some((turn, place)), true);
                     if !self.slow {
                         self.answer();
+                    }
+                    return;
+                }
+                Ask::Search(what) => {
+                    // El número da igual.
+                    self.hunts.push(what.clone().map(|s| Search { turn: 0, ..s }));
+                    self.hunted = what;
+                    if !self.slow {
+                        self.seek();
                     }
                     return;
                 }
@@ -2078,6 +2122,9 @@ pub(crate) mod tests {
 
         /// Lleva algo a otro sitio, con lo que tenga dentro. `renames` es que se le ha cambiado el nombre.
         fn shift(&mut self, from: &str, to: &str, renames: bool) {
+            let went = self.vanished.extract_if(.., |p| route::is_in(p, from) && !route::is_same(p, from));
+            let went: Vec<_> = went.map(|p| format!("{to}{}", &p[from.len()..])).collect();
+            self.vanished.extend(went);
             for (p, t) in self.take(from) {
                 self.put(&format!("{to}{}", &p[from.len()..]), t);
                 // Con un nombre recién cambiado nadie tiene que preguntar por el de antes. Lo que lleva dentro se
@@ -2195,6 +2242,7 @@ pub(crate) mod tests {
         /// Cuenta lo que hay ahora en lo último que se ha pedido leer.
         pub fn answer(&mut self) {
             if let Some((turn, place)) = self.watched.clone() {
+                self.is_reading = false;
                 let got = self.list_of(&place);
                 self.b.read(turn, got, &self.kit());
             }
@@ -2203,6 +2251,49 @@ pub(crate) mod tests {
         pub fn arrive(&mut self) {
             self.answer();
             self.serve();
+        }
+
+        /// Las rutas de lo que hay ahora en las carpetas de dentro que es lo que se busca, desde la carpeta en la que se
+        /// busca.
+        pub fn sought(&self, s: &Search) -> Vec<String> {
+            let is_seen = |t: &Thing| t.bits & HIDDEN == 0 || s.what.hidden && (t.bits & SYSTEM == 0 || s.what.guarded);
+            let fits = |p: &str| {
+                let rest = route::below(p, &s.folder).filter(|rest| rest.contains('\\'))?;
+                // En las que no se ven, o las que Windows no entiende, no se entra.
+                let mut ups = std::iter::successors(route::parent(p), |up| route::parent(up));
+                let mut ups = ups.by_ref().take_while(|up| !route::is_same(up, &s.folder));
+                let is_open = ups.all(|up| self.get(up).is_some_and(|t| is_seen(&t) && !t.odd));
+                (is_open && s.what.text.fits(route::last(p))).then(|| rest.to_string())
+            };
+            self.files.iter().filter(|f| is_seen(f.1)).filter_map(|f| fits(f.0)).collect()
+        }
+
+        /// Cuenta lo que se busca, y acaba.
+        pub fn seek(&mut self) {
+            if let Some(s) = self.hunted.clone() {
+                self.finds(&self.sought(&s), Stage::Done);
+            }
+        }
+
+        /// Cuenta que en las carpetas de dentro ha encontrado esos, que pueden no estar.
+        pub fn finds(&mut self, names: &[String], stage: Stage) {
+            let Some(s) = self.hunted.clone() else { return };
+            if stage != Stage::Going {
+                self.hunted = None;
+            }
+            let mut d = Draft::new("Carpeta de archivos");
+            for name in names {
+                let Thing { is_folder: folder, bits, size, changed, odd } =
+                    self.get(&route::join(&s.folder, name)).unwrap_or_default();
+                d.add(Raw { odd, folder, bits, size, changed, made: changed, ..file(name) });
+            }
+            self.b.found(s.turn, d.found(named, key), stage, &self.kit());
+            self.serve();
+        }
+
+        /// Lo que se ha pedido buscar en las carpetas de dentro desde la última vez.
+        pub fn hunts(&mut self) -> Vec<Option<Search>> {
+            std::mem::take(&mut self.hunts)
         }
 
         /// Deja pasar un rato, y todo lo que se mueva mientras.
@@ -2642,6 +2733,10 @@ pub(crate) mod tests {
         d.act(Act::Tab(d.id(1)));
         assert_eq!((d.names(), d.reads()), ("a [b] c d Inicio".into(), all(&[])));
         d.act(Act::Tab(999));
+        assert_eq!(d.names(), "a [b] c d Inicio");
+        // A un puesto que no hay no se lleva ninguna.
+        d.b.bring_tab(5, 0);
+        d.b.bring_tab(0, 5);
         assert_eq!(d.names(), "a [b] c d Inicio");
     }
 
@@ -3482,7 +3577,7 @@ pub(crate) mod tests {
         d.keys("up f2");
         d.write("y");
         d.key("tab");
-        assert_eq!((d.asks(), d.note()), (vec![], "Aquí ya hay uno que se llama «y.txt»"));
+        assert_eq!((d.asks(), d.note()), (vec![], "Ya hay otro que se llama «y.txt» en la misma carpeta"));
         d.write("x");
         d.key("tab");
         d.key("esc");
@@ -3505,7 +3600,7 @@ pub(crate) mod tests {
             d.key("enter");
             assert_eq!(d.asks(), then.into_iter().collect::<Vec<_>>(), "{name}");
         }
-        assert_eq!(d.note(), "Aquí ya hay uno que se llama «C»");
+        assert_eq!(d.note(), "Ya hay otro que se llama «C» en la misma carpeta");
         // Una carpeta se abre por el nuevo.
         let mut d = Desk::new(r"C:\uno", "c/");
         d.slow = true;
@@ -3530,7 +3625,7 @@ pub(crate) mod tests {
         // Uno que ya está, uno de los de Windows y uno demasiado largo: se dice, y se sigue escribiendo.
         let long = "x".repeat(300);
         let bad = [
-            ("B.TXT", "Aquí ya hay uno que se llama «B.TXT»"),
+            ("B.TXT", "Ya hay otro que se llama «B.TXT» en la misma carpeta"),
             ("con", "Windows se reserva el nombre «con»"),
             (&long, "El nombre es demasiado largo"),
         ];
@@ -3585,7 +3680,7 @@ pub(crate) mod tests {
         assert_eq!(d.field(Field::Name), "[a]");
         d.write("b");
         d.key("enter");
-        assert_eq!((d.asks(), d.note()), (vec![], "Aquí ya hay uno que se llama «b.txt»"));
+        assert_eq!((d.asks(), d.note()), (vec![], "Ya hay otro que se llama «b.txt» en la misma carpeta"));
         d.key("ctrl+a");
         d.write("c.jpg");
         d.key("enter");
@@ -3678,6 +3773,29 @@ pub(crate) mod tests {
         assert_eq!((d.asks(), d.note()), (vec![renamed(r"C:\uno\a", "x"), renamed(r"C:\dos\b", "x")], ""));
     }
 
+    /// Lo que se lea para la de al lado no cambia el nombre que se está escribiendo en esta.
+    #[test]
+    fn un_nombre_cambia_en_otra_pestana() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.add(r"C:\dos", "a");
+        d.slow = true;
+        d.keys("home f2");
+        d.write("x");
+        d.key("enter");
+        let (turn, place) = d.watched.clone().unwrap();
+        d.slow = false;
+        d.key("ctrl+t");
+        d.go(r"C:\dos");
+        d.keys("home f2");
+        d.write("n");
+        d.asks();
+        d.b.read(turn, d.list_of(&place), &d.kit());
+        d.arrive();
+        assert_eq!(d.field(Field::Name), "n");
+        d.key("enter");
+        assert_eq!(d.asks(), [renamed(r"C:\dos\a", "n")]);
+    }
+
     /// Con varios cambiados sin que se hayan vuelto a leer, los demás siguen contando.
     #[test]
     fn dos_no_se_llaman_igual_aunque_otro_haya_cambiado() {
@@ -3688,7 +3806,10 @@ pub(crate) mod tests {
         d.keys("enter down f2");
         d.write("c");
         d.key("enter");
-        assert_eq!((d.asks(), d.note()), (vec![renamed(r"C:\uno\a", "z")], "Aquí ya hay uno que se llama «c»"));
+        assert_eq!(
+            (d.asks(), d.note()),
+            (vec![renamed(r"C:\uno\a", "z")], "Ya hay otro que se llama «c» en la misma carpeta")
+        );
     }
 
     #[test]
@@ -4503,6 +4624,7 @@ pub(crate) mod tests {
         assert_eq!((d.b.is_lit(5.0), d.b.due(5.0)), (true, None));
         // Si se escribe, vuelve a empezar.
         d.now = 10.7;
+        d.key("ctrl+l");
         d.write("a");
         let now = d.now;
         assert_eq!((d.b.is_lit(now), d.b.due(now)), (true, Some(now + 0.5)));
@@ -4626,7 +4748,7 @@ pub(crate) mod tests {
         assert_eq!(d.b.title(), "uno - File Explorer");
         d.keys("esc end f2 ctrl+a");
         let bad = [
-            ("a.txt", "There is already one called “a.txt” here"),
+            ("a.txt", "There is already another one called “a.txt” in the same folder"),
             ("aux", "Windows keeps the name “aux” for itself"),
             (&"x".repeat(300), "The name is too long"),
         ];
@@ -4665,6 +4787,8 @@ pub(crate) mod tests {
         old: Vec<String>,
         /// Los números de lo que se ha soltado.
         landed: Vec<u64>,
+        /// Lo que ya se ha contado de una búsqueda.
+        told: (u64, BTreeSet<String>),
         /// Lo que se ha ido haciendo, para contarlo si algo falla.
         log: Vec<String>,
     }
@@ -4696,7 +4820,8 @@ pub(crate) mod tests {
             d.moves = seed.is_multiple_of(3);
             d.arrive();
             let log = vec![format!("vuelta {seed}")];
-            Self { d, dice: Dice::new(seed), held: false, old: vec![], landed: vec![], log }
+            let told = (0, BTreeSet::new());
+            Self { d, dice: Dice::new(seed), held: false, old: vec![], landed: vec![], told, log }
         }
 
         fn of<T: Clone>(&mut self, all: &[T]) -> T {
@@ -4725,15 +4850,45 @@ pub(crate) mod tests {
             self.of(&all)
         }
 
-        /// Se ve lo que hay en el disco, menos lo oculto y lo que no lleve lo que se busca.
-        fn sees_all(&self, path: &str) -> bool {
-            let (t, show) = (self.d.b.tab(), self.d.b.show());
+        /// Lo que se busca en la carpeta que se ve.
+        fn seeks(&self, path: &str) -> Search {
+            let (show, text) = (self.d.b.show(), Wanted::new(self.d.b.tab().sought()));
+            let what = Sought { text, hidden: show.hidden, guarded: show.guarded };
+            Search { turn: 0, folder: path.into(), what }
+        }
+
+        /// Se ve lo que hay en el disco, menos lo oculto y lo que no lleve lo que se busca. Lo que otros hayan cambiado
+        /// en las de dentro, solo si `is_new`: si se acaba de volver a mirar.
+        fn sees_all(&self, path: &str, is_new: bool) -> bool {
+            let (t, s) = (self.d.b.tab(), self.seeks(path));
             let is_in = |p: &str| route::parent(p).is_some_and(|up| route::is_same(up, path));
-            let is_seen = |bits: u32| bits & HIDDEN == 0 || show.hidden && (show.guarded || bits & SYSTEM == 0);
-            let own = self.d.files.iter().filter(|(p, t)| is_in(p) && is_seen(t.bits));
-            let all: BTreeSet<_> = own.map(|f| route::name(f.0)).collect();
-            let seen: BTreeSet<_> = (0..t.shown.all.len()).map(|i| t.name(i)).collect();
-            if t.sought().is_empty() { seen == all } else { seen.is_subset(&all) }
+            let is_seen = |bits: u32| bits & HIDDEN == 0 || s.what.hidden && (s.what.guarded || bits & SYSTEM == 0);
+            let fits = |p: &str| s.what.text.fits(route::name(p));
+            let own = self.d.files.iter().filter(|(p, t)| is_in(p) && is_seen(t.bits) && fits(p));
+            let own: BTreeSet<_> = own.map(|f| route::name(f.0).to_string()).collect();
+            let deep = if s.what.text.is_nothing() { vec![] } else { self.d.sought(&s) };
+            let (seen_deep, seen): (BTreeSet<_>, BTreeSet<_>) =
+                (0..t.shown.all.len()).map(|i| t.name(i).to_string()).partition(|name| tab::is_deep(name));
+            let is_gone = |name: &String| self.d.vanished.contains(&route::join(path, name));
+            let is_right = if is_new {
+                seen_deep == deep.into_iter().collect()
+            } else {
+                seen_deep.iter().all(|name| deep.contains(name) || is_gone(name))
+            };
+            seen == own && is_right
+        }
+
+        /// Cuenta algo más de lo que se busca en las carpetas de dentro.
+        fn tell(&mut self, stage: Stage) {
+            let Some(s) = self.d.hunted.clone() else { return };
+            if self.told.0 != s.turn {
+                self.told = (s.turn, BTreeSet::new());
+            }
+            let mut all = self.d.sought(&s);
+            all.retain(|name| !self.told.1.contains(name) && (stage == Stage::Done || self.is(2)));
+            self.log.push(format!("se encuentra {all:?}: {stage:?}"));
+            self.told.1.extend(all.iter().cloned());
+            self.d.finds(&all, stage);
         }
 
         fn one(&mut self) {
@@ -5057,6 +5212,10 @@ pub(crate) mod tests {
                 self.log.push("llega".into());
                 self.d.arrive();
             }
+            if self.is(2) {
+                let stage = self.of(&[Stage::Going, Stage::Going, Stage::Done, Stage::Full]);
+                self.tell(stage);
+            }
         }
 
         /// Lo que tiene que ser verdad siempre.
@@ -5071,6 +5230,23 @@ pub(crate) mod tests {
             assert!(t.pick.all().chain(t.pick.focus()).all(|i| i < len), "{} de {len}", self.d.says());
             assert_eq!(t.pick.all().count(), t.pick.many());
             assert_eq!(said(&b.seek), t.sought());
+            // Se busca solo para lo que se ve, y si no se busca es que no hace falta.
+            let hunt = b.hunt.as_ref();
+            assert!(hunt.is_none_or(|h| h.tab == t.id));
+            // Con el ratón ocupado, puede que haya acabado y aún no se vea.
+            let is_over = |h: &&Hunt| {
+                let is_end = |l: &Late| matches!(l, Late::Found(n, _, s) if *n == h.search.turn && *s != Stage::Going);
+                b.late.iter().any(is_end)
+            };
+            let goes_on = hunt.filter(|h| h.at.is_none() && !is_over(h)).map(|h| &h.search);
+            assert_eq!(goes_on, self.d.hunted.as_ref());
+            assert_eq!(hunt.is_some(), matches!(t.stage(self.d.now), Stage::Begun | Stage::Going));
+            // Hasta que no se lee la carpeta no se vuelve a buscar.
+            let waits = t.is_stale() || self.d.is_reading || b.held.is_some();
+            if let (Some(path), false) = (t.place.path(), waits || t.trouble.is_some()) {
+                let what = self.seeks(path).what;
+                assert!(what.text.is_nothing() && !t.list.has_deep() || t.covers(&what), "{}", t.sought());
+            }
             let ids: Vec<_> = b.tabs().iter().map(|t| t.id).collect();
             assert_eq!(
                 b.strip.places(self.d.now).iter().map(|p| p.0).collect::<BTreeSet<_>>(),
@@ -5090,7 +5266,17 @@ pub(crate) mod tests {
                 self.d.finish();
             }
             self.d.arrive();
+            self.tell(Stage::Done);
             self.d.wait(8.0);
+            self.look(false);
+            self.log.push("vuelve a mirar".into());
+            self.d.act(Act::Again);
+            self.d.wait(8.0);
+            self.look(true);
+        }
+
+        /// Se ve lo que hay, y no queda nada a medias.
+        fn look(&mut self, is_new: bool) {
             self.check();
             assert!(!self.d.step());
             let b = &self.d.b;
@@ -5103,8 +5289,8 @@ pub(crate) mod tests {
             let why = self.d.broken.iter().find(|b| route::is_same(b.0, path)).map(|b| b.1.clone());
             match (why, self.d.get(path)) {
                 (None, Some(Thing { is_folder: true, .. })) => {
-                    let is_right = t.trouble.is_none() && self.sees_all(path);
-                    assert!(is_right, "{path}: {:?}, {}", t.trouble, self.d.says());
+                    let is_right = t.trouble.is_none() && self.sees_all(path, is_new);
+                    assert!(is_right, "{path}: {:?}, {}, {is_new}", t.trouble, self.d.says());
                 }
                 (None, Some(_)) => assert_eq!(t.trouble, Some(Trouble::File), "{path}"),
                 (None, None) => assert_eq!(t.trouble, Some(Trouble::Missing), "{path}"),

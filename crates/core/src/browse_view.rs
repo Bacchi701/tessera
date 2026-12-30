@@ -14,7 +14,7 @@ use crate::pad::Ink;
 use crate::panels::Look;
 use crate::roll::Roll;
 use crate::route;
-use crate::tab::{Place, Trouble, View};
+use crate::tab::{Place, Stage, Trouble, View};
 use crate::ui::{Align, Color, Font, Op, RectF, Scene, Scroll, rows};
 
 /// Lo que mide la ventana, como mínimo y la primera vez.
@@ -55,6 +55,8 @@ const AFTER_LARGE: f32 = 64.0;
 /// Un renglón del nombre de un icono, y lo mínimo que mide el campo en el que se cambia.
 const LINE: f32 = 17.0;
 const EDIT: f32 = 160.0;
+/// Lo mínimo que tiene que quedar detrás de un nombre para que se lea en qué carpeta está.
+const WHERE: f32 = 40.0;
 /// Un aviso, y lo que se dice en medio de la lista.
 const NOTE: f32 = 460.0;
 const SAYS: f32 = 380.0;
@@ -346,14 +348,21 @@ fn nothing(b: &Browse, kit: &Kit) -> Option<(String, Option<(&'static str, Act)>
     if !t.shown.all.is_empty() {
         None
     } else if !t.filter.trim().is_empty() {
-        let text = say(format!("Nada se llama «{}».", t.filter), format!("Nothing is called “{}”.", t.filter));
-        Some((text, Some((b.say("Ver todo", "Show everything"), Act::Unseek))))
+        let what = &t.filter;
+        match t.stage(kit.now) {
+            Stage::Begun => None,
+            Stage::Going => Some((say(format!("Buscando «{what}»…"), format!("Searching for “{what}”…")), None)),
+            Stage::Done | Stage::Full => Some((
+                say(format!("Nada se llama «{what}»."), format!("Nothing is called “{what}”.")),
+                Some((b.say("Ver todo", "Show everything"), Act::Unseek)),
+            )),
+        }
     } else {
         Some((b.say("Esta carpeta está vacía.", "This folder is empty.").into(), None))
     }
 }
 
-/// Cuántos hay, cuántos están elegidos y lo que ocupan.
+/// Cuántos hay, cuántos están elegidos y lo que ocupan, y cómo va lo que se busca.
 fn counts(b: &Browse, now: f64) -> String {
     let t = b.tab();
     if t.is_blank(now) || t.trouble.is_some() {
@@ -386,6 +395,11 @@ fn counts(b: &Browse, now: f64) -> String {
             all.push(amount(picked.map(|n| t.list.at(n).size).sum(), b.here.spanish));
         }
     }
+    all.extend(match t.stage(now) {
+        Stage::Begun | Stage::Done => None,
+        Stage::Going => Some(b.say("Buscando en las carpetas de dentro…", "Searching in subfolders…").into()),
+        Stage::Full => Some(b.say("Hay más en las carpetas de dentro", "There is more in subfolders").into()),
+    });
     all.join("  ·  ")
 }
 
@@ -504,7 +518,8 @@ fn face(v: &mut Brush<Act>, b: &Browse, i: usize, side: f32, r: RectF, faint: f3
         return picture(v, &r, &a, faint, kit);
     }
     let name = match is_folder {
-        true if route::is_root(t.name(i)) => "disk",
+        // Solo las hay en el inicio, con toda su ruta.
+        true if own.folder.is_none() && route::is_root(own.name) => "disk",
         true => "folder",
         false => "file",
     };
@@ -564,14 +579,29 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
     if is_home {
         return card(v, b, i, c, label);
     }
+    // De lo que está en las carpetas de dentro, en cuál.
+    let folder = t.list.folder(n).filter(|_| !is_named);
     if t.form.view != View::Rows {
-        for (n, line) in (0..).zip(rows(label, name.w, &k.font(12.5, 400), v.measure, 2)) {
+        let most = if folder.is_some() { 1 } else { 2 };
+        let own = rows(label, name.w, &k.font(12.5, 400), v.measure, most).into_iter().map(|line| (line, text));
+        for (n, (line, color)) in (0..).zip(own.chain(folder.map(|folder| (folder, dim)))) {
             let r = RectF::new(name.x, name.y + LINE * n as f32, name.w, LINE);
-            v.text(r, &line, 12.5, text, Align::Center);
+            v.text(r, &line, 12.5, color, Align::Center);
         }
         return;
     }
+    let mut after = None;
+    if let Some(folder) = folder {
+        let own = v.wide(label, 13.0) + 12.0;
+        if name.w - own >= WHERE {
+            after = Some((RectF { x: name.x + own, w: name.w - own, ..name }, folder));
+            name.w = own;
+        }
+    }
     v.text(name, label, 13.0, text, Align::Left);
+    if let Some((r, folder)) = after {
+        v.text(r, &folder, 13.0, dim, Align::Left);
+    }
     for (by, r) in &columns[1..] {
         let own = RectF::new(r.x + GAP, c.whole.y, r.w - 2.0 * GAP, c.whole.h);
         let (says, align) = match by {
@@ -970,7 +1000,7 @@ mod tests {
     use super::*;
     use crate::album::Disk;
     use crate::browse::Art;
-    use crate::browse::tests::{Desk, Thing, at};
+    use crate::browse::tests::{Desk, Thing, all, at};
     use crate::browse_prefs::Prefs;
     use crate::command::Command;
     use crate::deeds::Deeds;
@@ -1139,7 +1169,7 @@ mod tests {
     #[test]
     fn todo_cabe() {
         type Ready = fn(&mut Desk);
-        let all: [(&str, Ready); 17] = [
+        let all: [(&str, Ready); 20] = [
             ("filas", |_| {}),
             ("todas las columnas", |d| d.act(Act::Column(By::Made))),
             ("grupos", |d| d.act(Act::Group(Some(By::Changed)))),
@@ -1180,6 +1210,18 @@ mod tests {
             ("abriendo", |d| {
                 d.slow = true;
                 d.go(r"C:\Users\yo");
+                d.wait(0.5);
+            }),
+            ("lo de dentro", deep),
+            ("lo de dentro, con iconos", |d| {
+                d.act(Act::View(View::Icons(48)));
+                deep(d);
+                d.key("ctrl+a");
+            }),
+            ("buscando", |d| {
+                d.slow = true;
+                d.key("ctrl+f");
+                d.write("algo que no está en ninguna de ellas");
                 d.wait(0.5);
             }),
         ];
@@ -1467,6 +1509,86 @@ mod tests {
         assert_eq!(signs(&mut d, r), ["file"]);
         let r = d.find(&Act::Item(0)).unwrap();
         assert_eq!(signs(&mut d, r), ["folder"]);
+    }
+
+    const LONG: &str = "una nota larguísima que no cabe en la columna del nombre de ninguna manera.txt";
+
+    /// Se busca «nota», que está en la carpeta y en las que tiene dentro.
+    fn deep(d: &mut Desk) {
+        for (path, is_folder, size) in [
+            ("nota.txt", false, 5000),
+            (r"Facturas\nota.txt", false, 3000),
+            (&format!(r"Facturas\2026\{LONG}"), false, 0),
+            (r"Proyecto\notas", true, 0),
+        ] {
+            d.put(&format!(r"{TREE}\{path}"), Thing { is_folder, size, ..Thing::default() });
+        }
+        d.arrive();
+        d.key("ctrl+f");
+        d.write("nota");
+        d.wait(0.3);
+    }
+
+    /// De lo que está en las carpetas de dentro se lee además en cuál.
+    #[test]
+    fn en_que_carpeta_esta() {
+        let mut d = full();
+        deep(&mut d);
+        let long = format!("{LONG} | Documento de texto | 0 KB");
+        let all = [
+            "En esta carpeta",
+            "nota.txt | Documento de texto | 5 KB",
+            "En las carpetas de dentro",
+            &long,
+            "nota.txt | Facturas | Documento de texto | 3 KB",
+            "notas | Proyecto | Carpeta de archivos",
+        ];
+        assert_eq!(list_says(&mut d), all);
+        // Detrás del nombre y más apagada, sin salirse de su columna. Si casi no queda sitio, no se lee.
+        let (k, name) = (d.look, columns(&d.b, &whole(&d))[0].1);
+        let (own, start) = (word(&mut d, "Facturas"), name.x + AFTER_SMALL);
+        assert_eq!((own.color, own.at.x, own.at.right()), (k.dim, start + 52.0 + 12.0, name.right() - GAP));
+        let most = ((name.right() - GAP - start - 12.0 - 40.0) / 6.5) as usize;
+        for (long, is_seen) in [(most, true), (most + 1, false)] {
+            let own = format!("nota{}", "x".repeat(long - 4));
+            d.put(&format!(r"{TREE}\Facturas\{own}"), Thing::default());
+            d.act(Act::Again);
+            let all = list_says(&mut d);
+            let line = all.iter().find(|l| l.starts_with(&own)).unwrap();
+            assert_eq!(line.contains("Facturas"), is_seen, "{line}");
+            d.drop(&format!(r"{TREE}\Facturas\{own}"));
+        }
+        d.act(Act::Again);
+        // Con lo que se vaya a mover, y mientras se le cambia el nombre.
+        d.b.set_copied(&[format!(r"{TREE}\Facturas\nota.txt")], true);
+        assert_eq!(word(&mut d, "Facturas").color, k.dim.faded(0.5));
+        d.click(Act::Item(2));
+        d.key("f2");
+        assert_eq!(list_says(&mut d)[4], "Documento de texto | 3 KB | nota.txt");
+        d.key("esc");
+        // En los iconos, un renglón para cada cosa.
+        d.act(Act::View(View::Icons(96)));
+        let mut own = |i| {
+            let r = d.find(&Act::Item(i)).unwrap();
+            words(&mut d).into_iter().filter(|w| r.contains(w.at.x + 1.0, w.at.y + 1.0)).collect::<Vec<_>>()
+        };
+        assert_eq!(texts(&own(0)), ["nota.txt"]);
+        let two = own(2);
+        assert_eq!((texts(&two), two[1].align), (vec!["nota.txt", "Facturas"], Align::Center));
+        assert_eq!((two[0].color, two[1].color), (k.text.faded(0.5), k.dim.faded(0.5)));
+        let two = own(1);
+        assert!(two[0].text.ends_with('…') && two[1].text == r"Facturas\2026" && two.len() == 2, "{two:?}");
+        assert!(two[1].at.y > two[0].at.y);
+        d.key("f2");
+        assert!(words(&mut d).iter().all(|w| w.text != "Facturas"));
+    }
+
+    /// Las que tienen un nombre corto son como las demás.
+    #[test]
+    fn solo_las_unidades_llevan_un_disco() {
+        let mut d = Desk::new(r"C:\uno", "a/ ab/ abc/ abcd/ a.b");
+        let list = whole(&d).list;
+        assert_eq!(signs(&mut d, list), ["folder", "folder", "folder", "folder", "file"]);
     }
 
     /// Las imágenes que hay: dónde va cada una, cuál es y lo que se ve.
@@ -2060,6 +2182,8 @@ mod tests {
         assert_eq!(says(&mut d), ("Esta carpeta está vacía.".into(), vec![]));
         d.key("ctrl+f");
         d.write("pan");
+        assert_eq!(says(&mut d), (String::new(), vec![]));
+        d.wait(0.3);
         assert_eq!(says(&mut d), ("Nada se llama «pan». Ver todo".into(), vec![Act::Unseek]));
         d.click(Act::Unseek);
         assert_eq!(says(&mut d).0, "Esta carpeta está vacía.");
@@ -2087,6 +2211,49 @@ mod tests {
             assert_eq!(says(&mut d), (text.into(), vec![act]), "{why:?}");
             d.go(r"D:\");
         }
+    }
+
+    #[test]
+    fn mientras_se_busca_en_las_de_dentro() {
+        let mut d = full();
+        d.slow = true;
+        let says = |d: &mut Desk| {
+            let p = whole(d);
+            (lines(d, p.list).join(" "), lines(d, p.status).join(""))
+        };
+        let is = |list: &str, status: &str| (list.to_string(), status.to_string());
+        d.key("ctrl+f");
+        d.write("pan");
+        // Casi siempre se acaba antes de que se pueda leer nada.
+        assert_eq!(says(&mut d), is("", "0 elementos"));
+        d.wait(0.3);
+        assert_eq!(says(&mut d), is("", "0 elementos"));
+        d.wait(0.2);
+        assert_eq!(says(&mut d), is("Buscando «pan»…", "0 elementos  ·  Buscando en las carpetas de dentro…"));
+        d.b.here.spanish = false;
+        assert_eq!(says(&mut d), is("Searching for “pan”…", "0 items  ·  Searching in subfolders…"));
+        d.b.here.spanish = true;
+        // Al acabar.
+        d.seek();
+        assert_eq!(says(&mut d), is("Nada se llama «pan». Ver todo", "0 elementos"));
+        // Si va apareciendo algo, se sigue diciendo. Y si hay más de lo que cabe, también.
+        d.key("ctrl+a");
+        d.write("zz");
+        d.wait(0.5);
+        d.finds(&all(&[r"Facturas\zz"]), Stage::Going);
+        d.key("enter");
+        let found = "En las carpetas de dentro zz | Facturas | Archivo | 0 KB";
+        let status = "1 elemento  ·  1 elegido  ·  0 KB  ·  ";
+        assert_eq!(says(&mut d), is(found, &format!("{status}Buscando en las carpetas de dentro…")));
+        d.finds(&[], Stage::Full);
+        assert_eq!(says(&mut d), is(found, &format!("{status}Hay más en las carpetas de dentro")));
+        d.b.here.spanish = false;
+        let r = whole(&d).status;
+        assert!(lines(&mut d, r)[0].ends_with("There is more in subfolders"));
+        d.b.here.spanish = true;
+        // De una carpeta a otra se queda lo que había hasta que se ve la otra.
+        d.key("esc");
+        assert_eq!(says(&mut d).1, "6 elementos");
     }
 
     /// Lo que tarda poco no parpadea.

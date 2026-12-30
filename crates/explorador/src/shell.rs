@@ -4,6 +4,7 @@
 use crate::items;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::ffi::CString;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 use tessera_app::{log, programs, side, win};
@@ -21,11 +22,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_C
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, IUnknown, Interface, Owned, PCSTR, PCWSTR, PSTR, Ref, Result, factory, s, w};
+use windows::core::{HSTRING, IUnknown, Interface, Owned, PCSTR, PCWSTR, PSTR, Ref, Result, factory, w};
 
 /// Lo que se le dice al programa para que solo haga esto.
 pub const ORDER: &str = "--windows";
-/// Los números que puede dar Windows a lo que hay en su menú.
+/// Cómo llama Windows en su menú a las propiedades.
+const SHEET: &str = "properties";
+/// Los números que puede dar a lo que hay en él.
 const FIRST: u32 = 1;
 const LAST: u32 = 0x7FFF;
 /// Lo que se espera al menú, o a la ventana de las propiedades. Lo que haya apuntado en ellos un programa roto podría no
@@ -101,7 +104,7 @@ pub fn serve() {
             Task::With(path) => s.leaves(Shows::There, || with(owner, path)),
             Task::Properties(paths) => {
                 let menu = Open::new(owner, "", &paths, CMF_NORMAL)?;
-                s.leaves(Shows::Here, || menu.run((s!("properties"), w!("properties")), None, [false; 2]))
+                s.leaves(Shows::Here, || menu.run(SHEET, None, None, [false; 2]))
             }
             Task::Menu { folder, paths, at, more, renames } => {
                 let how = [(CMF_EXTENDEDVERBS, more), (CMF_CANRENAME, renames), (CMF_ITEMMENU, !paths.is_empty())];
@@ -150,7 +153,7 @@ enum Shows {
 impl Shows {
     fn of(verb: &str) -> Self {
         match verb {
-            "properties" => Self::Here,
+            SHEET => Self::Here,
             "openas" => Self::There,
             _ => Self::Maybe,
         }
@@ -274,7 +277,7 @@ fn may_cancel(done: Result<()>) -> Result<()> {
 /// Pregunta con qué abrir un archivo.
 fn with(owner: HWND, path: String) -> Result<()> {
     let file = HSTRING::from(&path);
-    let done = Open::new(owner, "", &[path], CMF_NORMAL)?.run((s!("openas"), w!("openas")), None, [false; 2]);
+    let done = Open::new(owner, "", &[path], CMF_NORMAL)?.run("openas", None, None, [false; 2]);
     if done.as_ref().is_err_and(|e| e.code() == ERROR_NO_ASSOCIATION.to_hresult()) {
         // Para un programa o un acceso directo Windows no lo ofrece. Se deja, pero solo por esta vez.
         let what = OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), oaifInFlags: OAIF_EXEC, ..Default::default() };
@@ -324,8 +327,7 @@ unsafe impl Sync for Shared {}
 
 /// Enseña la ventana con la que se comparte. Quien reciba los archivos los lee de aquí: hay que quedarse hasta que acabe.
 fn share(s: &Stage, paths: &[String], title: HSTRING) -> Result<()> {
-    let all = Ids::new(paths)?;
-    let own = Shared(unsafe { SHCreateShellItemArrayFromIDLists(&all.0)?.BindToHandler(None, &BHID_DataObject) }?);
+    let own = Shared(Ids::new(paths)?.together()?);
     // Si ya ha acabado o, si no, es que ha salido.
     let (tell, told) = channel::<bool>();
     let shows = factory::<DataTransferManager, IDataTransferManagerInterop>()?;
@@ -379,6 +381,11 @@ impl Ids {
         }
         Ok(all)
     }
+
+    /// Todo ello junto, para dárselo a otro.
+    fn together(&self) -> Result<IDataObject> {
+        unsafe { SHCreateShellItemArrayFromIDLists(&self.0)?.BindToHandler(None, &BHID_DataObject) }
+    }
 }
 
 impl Drop for Ids {
@@ -420,16 +427,18 @@ struct Open {
     /// De cada cosa, si es una carpeta.
     folders: Vec<bool>,
     folder: HSTRING,
+    /// Todas ellas, si no están en la misma carpeta.
+    apart: Option<IDataObject>,
 }
 
 impl Open {
     /// El de esos archivos o, si no hay ninguno, el de la carpeta.
     fn new(owner: HWND, folder: &str, paths: &[String], how: u32) -> Result<Self> {
         in_time(|| {
-            let all = context(owner, folder, paths)?;
+            let (all, apart) = context(owner, folder, paths)?;
             let menu = unsafe { CreatePopupMenu() }?;
-            let own =
-                Self { owner, all, menu, folders: paths.iter().map(|p| is_folder(p)).collect(), folder: folder.into() };
+            let folders = paths.iter().map(|p| is_folder(p)).collect();
+            let own = Self { owner, all, menu, folders, folder: folder.into(), apart };
             unsafe { own.all.QueryContextMenu(menu, 0, FIRST, LAST, how) }.ok()?;
             Ok(own)
         })
@@ -451,11 +460,7 @@ impl Open {
         let name = n.and_then(|n| self.name(n)).unwrap_or_default();
         let own = Verb::of(&name, &self.folders, held[1]);
         match n {
-            Some(n) if own.is_none() => {
-                // En lugar de un texto, el número.
-                let what = (PCSTR(n as usize as *const u8), PCWSTR(n as usize as *const u16));
-                s.leaves(Shows::of(&name), || self.run(what, Some(at), held))
-            }
+            Some(n) if own.is_none() => s.leaves(Shows::of(&name), || self.run(&name, Some(n), Some(at), held)),
             _ => {
                 s.back();
                 say(own.map_or(Said::Done, Said::Chosen));
@@ -472,8 +477,21 @@ impl Open {
         Some(String::from_utf16_lossy(name.split(|u| *u == 0).next()?))
     }
 
-    /// Hace uno. `at` es dónde se ha elegido, y `held`, si estaban apretadas Ctrl y Mayús.
-    fn run(&self, what: (PCSTR, PCWSTR), at: Option<(i32, i32)>, [ctrl, shift]: [bool; 2]) -> Result<()> {
+    /// Hace uno, por su número o, si no se sabe, por cómo lo llama Windows. `at` es dónde se ha elegido, y `held`, si
+    /// estaban apretadas Ctrl y Mayús.
+    fn run(&self, name: &str, n: Option<u32>, at: Option<(i32, i32)>, [ctrl, shift]: [bool; 2]) -> Result<()> {
+        if name == SHEET
+            && let Some(own) = &self.apart
+        {
+            // El menú también las tiene, pero luego dice que no las hay.
+            return unsafe { SHMultiFileProperties(own, 0) };
+        }
+        let (narrow, wide) = (CString::new(name).unwrap_or_default(), HSTRING::from(name));
+        let what = match n {
+            // En lugar de un texto, el número.
+            Some(n) => (PCSTR(n as usize as *const u8), PCWSTR(n as usize as *const u16)),
+            None => (PCSTR(narrow.as_ptr().cast()), PCWSTR(wide.as_ptr())),
+        };
         // Lo que se abra puede ponerse delante.
         let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
         let how = [(CMIC_MASK_PTINVOKE, at.is_some()), (CMIC_MASK_CONTROL_DOWN, ctrl), (CMIC_MASK_SHIFT_DOWN, shift)];
@@ -500,18 +518,19 @@ impl Drop for Open {
     }
 }
 
-/// El menú de Windows de unos archivos, que pueden ser de varias carpetas, o el de una carpeta por dentro.
-fn context(owner: HWND, folder: &str, paths: &[String]) -> Result<IContextMenu> {
+/// El menú de Windows de unos archivos o, si no hay ninguno, el de una carpeta por dentro. Si son de varias carpetas,
+/// también todos juntos.
+fn context(owner: HWND, folder: &str, paths: &[String]) -> Result<(IContextMenu, Option<IDataObject>)> {
     unsafe {
         let Some(first) = paths.first() else {
             let own: IShellFolder = SHBindToObject(None, Ids::new(&[folder.into()])?.0[0], None)?;
-            return own.CreateViewObject(owner);
+            return Ok((own.CreateViewObject(owner)?, None));
         };
         let all = Ids::new(paths)?;
         let up = route::parent(first);
         let is_near = |p: &String| up.zip(route::parent(p)).is_some_and(|(a, b)| route::is_same(a, b));
         if paths.len() > 1 && !paths.iter().all(is_near) {
-            return SHGetDesktopFolder()?.GetUIObjectOf(owner, &all.0, None);
+            return Ok((SHGetDesktopFolder()?.GetUIObjectOf(owner, &all.0, None)?, Some(all.together()?)));
         }
         let mut names = vec![];
         let mut own: Option<IShellFolder> = None;
@@ -520,7 +539,7 @@ fn context(owner: HWND, folder: &str, paths: &[String]) -> Result<IContextMenu> 
             own = Some(SHBindToParent(*id, Some(&mut name))?);
             names.push(name.cast_const());
         }
-        own.ok_or(E_INVALIDARG)?.GetUIObjectOf(owner, &names, None)
+        Ok((own.ok_or(E_INVALIDARG)?.GetUIObjectOf(owner, &names, None)?, None))
     }
 }
 

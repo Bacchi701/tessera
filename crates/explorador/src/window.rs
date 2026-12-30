@@ -319,6 +319,7 @@ impl Desk {
             self.is_new = true;
             match n {
                 News::Read(turn, got) => self.with(w, |b, kit| b.read(turn, got, kit)),
+                News::Deep(turn, got, stage) => self.with(w, |b, kit| b.found(turn, got, stage, kit)),
                 News::Found(turn, paths) => self.b.completed(turn, paths),
                 News::Drives(all) => {
                     self.b.set_drives(all);
@@ -471,6 +472,7 @@ impl Desk {
                 self.look(turn, &place, fresh);
                 self.fill_home(w);
             }
+            Ask::Search(what) => self.reader.search(what, self.b.here.spanish),
             Ask::Complete { turn, folder, start } => self.reader.complete(turn, &folder, &start),
             Ask::Open(files) => {
                 let t = self.b.tab();
@@ -859,6 +861,7 @@ impl Program for Desk {
             "many": t.shown.all.len(), "names": names, "picked": t.pick.all().map(|i| t.name(i)).collect::<Vec<_>>(),
             "faded": faded, "note": b.told(),
             "groups": t.shown.groups.iter().map(|g| g.title.as_str()).collect::<Vec<_>>(),
+            "seeking": format!("{:?}", t.stage(self.m.now)),
             "form": format!("{:?}", t.form), "focus": format!("{:?}", b.focus), "field": focus, "front": b.front,
             "caret": self.caret.map(|r| pixels(r, w)), "menu_of": self.open.as_ref().map(|m| format!("{m:?}")),
             "columns": COLUMNS.map(|by| b.prefs.columns.get(by).map(|c| c.wide)), "going": self.going,

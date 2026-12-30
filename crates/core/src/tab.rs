@@ -3,7 +3,8 @@
 //! Las carpetas las lee otro hilo. Aquí se recoge lo que haya leído, y lo que se estaba mirando no se mueve
 //! de su sitio.
 
-use crate::folder::{Clock, Group, Listing, Order, Show, Shown};
+use crate::deeds::Trail;
+use crate::folder::{self, Clock, Group, Listing, Order, Show, Shown, Wanted};
 use crate::pick::Pick;
 use crate::roll::Roll;
 use crate::route;
@@ -129,6 +130,50 @@ pub struct Sight<'a> {
     pub spanish: bool,
 }
 
+/// Lo que se busca en las carpetas de dentro.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sought {
+    pub text: Wanted,
+    /// También entre lo escondido, y entre lo que Windows esconde para que no se toque.
+    pub hidden: bool,
+    pub guarded: bool,
+}
+
+impl Sought {
+    /// Se mira algo con eso apuntado.
+    pub fn sees(&self, bits: u32) -> bool {
+        folder::is_seen(bits, self.hidden, self.guarded)
+    }
+}
+
+/// Cómo va lo que se busca en las carpetas de dentro.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Acaba de empezar, y aún no hay nada que decir.
+    Begun,
+    Going,
+    Done,
+    /// Hay más de lo que se enseña.
+    Full,
+}
+
+struct Deep {
+    /// Qué búsqueda es: lo que llegue de otra no vale.
+    turn: u64,
+    what: Sought,
+    since: f64,
+    stage: Stage,
+    /// Los que ya se enseñaban y aún no se han vuelto a encontrar, con el puesto que tienen.
+    old: HashMap<String, u32>,
+}
+
+/// Lo que se había encontrado en el sitio del que se viene.
+struct Kept {
+    place: Place,
+    filter: String,
+    list: Listing,
+}
+
 /// Cómo estaba un sitio al irse de él, que es como hay que dejarlo al volver.
 #[derive(Clone, Debug, Default)]
 struct Stay {
@@ -167,6 +212,9 @@ pub struct Tab {
     coming: Option<Coming>,
     /// De qué sitio es la lista que se ve.
     seen: Option<Place>,
+    /// Lo que se está buscando o se ha buscado en las carpetas de dentro.
+    deep: Option<Deep>,
+    kept: Option<Kept>,
     /// Los que hay que elegir en cuanto estén todos o, con `any`, los que haya en lo próximo que se lea.
     wants: Vec<String>,
     any: bool,
@@ -201,6 +249,8 @@ impl Tab {
             trouble: None,
             coming: None,
             seen: None,
+            deep: None,
+            kept: None,
             wants: vec![],
             any: false,
             picks: 0,
@@ -240,11 +290,7 @@ impl Tab {
         // Al subir queda elegida la carpeta de la que se viene.
         let from = self.place.path().and_then(|path| match &place {
             Place::Home => Some(path.to_string()),
-            Place::Folder(to) if route::is_in(path, to) => {
-                let rest = path.get(to.len()..)?.trim_start_matches('\\');
-                rest.split('\\').next().map(String::from)
-            }
-            Place::Folder(_) => None,
+            Place::Folder(to) => route::below(path, to)?.split('\\').next().map(String::from),
         });
         self.back.push(self.stay());
         if self.back.len() > PAST {
@@ -298,7 +344,7 @@ impl Tab {
     pub fn sleep(&mut self, now: f64) {
         let stay = self.stay();
         self.arrive(stay, self.form, now, false);
-        self.seen = None;
+        (self.seen, self.kept) = (None, None);
         self.fill(Contents::default(), Shown::default());
     }
 
@@ -333,20 +379,23 @@ impl Tab {
 
     /// Cuándo cambia algo de lo anterior.
     pub fn due(&self, now: f64) -> Option<f64> {
-        let since = self.coming.as_ref()?.since;
-        let blank = self.seen.as_ref().map(|_| since + BLANK);
-        [blank, Some(since + SLOW)].into_iter().flatten().find(|t| *t > now)
+        let coming = self.coming.as_ref().map(|c| c.since);
+        let hunting = self.deep.as_ref().filter(|d| d.stage == Stage::Going).map(|d| d.since);
+        let blank = coming.filter(|_| self.seen.is_some()).map(|since| since + BLANK);
+        let slow = coming.or(hunting).map(|since| since + SLOW);
+        [blank, slow].into_iter().flatten().find(|t| *t > now)
     }
 
     /// Ha llegado lo que se había pedido leer, sea la primera vez o porque ha cambiado algo.
     pub fn read(&mut self, got: Result<Contents, Trouble>, sight: &Sight, now: f64) -> Next {
         let is_new = self.coming.is_some() || self.trouble.is_some();
-        let got = match got {
+        let mut got = match got {
             Ok(got) => got,
             Err(why) => return self.fail(why),
         };
         self.trouble = None;
         if !is_new {
+            got.list.append(&self.list, &mut HashMap::new());
             let shown = arranged(&got.list, &got.parts, &self.form, &self.filter, sight);
             let new: HashMap<_, usize> = shown.all.iter().zip(0..).map(|(i, n)| (got.key(*i), n)).collect();
             let (list, parts) = (std::mem::take(&mut self.list), std::mem::take(&mut self.parts));
@@ -356,11 +405,20 @@ impl Tab {
             self.change(shown, &to, now);
         } else {
             let coming = self.coming.take();
+            let was = (self.seen.take(), self.filter.clone());
             let stay = coming.map(|c| {
                 self.form = c.form;
                 self.filter.clone_from(&c.stay.filter);
                 c.stay
             });
+            // Lo encontrado se vuelve a ver nada más volver.
+            let same = |k: &mut Kept| k.place.is(&self.place) && k.filter == self.filter;
+            if let Some(kept) = self.kept.take_if(same) {
+                got.list.append(&kept.list, &mut HashMap::new());
+            }
+            if let ((Some(place), filter), true) = (was, self.list.has_deep()) {
+                self.kept = Some(Kept { place, filter, list: self.list.surface() });
+            }
             let shown = arranged(&got.list, &got.parts, &self.form, &self.filter, sight);
             self.seen = Some(self.place.clone());
             self.fill(got, shown);
@@ -387,7 +445,11 @@ impl Tab {
         if let (Trouble::File, Some(_), Some(path)) = (&why, &self.coming, self.place.path()) {
             return Next::File(path.into());
         }
-        (self.coming, self.seen) = (None, None);
+        if let Some(c) = self.coming.take() {
+            // Cuando se pueda, se verá como se iba a ver.
+            (self.form, self.filter) = (c.form, c.stay.filter);
+        }
+        (self.seen, self.kept) = (None, None);
         self.trouble = Some(why);
         self.fill(Contents::default(), Shown::default());
         Next::Nothing
@@ -395,11 +457,98 @@ impl Tab {
 
     /// Enseña algo que no tiene que ver con lo que había.
     fn fill(&mut self, got: Contents, shown: Shown) {
-        (self.list, self.parts) = (got.list, got.parts);
+        (self.list, self.parts, self.deep) = (got.list, got.parts, None);
         self.pick = Pick::new(shown.all.len());
         self.shown = shown;
         self.roll = Roll::default();
         self.lay();
+    }
+
+    // ------------------------------------------------------------------- lo de las carpetas de dentro
+
+    /// Se busca algo en ellas. Lo que ya se enseña sigue en su sitio hasta que se sepa si está.
+    pub fn hunt(&mut self, turn: u64, what: Sought, now: f64) {
+        self.deep = Some(Deep { turn, what, since: now, stage: Stage::Going, old: self.list.deep() });
+    }
+
+    /// Con lo que se está buscando, o se ha buscado, basta para esto.
+    pub fn covers(&self, what: &Sought) -> bool {
+        self.deep.as_ref().is_some_and(|d| {
+            let same = (d.what.hidden, d.what.guarded) == (what.hidden, what.guarded);
+            same && if d.stage == Stage::Full { what.text == d.what.text } else { what.text.narrows(&d.what.text) }
+        })
+    }
+
+    /// Lo que se enseña de ellas puede haber cambiado, o no se va a acabar de buscar.
+    pub fn doubt(&mut self) {
+        self.deep = None;
+    }
+
+    /// Ya no se busca nada en ellas, y lo que se enseñaba se quita.
+    pub fn unhunt(&mut self, sight: &Sight, now: f64) {
+        self.deep = None;
+        if self.list.has_deep() {
+            let to = self.list.follow(|_| None);
+            self.settle(Some(&to), sight, now);
+        }
+    }
+
+    /// Cómo va.
+    pub fn stage(&self, now: f64) -> Stage {
+        match &self.deep {
+            Some(d) if d.stage == Stage::Going && now < d.since + SLOW => Stage::Begun,
+            deep => deep.as_ref().map_or(Stage::Done, |d| d.stage),
+        }
+    }
+
+    /// Ha llegado algo de lo que se busca.
+    pub fn found(&mut self, turn: u64, got: &Listing, stage: Stage, sight: &Sight, now: f64) {
+        let Some(deep) = self.deep.as_mut().filter(|d| d.turn == turn) else { return };
+        deep.stage = stage;
+        self.list.append(got, &mut deep.old);
+        // Al acabar, lo que no se ha vuelto a encontrar ya no está.
+        let old = if stage == Stage::Going { HashMap::new() } else { std::mem::take(&mut deep.old) };
+        let gone = |name: &str| old.contains_key(name);
+        let to = (!old.is_empty()).then(|| self.list.follow(|name| (!gone(name)).then(|| name.into())));
+        self.settle(to.as_deref(), sight, now);
+        if stage != Stage::Going && self.wants.iter().any(|name| is_deep(name)) {
+            // Los que no estén ya no se esperan.
+            self.any = true;
+            self.meet(now);
+        }
+    }
+
+    /// Dónde está ahora cada uno, después de un encargo. `trail` dice lo que ha cambiado, visto desde una carpeta.
+    pub fn follow(&mut self, trail: impl Fn(&str) -> Trail, sight: &Sight, now: f64) {
+        if let Some(Kept { place: Place::Folder(path), list, .. }) = &mut self.kept {
+            let trail = trail(path);
+            list.follow(|name| trail.of(name));
+        }
+        let Some(path) = self.source().path().filter(|_| self.deep.is_some() || self.list.has_deep()) else { return };
+        let trail = trail(path);
+        let is_going = self.deep.as_ref().is_some_and(|d| d.stage == Stage::Going);
+        if trail.brings || is_going && !trail.is_empty() {
+            // Puede que ya se hubiera pasado por ahí.
+            self.doubt();
+        }
+        if !trail.is_empty() {
+            let to = self.list.follow(|name| trail.of(name));
+            self.settle(Some(&to), sight, now);
+        }
+    }
+
+    /// Vuelve a poner en su orden lo que hay. `to` es dónde ha quedado cada uno de la lista, si se han movido.
+    fn settle(&mut self, to: Option<&[Option<u32>]>, sight: &Sight, now: f64) {
+        let shown = arranged(&self.list, &self.parts, &self.form, &self.filter, sight);
+        let mut new = vec![None; self.list.len()];
+        shown.all.iter().enumerate().for_each(|(n, i)| new[*i as usize] = Some(n));
+        let place = |i: &u32| to.map_or(Some(*i), |to| to[*i as usize]).and_then(|i| new[i as usize]);
+        let to: Vec<_> = self.shown.all.iter().map(place).collect();
+        self.change(shown, &to, now);
+        // Lo que se espera de lo próximo que se lea es de la propia carpeta.
+        if !self.any {
+            self.meet(now);
+        }
     }
 
     // ------------------------------------------------------------------- cómo se ve
@@ -458,11 +607,7 @@ impl Tab {
 
     /// Lo mismo con otras opciones: cada cosa se queda donde estaba.
     pub fn arrange(&mut self, sight: &Sight, now: f64) {
-        let shown = arranged(&self.list, &self.parts, &self.form, &self.filter, sight);
-        let mut new = vec![None; self.list.len()];
-        shown.all.iter().enumerate().for_each(|(n, i)| new[*i as usize] = Some(n));
-        let to: Vec<_> = self.shown.all.iter().map(|i| new[*i as usize]).collect();
-        self.change(shown, &to, now);
+        self.settle(None, sight, now);
     }
 
     /// Se ve lo elegido, si hay algo, o el principio.
@@ -512,8 +657,10 @@ impl Tab {
     }
 
     /// De lo próximo que se lea, elige los que haya de estos, y los enseña. Si no hay ninguno, todo sigue como esté.
+    /// Los de las carpetas de dentro, cuando se encuentren.
     pub fn expect(&mut self, names: Vec<String>) {
-        (self.wants, self.any) = (names, true);
+        self.any = !names.iter().any(|name| is_deep(name));
+        self.wants = names;
     }
 
     /// Elige estos en cuanto estén todos, y los enseña.
@@ -587,6 +734,11 @@ impl Tab {
     }
 }
 
+/// Es de una de las carpetas de dentro: lleva por dónde se va hasta él.
+pub(crate) fn is_deep(name: &str) -> bool {
+    name.contains('\\')
+}
+
 fn arranged(list: &Listing, parts: &[Group], form: &Form, filter: &str, sight: &Sight) -> Shown {
     if parts.is_empty() {
         list.shown(form.order, sight.show, filter, &sight.clock, sight.spanish)
@@ -598,9 +750,11 @@ fn arranged(list: &Listing, parts: &[Group], form: &Form, filter: &str, sight: &
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::folder::tests::{ALL, UP, clock, file, folder, listing, named};
+    use crate::deeds::{Job, Outcome};
+    use crate::folder::tests::{ALL, UP, clock, file, folder, found, listing, named};
     use crate::folder::{By, Draft, HIDDEN, Raw};
     use crate::text::tests::Dice;
+    use std::collections::HashSet;
 
     pub fn sight() -> Sight<'static> {
         Sight { show: ALL, clock: clock(), spanish: true }
@@ -715,6 +869,268 @@ pub(crate) mod tests {
         assert!(t.go(Place::Home, Form::default(), 0.0));
         t.read(Ok(home()), &sight(), 0.0);
         assert_eq!(says(&t), r"C:\z [C:\*] D:\ C:\z\a.txt");
+    }
+
+    /// Lo encontrado en las carpetas de dentro. Aquí las barras van al revés, y las carpetas acaban en una.
+    fn deep(names: &str) -> Listing {
+        let names: &'static str = names.replace('/', r"\").leak();
+        let one = |n: &'static str| n.strip_suffix('\\').map_or_else(|| file(n), folder);
+        found(&names.split_whitespace().map(one).collect::<Vec<_>>())
+    }
+
+    fn sought(text: &str) -> Sought {
+        Sought { text: Wanted::new(text), hidden: false, guarded: false }
+    }
+
+    fn finds(t: &mut Tab, turn: u64, names: &str, stage: Stage) {
+        t.found(turn, &deep(names), stage, &sight(), 0.0);
+    }
+
+    /// Lo mismo que [`says`], con las barras como en [`deep`].
+    fn seen(t: &Tab) -> String {
+        says(t).replace('\\', "/")
+    }
+
+    #[test]
+    fn lo_que_hay_en_las_de_dentro() {
+        let mut t = open(r"C:\uno", "a/ nota.txt");
+        assert_eq!(t.stage(0.0), Stage::Done, "no se busca nada");
+        t.sift("nota", &sight(), 1.0);
+        t.hunt(7, sought("nota"), 1.0);
+        // Se dice cuando tarda.
+        assert_eq!((t.stage(1.39), t.stage(1.4)), (Stage::Begun, Stage::Going));
+        assert_eq!((t.due(1.0), t.due(1.4)), (Some(1.4), None));
+        finds(&mut t, 7, "a/nota b/c/notas/", Stage::Going);
+        assert_eq!((seen(&t).as_str(), t.stage(1.5)), ("nota.txt a/nota b/c/notas", Stage::Going));
+        assert_eq!(t.path(2).as_deref(), Some(r"C:\uno\b\c\notas"));
+        // Lo de otra vez no vale.
+        finds(&mut t, 6, "z/nota", Stage::Done);
+        assert_eq!((seen(&t).as_str(), t.stage(1.5)), ("nota.txt a/nota b/c/notas", Stage::Going));
+        t.choose().go(1, false, false);
+        finds(&mut t, 7, "b/c/notas/nota3", Stage::Done);
+        assert_eq!(seen(&t), "nota.txt [a/nota*] b/c/notas b/c/notas/nota3");
+        assert_eq!((t.stage(1.0), t.stage(9.0), t.due(1.0)), (Stage::Done, Stage::Done, None));
+        // Al releer la carpeta sigue ahí.
+        read(&mut t, "a/ mi_nota nota.txt");
+        assert_eq!(seen(&t), "mi_nota nota.txt [a/nota*] b/c/notas b/c/notas/nota3");
+        // Sin nada que buscar se ve solo la carpeta, y lo encontrado ya no hace falta.
+        t.sift("", &sight(), 2.0);
+        assert_eq!(seen(&t), "a mi_nota nota.txt*");
+        t.choose().go(1, false, false);
+        t.unhunt(&sight(), 2.0);
+        assert_eq!((seen(&t).as_str(), t.list.len(), t.stage(9.0)), ("a [mi_nota*] nota.txt", 3, Stage::Done));
+        assert!(!t.covers(&sought("nota")), "hay que volver a buscarlo");
+        // Si hay demasiado, se sabe.
+        t.sift("nota", &sight(), 3.0);
+        t.hunt(8, sought("nota"), 3.0);
+        finds(&mut t, 8, "a/nota", Stage::Full);
+        assert_eq!((t.stage(3.0), t.due(3.0)), (Stage::Full, None));
+        // Quitarlo con algo escrito quita también lo que se ve.
+        t.choose().go(2, false, false);
+        t.unhunt(&sight(), 3.0);
+        assert_eq!(seen(&t), "mi_nota nota.txt*");
+    }
+
+    /// Cuándo vale lo que ya se ha buscado, y cuándo hay que volver a buscar.
+    #[test]
+    fn lo_buscado_vale_para_lo_que_lleve_mas() {
+        let mut t = open(r"C:\uno", "a/");
+        let vale = |t: &Tab| ["nota", "notas", "nota 2", "not", "*nota*"].map(|w| t.covers(&sought(w)));
+        assert_eq!(vale(&t), [false; 5]);
+        t.sift("nota", &sight(), 0.0);
+        t.hunt(1, sought("nota"), 0.0);
+        assert_eq!(vale(&t), [true, true, true, false, false]);
+        finds(&mut t, 1, "a/nota", Stage::Done);
+        assert_eq!(vale(&t), [true, true, true, false, false]);
+        assert!(
+            !t.covers(&Sought { hidden: true, ..sought("nota") })
+                && !t.covers(&Sought { guarded: true, ..sought("nota") })
+        );
+        // Si no se ha enseñado todo, puede que falte alguno.
+        t.hunt(2, sought("nota"), 0.0);
+        finds(&mut t, 2, "a/nota", Stage::Full);
+        assert_eq!(vale(&t), [true, false, false, false, false]);
+        // Se sabe que hay que buscarlo otra vez.
+        t.hunt(3, sought("nota"), 0.0);
+        finds(&mut t, 3, "a/nota", Stage::Done);
+        t.doubt();
+        assert_eq!((vale(&t), seen(&t).as_str()), ([false; 5], "a/nota"));
+    }
+
+    /// Al buscar otra vez, lo que ya se veía no se va de su sitio hasta que se sabe que no está.
+    #[test]
+    fn buscar_otra_vez() {
+        let mut t = open(r"C:\uno", "a/");
+        t.sift("n", &sight(), 0.0);
+        t.hunt(1, sought("n"), 0.0);
+        finds(&mut t, 1, "a/n1 a/n2 a/n3 a/n4 a/n5", Stage::Done);
+        t.choose().go(3, false, false);
+        t.roll.go(70.0, 0.0, 0.0);
+        // El primero que se ve, a medias, es a/n2.
+        let by = |t: &Tab, i| t.spread.place(i).y - top(t);
+        assert_eq!(by(&t, 1), -4.0);
+        t.hunt(2, sought("n"), 0.0);
+        assert_eq!(seen(&t), "a/n1 a/n2 a/n3 [a/n4*] a/n5");
+        finds(&mut t, 2, "a/n0 a/n4 a/n2", Stage::Going);
+        assert_eq!((seen(&t).as_str(), by(&t, 1)), ("a/n1 a/n2 a/n3 [a/n4*] a/n5 a/n0", -4.0));
+        finds(&mut t, 2, "a/n5 b/n1", Stage::Done);
+        assert_eq!((seen(&t).as_str(), by(&t, 0)), ("a/n2 [a/n4*] a/n5 a/n0 b/n1", -4.0));
+        // Lo que se releyera entretanto no lo cambia.
+        t.hunt(3, sought("n"), 0.0);
+        read(&mut t, "a/ n9");
+        finds(&mut t, 3, "a/n4 a/n6", Stage::Done);
+        assert_eq!(seen(&t), "n9 [a/n4*] a/n6");
+    }
+
+    /// Lo encontrado se ve nada más volver, como estaba.
+    #[test]
+    fn al_volver_esta_lo_encontrado() {
+        let back = |t: &mut Tab, on, names| {
+            assert!(t.back(on, |_| Form::default(), 0.0));
+            assert_eq!(read(t, names), Next::Nothing);
+        };
+        let mut t = open(r"C:\uno", "a/ n");
+        t.sift("n", &sight(), 0.0);
+        t.hunt(1, sought("n"), 0.0);
+        finds(&mut t, 1, "a/n1 a/n2 a/n3 a/n4 a/n5", Stage::Done);
+        t.choose().go(4, false, false);
+        t.roll.go(75.0, 0.0, 0.0);
+        go(&mut t, r"C:\uno\a", "n1 n2");
+        assert_eq!((seen(&t).as_str(), t.list.len(), t.covers(&sought("n"))), ("n1 n2", 2, false));
+        back(&mut t, false, "a/ m n");
+        assert_eq!((seen(&t).as_str(), top(&t)), ("n a/n1 a/n2 a/n3 [a/n4*] a/n5", 75.0));
+        // Puede haber cambiado, y hay que buscarlo otra vez.
+        assert!(!t.covers(&sought("n")));
+        t.hunt(2, sought("n"), 0.0);
+        finds(&mut t, 2, "a/n4", Stage::Done);
+        assert_eq!(seen(&t), "n [a/n4*]");
+        // Solo si se busca lo mismo en el mismo sitio.
+        t.go(at(r"C:\dos"), Form::default(), 0.0);
+        t.sift("n", &sight(), 0.0);
+        read(&mut t, "n5");
+        assert_eq!(seen(&t), "n5");
+        t.back(false, |_| Form::default(), 0.0);
+        t.sift("a", &sight(), 0.0);
+        read(&mut t, "a/ n");
+        assert_eq!((seen(&t).as_str(), t.list.len()), ("a", 2));
+        // Entre dos sitios en los que se busca, lo de cada uno.
+        for (turn, name) in [(3, "a/a1"), (4, "b/a2")] {
+            t.hunt(turn, sought("a"), 0.0);
+            finds(&mut t, turn, name, Stage::Done);
+            if turn == 3 {
+                back(&mut t, true, "b/ n");
+                t.sift("a", &sight(), 0.0);
+            }
+        }
+        assert_eq!(seen(&t), "b/a2");
+        for _ in 0..2 {
+            back(&mut t, false, "a/ n");
+            assert_eq!(seen(&t), "a a/a1");
+            back(&mut t, true, "b/ n");
+            assert_eq!(seen(&t), "b/a2");
+        }
+        // Una cerrada no lo guarda.
+        t.sleep(0.0);
+        read(&mut t, "b/ n");
+        assert_eq!((seen(&t).as_str(), t.list.len()), ("", 2));
+        back(&mut t, false, "a/ n");
+        assert_eq!(seen(&t), "a");
+    }
+
+    /// Lo que se hace con lo encontrado se ve sin buscarlo otra vez.
+    #[test]
+    fn lo_encontrado_despues_de_un_encargo() {
+        let mut t = open(r"C:\uno", "a/ b/");
+        t.sift("n", &sight(), 0.0);
+        t.hunt(1, sought("n"), 0.0);
+        finds(&mut t, 1, "a/n1 a/n2 a/s/n3 b/n4", Stage::Going);
+        t.choose().go(1, false, false);
+        t.choose().turn(3);
+        let trail = |t: &mut Tab, all: &[(&str, &str)]| {
+            let path = |p: &str| if p.is_empty() { String::new() } else { format!(r"C:\uno\{}", p.replace('/', r"\")) };
+            let steps = all.iter().map(|(a, b)| (path(a), path(b))).collect();
+            let out = Outcome { steps, ..Outcome::default() };
+            t.follow(|folder| Trail::new(folder, &Job::Put(vec![]), &out), &sight(), 0.0);
+        };
+        let now = |t: &Tab| (seen(t), t.covers(&sought("n")));
+        // Puede que ya se hubiera pasado por ahí, y entonces lo que llegue ya no vale.
+        trail(&mut t, &[("a", "z"), ("b/n4", "b/n44")]);
+        finds(&mut t, 1, "a/n1 c/n5", Stage::Done);
+        assert_eq!(now(&t), ("z/n1 [z/n2] z/s/n3 [b/n44*]".into(), false));
+        t.hunt(2, sought("n"), 0.0);
+        trail(&mut t, &[]);
+        finds(&mut t, 2, "z/n1 z/n2 z/s/n3 b/n44", Stage::Done);
+        // Uno que ya no lleva lo que se busca no se ve, y vuelve si lo lleva otra vez.
+        trail(&mut t, &[("b/n44", "b/x"), ("z/n1", "")]);
+        assert_eq!(now(&t), ("[z/n2] z/s/n3*".into(), true));
+        trail(&mut t, &[("b/x", "b/n5")]);
+        assert_eq!(now(&t), ("[z/n2] z/s/n3* b/n5".into(), true));
+        // Lo que ha llegado hay que encontrarlo.
+        trail(&mut t, &[("n8", "b/n8")]);
+        assert_eq!(now(&t), ("[z/n2] z/s/n3* b/n5".into(), false));
+        // También lo que se verá al volver.
+        go(&mut t, r"C:\uno\z", "n2 s/");
+        trail(&mut t, &[("z", "y"), ("z/n2", "")]);
+        assert_eq!(seen(&t), "s n2", "lo cuenta Windows");
+        t.back(false, |_| Form::default(), 0.0);
+        read(&mut t, "a/ b/ y/");
+        assert_eq!(seen(&t), "y/s/n3 b/n5");
+        // El que se quería elegir con su nombre nuevo, elegido. Lo que está por llegar a la carpeta sigue esperando.
+        t.hunt(4, sought("n"), 0.0);
+        finds(&mut t, 4, "a/n1 a/n2", Stage::Done);
+        t.want(vec![r"a\n3".into()], 0.0);
+        trail(&mut t, &[("a/n1", "a/n3")]);
+        assert_eq!(seen(&t), "[a/n3*] a/n2");
+        t.expect(vec!["n7".into()]);
+        trail(&mut t, &[("a/n2", "n7")]);
+        assert_eq!(seen(&t), "[a/n3*]");
+        read(&mut t, "a/ b/ n7");
+        assert_eq!(seen(&t), "[n7*] a/n3");
+        t.want(vec![r"b\n8".into()], 0.0);
+        t.hunt(5, sought("n"), 0.0);
+        finds(&mut t, 5, "a/n3 b/n8", Stage::Done);
+        assert_eq!(seen(&t), "n7 a/n3 [b/n8*]");
+    }
+
+    /// Lo que vuelve a una de las de dentro no está en lo próximo que se lee: hay que encontrarlo.
+    #[test]
+    fn elegir_lo_que_se_encuentre() {
+        let mut t = open(r"C:\uno", "a/ n");
+        t.sift("n", &sight(), 0.0);
+        t.hunt(1, sought("n"), 0.0);
+        let picks = t.picks;
+        t.expect(vec![r"a\n2".into(), r"a\n3".into()]);
+        assert_eq!(t.picks, picks, "no lo ha elegido nadie");
+        read(&mut t, "a/ n");
+        finds(&mut t, 1, "a/n1 a/n2", Stage::Going);
+        assert_eq!(seen(&t), "n a/n1 a/n2");
+        finds(&mut t, 1, "a/n3", Stage::Going);
+        assert_eq!(seen(&t), "n a/n1 [a/n2*] [a/n3]");
+        // Al acabar, los que haya, y ya no se espera a los demás.
+        t.choose().go(0, false, false);
+        t.expect(vec![r"a\n4".into(), r"a\n5".into()]);
+        t.hunt(2, sought("n"), 0.0);
+        finds(&mut t, 2, "a/n1 a/n4", Stage::Going);
+        read(&mut t, "a/ n");
+        assert_eq!(seen(&t), "[n*] a/n1 a/n2 a/n3 a/n4");
+        finds(&mut t, 2, "a/n3", Stage::Done);
+        assert_eq!(seen(&t), "n a/n1 a/n3 [a/n4*]");
+        t.hunt(3, sought("n"), 0.0);
+        finds(&mut t, 3, "a/n1 a/n3 a/n4 a/n5", Stage::Done);
+        assert_eq!(seen(&t), "n a/n1 a/n3 [a/n4*] a/n5");
+        // Con alguno de la propia carpeta, igual.
+        t.expect(vec!["n".into(), r"a\n9".into()]);
+        read(&mut t, "a/ n");
+        assert_eq!(seen(&t), "n a/n1 a/n3 [a/n4*] a/n5");
+        t.hunt(6, sought("n"), 0.0);
+        finds(&mut t, 6, "a/n1 a/n3 a/n4", Stage::Done);
+        assert_eq!(seen(&t), "[n*] a/n1 a/n3 a/n4");
+        // Los de la carpeta no tienen que ver con lo que se encuentra.
+        t.expect(vec!["n4".into()]);
+        t.hunt(4, sought("n"), 0.0);
+        finds(&mut t, 4, "a/n1 a/n3", Stage::Full);
+        read(&mut t, "a/ n4");
+        assert_eq!(seen(&t), "[n4*] a/n1 a/n3");
     }
 
     /// Una carpeta anclada, dos unidades y un archivo de los últimos.
@@ -839,6 +1255,14 @@ pub(crate) mod tests {
         t.read(Err(Trouble::Other("raro".into())), &sight(), 0.0);
         assert!(t.back(false, |_| Form::default(), 0.0));
         assert_eq!((&t.trouble, t.is_stale()), (&None, true));
+        // Cuando se pueda, como se iba a ver.
+        let form = Form { view: View::Icons(96), ..Form::default() };
+        t.go(at(r"C:\tres"), form, 0.0);
+        t.sift("a", &sight(), 0.0);
+        t.read(Err(Trouble::Away), &sight(), 0.0);
+        assert_eq!(t.sought(), "a");
+        read(&mut t, "a b");
+        assert_eq!((says(&t).as_str(), t.sought(), t.form), ("a", "a", form));
         // Si desde ahí se va a un archivo, al quedarse hay que volver a decir por qué no se ve.
         let mut t = Tab::new(1, at(r"C:\mal"), Form::default(), 0.0);
         t.read(Err(Trouble::Denied), &sight(), 0.0);
@@ -1163,6 +1587,105 @@ pub(crate) mod tests {
         assert_eq!((t.list.len(), t.shown.all.len(), t.is_stale()), (0, 0, true));
         read(&mut t, TEN);
         assert_eq!((says(&t).as_str(), top(&t)), ("a0 a1 a2 a3 a4 a5 [a6*] a7 a8 a9", 100.0));
+    }
+
+    /// Al azar, al lado de una lista de nombres. Aquí todos llevan lo que se busca, salvo los que empiezan por «x».
+    #[test]
+    fn lo_encontrado_al_azar() {
+        let name = |d: &mut Dice| format!("{}{}", if d.below(6) == 0 { "x" } else { "n" }, d.below(12));
+        let path = |d: &mut Dice| format!(r"{}\{}", ["a", "b", r"a\c"][d.below(3)], name(d));
+        for seed in 0..500 {
+            let mut d = Dice::new(seed);
+            let mut t = open(r"C:\uno", "");
+            t.sift("n", &sight(), 0.0);
+            // Lo de la carpeta, lo encontrado, lo que no se ha vuelto a encontrar, lo elegido y la búsqueda que va.
+            let (mut own, mut deep_ones, mut old) = (vec![], Vec::<String>::new(), vec![]);
+            let (mut picked, mut turn) = (HashSet::<String>::new(), None);
+            for n in 0..40 {
+                match d.below(8) {
+                    0 => {
+                        own = (0..d.below(5)).map(|_| name(&mut d)).collect::<Vec<_>>();
+                        own.sort_unstable_by_key(|n| {
+                            n.get(1..).and_then(|n| n.parse::<u32>().ok()).map(|i| (n.clone().remove(0), i))
+                        });
+                        own.dedup();
+                        read(&mut t, &own.join(" "));
+                    }
+                    1 => {
+                        turn = Some(n);
+                        t.hunt(n, sought("n"), 0.0);
+                        old = deep_ones.clone();
+                    }
+                    2..=4 => {
+                        let mut some: Vec<_> = (0..d.below(5))
+                            .map(|_| path(&mut d))
+                            .filter(|p| turn.is_none() || !deep_ones.contains(p) || old.contains(p))
+                            .collect();
+                        some.sort_unstable();
+                        some.dedup();
+                        let ends = d.below(4) == 0;
+                        let Some(own_turn) = turn else { continue };
+                        // Una de otra búsqueda, de vez en cuando.
+                        let right = d.below(5) > 0;
+                        t.found(
+                            own_turn + u64::from(!right),
+                            &deep(&some.join(" ")),
+                            if ends { Stage::Done } else { Stage::Going },
+                            &sight(),
+                            0.0,
+                        );
+                        if !right {
+                            continue;
+                        }
+                        old.retain(|p| !some.contains(p));
+                        deep_ones.extend(some.into_iter().filter(|p| !deep_ones.contains(p)).collect::<Vec<_>>());
+                        if ends {
+                            deep_ones.retain(|p| !old.contains(p));
+                            (old, turn) = (vec![], None);
+                        }
+                    }
+                    5 => {
+                        // Uno cambia de nombre o se borra. En su sitio no hay ninguno.
+                        let Some(from) = (!deep_ones.is_empty()).then(|| deep_ones[d.below(deep_ones.len())].clone())
+                        else {
+                            continue;
+                        };
+                        let to = Some(path(&mut d)).filter(|to| d.below(3) > 0 && !deep_ones.contains(to));
+                        let full = |p: &str| format!(r"c:\UNO\{p}");
+                        let steps = vec![(full(&from), to.as_deref().map(full).unwrap_or_default())];
+                        let out = Outcome { steps, ..Outcome::default() };
+                        t.follow(|folder| Trail::new(folder, &Job::Put(vec![]), &out), &sight(), 0.0);
+                        let was = picked.remove(&from);
+                        picked.extend(to.clone().filter(|_| was));
+                        let change = |all: &mut Vec<String>| {
+                            *all = all
+                                .iter()
+                                .filter_map(|p| if *p == from { to.clone() } else { Some(p.clone()) })
+                                .collect();
+                        };
+                        change(&mut deep_ones);
+                        // Hay que buscar otra vez.
+                        (old, turn) = (vec![], None);
+                    }
+                    6 => {
+                        let len = t.shown.all.len();
+                        if len > 0 {
+                            t.choose().turn(d.below(len));
+                            picked = t.pick.all().map(|i| t.name(i).to_string()).collect();
+                        }
+                    }
+                    _ => t.arrange(&sight(), 0.0),
+                }
+                let fits = |p: &&String| !route::last(p).starts_with('x');
+                let all: Vec<_> = own.iter().chain(&deep_ones).filter(fits).cloned().collect();
+                assert_eq!((0..t.shown.all.len()).map(|i| t.name(i)).collect::<Vec<_>>(), all, "{seed} {n}");
+                picked.retain(|p| all.contains(p));
+                let own_picked: HashSet<_> = t.pick.all().map(|i| t.name(i).to_string()).collect();
+                assert_eq!(own_picked, picked, "{seed} {n}");
+                assert_eq!(t.list.len(), own.len() + deep_ones.len(), "{seed} {n}");
+                assert_eq!(t.covers(&sought("n")), t.deep.is_some(), "{seed} {n}");
+            }
+        }
     }
 
     /// Mil paseos al azar: volver y seguir hacen lo que haría una lista de sitios con un dedo puesto.

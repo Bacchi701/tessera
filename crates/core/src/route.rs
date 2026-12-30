@@ -101,6 +101,22 @@ pub fn is_in(path: &str, folder: &str) -> bool {
     begins && (folder.ends_with('\\') || path.next().is_none_or(|c| c == '\\'))
 }
 
+/// Por dónde se va de una carpeta a algo que está dentro. Nada si es ella, y ninguno si no está dentro.
+pub fn below<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
+    let rest = |end: usize| path.char_indices().nth(end).map_or("", |(i, _)| &path[i..]);
+    is_in(path, folder).then(|| rest(folder.chars().count()).trim_start_matches('\\'))
+}
+
+/// Lo último de una ruta, aunque no empiece en ninguna unidad.
+pub fn last(path: &str) -> &str {
+    path.rsplit('\\').next().unwrap_or(path)
+}
+
+/// La ruta de otro que está en el mismo sitio, aunque no empiece en ninguna unidad.
+pub fn beside(path: &str, name: &str) -> String {
+    format!("{}{name}", &path[..path.len() - last(path).len()])
+}
+
 /// Un nombre empieza por otro.
 pub fn begins(name: &str, start: &str) -> bool {
     let mut name = upper(name);
@@ -337,6 +353,24 @@ mod tests {
         ] {
             assert_eq!(is_in(path, folder), yes, "{path} en {folder}");
         }
+    }
+
+    #[test]
+    fn por_donde_se_va_a_lo_de_dentro() {
+        for (path, folder, rest) in [
+            (r"C:\a\b\c d", r"c:\A", Some(r"b\c d")),
+            (r"C:\a", r"C:\a", Some("")),
+            (r"C:\ab", r"C:\a", None),
+            (r"C:\a", r"C:\", Some("a")),
+            (r"\\e\f\g\h", r"\\E\F", Some(r"g\h")),
+            // No ocupan lo mismo aunque para Windows sean la misma letra.
+            ("C:\\\u{2C65}\\é", "C:\\\u{23A}", Some("é")),
+            (r"C:\ñañ\abc", r"C:\ÑAÑ", Some("abc")),
+        ] {
+            assert_eq!(below(path, folder), rest, "{path} en {folder}");
+        }
+        assert_eq!([r"a\b\c", "abc", "a", ""].map(last), ["c", "abc", "a", ""]);
+        assert_eq!([r"a\b\c", "abc", r"C:\é"].map(|p| beside(p, "ñ d")), [r"a\b\ñ d", "ñ d", r"C:\ñ d"]);
     }
 
     #[test]

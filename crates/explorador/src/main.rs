@@ -31,6 +31,8 @@ mod quick;
 #[cfg(windows)]
 mod reader;
 #[cfg(windows)]
+mod search;
+#[cfg(windows)]
 mod shell;
 #[cfg(windows)]
 mod watch;
