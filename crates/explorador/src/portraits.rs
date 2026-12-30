@@ -2,8 +2,10 @@
 //! aquí y no en la ventana, y si se cae no se lleva nada. Vive mientras hace falta y unos segundos más.
 
 use crate::links;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{Error, ErrorKind, Read, Result, Write};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tessera_app::{icons, side, win};
@@ -12,7 +14,7 @@ use tessera_core::browse_prefs::Known;
 use tessera_core::link::{self, Lead};
 use tessera_core::paint::Pixels;
 use tessera_core::route;
-use windows::Win32::Foundation::{S_OK, SIZE};
+use windows::Win32::Foundation::{MAX_PATH, S_OK, SIZE};
 use windows::Win32::Graphics::Gdi::{BITMAP, GetObjectW};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, GetDriveTypeW, WIN32_FIND_DATAW};
 use windows::Win32::System::Com::*;
@@ -36,6 +38,10 @@ const ENDING: Duration = Duration::from_secs(2);
 /// Cuáles son los de Windows, dentro de su biblioteca de imágenes.
 const FOLDER: i32 = -3;
 const ARROW: i32 = -163;
+
+/// Los iconos pequeños que guarda Windows, en píxeles de lado. Los de en medio salen de encoger el siguiente, aunque el
+/// archivo lleve uno de esa medida.
+const SIZES: [u32; 3] = [16, 32, 48];
 
 /// Con qué hacen los programas la miniatura de un tipo: lo de ahora y lo de antes.
 const MAKERS: [&str; 2] = ["{e357fccd-a995-4576-b01f-234630154e96}", "{BB2E617C-0920-11d1-9A0B-00C04FC2D6C1}"];
@@ -153,7 +159,6 @@ impl Work {
     }
 
     fn serve(&self) {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
         loop {
             let w = self.next();
             let reply = Reply { id: w.id, made: make(&w) };
@@ -168,6 +173,14 @@ impl Work {
 }
 
 // ------------------------------------------------------------------ hacerlas
+
+/// Prepara este hilo para hablar con Windows. No siempre hace falta.
+fn prepare() {
+    thread_local!(static IS_DONE: Cell<bool> = const { Cell::new(false) });
+    if !IS_DONE.replace(true) {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    }
+}
 
 fn make(w: &Want) -> Made {
     let side = w.side.clamp(1, MOST);
@@ -214,6 +227,7 @@ fn of_windows(which: i32, side: u32) -> Option<Pixels> {
 
 /// Uno de los iconos que lleva dentro un archivo.
 fn from_file(path: &str, which: i32, side: u32) -> Option<Pixels> {
+    prepare();
     let mut icon = HICON::default();
     let done = unsafe { SHDefExtractIconW(&HSTRING::from(path), which, 0, Some(&mut icon), None, side) };
     if done != S_OK || icon.is_invalid() {
@@ -226,6 +240,7 @@ fn from_file(path: &str, which: i32, side: u32) -> Option<Pixels> {
 
 /// El de un tipo. Windows lo da por cómo acaba el nombre de un archivo, y no hace falta que esté.
 fn of_kind(ext: &str, side: u32) -> Option<Pixels> {
+    prepare();
     let path = if ext.is_empty() { r"C:\x".into() } else { format!(r"C:\x.{ext}") };
     let item = || unsafe {
         let ctx = CreateBindCtx(0)?;
@@ -234,6 +249,23 @@ fn of_kind(ext: &str, side: u32) -> Option<Pixels> {
         SHCreateItemFromParsingName(&HSTRING::from(path), &ctx)
     };
     bitmap(&item().ok()?, side, SIIGBF_ICONONLY).map(|(p, _)| p)
+}
+
+/// El que enseña Windows de un archivo. El de un programa se lee de él: sale el mismo, y solo cargar lo que hace falta
+/// para preguntárselo a Windows cuesta más que todo lo demás.
+fn icon(path: &str, side: u32) -> Option<Pixels> {
+    let is_plain = ["exe", "scr", "ico"].contains(&route::ext(route::name(path)).as_str());
+    let is_short = path.encode_utf16().count() < MAX_PATH as usize;
+    if let Some(from) = SIZES.into_iter().find(|s| side <= *s).filter(|_| is_plain && is_short) {
+        if let Some(p) = icons::of_file(path, from) {
+            return Some(icons::framed(p, side));
+        }
+        // No lleva ninguno, y Windows daría el de su tipo. Los que deja la tienda están vacíos y llevan a otro sitio.
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return None;
+        }
+    }
+    image(path, side, SIIGBF_ICONONLY).map(|(p, _)| p)
 }
 
 /// El que lleva dentro un archivo o, si es un acceso directo, el que le toca.
@@ -245,7 +277,7 @@ fn own(path: &str, side: u32) -> Option<Pixels> {
             let (file, which) = link::page(&links::read(path)?, links::old)?;
             from_file(&here(&file)?, which, side)
         }
-        _ => image(path, side, SIIGBF_ICONONLY).map(|(p, _)| p),
+        _ => icon(path, side),
     }
 }
 
@@ -257,10 +289,11 @@ fn of_lead(l: &Lead, side: u32) -> Option<Pixels> {
     };
     let there = || {
         let path = here(l.path.as_ref()?)?;
-        match route::ext(route::name(&path)).as_str() {
+        let ext = route::ext(route::name(&path));
+        match ext.as_str() {
             _ if l.is_folder => of_windows(FOLDER, side),
             "lnk" | "url" => None,
-            _ => image(&path, side, SIIGBF_ICONONLY).map(|(p, _)| p),
+            _ => icon(&path, side).or_else(|| Path::new(&path).exists().then(|| of_kind(&ext, side))?),
         }
     };
     let app = || image(&format!(r"shell:AppsFolder\{}", l.app.as_ref()?), side, SIIGBF_ICONONLY).map(|(p, _)| p);
@@ -293,6 +326,7 @@ pub fn has_inside(ext: &str) -> bool {
 
 /// La de algo que está, y lo que ocupa.
 fn image(path: &str, side: u32, how: SIIGBF) -> Option<(Pixels, (u32, u32))> {
+    prepare();
     let item = unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None) };
     bitmap(&item.ok()?, side, how)
 }
@@ -386,6 +420,37 @@ mod tests {
         let settings = app("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel");
         assert!(settings.is_some_and(|dots| dots != of_windows(FOLDER, 32).unwrap().data));
         assert!(app("no.existe!nada").is_none());
+    }
+
+    /// El de un programa se lee de su archivo. Tiene que ser el que enseña Windows, también cuando no lleva ninguno.
+    #[test]
+    fn el_de_un_programa_es_el_de_windows() {
+        let _com = Com::new();
+        /// Lo que se diferencian, de media, de 0 a 255.
+        fn gap(a: &Pixels, b: &Pixels) -> f64 {
+            let sum: u64 = a.data.iter().zip(&b.data).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+            sum as f64 / a.data.len() as f64
+        }
+        let (windows, mut all) = (win::windows_dir(), vec![]);
+        for dir in [windows.clone(), windows.join("System32")] {
+            let files = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+            all.extend(files.filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))));
+        }
+        for side in [16, 20, 24, 32, 40, 48] {
+            let (kind, mut with, mut most) = (of_kind("exe", side).unwrap(), 0, 0.0_f64);
+            for path in all.iter().step_by(4).map(|p| p.to_str().unwrap()) {
+                let theirs = image(path, side, SIIGBF_ICONONLY).unwrap().0;
+                match own(path, side) {
+                    Some(ours) => {
+                        (with, most) = (with + 1, most.max(gap(&ours, &theirs)));
+                        assert!(gap(&ours, &theirs) < 15.0, "{path} a {side}: {}", gap(&ours, &theirs));
+                    }
+                    None => assert!(gap(&kind, &theirs) < 1.0, "{path} a {side} no es el de su tipo"),
+                }
+            }
+            println!("a {side}: {with} de {} con el suyo; lo más distinto, {most:.1}", all.len().div_ceil(4));
+            assert!(with > 10 && with < all.len() / 4);
+        }
     }
 
     #[test]

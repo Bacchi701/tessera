@@ -185,6 +185,10 @@ fn los_de_cada_archivo() {
     let sheet = p.file("hoja.txt", b"hola");
     let txt = m.one(What::Kind, "txt", 32).unwrap();
     assert!(is_like(&m.own(&make("d.lnk", &text(&sheet), "")).unwrap(), &txt));
+    // Y a un programa que no lleva ninguno, el de los programas.
+    let bare = windows.join(r"System32\ping.exe");
+    assert!(m.own(&bare).is_none_or(|i| is_like(&i, &kind)));
+    assert!(is_like(&m.own(&make("g.lnk", &text(&bare), "")).unwrap(), &kind));
     // Lo que está en otro equipo no se mira: ni el icono ni a dónde lleva.
     assert!(m.own(&make("e.lnk", far, "")).is_none());
     assert!(is_like(&m.own(&make("f.lnk", &text(&notepad), &format!("{far},0"))).unwrap(), &note));
@@ -198,6 +202,41 @@ fn los_de_cada_archivo() {
     for other in ["", &icon(far), &icon("https://example.com/favicon.ico")] {
         assert!(m.own(&page("b.url", other)).is_none(), "{other}");
     }
+}
+
+/// Las bibliotecas que tiene cargadas un programa.
+fn libraries(pid: u32) -> HashSet<String> {
+    use windows::Win32::Foundation::{CloseHandle, HMODULE};
+    use windows::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleBaseNameW};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
+    let (mut all, mut long) = ([HMODULE::default(); 512], 0);
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid).unwrap();
+        EnumProcessModules(h, all.as_mut_ptr(), size_of_val(&all) as u32, &mut long).unwrap();
+        let name = |m: &HMODULE| {
+            let mut name = [0; 260];
+            let n = GetModuleBaseNameW(h, Some(*m), &mut name) as usize;
+            String::from_utf16_lossy(&name[..n]).to_lowercase()
+        };
+        let names = all[..long as usize / size_of::<HMODULE>()].iter().map(name).collect();
+        let _ = CloseHandle(h);
+        names
+    }
+}
+
+/// Para el de un programa basta con leer su archivo. El Explorador de Windows da el mismo, pero solo cargarlo cuesta
+/// más que todo lo demás.
+#[test]
+fn el_de_un_programa_es_barato() {
+    let mut m = Maker::new();
+    let regedit = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("regedit.exe");
+    for side in [16, 20, 32, 48] {
+        assert!(m.one(What::Own, regedit.to_str().unwrap(), side).is_some(), "{side}");
+    }
+    let has = |m: &Maker| libraries(m.child.id()).contains("windows.storage.dll");
+    assert!(!has(&m), "{:?}", libraries(m.child.id()));
+    // Para los demás sí hace falta.
+    assert!(m.one(What::Kind, "txt", 16).is_some() && has(&m));
 }
 
 /// Una foto lisa, sin comprimir.
