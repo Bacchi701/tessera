@@ -21,7 +21,7 @@ use tessera_core::panels::Look;
 use tessera_core::search;
 use tessera_core::services::{self, Order, Service, State};
 use tessera_core::table::{Key, List, Row, Sort, View};
-use tessera_core::tasks::{self, Id, Load, Owner, Process, Reading, Session, bytes, loads, percent};
+use tessera_core::tasks::{self, Id, Owner, Process, Session, bytes, percent};
 use tessera_core::tasks_view::{self as view, Act, Button, Meter, Tab, place_of, seen};
 use tessera_core::ui::{HISTORY, Scene};
 use tessera_core::usage::{self, History};
@@ -83,7 +83,6 @@ pub struct Tasks {
     orders: HashMap<Tab, (Sort, bool)>,
     view: View,
     now: Option<Snapshot>,
-    loads: HashMap<Id, Load>,
     sessions: Vec<Session>,
     services: Vec<Service>,
     /// El historial, y cuándo se leyó.
@@ -168,7 +167,6 @@ impl Tasks {
             // La de uno mismo sale desplegada.
             view: View { open: HashSet::from([Key::Session(sessions::own())]), ..View::default() },
             now: None,
-            loads: HashMap::new(),
             sessions: vec![],
             services: vec![],
             used: None,
@@ -222,16 +220,16 @@ impl Tasks {
             (tab @ (Tab::Processes | Tab::Users | Tab::Details), Some(s), _) => {
                 let named = |p: &Process| s.names.get(&p.id).cloned().unwrap_or_default();
                 match tab {
-                    Tab::Users => tasks::users(&s.reading, &self.loads, &s.wins, &named, &self.sessions, v),
+                    Tab::Users => tasks::users(&s.reading, &s.loads, &s.wins, &named, &self.sessions, v),
                     Tab::Details => {
                         let owner = |p: &Process| match &s.owners {
                             Some(all) => all.get(&p.id).cloned().unwrap_or_default(),
                             // Viene de otra página: enseguida se sabrá.
                             None => Owner { user: "…".into(), bits: "…" },
                         };
-                        tasks::details(&s.reading, &self.loads, &s.wins, &named, &owner, v)
+                        tasks::details(&s.reading, &s.loads, &s.wins, &named, &owner, v)
                     }
-                    _ => tasks::processes(&s.reading, &self.loads, &s.wins, &named, v),
+                    _ => tasks::processes(&s.reading, &s.loads, &s.wins, &named, v),
                 }
             }
             _ => List::default(),
@@ -331,10 +329,6 @@ impl Tasks {
         let live = self.tab.sheet().is_some();
         match news {
             News::Processes(mut s) => {
-                let before = self.now.as_ref().map(|s| &s.reading);
-                // Tras un rato sin leer, lo de antes no dice nada de ahora.
-                let near = |b: &&Reading| s.reading.at_ms.saturating_sub(b.at_ms) < 5000;
-                self.loads = loads(before.filter(near), &s.reading, self.cores);
                 if let Some(all) = s.sessions.take() {
                     self.sessions = all;
                 }
@@ -426,6 +420,10 @@ impl Tasks {
     }
 
     fn record(&mut self, m: Moment) {
+        if !m.is_ready {
+            self.moment = m;
+            return;
+        }
         let mut put = |what: String, v: f32| {
             let h = self.history.entry(what).or_default();
             if h.len() == HISTORY {
@@ -455,7 +453,9 @@ impl Tasks {
             let t = format!("{:.1} GB", v as f64 / f64::from(1 << 30));
             if es { t.replace('.', ",") } else { t }
         };
-        let speed = |v: u64| bytes(v, es) + "/s";
+        // Lo que sale de comparar dos lecturas no se sabe con la primera.
+        let known = |text: String| if m.is_ready { text } else { "–".into() };
+        let speed = |v: u64| known(bytes(v, es) + "/s");
         let mut out = vec![
             Meter {
                 title: self.tr("Procesador", "Processor").into(),
@@ -480,7 +480,7 @@ impl Tasks {
             let name = if name.is_empty() { self.tr("Tarjeta gráfica", "Graphics card") } else { name };
             out.push(Meter {
                 title: name.into(),
-                value: percent(c.load, es),
+                value: known(percent(c.load, es)),
                 detail: format!(
                     "{} {}",
                     giga(c.memory),
@@ -494,7 +494,7 @@ impl Tasks {
             let (read, write) = (self.tr("Lee", "Reads"), self.tr("escribe", "writes"));
             out.push(Meter {
                 title: format!("{} {} ({})", self.tr("Disco", "Disk"), d.number, d.letters),
-                value: percent(d.active, es),
+                value: known(percent(d.active, es)),
                 detail: format!("{read} {} · {write} {}", speed(d.read), speed(d.written)),
                 history: history(&format!("disk{}", d.number)),
                 lines: vec![],
@@ -1106,8 +1106,8 @@ impl Program for Tasks {
         }
         match e {
             Input::Seen(on) => {
-                let (waker, own) = (self.waker, w.hwnd().0 as isize);
-                let reader = self.reader.get_or_insert_with(|| Reader::new(waker, own));
+                let (waker, own, cores) = (self.waker, w.hwnd().0 as isize, self.cores);
+                let reader = self.reader.get_or_insert_with(|| Reader::new(waker, own, cores));
                 if on {
                     self.enter();
                 } else {

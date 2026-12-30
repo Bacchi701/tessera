@@ -642,7 +642,7 @@ impl Surface {
             }
             let up = (EAVES * self.scale).round() as i32;
             let at = Rect::new(self.rect.x, self.rect.y - up, self.rect.w, self.rect.h + up);
-            return self.pane.as_ref().map_or(Ok(()), |p| p.place(at, 1.0));
+            return self.pane.as_ref().map_or(Ok(()), |p| p.place(at, 0, 1.0));
         }
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -672,7 +672,9 @@ impl Surface {
         let done = unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info) }.ok();
         let _ = (size, dirty);
         if let Some(p) = &self.pane {
-            p.place(Rect { x: at.x, y: at.y, ..self.rect }, self.alpha as f32 / 255.0)?;
+            // La barra que asoma sí va dejando ver lo que tiene detrás en cada momento.
+            let off = if self.floats { self.offset } else { 0 };
+            p.place(Rect { x: at.x, y: at.y, ..self.rect }, off, self.alpha as f32 / 255.0)?;
         }
         done
     }

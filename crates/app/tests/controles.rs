@@ -7,6 +7,7 @@ mod comun;
 
 use comun::*;
 use std::process::Command;
+use std::time::Instant;
 use tessera_app::index::Index;
 use tessera_app::programs::LISTED;
 use tessera_app::{tweaks, win};
@@ -331,6 +332,35 @@ tiles = ["network", "bluetooth", "dark", "tiling", "energy", "night", "capture",
     t.ask("toggle controls");
     until("cerrado", || p.window().is_none());
     assert!(t.log().contains("se ha caído dos veces"), "{}", t.log());
+
+    // ------------------------------------------------------------- lo que cuesta abrirlo no se cuenta
+    // Se sabe cuánto se usaba el procesador desde la última vez que se cambió de ventana. Mientras el panel se
+    // abre, y un rato más, todos los núcleos están ocupados.
+    let other = open("otra", NORMAL);
+    until("otra ventana", || front() == other);
+    close(other);
+    until("la de antes", || front() == a);
+    wait(1500);
+    let (start, mut busy, mut seen) = (Instant::now(), Some(Busy::new()), vec![]);
+    t.ask("toggle controls");
+    while start.elapsed().as_millis() < 3500 {
+        if start.elapsed().as_millis() > 400 {
+            busy = None;
+        }
+        let shows = p.shows();
+        let cpu = shows["cpu"].as_f64();
+        if shows.is_object() && seen.last().is_none_or(|(_, last)| *last != cpu) {
+            seen.push((start.elapsed().as_millis(), cpu));
+        }
+        wait(20);
+    }
+    drop(busy);
+    println!("el procesador, según el centro de control: {seen:?}");
+    assert!(seen.iter().all(|(_, v)| v.is_some_and(|v| v < 50.0)), "{seen:?}");
+    assert!(seen.len() > 2, "sigue midiendo: {seen:?}");
+    p.asks(&[watch()]);
+    t.ask("toggle controls");
+    until("cerrado otra vez", || p.window().is_none());
 
     // --------------------------------------------------------------------- con el tema claro
     std::fs::write(t.dir.join("tessera.toml"), light_theme()).unwrap();

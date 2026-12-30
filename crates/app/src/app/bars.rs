@@ -252,6 +252,7 @@ impl App {
             }
         }
         if woke {
+            self.glance();
             // Mientras no se veía tampoco se ponía al día.
             if !watched {
                 self.sampler.forget();
@@ -354,6 +355,13 @@ impl App {
             let every_second = self.settings.sources.iter().any(Source::ticks_every_second);
             let ms = sample::until_next(every_second);
             unsafe { SetCoalescableTimer(Some(self.main), T_CLOCK, ms, None, TIMERV_DEFAULT_COALESCING) };
+        }
+    }
+
+    /// Apunta lo que se lleva usado el procesador, ya que está despierto por otra cosa.
+    pub(super) fn glance(&mut self) {
+        if let Some(now) = sample::counts() {
+            self.past.note(now.ms, now);
         }
     }
 
