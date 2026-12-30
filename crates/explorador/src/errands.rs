@@ -34,6 +34,8 @@ pub enum Done {
     Folders((u64, Place), Vec<String>),
     /// Lo que se ha elegido en el menú de Windows y hace el explorador, y de qué carpeta y archivos era el menú.
     Chosen(Verb, String, Vec<String>),
+    /// Lo que se ha quitado de los recientes de Windows, o de sus favoritos si se dice. O no se ha podido.
+    Forgot(Vec<String>, bool),
     /// Qué no se ha podido hacer, en español y en inglés, y por qué.
     Failed(&'static str, &'static str, String),
 }
@@ -128,6 +130,13 @@ impl Errands {
         let order = Order { from: win::id(from), task };
         self.run(move |say| match (shell::ask(&order), order.task) {
             (Said::Chosen(v), Task::Menu { folder, paths, .. }) => say(Done::Chosen(v, folder, paths)),
+            (said, Task::Forget { paths, stars }) => {
+                say(Done::Forgot(paths, stars));
+                if said == Said::Failed {
+                    let (es, en) = ("No se ha podido quitar de la lista", "It could not be removed from the list");
+                    say(Done::Failed(es, en, String::new()));
+                }
+            }
             (Said::Failed, _) => {
                 let (es, en) = ("Windows no ha podido abrirlo", "Windows could not open it");
                 say(Done::Failed(es, en, String::new()));

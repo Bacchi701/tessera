@@ -3,6 +3,7 @@
 
 use crate::drives::Drives;
 use crate::names::{self, Names};
+use crate::recents::{self, Files};
 use crate::search;
 use crate::watch::{State, Watch};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -50,6 +51,8 @@ pub enum News {
     Deep(u64, Listing, Stage),
     /// Las unidades del equipo, si no son las que ya se habían contado.
     Drives(Vec<Drive>),
+    /// Los archivos del inicio.
+    Files(Files),
 }
 
 pub struct Reader {
@@ -61,6 +64,7 @@ pub struct Reader {
     hunt: Option<Arc<AtomicBool>>,
     finder: Arc<Errand<(u64, String, String)>>,
     drives: Arc<Drives>,
+    files: Arc<Errand<()>>,
 }
 
 struct Shared {
@@ -84,8 +88,8 @@ impl Reader {
     pub fn new() -> Self {
         let (to, heard) = channel();
         let shared = Shared { to, changes: AtomicU64::new(0), names: Names::default(), wake: OnceLock::new() };
-        let (finder, drives) = (Arc::default(), Arc::default());
-        Self { shared: Arc::new(shared), heard, now: None, hunt: None, finder, drives }
+        let (finder, drives, files) = Default::default();
+        Self { shared: Arc::new(shared), heard, now: None, hunt: None, finder, drives, files }
     }
 
     /// A quién se despierta cuando llega algo. Hasta entonces no se pierde nada.
@@ -188,6 +192,20 @@ impl Reader {
         self.drives.look(spanish, move |all| shared.say(0, News::Drives(all)));
     }
 
+    /// Vuelve a mirar los archivos del inicio, y los cuenta.
+    pub fn files(&self, spanish: bool) {
+        let shared = self.shared.clone();
+        self.files.ask((), move |()| {
+            let changes = shared.changes.load(SeqCst);
+            let all = recents::files();
+            // De qué son se pregunta aquí, y luego la ventana ya lo sabe.
+            for (path, _) in all.stars.iter().chain(&all.recent) {
+                shared.names.kind(&route::ext(route::name(path)), spanish);
+            }
+            shared.say(changes, News::Files(all));
+        });
+    }
+
     /// Lo que ha llegado, esperando como mucho `most` a que haya algo.
     pub fn news(&self, most: Duration) -> Vec<News> {
         let first = if most.is_zero() { None } else { self.heard.recv_timeout(most).ok() };
@@ -196,6 +214,7 @@ impl Reader {
         // De una carpeta solo vale lo último, y si se ha leído después de lo último que ha hecho la ventana.
         let good = |(own, n): &(u64, News)| match n {
             News::Read(t, _) => *own == changes && Some(*t) == turn,
+            News::Files(_) => *own == changes,
             News::Found(..) | News::Deep(..) | News::Drives(_) => true,
         };
         let last = all.iter().rposition(|n| good(n) && matches!(n.1, News::Read(..)));

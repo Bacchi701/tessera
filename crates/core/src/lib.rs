@@ -43,6 +43,7 @@ pub mod folder;
 pub mod formula;
 pub mod geom;
 pub mod graph;
+pub mod jumps;
 pub mod keys;
 pub mod layout;
 pub mod lens;

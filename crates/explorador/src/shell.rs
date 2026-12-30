@@ -1,7 +1,7 @@
 //! Lo que enseña Windows: su menú entero, las propiedades, con qué abrir un archivo y con quién compartirlo. Ahí entra
 //! el código de todos los programas que se han apuntado a esos menús, y por eso va en un proceso que acaba con ello.
 
-use crate::items;
+use crate::{items, recents};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::ffi::CString;
@@ -26,8 +26,12 @@ use windows::core::{HSTRING, IUnknown, Interface, Owned, PCSTR, PCWSTR, PSTR, Re
 
 /// Lo que se le dice al programa para que solo haga esto.
 pub const ORDER: &str = "--windows";
-/// Cómo llama Windows en su menú a las propiedades.
+/// Cómo llama Windows en su menú a las propiedades, y a quitar algo de los recientes y de los favoritos.
 const SHEET: &str = "properties";
+const FORGET: &str = "remove";
+const UNSTAR: &str = "unpinfromhomefile";
+/// El inicio de su explorador.
+const HOME: PCWSTR = w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}");
 /// Los números que puede dar a lo que hay en él.
 const FIRST: u32 = 1;
 const LAST: u32 = 0x7FFF;
@@ -70,6 +74,11 @@ pub enum Task {
         paths: Vec<String>,
         title: String,
     },
+    /// Que no salgan más entre los recientes de Windows, o entre sus favoritos.
+    Forget {
+        paths: Vec<String>,
+        stars: bool,
+    },
 }
 
 /// En qué ha quedado.
@@ -98,21 +107,9 @@ pub fn serve() {
         // Si ya va como los demás, no cambia nada.
         let _ = lower();
     }
-    let done = unsafe { OleInitialize(None) }.and_then(|()| programs::owner()).and_then(|owner| {
-        let s = Stage::new(owner, win::hwnd(from));
-        match task {
-            Task::With(path) => s.leaves(Shows::There, || with(owner, path)),
-            Task::Properties(paths) => {
-                let menu = Open::new(owner, "", &paths, CMF_NORMAL)?;
-                s.leaves(Shows::Here, || menu.run(SHEET, None, None, [false; 2]))
-            }
-            Task::Menu { folder, paths, at, more, renames } => {
-                let how = [(CMF_EXTENDEDVERBS, more), (CMF_CANRENAME, renames), (CMF_ITEMMENU, !paths.is_empty())];
-                let how = how.into_iter().filter(|h| h.1).fold(CMF_NORMAL, |all, h| all | h.0);
-                Open::new(owner, &folder, &paths, how)?.choose(&s, at)
-            }
-            Task::Share { paths, title } => share(&s, &paths, title.into()),
-        }
+    let done = unsafe { OleInitialize(None) }.and_then(|()| match task {
+        Task::Forget { paths, stars } => forget(&paths, stars).map(|()| say(Said::Done)),
+        task => show(win::hwnd(from), task),
     });
     if let Err(e) = done {
         log::line(&format!("explorador: Windows no ha podido: {}", e.code()));
@@ -120,6 +117,26 @@ pub fn serve() {
     }
     // Al salir como siempre podría esperar a las bibliotecas de otros.
     side::leave();
+}
+
+/// Lo que enseña alguna ventana.
+fn show(from: HWND, task: Task) -> Result<()> {
+    let owner = programs::owner()?;
+    let s = Stage::new(owner, from);
+    match task {
+        Task::With(path) => s.leaves(Shows::There, || with(owner, path)),
+        Task::Properties(paths) => {
+            let menu = Open::new(owner, "", &paths, CMF_NORMAL)?;
+            s.leaves(Shows::Here, || menu.run(SHEET, None, None, [false; 2]))
+        }
+        Task::Menu { folder, paths, at, more, renames } => {
+            let how = [(CMF_EXTENDEDVERBS, more), (CMF_CANRENAME, renames), (CMF_ITEMMENU, !paths.is_empty())];
+            let how = how.into_iter().filter(|h| h.1).fold(CMF_NORMAL, |all, h| all | h.0);
+            Open::new(owner, &folder, &paths, how)?.choose(&s, at)
+        }
+        Task::Share { paths, title } => share(&s, &paths, title.into()),
+        Task::Forget { .. } => Ok(()),
+    }
 }
 
 /// Contesta, y quien ha hecho el encargo deja de esperar.
@@ -300,6 +317,41 @@ fn in_time<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+// ------------------------------------------------------------------ lo que recuerda Windows
+
+/// Quita unos archivos de sus recientes, o de sus favoritos, y espera a que lo haya hecho. Los archivos siguen donde
+/// están.
+fn forget(paths: &[String], stars: bool) -> Result<()> {
+    let verb = if stars { UNSTAR } else { FORGET };
+    in_time(|| {
+        for item in home()? {
+            let own = unsafe { item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) }.map(win::taken)?;
+            if !paths.iter().any(|p| route::is_same(p, &own)) {
+                continue;
+            }
+            // El que es las dos cosas está dos veces, y cada una solo se quita de lo suyo.
+            let menu = Open::of(&item)?;
+            if menu.has(verb) {
+                menu.run(verb, None, None, [false; 2])?;
+            }
+        }
+        if recents::is_rid_of(paths, stars) { Ok(()) } else { Err(ERROR_TIMEOUT.into()) }
+    })
+}
+
+/// Lo que hay en el inicio de su explorador.
+fn home() -> Result<Vec<IShellItem>> {
+    unsafe {
+        let own: IShellItem = SHCreateItemFromParsingName(HOME, None)?;
+        let all: IEnumShellItems = own.BindToHandler(None, &BHID_EnumItems)?;
+        let next = || {
+            let mut one = [None];
+            all.Next(&mut one, None).ok().and(one[0].take())
+        };
+        Ok(std::iter::from_fn(next).collect())
+    }
+}
+
 // ------------------------------------------------------------------ compartir
 
 /// Se queda con la confianza de un programa corriente. Con la de administrador, la ventana de compartir no puede leer
@@ -438,10 +490,32 @@ impl Open {
             let (all, apart) = context(owner, folder, paths)?;
             let menu = unsafe { CreatePopupMenu() }?;
             let folders = paths.iter().map(|p| is_folder(p)).collect();
-            let own = Self { owner, all, menu, folders, folder: folder.into(), apart };
-            unsafe { own.all.QueryContextMenu(menu, 0, FIRST, LAST, how) }.ok()?;
-            Ok(own)
+            Self { owner, all, menu, folders, folder: folder.into(), apart }.fill(how)
         })
+    }
+
+    /// El de algo que se tiene ya de Windows, que no se va a enseñar.
+    fn of(item: &IShellItem) -> Result<Self> {
+        let (all, menu) = unsafe { (item.BindToHandler(None, &BHID_SFUIObject)?, CreatePopupMenu()?) };
+        let own = Self { owner: HWND::default(), all, menu, folders: vec![], folder: HSTRING::new(), apart: None };
+        own.fill(CMF_NORMAL)
+    }
+
+    fn fill(self, how: u32) -> Result<Self> {
+        unsafe { self.all.QueryContextMenu(self.menu, 0, FIRST, LAST, how) }.ok()?;
+        Ok(self)
+    }
+
+    /// Tiene eso, por cómo lo llama Windows.
+    fn has(&self, verb: &str) -> bool {
+        self.numbers().any(|n| self.name(n).is_some_and(|own| own == verb))
+    }
+
+    /// El número de cada cosa que se puede elegir.
+    fn numbers(&self) -> impl Iterator<Item = u32> {
+        let many = unsafe { GetMenuItemCount(Some(self.menu)) };
+        let all = (0..many).filter_map(|i| unsafe { GetMenuItemID(self.menu, i) }.checked_sub(FIRST));
+        all.filter(|n| *n <= LAST)
     }
 
     /// Lo enseña y hace lo que se elija, o contesta si es de lo que hace el explorador.
@@ -546,14 +620,13 @@ fn context(owner: HWND, folder: &str, paths: &[String]) -> Result<(IContextMenu,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::place::{Com, Place};
+    use crate::place::{Com, OPTIONS, Place, used};
+    use std::time::Instant;
 
     /// Lo que hay en un menú: cómo lo llama Windows, y si lo haría el explorador.
     fn verbs(folder: &str, paths: &[String]) -> Vec<(String, Option<Verb>)> {
         let menu = Open::new(HWND::default(), folder, paths, CMF_CANRENAME).unwrap();
-        let many = unsafe { GetMenuItemCount(Some(menu.menu)) };
-        let ids = (0..many).filter_map(|i| unsafe { GetMenuItemID(menu.menu, i) }.checked_sub(FIRST));
-        let names = ids.filter(|n| *n <= LAST).filter_map(|n| menu.name(n)).filter(|n| !n.is_empty());
+        let names = menu.numbers().filter_map(|n| menu.name(n)).filter(|n| !n.is_empty());
         names.map(|n| (n.clone(), Verb::of(&n, &menu.folders, false))).collect()
     }
 
@@ -595,5 +668,38 @@ mod tests {
         assert!(all.iter().any(|v| v.0 == "properties"));
         // De lo que ya no está no hay ninguno.
         assert!(Open::new(HWND::default(), &dir.at("uno"), &dir.all(&["no está"]), CMF_NORMAL).is_err());
+    }
+
+    #[test]
+    fn se_quitan_de_lo_que_recuerda_windows() {
+        let (_alone, _com) = (OPTIONS.lock(), Com::new());
+        let p = Place::new("quitar");
+        ["a.txt", "b.txt", "c.txt", "d.txt"].iter().for_each(|name| used(&p.file(name, name)));
+        p.remembers(&[], &["d.txt", "c.txt", "b.txt", "a.txt"]);
+        let forgets = |names: &[&str], stars| {
+            let start = Instant::now();
+            forget(&p.all(names), stars).unwrap();
+            println!("{names:?}, en {:?}", start.elapsed());
+        };
+        // Lo que ha contestado ya está hecho: no hay que esperar a nada.
+        forgets(&["b.txt"], false);
+        p.remembers(&[], &["d.txt", "c.txt", "a.txt"]);
+        let stars = |name: &str| {
+            let menu = Open::new(HWND::default(), "", &p.all(&[name]), CMF_NORMAL).unwrap();
+            menu.run("pintohomefile", None, None, [false; 2]).unwrap();
+        };
+        ["a.txt", "c.txt"].into_iter().for_each(stars);
+        p.remembers(&["a.txt", "c.txt"], &["d.txt"]);
+        // Los de una lista no son los de la otra.
+        forgets(&["c.txt"], true);
+        p.remembers(&["a.txt"], &["d.txt", "c.txt"]);
+        forgets(&["c.txt", "d.txt"], false);
+        p.remembers(&["a.txt"], &[]);
+        // Lo que ya no está en ella no es un fallo.
+        forgets(&["c.txt", "nada.txt"], false);
+        forgets(&["a.txt"], true);
+        forgets(&["a.txt"], false);
+        p.remembers(&[], &[]);
+        assert_eq!(p.tree(), "a.txt=a.txt | b.txt=b.txt | c.txt=c.txt | d.txt=d.txt");
     }
 }

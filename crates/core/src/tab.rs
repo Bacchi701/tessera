@@ -94,9 +94,13 @@ impl From<Listing> for Contents {
 impl Contents {
     /// Lo que distingue a uno: en el inicio, la misma carpeta puede estar en dos grupos.
     fn key(&self, i: u32) -> (&str, &str) {
-        let part = self.parts.partition_point(|p| p.from <= i as usize).checked_sub(1);
-        (part.map_or("", |p| &self.parts[p].title), self.list.name(i))
+        (part(&self.parts, i).map_or("", |p| &self.parts[p].title), self.list.name(i))
     }
+}
+
+/// En cuál de los grupos que ya vienen hechos va uno, por su puesto en la lista.
+fn part(parts: &[Group], i: u32) -> Option<usize> {
+    parts.partition_point(|p| p.from <= i as usize).checked_sub(1)
 }
 
 /// Por qué no se puede enseñar una carpeta.
@@ -618,6 +622,11 @@ impl Tab {
         if let Some(focus) = self.pick.focus().filter(|i| self.pick.has(*i)) {
             self.reveal(focus, now, false);
         }
+    }
+
+    /// En cuál de los grupos del inicio va uno de los que se ven, contando también los que no tienen nada.
+    pub fn part(&self, i: usize) -> Option<usize> {
+        part(&self.parts, self.shown.all[i])
     }
 
     /// Lo que se busca en el sitio en el que se está, aunque aún no se vea.
@@ -1153,7 +1162,8 @@ pub(crate) mod tests {
         assert_eq!(titles(&t), ["Ancladas", "Unidades", "Recientes"]);
         // Caben dos tarjetas a lo ancho.
         let (c, d) = (t.spread.place(1), t.spread.place(2));
-        assert!(c.y == d.y && d.x > c.right() && c.h > ROW);
+        assert!(c.y == d.y && c.h > ROW);
+        assert_eq!(d.x - c.right(), 8.0);
         assert_eq!(t.path(2).as_deref(), Some(r"D:\"));
         t.sift("datos", &sight(), 0.0);
         assert_eq!((says(&t).as_str(), titles(&t)), (r"D:\", vec!["Unidades".to_string()]));

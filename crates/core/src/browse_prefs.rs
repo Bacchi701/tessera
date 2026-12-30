@@ -109,9 +109,11 @@ pub struct Prefs {
     pub side_wide: f32,
     /// Las ancladas. Mientras no se toquen, las que haya en el explorador de Windows.
     pins: Option<Vec<String>>,
-    /// Lo que se enseña. Mientras no se toque, como esté puesto en Windows.
+    /// Lo que se enseña, y si en el inicio salen los archivos recientes. Mientras no se toque, como esté puesto en
+    /// Windows.
     hidden: Option<bool>,
     exts: Option<bool>,
+    recent: Option<bool>,
 }
 
 impl Default for Prefs {
@@ -125,6 +127,7 @@ impl Default for Prefs {
             pins: None,
             hidden: None,
             exts: None,
+            recent: None,
         }
     }
 }
@@ -222,6 +225,15 @@ impl Prefs {
     pub fn turn_exts(&mut self, windows: Show) {
         let on = !self.show(windows).exts;
         self.exts = (on != windows.exts).then_some(on);
+    }
+
+    pub fn has_recent(&self, windows: bool) -> bool {
+        self.recent.unwrap_or(windows)
+    }
+
+    pub fn turn_recent(&mut self, windows: bool) {
+        let on = !self.has_recent(windows);
+        self.recent = (on != windows).then_some(on);
     }
 
     // ---------------------------------------------------------------- las ancladas
@@ -354,9 +366,15 @@ pub(crate) mod tests {
         p.turn_exts(windows(false, false));
         assert_eq!(p.show(windows(false, false)), windows(true, true));
         assert_eq!(p.show(windows(false, true)), windows(true, true));
+        assert!(p.has_recent(true) && !p.has_recent(false));
+        p.turn_recent(true);
+        assert!(!p.has_recent(true) && !p.has_recent(false));
         // Al volver a dejarlo como en Windows, vuelve a seguirlo.
         p.turn_hidden(windows(false, false));
         p.turn_exts(windows(false, false));
+        p.turn_recent(false);
+        assert!(p.has_recent(true) && p.has_recent(false));
+        p.turn_recent(false);
         assert_eq!(p, Prefs::default());
     }
 

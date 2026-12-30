@@ -81,6 +81,8 @@ pub enum Act {
     Console(Option<String>),
     Weigh(Option<String>),
     Pin(String, bool),
+    /// Que no salga más entre los recientes, o entre los favoritos.
+    Forget,
     /// Lo que se ha soltado con el botón derecho: moverlo, copiarlo o dejarlo estar.
     Land(Option<bool>),
 
@@ -101,6 +103,8 @@ pub enum Act {
     Same,
     Hidden,
     Exts,
+    /// Los archivos recientes, en el inicio.
+    Recent,
     Side,
     Full,
 
@@ -420,6 +424,14 @@ impl Browse {
                 all
             }
             Menu::Items => self.items(),
+            // En el inicio no se crea nada, y cada cosa es de un sitio.
+            Menu::Folder if self.is_home() => vec![
+                Item::more("layout", self.say("Ver", "View"), self.views()),
+                self.item("refresh", self.say("Actualizar", "Refresh"), Act::Again),
+                line(),
+                self.deed(false),
+                self.deed(true),
+            ],
             Menu::Folder => vec![
                 Item::more("layout", self.say("Ver", "View"), self.views()),
                 Item::more("swap", self.say("Ordenar", "Sort"), self.sorts()),
@@ -462,8 +474,19 @@ impl Browse {
         all
     }
 
+    fn is_home(&self) -> bool {
+        self.tab().place == Place::Home
+    }
+
     fn views(&self) -> Vec<Item<Act>> {
         let (form, show) = (self.tab().form, self.show());
+        let side = self.switch(self.say("Panel de al lado", "Side panel"), self.prefs.side, Act::Side);
+        let exts = self.switch(self.say("Extensiones de los nombres", "File name extensions"), show.exts, Act::Exts);
+        let full = self.item("full", self.say("Pantalla completa", "Full screen"), Act::Full);
+        if self.is_home() {
+            let recent = self.switch(self.say("Archivos recientes", "Recent files"), self.has_recent(), Act::Recent);
+            return vec![side, exts, recent, Item::line(), full];
+        }
         // Los tamaños que no salen se cuentan con el que más se les parece.
         let near = |least, most| matches!(form.view, View::Icons(side) if (least..=most).contains(&side));
         let icons = |es, en, side, on| self.switch(self.say(es, en), on, Act::View(View::Icons(side)));
@@ -473,9 +496,9 @@ impl Browse {
             icons("Iconos grandes", "Large icons", 96, near(65, 128)),
             icons("Iconos muy grandes", "Extra large icons", 256, near(129, u16::MAX)),
             Item::line(),
-            self.switch(self.say("Panel de al lado", "Side panel"), self.prefs.side, Act::Side),
+            side,
             self.switch(self.say("Archivos ocultos", "Hidden files"), show.hidden, Act::Hidden),
-            self.switch(self.say("Extensiones de los nombres", "File name extensions"), show.exts, Act::Exts),
+            exts,
             Item::more("", self.say("Columnas", "Columns"), self.menu(&Menu::Columns)),
             Item::line(),
             self.switch(
@@ -483,7 +506,7 @@ impl Browse {
                 self.prefs.is_same(form),
                 Act::Same,
             ),
-            self.item("full", self.say("Pantalla completa", "Full screen"), Act::Full),
+            full,
         ]
     }
 
@@ -524,7 +547,7 @@ impl Browse {
 
     /// Lo que se puede hacer con lo elegido.
     fn items(&self) -> Vec<Item<Act>> {
-        let t = self.tab();
+        let (t, is_home) = (self.tab(), self.is_home());
         let line = Item::line;
         let is_folder = |i: usize| t.list.is_folder(t.shown.all[i]);
         let has_folder = t.pick.all().any(is_folder);
@@ -543,7 +566,7 @@ impl Browse {
             }
             // Lo que se ve está en más de una carpeta: en el inicio y al buscar.
             let is_deep = t.pick.all().any(|i| t.list.is_deep(t.shown.all[i]));
-            if is_deep || t.place == Place::Home && !route::is_root(path) {
+            if is_deep || is_home && !route::is_root(path) {
                 all.push(self.item(
                     "folder",
                     self.say("Ver en su carpeta", "Show in its folder"),
@@ -551,11 +574,11 @@ impl Browse {
                 ));
             }
         }
-        all.extend([
-            line(),
-            self.item("cut", self.say("Cortar", "Cut"), Act::Cut),
-            self.item("copy", self.say("Copiar", "Copy"), Act::Copy),
-        ]);
+        all.push(line());
+        if !is_home {
+            all.push(self.item("cut", self.say("Cortar", "Cut"), Act::Cut));
+        }
+        all.push(self.item("copy", self.say("Copiar", "Copy"), Act::Copy));
         if let Some((_, true)) = one {
             all.push(self.item("paste", self.say("Pegar dentro", "Paste into it"), Act::PasteIn));
         }
@@ -571,10 +594,18 @@ impl Browse {
                 |i: &Item<Act>| matches!(i.does, Does::Act(Act::Paths(_) | Act::Properties(_) | Act::Windows(_)));
             all.extend(self.folder(path).into_iter().filter(|i| !is_here(i)).map(|i| i.only_if(!is_odd)));
         }
+        all.push(line());
+        if !is_home {
+            all.push(self.item("rename", self.say("Cambiar el nombre", "Rename"), Act::Rename));
+            all.push(self.item("delete", self.say("Borrar", "Delete"), Act::Bin));
+        } else if !has_folder {
+            let from = match self.has_stars() {
+                true => self.say("Quitar de los favoritos", "Remove from favorites"),
+                false => self.say("Quitar de los recientes", "Remove from recent"),
+            };
+            all.push(self.item("", from, Act::Forget));
+        }
         all.extend([
-            line(),
-            self.item("rename", self.say("Cambiar el nombre", "Rename"), Act::Rename),
-            self.item("delete", self.say("Borrar", "Delete"), Act::Bin),
             line(),
             self.item("info", self.say("Propiedades", "Properties"), Act::Properties(None)),
             self.item("more", self.say("Más opciones", "More options"), Act::More),
@@ -787,24 +818,33 @@ mod tests {
         d.recent = vec![r"C:\uno\a.txt".into()];
         d.act(Act::Again);
         d.b.set_copied(&[], true);
-        let end = "-; (Cambiar el nombre) [F2]; (Borrar) [Supr]; -; Propiedades [Alt+Intro]; Más opciones [Mayús+F10]";
+        let end = "-; Propiedades [Alt+Intro]; Más opciones [Mayús+F10]";
         let folder = "Abrir [Intro]; Abrir en otra pestaña [Ctrl+Intro]; Abrir en otra ventana [Mayús+Intro]; ";
         // Una anclada.
         d.key("home");
-        let own = "Ver en su carpeta; -; (Cortar) [Ctrl+X]; Copiar [Ctrl+C]; Pegar dentro; -; \
+        let own = "Ver en su carpeta; -; Copiar [Ctrl+C]; Pegar dentro; -; \
                    Copiar la ruta [Ctrl+Mayús+C]; Quitar del panel; Abrir una consola en ella; Ver qué ocupa; ";
         assert_eq!(menu(&d, Menu::Items), format!("{folder}{own}{end}"));
         // Una unidad no está en ninguna carpeta, ni se copia entera.
         d.keys("right right");
         assert_eq!(d.b.tab().picked(), [r"C:\"]);
-        let own = "-; (Cortar) [Ctrl+X]; (Copiar) [Ctrl+C]; Pegar dentro; -; Copiar la ruta [Ctrl+Mayús+C]; \
+        let own = "-; (Copiar) [Ctrl+C]; Pegar dentro; -; Copiar la ruta [Ctrl+Mayús+C]; \
                    Poner en el panel; Abrir una consola en ella; Ver qué ocupa; ";
         assert_eq!(menu(&d, Menu::Items), format!("{folder}{own}{end}"));
         // Un archivo de los últimos.
         d.key("end");
-        let own = "Abrir [Intro]; Abrir con…; Ver en su carpeta; -; (Cortar) [Ctrl+X]; Copiar [Ctrl+C]; -; \
-                   Copiar la ruta [Ctrl+Mayús+C]; Compartir…; ";
+        let own = "Abrir [Intro]; Abrir con…; Ver en su carpeta; -; Copiar [Ctrl+C]; -; \
+                   Copiar la ruta [Ctrl+Mayús+C]; Compartir…; -; Quitar de los recientes; ";
         assert_eq!(menu(&d, Menu::Items), format!("{own}{end}"));
+        // De los favoritos, o de los dos sitios.
+        d.stars = vec![r"C:\uno\b.txt".into()];
+        d.arrive();
+        d.key("shift+left");
+        assert!(menu(&d, Menu::Items).contains("; -; (Quitar de los recientes); -; "), "{}", menu(&d, Menu::Items));
+        d.keys("end left");
+        let star = own.replace("los recientes", "los favoritos");
+        assert_eq!(menu(&d, Menu::Items), format!("{star}{end}"));
+        d.key("end");
         d.add(r"C:\uno", "a.txt b.txt");
         choose(&mut d, Menu::Items, "Ver en su carpeta");
         assert_eq!((d.path(), d.says()), (r"C:\uno".into(), "[a.txt*] b.txt".into()));
@@ -853,10 +893,9 @@ mod tests {
         assert_eq!(menu(&d, Menu::Folder), then);
         // En el inicio no se crea ni se pega nada.
         d.go("");
-        let own = "Ver >; Ordenar >; Actualizar [F5]; -; (Nuevo); (Pegar) [Ctrl+V]; Deshacer: mover «a.txt» [Ctrl+Z]; \
-                   Rehacer: borrar 3 [Ctrl+Y]; -; (Abrir una consola aquí); -; (Propiedades) [Alt+Intro]; \
-                   (Más opciones) [Mayús+F10]";
+        let own = "Ver >; Actualizar [F5]; -; Deshacer: mover «a.txt» [Ctrl+Z]; Rehacer: borrar 3 [Ctrl+Y]";
         assert_eq!(menu(&d, Menu::Folder), own);
+        assert_eq!(inside(d.b.menu(&Menu::Folder), "Ver"), menu(&d, Menu::View));
     }
 
     #[test]
@@ -875,10 +914,11 @@ mod tests {
             d.act(Act::View(View::Icons(side)));
             assert_eq!(marked(&d), then, "{side}");
         }
-        for (text, then) in [("Detalles", 0), ("Iconos medianos", 1), ("Iconos grandes", 2), ("Iconos muy grandes", 3)]
-        {
-            choose(&mut d, Menu::View, text);
-            assert_eq!(marked(&d), then, "{text}");
+        let sizes = [("medianos", 48), ("grandes", 96), ("muy grandes", 256)];
+        let sizes = sizes.map(|(own, side)| (format!("Iconos {own}"), View::Icons(side)));
+        for (i, (text, view)) in [("Detalles".to_string(), View::Rows)].into_iter().chain(sizes).enumerate() {
+            choose(&mut d, Menu::View, &text);
+            assert_eq!((marked(&d), d.b.tab().form.view), (i, view), "{text}");
         }
         for text in ["Panel de al lado", "Archivos ocultos", "Extensiones de los nombres", "Todas las carpetas así"] {
             let is_on = |d: &Desk| menu(d, Menu::View).contains(&format!("✓ {text}"));
@@ -909,14 +949,14 @@ mod tests {
         choose(&mut d, Menu::Columns, "Creado");
         choose(&mut d, Menu::Columns, "Tipo");
         assert_eq!(menu(&d, Menu::Columns), "✓ Modificado; · Tipo; ✓ Tamaño; ✓ Creado");
-        // El inicio es como es, y lo que no es suyo sí se puede cambiar.
+        // El inicio es como es: solo se elige lo que se ve en él.
         d.go("");
         let is_off = |m: Menu| d.b.menu(&m).iter().all(|i| !i.active() || matches!(i.does, Does::Line));
         assert!(is_off(Menu::Sort) && is_off(Menu::Columns), "{}", menu(&d, Menu::Sort));
-        let own = "(Detalles); (Iconos medianos); (Iconos grandes); (Iconos muy grandes); -; ✓ Panel de al lado; \
-                   · Archivos ocultos; ✓ Extensiones de los nombres; Columnas >; -; (Todas las carpetas así); \
-                   Pantalla completa [F11]";
+        let own = "✓ Panel de al lado; ✓ Extensiones de los nombres; ✓ Archivos recientes; -; Pantalla completa [F11]";
         assert_eq!(menu(&d, Menu::View), own);
+        choose(&mut d, Menu::View, "Archivos recientes");
+        assert_eq!(menu(&d, Menu::View), own.replace("✓ Archivos recientes", "· Archivos recientes"));
     }
 
     #[test]

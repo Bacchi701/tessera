@@ -1,12 +1,16 @@
 //! Una carpeta de pruebas, que se borra al acabar.
 
+use crate::recents;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tessera_core::route;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
-use windows::core::HSTRING;
+use windows::Win32::UI::Shell::{IShellLinkW, SHARD_PATHW, SHAddToRecentDocs, ShellLink};
+use windows::core::{HSTRING, Interface};
 
 pub struct Place(pub PathBuf);
 
@@ -68,6 +72,23 @@ impl Place {
         out.sort_by_key(|name| name.to_lowercase());
         out.join(" | ")
     }
+
+    /// Espera a que Windows recuerde esos de esta carpeta y no otros: los favoritos, y los que se han usado.
+    pub fn remembers(&self, stars: &[&str], recent: &[&str]) -> recents::Files {
+        let start = Instant::now();
+        loop {
+            let mut all = recents::files();
+            for list in [&mut all.stars, &mut all.recent] {
+                list.retain(|(path, _)| route::is_in(path, &self.at("")));
+            }
+            let got = [&all.stars, &all.recent].map(|l| l.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>());
+            if got == [self.all(stars), self.all(recent)] {
+                return all;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{got:?}, y no {stars:?} y {recent:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 impl Drop for Place {
@@ -95,6 +116,22 @@ impl Drop for Com {
     fn drop(&mut self) {
         unsafe { OleUninitialize() };
     }
+}
+
+/// Un acceso directo hecho por Windows.
+pub fn link(at: &str, to: &str) {
+    unsafe {
+        let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+        l.SetPath(&HSTRING::from(to)).unwrap();
+        l.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(at), true).unwrap();
+    }
+}
+
+/// Le dice a Windows que se ha usado un archivo, como cuando se abre.
+pub fn used(path: &str) {
+    unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(HSTRING::from(path).as_ptr().cast())) };
+    // Que no caigan dos en el mismo instante.
+    std::thread::sleep(Duration::from_millis(30));
 }
 
 pub fn mark(path: &str, bits: FILE_FLAGS_AND_ATTRIBUTES) {

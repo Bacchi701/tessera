@@ -629,8 +629,8 @@ fn card(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, label: &str) {
         Align::Left,
     );
     let Some(d) = drive else {
-        let folder = route::parent(path).unwrap_or(path);
-        return v.text(below(22.0, 18.0), folder, 12.0, k.dim, Align::Left);
+        let folder = route::shorten(route::parent(path).unwrap_or(path), |own| v.wide(own, 12.0) <= c.name.w);
+        return v.text(below(22.0, 18.0), &folder, 12.0, k.dim, Align::Left);
     };
     used(v, below(20.0, 4.0), d.used as f32 / d.total as f32);
     let (free, all) = (d.total.saturating_sub(d.used), d.total);
@@ -880,7 +880,8 @@ fn tools(v: &mut Brush<Act>, b: &Browse, p: &Parts, now: f64) {
     let menus = [
         ("add", b.say("Nuevo", "New"), Menu::New, Act::Folder),
         ("swap", b.say("Ordenar", "Sort"), Menu::Sort, Act::Sort(By::Name)),
-        ("layout", b.say("Ver", "View"), Menu::View, Act::Sort(By::Name)),
+        // En el inicio también hay qué elegir.
+        ("layout", b.say("Ver", "View"), Menu::View, Act::Side),
     ];
     let caps =
         [("cut", Act::Cut), ("copy", Act::Copy), ("paste", Act::Paste), ("rename", Act::Rename), ("delete", Act::Bin)];
@@ -1777,6 +1778,7 @@ mod tests {
     #[test]
     fn las_tarjetas_del_inicio() {
         let mut d = full();
+        d.stars = vec![format!(r"{TREE}\ideas.txt")];
         d.recent = vec![format!(r"{TREE}\acta.docx")];
         d.go("");
         let own = [
@@ -1786,13 +1788,16 @@ mod tests {
             "Unidades",
             "Windows (C:) | Datos (D:)",
             "40,0 GB libres de 100 GB | 5,00 GB libres de 100 GB",
+            "Favoritos",
+            "ideas.txt",
+            TREE,
             "Recientes",
             "acta.docx",
             TREE,
         ];
         assert_eq!(list_says(&mut d), own);
         let list = whole(&d).list;
-        assert_eq!(signs(&mut d, list), ["folder", "folder", "disk", "disk", "file"]);
+        assert_eq!(signs(&mut d, list), ["folder", "folder", "disk", "disk", "file", "file"]);
         // La barra de cada unidad dice lo que lleva ocupado, y se pone roja al llenarse.
         let k = d.look;
         let long = boxes(&mut d, k.text.faded(0.16)).iter().find(|r| r.h == 4.0).unwrap().w;
@@ -1801,12 +1806,18 @@ mod tests {
             all.map(|r| (100.0 * r.w / long).round()).collect::<Vec<_>>()
         };
         assert_eq!((bars(&mut d, k.accent), bars(&mut d, k.danger)), (vec![60.0], vec![95.0]));
-        assert_eq!(boxes(&mut d, k.card).iter().filter(|r| list.contains(r.x + 1.0, r.y + 1.0)).count(), 5);
+        assert_eq!(boxes(&mut d, k.card).iter().filter(|r| list.contains(r.x + 1.0, r.y + 1.0)).count(), 6);
         d.b.here.spanish = false;
         d.act(Act::Again);
         let says = list_says(&mut d);
-        assert_eq!([&says[0], &says[3], &says[6]], ["Pinned", "Drives", "Recent"]);
+        assert_eq!([&says[0], &says[3], &says[6], &says[9]], ["Pinned", "Drives", "Favorites", "Recent"]);
         assert!(says[5].starts_with("40.0 GB free of 100 GB"), "{says:?}");
+        // De una ruta que no cabe se lee el final.
+        let folder = format!(r"{TREE}\{}\el último", r"una carpeta de en medio\".repeat(3));
+        d.recent = vec![format!(r"{folder}\acta.docx")];
+        d.act(Act::Again);
+        let says = list_says(&mut d);
+        assert!(says[11].starts_with(r"C:\…\") && says[11].ends_with(r"\el último"), "{says:?}");
     }
 
     // ---------------------------------------------------------------- el panel de al lado
@@ -1996,7 +2007,7 @@ mod tests {
         let all = vec![new, Act::Cut, Act::Copy, Act::Paste, Act::Rename, Act::Bin, sort, view, more.clone()];
         assert_eq!(tools(&mut d), (vec![Act::Forth, Act::Up, Act::Again], all));
         d.go("");
-        assert_eq!(tools(&mut d), (vec![Act::Back, Act::Again], vec![more]));
+        assert_eq!(tools(&mut d), (vec![Act::Back, Act::Again], vec![Act::Menu(Menu::View), more]));
         // Apagados se siguen viendo.
         let p = whole(&d);
         let own = signs(&mut d, p.tools);
@@ -2166,7 +2177,9 @@ mod tests {
         d.go(r"C:\Users\yo");
         d.wait(0.1);
         let (tools, status) = (whole(&d).tools, whole(&d).status);
-        assert_eq!((acts(&mut d, tools), lines(&mut d, status)), (vec![Act::Menu(Menu::More)], vec![]));
+        // Lo que no es de ella, sí.
+        let own = vec![Act::Menu(Menu::View), Act::Menu(Menu::More)];
+        assert_eq!((acts(&mut d, tools), lines(&mut d, status)), (own, vec![]));
     }
 
     #[test]

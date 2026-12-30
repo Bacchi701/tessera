@@ -53,6 +53,23 @@ pub fn is_same_root(a: &str, b: &str) -> bool {
     is_same(own(a), own(b))
 }
 
+/// Una que no cabe, sin lo de en medio: lo que importa es la unidad y la última carpeta.
+pub fn shorten(path: &str, fits: impl Fn(&str) -> bool) -> String {
+    let (own, mut rest) = path.split_at(root(path));
+    if rest.is_empty() || fits(path) {
+        return path.into();
+    }
+    let own = own.trim_end_matches('\\');
+    while let Some((_, next)) = rest.split_once('\\') {
+        rest = next;
+        let short = format!(r"{own}\…\{rest}");
+        if fits(&short) {
+            return short;
+        }
+    }
+    format!(r"…\{rest}")
+}
+
 /// De la unidad a la carpeta, las dos incluidas.
 pub fn crumbs(path: &str) -> Vec<Crumb> {
     let start = root(path);
@@ -371,6 +388,30 @@ mod tests {
         }
         assert_eq!([r"a\b\c", "abc", "a", ""].map(last), ["c", "abc", "a", ""]);
         assert_eq!([r"a\b\c", "abc", r"C:\é"].map(|p| beside(p, "ñ d")), [r"a\b\ñ d", "ñ d", r"C:\ñ d"]);
+    }
+
+    #[test]
+    fn las_que_no_caben() {
+        let is = |path: &str, most: usize, want: &str| {
+            assert_eq!(shorten(path, |own| own.chars().count() <= most), want, "«{path}» en {most}");
+        };
+        let path = r"C:\Users\yo\fotos\2024\verano";
+        is(path, 29, path);
+        is(path, 28, r"C:\…\yo\fotos\2024\verano");
+        is(path, 25, r"C:\…\yo\fotos\2024\verano");
+        is(path, 24, r"C:\…\fotos\2024\verano");
+        is(path, 11, r"C:\…\verano");
+        // La última siempre, aunque tampoco quepa.
+        is(path, 10, r"…\verano");
+        is(path, 1, r"…\verano");
+        is(r"D:\verano", 1, r"…\verano");
+        // En la red, el equipo y lo que comparte van juntos.
+        is(r"\\nas\fotos\2024\verano", 22, r"\\nas\fotos\…\verano");
+        is(r"\\nas\fotos\2024", 9, r"…\2024");
+        // De una unidad entera no hay nada que quitar.
+        for path in [r"C:\", r"\\nas\fotos"] {
+            is(path, 1, path);
+        }
     }
 
     #[test]

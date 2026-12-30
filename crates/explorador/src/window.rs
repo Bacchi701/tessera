@@ -6,6 +6,7 @@ use crate::errands::{Done, Errands};
 use crate::here;
 use crate::pictures::Pictures;
 use crate::reader::{News, Reader};
+use crate::recents::{self, Files};
 use crate::shell::Task;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -86,6 +87,10 @@ pub struct Desk {
     /// Con qué número se ha pedido el inicio, si es lo que se ve, y si ya se sabe qué unidades hay.
     home: Option<u64>,
     has_drives: bool,
+    /// Los archivos del inicio, como estaban la última vez que se miraron, y los que está quitando Windows de sus
+    /// recientes o de sus favoritos.
+    files: Option<Files>,
+    going_away: Vec<(Vec<String>, bool)>,
     m: Moment,
     /// Lo que hace cada cosa que se puede pulsar, como se dibujó, y lo del menú abierto.
     acts: Vec<Act>,
@@ -214,7 +219,8 @@ impl Desk {
             double: f64::from(unsafe { GetDoubleClickTime() }) / 1000.0,
             blink: (blink != 0 && blink != INFINITE).then_some(f64::from(blink) / 1000.0),
             show: here::show(),
-            pins: usual.iter().map(|u| u.path.clone()).collect(),
+            pins: recents::pins().unwrap_or_else(|| usual.iter().map(|u| u.path.clone()).collect()),
+            recent: here::recent(),
             usual,
             cloud: here::cloud(),
             var: here::var,
@@ -229,6 +235,8 @@ impl Desk {
             first: Some(first),
             home: None,
             has_drives: false,
+            files: None,
+            going_away: vec![],
             m: Moment { monday: region::first_day(), ..Moment::default() },
             acts: vec![],
             items: vec![],
@@ -300,17 +308,39 @@ impl Desk {
             None => {
                 self.home = Some(turn);
                 self.reader.leave();
+                if fresh {
+                    self.look_at_pins();
+                }
                 self.reader.drives(self.b.here.spanish);
+                self.look_at_files();
             }
         }
     }
 
-    /// Lo que hay en el inicio, si es lo que se ve. Hasta que se sabe qué unidades hay no se enseña.
+    /// Lo que hay en el inicio, si es lo que se ve. Hasta que se sabe qué unidades hay no se enseña. Los archivos, que van
+    /// al final, salen cuando llegan.
     fn fill_home(&mut self, w: &Window) {
         let Some(turn) = self.home.filter(|_| self.has_drives) else { return };
         let (names, spanish) = (self.reader.names(), self.b.here.spanish);
-        let all = self.b.home(&[], &names.folder(spanish), |ext| names.kind(ext, spanish));
+        let [stars, recent] = self.files.as_ref().map(Files::raws).unwrap_or_default();
+        let all = self.b.home(&stars, &recent, &names.folder(spanish), |ext| names.kind(ext, spanish));
         self.with(w, |b, kit| b.read(turn, Ok(all), kit));
+    }
+
+    /// Lo anclado en el explorador de Windows, y si ahí se ven los recientes. Si no se sabe qué hay anclado, sigue lo que
+    /// había.
+    fn look_at_pins(&mut self) {
+        if let Some(pins) = recents::pins() {
+            self.b.here.pins = pins;
+        }
+        self.b.here.recent = here::recent();
+    }
+
+    /// Vuelve a mirar los archivos del inicio, si es lo que se ve.
+    fn look_at_files(&self) {
+        if self.home.is_some() {
+            self.reader.files(self.b.here.spanish);
+        }
     }
 
     /// Lo que cuentan los demás, esperando como mucho `most` a que haya algo de lo que se lee.
@@ -324,6 +354,11 @@ impl Desk {
                 News::Drives(all) => {
                     self.b.set_drives(all);
                     self.has_drives = true;
+                    self.fill_home(w);
+                }
+                News::Files(mut all) => {
+                    self.going_away.iter().for_each(|(paths, stars)| all.forget(paths, *stars));
+                    self.files = Some(all);
                     self.fill_home(w);
                 }
             }
@@ -344,6 +379,7 @@ impl Desk {
                 Done::Did(id, out, why) => {
                     self.with(w, |b, kit| b.ended(id, &out, why, kit));
                     self.reader.changed();
+                    self.look_at_files();
                     // Ya está en su sitio, y si se volviera a pegar no se encontraría.
                     if self.cut.take_if(|c| c.0 == id).is_some_and(|c| c.1 == clipboard::number()) {
                         clipboard::empty(w.hwnd());
@@ -351,6 +387,12 @@ impl Desk {
                     }
                 }
                 Done::Chosen(v, folder, paths) => self.with(w, |b, kit| b.chosen(v, &folder, &paths, kit)),
+                Done::Forgot(paths, stars) => {
+                    let own = self.going_away.iter().position(|(all, of)| *all == paths && *of == stars);
+                    own.map(|i| self.going_away.remove(i));
+                    self.reader.changed();
+                    self.look_at_files();
+                }
                 Done::Failed(es, en, why) => {
                     let (text, why) = (self.b.say(es, en), why.trim());
                     let text = if why.is_empty() { text.into() } else { format!("{text}: {why}") };
@@ -371,7 +413,8 @@ impl Desk {
         loop {
             self.serve(w);
             let left = end.saturating_duration_since(Instant::now());
-            if !self.b.tab().is_stale() || left.is_zero() {
+            let has_all = !self.b.tab().is_stale() && (self.home.is_none() || self.files.is_some());
+            if has_all || left.is_zero() {
                 return;
             }
             self.hear(w, left);
@@ -384,7 +427,7 @@ impl Desk {
         let own = if self.save_at.is_none() && when != self.saved { paths::load(PREFS) } else { None };
         self.saved = when;
         self.b.here.usual = here::usual(self.b.here.spanish);
-        self.b.here.pins = self.b.here.usual.iter().map(|u| u.path.clone()).collect();
+        self.look_at_pins();
         self.m.monday = region::first_day();
         self.pictures.show_photos(here::photos());
         let show = here::show();
@@ -394,6 +437,8 @@ impl Desk {
         }
         self.reader.drives(self.b.here.spanish);
         self.reader.front();
+        self.fill_home(w);
+        self.look_at_files();
     }
 
     fn save_prefs(&mut self, now: f64) {
@@ -507,6 +552,14 @@ impl Desk {
             Ask::OpenWith(path) => self.errands.shell(Task::With(path), w.hwnd()),
             Ask::Properties(paths) => self.errands.shell(Task::Properties(paths), w.hwnd()),
             Ask::Share { paths, title } => self.errands.shell(Task::Share { paths, title }, w.hwnd()),
+            Ask::Forget { paths, stars } => {
+                if let Some(files) = &mut self.files {
+                    files.forget(&paths, stars);
+                }
+                self.fill_home(w);
+                self.going_away.push((paths.clone(), stars));
+                self.errands.shell(Task::Forget { paths, stars }, w.hwnd());
+            }
             Ask::More { folder, paths } => {
                 let at = self.opened.take().unwrap_or_else(|| below(self.focused(w)));
                 let (more, renames) = (Mods::held().shift, self.b.can(&Act::Rename));

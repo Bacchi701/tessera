@@ -37,6 +37,9 @@ pub const HINTS: usize = 8;
 const NOTE: f64 = 6.0;
 /// Los segundos sin hacer nada tras los que el cursor deja de parpadear.
 const REST: f64 = 5.0;
+/// Los archivos del inicio: en cuál de sus grupos van. Antes van las carpetas ancladas y las unidades.
+const STARS: usize = 2;
+const RECENT: usize = 3;
 /// Lo que tarda una pestaña en llegar a su sitio, en segundos.
 pub(crate) const SLIDE: f32 = 0.2;
 /// Como llama Windows a la Papelera.
@@ -109,9 +112,11 @@ pub struct Here {
     /// si parpadea, en segundos.
     pub double: f64,
     pub blink: Option<f64>,
-    /// Lo que enseña el explorador de Windows, y las carpetas que tiene ancladas.
+    /// Lo que enseña el explorador de Windows, las carpetas que tiene ancladas y si en su inicio salen los archivos
+    /// que se han usado hace poco.
     pub show: Show,
     pub pins: Vec<String>,
+    pub recent: bool,
     /// Las carpetas de la persona, y la que se guarda en la nube.
     pub usual: Vec<Usual>,
     pub cloud: Option<String>,
@@ -183,6 +188,11 @@ pub enum Ask {
     },
     /// Ver qué ocupa una carpeta.
     Weigh(String),
+    /// Quitar unos archivos de la lista de los recientes, o de la de los favoritos, que son de Windows.
+    Forget {
+        paths: Vec<String>,
+        stars: bool,
+    },
     Menu(Menu),
     /// Guardar los ajustes.
     Prefs,
@@ -591,22 +601,52 @@ impl Browse {
         all
     }
 
-    /// Lo que hay en el inicio: las carpetas ancladas, las unidades y los archivos que se han usado hace poco, que
-    /// llevan como nombre su ruta. `folder` es cómo se llama el tipo de las carpetas.
-    pub fn home(&self, recent: &[Raw], folder: &str, named: impl Fn(&str) -> (String, bool)) -> Contents {
+    /// Si en el inicio salen los archivos que se han usado hace poco.
+    pub fn has_recent(&self) -> bool {
+        self.prefs.has_recent(self.here.recent)
+    }
+
+    /// Lo que hay en el inicio: las carpetas ancladas, las unidades, los archivos favoritos y, si salen, los que se han
+    /// usado hace poco. Los archivos llevan como nombre su ruta. `folder` es cómo se llama el tipo de las carpetas.
+    pub fn home(
+        &self,
+        stars: &[Raw],
+        recent: &[Raw],
+        folder: &str,
+        named: impl Fn(&str) -> (String, bool),
+    ) -> Contents {
+        let recent = if self.has_recent() { recent } else { &[] };
         let mut d = Draft::new(folder);
         let pins = self.prefs.pins(&self.here.pins);
         let mut add = |name: &str, r| d.add(Raw { given: Some(name), ..r });
         let at = |path| Raw { name: path, folder: true, ..Raw::default() };
         pins.iter().for_each(|path| add(&self.called(&Place::Folder(path.clone())), at(path)));
         self.drives.iter().for_each(|own| add(&own.name, at(&own.path)));
-        recent.iter().for_each(|r| add(route::name(r.name), *r));
-        let part = |es, en, from| Group { title: self.say(es, en).into(), from };
-        let mut parts = vec![part("Ancladas", "Pinned", 0), part("Unidades", "Drives", pins.len())];
-        if !recent.is_empty() {
-            parts.push(part("Recientes", "Recent", pins.len() + self.drives.len()));
-        }
+        stars.iter().chain(recent).for_each(|r| add(route::name(r.name), *r));
+        // Salen todos los grupos, aunque no tengan nada: por el puesto se sabe cuál es cada uno.
+        let mut from = 0;
+        let mut part = |es, en, many| {
+            from += many;
+            Group { title: self.say(es, en).into(), from: from - many }
+        };
+        let parts = vec![
+            part("Ancladas", "Pinned", pins.len()),
+            part("Unidades", "Drives", self.drives.len()),
+            part("Favoritos", "Favorites", stars.len()),
+            part("Recientes", "Recent", recent.len()),
+        ];
         Contents { list: d.as_is(named), parts, given: vec![] }
+    }
+
+    /// Todo lo elegido son archivos favoritos, en el inicio.
+    pub(crate) fn has_stars(&self) -> bool {
+        self.is_all_of(STARS)
+    }
+
+    /// Todo lo elegido está en ese grupo del inicio.
+    fn is_all_of(&self, part: usize) -> bool {
+        let t = self.tab();
+        t.pick.all().all(|i| t.part(i) == Some(part))
     }
 
     /// Cuál de las carpetas de la persona es.
@@ -868,6 +908,7 @@ impl Browse {
             Properties(None) => many > 0 || inside,
             OpenWith => one() == Some(false),
             Share => many > 0 && !t.pick.all().any(|i| t.list.is_folder(t.shown.all[i])),
+            Forget => many > 0 && (self.is_all_of(STARS) || self.is_all_of(RECENT)),
             // En el inicio cada cosa es de un sitio: el de Windows sale para una sola.
             More => inside || many == 1,
             Console(None) | Weigh(None) => inside,
@@ -1021,6 +1062,10 @@ impl Browse {
                 self.asks.extend(path.or_else(folder).map(|folder| Ask::Console { kind: None, folder }));
             }
             Act::Weigh(path) => self.asks.extend(path.or_else(folder).map(Ask::Weigh)),
+            Act::Forget => {
+                let stars = self.has_stars();
+                self.with_picked(|paths| Ask::Forget { paths, stars }, kit);
+            }
             Act::Pin(path, on) => {
                 self.prefs.pin(&path, on, &self.here.pins);
                 self.asks.push(Ask::Prefs);
@@ -1060,6 +1105,13 @@ impl Browse {
                 }
                 self.asks.push(Ask::Prefs);
                 self.arrange(kit);
+            }
+            Act::Recent => {
+                self.prefs.turn_recent(self.here.recent);
+                self.asks.push(Ask::Prefs);
+                if here == Place::Home {
+                    self.load(false);
+                }
             }
             Act::Side => {
                 self.prefs.side ^= true;
@@ -1822,6 +1874,7 @@ pub(crate) mod tests {
             blink: Some(0.5),
             show: Show { hidden: false, guarded: false, exts: true },
             pins: vec![r"C:\Users\yo\Downloads".into(), r"C:\Users\yo\Documents".into()],
+            recent: true,
             usual: known(),
             cloud: Some(r"C:\Users\yo\OneDrive".into()),
             var: |name| (name == "USERPROFILE").then(|| r"C:\Users\yo".into()),
@@ -1840,6 +1893,7 @@ pub(crate) mod tests {
         /// Lo que hay en los discos, por su ruta, y lo que no se deja leer.
         pub files: BTreeMap<String, Thing>,
         pub broken: BTreeMap<String, Trouble>,
+        pub stars: Vec<String>,
         pub recent: Vec<String>,
         /// Las carpetas tardan en leerse: hay que llamar a [`Desk::arrive`].
         pub slow: bool,
@@ -1896,6 +1950,7 @@ pub(crate) mod tests {
                 art: &Bare,
                 files: BTreeMap::new(),
                 broken: BTreeMap::new(),
+                stars: vec![],
                 recent: vec![],
                 slow: false,
                 frozen: false,
@@ -1967,8 +2022,9 @@ pub(crate) mod tests {
 
         fn list_of(&self, place: &Place) -> Result<Contents, Trouble> {
             let Some(path) = place.path() else {
-                let recent: Vec<Raw> = self.recent.iter().map(|path| file(path)).collect();
-                return Ok(self.b.home(&recent, "Carpeta de archivos", named));
+                let [stars, recent] =
+                    [&self.stars, &self.recent].map(|l| l.iter().map(|p| file(p)).collect::<Vec<_>>());
+                return Ok(self.b.home(&stars, &recent, "Carpeta de archivos", named));
             };
             if let Some(why) = self.broken.iter().find(|b| route::is_same(b.0, path)) {
                 return Err(why.1.clone());
@@ -2058,6 +2114,12 @@ pub(crate) mod tests {
                 Ask::Files { paths, cut } => {
                     self.b.set_copied(if cut { &paths } else { &[] }, true);
                     self.clip = Some((paths, cut));
+                }
+                Ask::Forget { ref paths, stars } => {
+                    let list = if stars { &mut self.stars } else { &mut self.recent };
+                    list.retain(|p| !paths.contains(p));
+                    self.done.push(a);
+                    return self.answer();
                 }
                 Ask::Paste(to) => {
                     if let Some((paths, cut)) = self.clip.clone() {
@@ -4365,6 +4427,78 @@ pub(crate) mod tests {
         assert_eq!(d.path(), r"C:\Users\yo\Downloads");
     }
 
+    #[test]
+    fn los_archivos_recientes() {
+        let mut d = Desk::home();
+        let none = r"C:\Users\yo\Downloads C:\Users\yo\Documents C:\ D:\";
+        d.recent = all(&[r"C:\cosas\a.txt", r"C:\cosas\b.txt", r"C:\cosas\c.txt"]);
+        d.arrive();
+        let titles = |d: &Desk| d.b.tab().shown.groups.iter().map(|g| g.title.clone()).collect::<Vec<_>>();
+        assert_eq!(titles(&d), ["Ancladas", "Unidades", "Recientes"]);
+        // Se quitan de ahí, y nada más. De lo que no es uno de ellos no hay nada que quitar.
+        assert!(!d.b.can(&Act::Forget));
+        d.keys("end shift+left");
+        d.act(Act::Forget);
+        let paths = all(&[r"C:\cosas\b.txt", r"C:\cosas\c.txt"]);
+        assert_eq!(d.asks(), [Ask::Forget { paths, stars: false }]);
+        assert_eq!(d.says(), format!(r"{none} C:\cosas\a.txt*"));
+        d.key("ctrl+a");
+        assert!(!d.b.can(&Act::Forget));
+        d.go(r"C:\Users\yo");
+        d.key("home");
+        assert!(!d.b.can(&Act::Forget));
+        // Se pueden dejar de ver, y así no sale ni su título.
+        d.go("");
+        d.reads();
+        d.act(Act::Recent);
+        assert_eq!((d.asks(), d.reads(), d.says()), (vec![Ask::Prefs], all(&["inicio"]), none.into()));
+        assert_eq!(titles(&d), ["Ancladas", "Unidades"]);
+        d.act(Act::Recent);
+        assert_eq!((d.asks(), d.says()), (vec![Ask::Prefs], format!(r"{none} C:\cosas\a.txt")));
+        // Mientras no se toque, como en Windows.
+        d.b.here.recent = false;
+        d.arrive();
+        assert_eq!(d.says(), none);
+        d.act(Act::Recent);
+        assert_eq!(d.says(), format!(r"{none} C:\cosas\a.txt"));
+    }
+
+    /// Los archivos que se han puesto entre los favoritos en el explorador de Windows.
+    #[test]
+    fn los_archivos_favoritos() {
+        let mut d = Desk::home();
+        let none = r"C:\Users\yo\Downloads C:\Users\yo\Documents C:\ D:\";
+        d.stars = all(&[r"C:\cosas\z.txt", r"C:\cosas\b.txt"]);
+        d.recent = all(&[r"C:\cosas\a.txt"]);
+        d.arrive();
+        assert_eq!(d.says(), format!(r"{none} C:\cosas\z.txt C:\cosas\b.txt C:\cosas\a.txt"));
+        let titles: Vec<_> = d.b.tab().shown.groups.iter().map(|g| (g.title.as_str(), g.from)).collect();
+        assert_eq!(titles, [("Ancladas", 0), ("Unidades", 2), ("Favoritos", 4), ("Recientes", 6)]);
+        // No se quitan a la vez de una lista y de la otra.
+        d.keys("end shift+left");
+        assert!(!d.b.can(&Act::Forget));
+        d.keys("end left shift+left");
+        assert_eq!(d.b.tab().picked(), [r"C:\cosas\z.txt", r"C:\cosas\b.txt"]);
+        d.act(Act::Forget);
+        let paths = all(&[r"C:\cosas\z.txt", r"C:\cosas\b.txt"]);
+        assert_eq!((d.asks(), d.stars.len()), (vec![Ask::Forget { paths, stars: true }], 0));
+        // Los que se ponen se ven aunque no salgan los recientes.
+        d.stars = all(&[r"C:\cosas\b.txt"]);
+        d.act(Act::Recent);
+        assert_eq!(d.says(), format!(r"{none}* C:\cosas\b.txt"));
+    }
+
+    /// De lo que no hay nada no sale tampoco el título.
+    #[test]
+    fn el_inicio_sin_nada_anclado() {
+        let mut d = Desk::home();
+        for path in d.b.here.pins.clone() {
+            d.act(Act::Pin(path, false));
+        }
+        let titles: Vec<_> = d.b.tab().shown.groups.iter().map(|g| (g.title.as_str(), g.from)).collect();
+        assert_eq!((d.says().as_str(), titles), (r"C:\ D:\", vec![("Unidades", 0)]));
+    }
+
     // ---------------------------------------------------------------- pedirle cosas a Windows
 
     #[test]
@@ -4816,6 +4950,7 @@ pub(crate) mod tests {
             let mut d = Desk::with(Prefs::default(), &WORLD, &[r"C:\a", r"C:\a\c"]);
             d.put(r"C:\a\oculto.txt", Thing { bits: HIDDEN, ..Thing::default() });
             d.put(r"C:\a\raro.", Thing { odd: true, ..Thing::default() });
+            d.stars = vec![r"C:\a\ab.txt".into()];
             d.recent = vec![r"C:\a\1.txt".into(), r"C:\a\b\3.jpg".into()];
             d.moves = seed.is_multiple_of(3);
             d.arrive();

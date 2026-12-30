@@ -38,19 +38,7 @@ pub fn old(text: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::folder as leads;
-    use crate::place::{Com, Place};
-    use windows::Win32::System::Com::*;
-    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-    use windows::core::{HSTRING, Interface};
-
-    /// Uno hecho por Windows.
-    fn link(at: &str, to: &str) {
-        unsafe {
-            let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
-            l.SetPath(&HSTRING::from(to)).unwrap();
-            l.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(at), true).unwrap();
-        }
-    }
+    use crate::place::{Com, Place, link};
 
     #[test]
     fn llevan_a_donde_dice_windows() {
