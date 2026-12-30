@@ -1,6 +1,7 @@
 //! Programas externos: comandos de atajos y datos definidos en `[[source]]`.
 //! Siempre se lanzan directamente, sin `cmd` ni PowerShell de por medio.
 
+use std::cell::Cell;
 use std::ffi::{OsStr, c_void};
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
@@ -18,6 +19,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE, SetStdHandle};
 use windows::Win32::System::Threading::{GetProcessId, OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, s, w};
@@ -572,6 +574,26 @@ pub fn attend(ms: u32) -> bool {
         }
     }
     typed
+}
+
+thread_local! {
+    /// Se ha puesto delante una ventana de este proceso que no es la de [`owner`].
+    static CAME: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Se apunta las que se pongan delante. Mirando de vez en cuando con [`is_open`] se escapa la que se cierra nada más
+/// salir.
+pub fn notice() {
+    unsafe extern "system" fn came(_: HWINEVENTHOOK, _: u32, h: HWND, _: i32, _: i32, _: u32, _: u32) {
+        CAME.set(CAME.get() || win::class(h) != OWNER);
+    }
+    let (e, own) = (EVENT_SYSTEM_FOREGROUND, std::process::id());
+    let _ = unsafe { SetWinEventHook(e, e, None, Some(came), own, 0, WINEVENT_OUTOFCONTEXT) };
+}
+
+/// Ha habido alguna desde la última vez.
+pub fn has_come() -> bool {
+    CAME.take()
 }
 
 /// Este proceso enseña una ventana con su barra de título: un asistente, o algo que pregunta.

@@ -178,8 +178,8 @@ fn de_varias_carpetas(e: &Aparte) {
     key(VK_CONTROL, false);
     e.when("dos", |v| list(v, "picked") == AFTER[2..]);
 
+    let of = |h: isize| win::title(win::hwnd(h));
     let shows = |shot: &str| {
-        let of = |h: isize| win::title(win::hwnd(h));
         let h = sheet("las propiedades", |h| of(h).ends_with(" Properties"));
         until("delante", || front() == h);
         wait(500);
@@ -190,6 +190,13 @@ fn de_varias_carpetas(e: &Aparte) {
     };
     chord(&[VK_MENU, VK_RETURN]);
     shows("b-propiedades");
+    // Si se cierran nada más salir, nadie se queda esperándolas.
+    chord(&[VK_MENU, VK_RETURN]);
+    let start = Instant::now();
+    let mut all = std::iter::from_fn(|| (start.elapsed().as_secs() < 20).then(win::top_level)).flatten().map(id);
+    close(all.find(|h| visible(*h) && of(*h).ends_with(" Properties")).expect("las propiedades"));
+    is_over(e);
+    assert_eq!(e.view()["note"], Value::Null);
 
     menu_of(e, AFTER[2], "Compartir…");
     let h = sheet("compartir", |h| win::class(win::hwnd(h)) == "ApplicationFrameWindow");

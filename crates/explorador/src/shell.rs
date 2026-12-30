@@ -244,6 +244,7 @@ impl Stage {
     /// Hace algo que puede seguir en otros hilos de este proceso, contesta y espera a que acaben.
     fn leaves(&self, shows: Shows, f: impl FnOnce() -> Result<()>) -> Result<()> {
         let held = Held::new()?;
+        programs::notice();
         f()?;
         // Si tiene que salir aquí una ventana, no se contesta hasta que está.
         let mut owes = shows == Shows::Here;
@@ -254,7 +255,7 @@ impl Stage {
         // Cuándo se ha visto por última vez una ventana suya.
         let mut last = None;
         loop {
-            if programs::is_open() {
+            if programs::has_come() || programs::is_open() {
                 last = Some(Instant::now());
                 if std::mem::take(&mut owes) {
                     say(Said::Done);
