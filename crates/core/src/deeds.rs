@@ -7,7 +7,7 @@ use crate::folder::turns;
 use crate::route;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// Lo que se recuerda para deshacerlo: tantas cosas y, entre todas, tantos archivos.
 const DEEDS: usize = 50;
@@ -110,13 +110,15 @@ impl Trail {
             Job::Bin(paths) | Job::Erase(paths) => paths.as_slice(),
             _ => &[],
         };
-        let gone = gone.iter().filter(|p| !stays.contains(p)).chain(&out.gone).map(|p| (p, None));
-        let copies = matches!(job, Job::Copy { .. });
-        let moved = out.steps.iter().filter(|_| !copies).map(|(from, to)| (from, route::below(to, folder)));
-        let own = |(from, to): (&String, Option<&str>)| {
-            Some((route::key(route::below(from, folder).filter(|rest| !rest.is_empty())?), to.map(String::from)))
+        let gone = gone.iter().filter(|p| !stays.contains(p)).chain(&out.gone);
+        let steps = if matches!(job, Job::Copy { .. }) { &[] } else { out.steps.as_slice() };
+        let mut all = ends(steps);
+        gone.for_each(|p| _ = all.entry(route::key(p)).or_default());
+        let own = |(from, to): (&String, &Option<String>)| {
+            let from = route::below(from, folder).filter(|rest| !rest.is_empty())?;
+            Some((from.into(), to.as_ref().and_then(|to| route::below(to, folder)).map(String::from)))
         };
-        Self { to: gone.chain(moved).filter_map(own).collect(), brings }
+        Self { to: all.iter().filter_map(own).collect(), brings }
     }
 
     /// Todo sigue donde estaba.
@@ -126,17 +128,52 @@ impl Trail {
 
     /// Dónde está ahora uno de los de dentro, si sigue en alguna de ellas.
     pub fn of<'a>(&self, name: &'a str) -> Option<Cow<'a, str>> {
-        let key = route::key(name);
-        let ends = |text: &str| text.match_indices('\\').map(|(i, _)| i).chain([text.len()]).collect::<Vec<_>>();
-        // Lo que haya pasado con él, o si no con la carpeta más cercana que lo lleva.
-        for (end, own) in ends(&key).into_iter().zip(ends(name)).rev() {
-            if let Some(to) = self.to.get(&key[..end]) {
-                let new = format!("{}{}", to.as_ref()?, &name[own..]);
-                return new.contains('\\').then_some(new.into());
-            }
-        }
-        Some(name.into())
+        nearest(name, |key| self.to.get(key)).map_or(Some(name.into()), |new| {
+            let new = new.filter(|new| new.contains('\\'))?;
+            Some(new.into())
+        })
     }
+}
+
+/// A dónde ha ido a parar uno: lo que haya pasado con él o, si no, con la carpeta más cercana que lo lleva. `at` dice a
+/// dónde ha ido cada cosa, si es que ha ido a alguna parte.
+fn nearest<'a>(path: &str, at: impl Fn(&str) -> Option<&'a Option<String>>) -> Option<Option<String>> {
+    let key = route::key(path);
+    let ends = |text: &str| text.match_indices('\\').map(|(i, _)| i).chain([text.len()]).collect::<Vec<_>>();
+    let mut all = ends(&key).into_iter().zip(ends(path)).rev();
+    all.find_map(|(end, own)| Some(at(&key[..end])?.as_ref().map(|to| format!("{to}{}", &path[own..]))))
+}
+
+/// Dónde acaba lo que había en cada sitio, después de todos esos pasos. Uno puede ir a donde estaba otro antes.
+fn ends(steps: &[(String, String)]) -> BTreeMap<String, Option<String>> {
+    let mut all: BTreeMap<String, Option<String>> = BTreeMap::new();
+    // Se empieza por el último, y así ya se sabe qué pasa después con lo que mueve cada uno.
+    for (from, to) in steps.iter().rev().filter(|s| !s.0.is_empty()) {
+        let (key, new) = (route::key(from), route::key(to));
+        let end =
+            if to.is_empty() { None } else { nearest(to, |key| all.get(key)).unwrap_or_else(|| Some(to.clone())) };
+        // Lo de dentro que se mueve después lo hace con otra ruta.
+        let inner = all.range(format!("{new}\\")..).map(|(path, _)| path);
+        let inner: Vec<_> = inner.take_while(|path| path[..].starts_with(&new)).cloned().collect();
+        for path in inner {
+            let end = all.remove(&path).flatten();
+            all.insert(format!("{key}{}", &path[new.len()..]), end);
+        }
+        all.remove(&new);
+        all.insert(key, end);
+    }
+    all
+}
+
+/// Cuántas cosas cambian de sitio en esos pasos. Una puede hacerlo en más de uno.
+fn moved(steps: &[(String, String)]) -> usize {
+    let mut new = HashSet::new();
+    let mut is_first = |(from, to): &&(String, String)| {
+        let is_first = !new.remove(&route::key(from));
+        new.insert(route::key(to));
+        is_first
+    };
+    steps.iter().filter(|s| is_first(s)).count()
 }
 
 /// Está en la Papelera de alguna unidad.
@@ -247,7 +284,8 @@ impl Job {
             // Lo pone [`Deeds::meet`], cuando ya se sabe qué es.
             Job::Take { .. } => return String::new(),
         };
-        format!("{} {}", does[usize::from(!spanish)], these(first, self.many(), spanish))
+        let many = if let Job::Put(all) = self { moved(all) } else { self.many() };
+        format!("{} {}", does[usize::from(!spanish)], these(first, many, spanish))
     }
 }
 
@@ -537,7 +575,7 @@ impl Deed {
             let has = if out.left.len() == 1 { "ha" } else { "han" };
             return Some(say(&format!("No se {has} podido {es} {what}"), &format!("{what} could not be {en}")));
         }
-        if out.stopped && (way.is_some() || matches!(self.job, Job::Copy { .. } | Job::Move { .. })) {
+        if out.stopped && (way.is_some() || matches!(self.job, Job::Copy { .. } | Job::Move { .. } | Job::Put(_))) {
             return Some(format!("{}: {}", say("Se ha quedado a medias", "Only partly done"), self.name));
         }
         if let Some(redo) = way {
@@ -547,6 +585,8 @@ impl Deed {
         // De una carpeta que se ha juntado con otra se cuenta ella, y no lo que llevaba.
         let (many, first) = match &self.job {
             Job::Bin(_) => (out.steps.len(), out.steps.first().map(|s| &s.0)),
+            // De uno solo ya se ve.
+            Job::Put(all) if moved(all) > 1 => (moved(&out.steps), out.steps.first().map(|s| &s.0)),
             Job::Copy { paths, .. } | Job::Move { paths, .. } => {
                 let done: Vec<_> = paths.iter().filter(|p| !out.left.contains(p)).collect();
                 (done.len(), done.first().copied())
@@ -558,6 +598,8 @@ impl Deed {
         Some(match (&self.job, spanish) {
             (Job::Bin(_), true) => format!("{what} {} en la Papelera", if one { "está" } else { "están" }),
             (Job::Bin(_), false) => format!("{what} {} in the Recycle Bin", if one { "is" } else { "are" }),
+            (Job::Put(_), true) => format!("Se ha cambiado el nombre de {what}"),
+            (Job::Put(_), false) => format!("{what} {} renamed", if one { "was" } else { "were" }),
             (Job::Copy { to, .. }, true) => {
                 format!("{} {what} en {}", if one { "Se ha copiado" } else { "Se han copiado" }, folder(to))
             }
@@ -579,7 +621,6 @@ impl Deed {
 mod tests {
     use super::*;
     use crate::text::tests::Dice;
-    use std::collections::BTreeMap;
 
     fn all(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
@@ -604,8 +645,22 @@ mod tests {
         let names = [r"a\x", r"A\y\z", r"ab\x", r"b\c", r"b\c\f", r"b\cd", "a"];
         assert_eq!(of(&job, &out, &names), [r"ñu\x", r"ñu\y\z", r"ab\x", r"B\d e", r"B\d e\f", r"b\cd", "-"]);
         // Manda lo más cercano: lo que ha ido aparte no va con su carpeta.
-        let (job, out) = put(&[(r"C:\uno\a", r"C:\uno\z"), (r"C:\uno\a\b", r"C:\uno\y\b"), (r"C:\uno\a\c", "")]);
+        let (job, out) = put(&[(r"C:\uno\a\b", r"C:\uno\y\b"), (r"C:\uno\a\c", ""), (r"C:\uno\a", r"C:\uno\z")]);
         assert_eq!(of(&job, &out, &[r"a\b\c", r"a\c", r"a\c\d", r"a\d"]), [r"y\b\c", "-", "-", r"z\d"]);
+        // Es por pasos: el nombre que deja uno puede ser después de otro, y a veces se pasa por uno que no es de nadie.
+        let (job, out) = put(&[(r"C:\uno\a\y", r"C:\uno\a\z"), (r"C:\uno\a\x", r"C:\uno\a\Y")]);
+        assert_eq!(of(&job, &out, &[r"a\x\w", r"a\y", r"a\y\w"]), [r"a\Y\w", r"a\z", r"a\z\w"]);
+        let turn = [(r"C:\uno\a\x", r"C:\uno\a\t"), (r"C:\uno\a\y", r"C:\uno\a\x"), (r"C:\uno\a\t", r"C:\uno\a\y")];
+        let (job, out) = put(&turn);
+        assert_eq!(of(&job, &out, &[r"a\x", r"a\y", r"a\y\w"]), [r"a\y", r"a\x", r"a\x\w"]);
+        // Lo de dentro de una carpeta y después ella, y al revés.
+        let (job, out) = put(&[(r"C:\uno\a\x", r"C:\uno\a\y"), (r"C:\uno\a", r"C:\uno\b")]);
+        assert_eq!(of(&job, &out, &[r"a\x", r"a\x\w", r"a\z"]), [r"b\y", r"b\y\w", r"b\z"]);
+        let (job, out) = put(&[(r"C:\uno\B", r"C:\uno\a"), (r"C:\uno\a\y", r"C:\uno\a\x"), (r"C:\uno\a\w\1", "")]);
+        assert_eq!(
+            of(&job, &out, &[r"b\y", r"b\y\w", r"b\z", r"b\w\1", r"b\w\2"]),
+            [r"a\x", r"a\x\w", r"a\z", "-", r"a\w\2"]
+        );
         // Lo que sale de ella, o queda suelto en ella, ya no es de las de dentro.
         let (job, out) = put(&[(r"C:\uno\a\b", r"C:\uno\b"), (r"C:\uno\a\c", r"D:\c")]);
         assert_eq!(of(&job, &out, &[r"a\b", r"a\b\x", r"a\c", r"a\c\x", r"a\d"]), ["-", r"b\x", "-", "-", r"a\d"]);
@@ -1138,6 +1193,19 @@ mod tests {
             let say = |spanish| deed(spanish).told(None, &done(n), spanish).unwrap_or_default();
             assert_eq!((say(true).as_str(), say(false).as_str()), (es, en));
         }
+        // De varios nombres se dice cuántos, sin contar dos veces el que pasa por otro.
+        let turn = pairs(&[(r"C:\a", r"C:\t"), (r"C:\b", r"C:\A"), (r"C:\c", r"C:\d"), (r"C:\T", r"C:\b")]);
+        let job = Job::Put(turn.clone());
+        assert_eq!([job.name(true), job.name(false)], ["cambiar el nombre de 3 elementos", "rename 3 items"]);
+        let told = |steps: &[_], stopped| {
+            let out = Outcome { steps: steps.to_vec(), stopped, ..Outcome::default() };
+            [true, false].map(|es| Deed { name: job.name(es), job: job.clone() }.told(None, &out, es).unwrap())
+        };
+        assert_eq!(told(&turn, false), ["Se ha cambiado el nombre de 3 elementos", "3 items were renamed"]);
+        assert_eq!(told(&turn[1..3], false), ["Se ha cambiado el nombre de 2 elementos", "2 items were renamed"]);
+        assert_eq!(told(&turn[1..2], false), ["Se ha cambiado el nombre de «b»", "“b” was renamed"]);
+        let half = ["Se ha quedado a medias: cambiar el nombre de 3 elementos", "Only partly done: rename 3 items"];
+        assert_eq!(told(&turn[..2], true), half);
         // Lo que le cambia el orden a lo que se lee no se enseña.
         assert_eq!(Job::Bin(all(&["C:\\a\\factura\u{202E}fdp.exe"])).name(true), "borrar «facturafdp.exe»");
     }

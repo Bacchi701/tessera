@@ -73,6 +73,7 @@ pub mod photo_view;
 pub mod pick;
 pub mod policy;
 pub mod reach;
+pub mod renames;
 pub mod roll;
 pub mod route;
 pub mod rules;

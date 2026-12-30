@@ -3,7 +3,7 @@
 //! Lo que se teclea seguido se deshace palabra a palabra, y lo que se borra seguido, de una vez. No
 //! sabe de renglones ni de ventanas: a dónde va el cursor con cada tecla se lo dice quien los conoce.
 
-use crate::text::{Eol, Text};
+use crate::text::{Eol, Text, alike};
 use std::ops::Range;
 
 /// Lo que puede ocupar lo guardado para deshacer, en bytes. El último paso se guarda siempre.
@@ -277,6 +277,40 @@ impl Writer {
         self.now < self.steps.len()
     }
 
+    /// Las partes del texto con el que se empezó que han cambiado, y dónde está ahora lo que hay en su lugar.
+    pub fn changes(&self) -> Vec<(Range<usize>, Range<usize>)> {
+        // De cada paso, dónde es, cuánto había y cuánto hay.
+        let place = |s: &Step| match &s.change {
+            Change::One { at, old, new } => (*at, old.len(), new.len()),
+            Change::Many { old, new } => {
+                let (old, new) = (old.read(0..old.len()), new.read(0..new.len()));
+                let head = alike(old.chars(), new.chars());
+                let tail = alike(old[head..].chars().rev(), new[head..].chars().rev());
+                (head, old.len() - head - tail, new.len() - head - tail)
+            }
+        };
+        let steps: Vec<_> = self.steps[..self.now].iter().map(place).collect();
+        let first = steps.iter().rev().fold(self.text.len(), |long, (_, old, new)| long - new + old);
+        // Lo que sigue como estaba: dónde estaba, dónde está y cuánto es.
+        let mut same = vec![(0, 0, first)];
+        for (at, old, new) in steps {
+            let cut = |(was, now, long): (usize, usize, usize)| {
+                let from = now.max(at + old);
+                let tail = (now + long).saturating_sub(from);
+                [(was, now, at.saturating_sub(now).min(long)), (was + from - now, from - old + new, tail)]
+            };
+            same = same.into_iter().flat_map(cut).filter(|(.., long)| *long > 0).collect();
+        }
+        let (mut all, mut at) = (vec![], (0, 0));
+        for (was, now, long) in same.into_iter().chain([(first, self.text.len(), 0)]) {
+            if at != (was, now) {
+                all.push((at.0..was, at.1..now));
+            }
+            at = (was + long, now + long);
+        }
+        all
+    }
+
     /// El archivo ha cambiado, y ahora dice esto. Se puede deshacer, salvo que ocupe demasiado.
     pub fn renew(&mut self, new: Text) {
         self.eol = new.eol().unwrap_or(self.eol);
@@ -344,6 +378,89 @@ mod tests {
         w.write("!");
         assert!(!w.can_redo());
         assert_eq!(all(&w), "hola, mundo\r\n\r\n!");
+    }
+
+    /// El texto del que se partió, con lo que ha cambiado entre llaves: lo de antes y lo de ahora.
+    fn marked(first: &str, w: &Writer) -> String {
+        let (now, mut out, mut at) = (all(w), String::new(), (0, 0));
+        for (old, new) in w.changes() {
+            assert!(!old.is_empty() || !new.is_empty());
+            assert_eq!(first[at.0..old.start], now[at.1..new.start]);
+            out += &format!("{}{{{}|{}}}", &first[at.0..old.start], &first[old.clone()], &now[new.clone()]);
+            at = (old.end, new.end);
+        }
+        assert_eq!(first[at.0..], now[at.1..]);
+        out + &first[at.0..]
+    }
+
+    #[test]
+    fn que_ha_cambiado_desde_el_principio() {
+        let first = "uno dos tres";
+        let mut w = writer(first);
+        assert_eq!(marked(first, &w), first);
+        w.pick(4..7);
+        typed(&mut w, "xy");
+        assert_eq!(marked(first, &w), "uno {dos|xy} tres");
+        // En otro sitio es otro cambio.
+        w.go(11, false);
+        typed(&mut w, "!");
+        w.erase(0..1);
+        assert_eq!(marked(first, &w), "{u|}no {dos|xy} tres{|!}");
+        // Dentro de uno, o pegado a él, es el mismo.
+        w.go(4, false);
+        typed(&mut w, "zz");
+        w.go(7, false);
+        typed(&mut w, "w");
+        assert_eq!(marked(first, &w), "{u|}no {dos|xzzyw} tres{|!}");
+        w.erase(2..9);
+        assert_eq!((all(&w).as_str(), marked(first, &w).as_str()), ("notres!", "{u|}no{ dos |}tres{|!}"));
+        // Lo que se deshace ya no cuenta, y lo que se vuelve a hacer, sí.
+        w.undo();
+        assert_eq!(marked(first, &w), "{u|}no {dos|xzzyw} tres{|!}");
+        while w.undo() {}
+        assert_eq!(marked(first, &w), first);
+        while w.redo() {}
+        assert_eq!(marked(first, &w), "{u|}no{ dos |}tres{|!}");
+        // Lo añadido que se quita no deja nada, y lo quitado que se escribe otra vez es nuevo.
+        let mut w = writer("ab");
+        w.go(1, false);
+        w.write("x");
+        w.erase(1..2);
+        assert_eq!(marked("ab", &w), "ab");
+        w.erase(0..1);
+        w.write("a");
+        assert_eq!(marked("ab", &w), "{a|a}b");
+        // En varios sitios a la vez, de lo primero a lo último.
+        let mut w = writer("a b a b c");
+        w.change([0..1, 4..5], "x", 0);
+        assert_eq!(marked("a b a b c", &w), "{a b a|x b x} b c");
+        w.undo();
+        w.pick(0..2);
+        w.bring(6, false);
+        assert_eq!((all(&w).as_str(), marked("a b a b c", &w).as_str()), ("b a a b c", "{a b|b a} a b c"));
+    }
+
+    #[test]
+    fn que_ha_cambiado_al_azar() {
+        for seed in 1..200 {
+            let mut dice = Dice::new(seed);
+            let first: String = (0..dice.below(12)).map(|_| ["a", "ñ", "€", " "][dice.below(4)]).collect();
+            let mut w = writer(&first);
+            for _ in 0..12 {
+                let (a, b) = (dice.below(w.text().len() + 1), dice.below(w.text().len() + 1));
+                w.pick(a.min(b)..a.max(b));
+                match dice.below(7) {
+                    0 => _ = w.undo(),
+                    1 => _ = w.redo(),
+                    2 => w.erase(w.picked()),
+                    3 => w.put("xyz"),
+                    _ => w.write(["b", "é", " "][dice.below(3)]),
+                }
+                marked(&first, &w);
+            }
+            while w.undo() {}
+            assert_eq!(marked(&first, &w), first, "{seed}");
+        }
     }
 
     #[test]
