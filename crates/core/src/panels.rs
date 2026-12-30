@@ -179,6 +179,11 @@ impl Look {
         let background = Color { a: 255, ..self.background }.faded(cover);
         Look { background, dim: self.dim.on_glass(self.text), glass: true, ..self.clone() }
     }
+    /// El fondo, sin dejar ver nada de lo que tape: para lo que va por encima de otra cosa. Con vidrio, el
+    /// de la ventana apenas cubre.
+    pub(crate) fn solid(&self) -> Color {
+        Color { a: 255, ..self.background }
+    }
     /// El acento, para escribir con él.
     pub(crate) fn ink(&self) -> Color {
         if self.glass { self.accent.on_glass(self.text) } else { self.accent }

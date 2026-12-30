@@ -464,7 +464,7 @@ pub fn startup(all: &[Entry], note: &str, room: (f32, f32), by: f32, spanish: bo
         let strength = if e.fixed { 0.4 } else { 1.0 };
         s.rect(at, 11.0, if e.on { k.accent.faded(strength) } else { k.text.faded(0.18 * strength) });
         let knob = if e.on { at.right() - 19.0 } else { at.x + 3.0 };
-        s.rect(RectF::new(knob, at.y + 3.0, 16.0, 16.0), 8.0, if e.on { k.background } else { k.text.faded(strength) });
+        s.rect(RectF::new(knob, at.y + 3.0, 16.0, 16.0), 8.0, if e.on { k.solid() } else { k.text.faded(strength) });
     }
     let r = RectF::new(area.x, area.y + ENTRY * all.len() as f32, area.w, ENTRY - 6.0);
     pick(&mut s, &mut acts, r, 8.0, Act::Link("ms-settings:startupapps"));
@@ -489,10 +489,10 @@ pub fn startup(all: &[Entry], note: &str, room: (f32, f32), by: f32, spanish: bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panels::tests::{Mono, inside, look};
+    use crate::panels::tests::{Mono, inside, look, paints};
     use crate::table::Cell;
     use crate::tasks::Id;
-    use crate::ui::Color;
+    use crate::ui::{Color, Op};
 
     fn a_row(n: u32, depth: u8, cells: usize) -> Row {
         let id = Id { pid: n, born: 1 };
@@ -670,6 +670,19 @@ mod tests {
             inside((w, 400.0), &s);
             // Lo que es del equipo no se puede tocar.
             assert!(acts.contains(&Act::Switch(0)) && !acts.contains(&Act::Switch(1)));
+        }
+    }
+
+    /// El botón de un interruptor puesto es del color del fondo: sobre vidrio, que apenas se ve, no se
+    /// distinguiría.
+    #[test]
+    fn el_boton_de_un_interruptor_se_ve() {
+        let e = Entry { name: "Programa".into(), command: String::new(), on: true, fixed: false };
+        for k in [paints(), paints().over_glass(0.2)] {
+            let (s, _) = startup(std::slice::from_ref(&e), "", (700.0, 400.0), 0.0, true, &k);
+            let is_it = |o: &&Op| matches!(o, Op::Rect { rect, radius: 8.0, .. } if (rect.w, rect.h) == (16.0, 16.0));
+            let Some(Op::Rect { color, .. }) = s.ops.iter().find(is_it) else { panic!("{:?}", s.ops) };
+            assert_eq!(*color, paints().background);
         }
     }
 }
