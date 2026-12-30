@@ -1,11 +1,11 @@
 //! Lo que suena: cómo se llama, su carátula y sus botones.
 
 use super::{Part, Post};
-use crate::{icons, index};
+use crate::{icons, index, log};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
-use tessera_core::center::{Ask, Cover, Playing, Tell};
+use tessera_core::center::{Ask, Cover, Playing, Sleeve, Tell};
 use tessera_core::command::Media;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
@@ -24,42 +24,54 @@ use windows::core::{HSTRING, Result};
 const BIG: u64 = 32 << 20;
 
 pub struct Player {
-    post: Post,
     /// Los píxeles que mide la carátula.
     side: u32,
+    sleeve: Sleeve,
+    tap: Tap,
+}
+
+/// Por donde se sabe lo que suena.
+struct Tap {
+    post: Post,
+    /// El programa ha dicho que suena otra cosa.
+    turned: Arc<AtomicBool>,
     /// Por donde avisa Windows de que suena otro programa, y el que suena, que avisa de lo suyo. Al soltarlos se
     /// callan.
     manager: Option<Manager>,
     session: Option<Session>,
     /// Lo que distingue a ese programa, y cómo se llama: buscarlo cuesta más que todo lo demás.
     name: (HSTRING, String),
-    /// Lo que sonaba la última vez que se miró su carátula, y si desde entonces ha dicho que suena otra cosa.
-    song: Option<[String; 3]>,
-    turned: Arc<AtomicBool>,
 }
 
 impl Player {
     pub fn open(post: Post, side: u32) -> Self {
-        let turned = Arc::new(AtomicBool::new(true));
-        Self { post, side, manager: None, session: None, name: Default::default(), song: None, turned }
+        let sleeve = Sleeve::default();
+        let tap = Tap { post, turned: sleeve.turned(), manager: None, session: None, name: Default::default() };
+        Self { side, sleeve, tap }
     }
+}
 
+impl Tap {
     /// Lo que suena, o lo último que sonó, y su carátula. Ninguno si no dice qué es.
     ///
     /// Se le pregunta a Windows desde el principio cada vez. Si se reinicia el servicio que lleva la cuenta, a
-    /// quien le hubiera preguntado antes le sigue diciendo que no suena nada, sin que nada falle.
+    /// quien le hubiera preguntado antes le sigue diciendo que no suena nada, sin que nada falle. Lo de antes no se
+    /// suelta hasta que avisa lo nuevo: de lo que cambiara en medio no se enteraría nadie.
     fn read(&mut self) -> Result<Option<(Playing, Option<IRandomAccessStreamReference>)>> {
-        (self.manager, self.session) = (None, None);
         let manager = Manager::RequestAsync()?.join()?;
         let (moved, played, sung) = (self.post.clone(), self.post.clone(), self.post.clone());
         manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
             moved.stir();
             Ok(())
         }))?;
-        let session = self.manager.insert(manager).GetCurrentSession();
-        // Si no hay ninguno lo dice como si fallara.
-        let Ok(session) = session else { return Ok(None) };
-        let session = self.session.insert(session);
+        let session = match self.manager.insert(manager).GetCurrentSession() {
+            // Si no hay ninguno lo dice como si fallara, pero sin decir en qué.
+            Err(e) if e.code().is_ok() => {
+                self.session = None;
+                return Ok(None);
+            }
+            session => session?,
+        };
         session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
             played.stir();
             Ok(())
@@ -70,6 +82,7 @@ impl Player {
             sung.stir();
             Ok(())
         }))?;
+        let session = self.session.insert(session);
 
         let song = session.TryGetMediaPropertiesAsync()?.join()?;
         let title = song.Title()?.to_string_lossy();
@@ -118,19 +131,20 @@ impl Part for Player {
     const EVERY: Option<Duration> = Some(Duration::from_secs(2));
 
     fn look(&mut self, say: &mut dyn FnMut(Tell)) {
-        let (playing, picture) = self.read().ok().flatten().unzip();
-        let song = playing.as_ref().map(|p| [&p.title, &p.artist, &p.name].map(String::clone));
-        say(Tell::Playing(playing));
-        // Tarda más, y puede no llegar.
-        if self.turned.swap(false, Relaxed) || song != self.song {
-            say(Tell::Cover(picture.flatten().and_then(|p| cover(&p, self.side).ok())));
-            self.song = song;
+        let lost = self.sleeve.look(|| self.tap.read(), |p| cover(&p, self.side), say);
+        if let Some(e) = lost {
+            // Solo el número: lo que suena no se apunta en ningún sitio.
+            log::line(&format!("lo que suena: {:#010x}", e.code().0));
         }
+    }
+
+    fn again(&self) -> Option<Duration> {
+        self.sleeve.again()
     }
 
     fn does(&mut self, a: &Ask) -> Result<()> {
         let Ask::Media(what) = a else { return Ok(()) };
-        let session = self.session.as_ref().ok_or(ERROR_NOT_FOUND)?;
+        let session = self.tap.session.as_ref().ok_or(ERROR_NOT_FOUND)?;
         let done = match what {
             Media::Previous => session.TrySkipPreviousAsync(),
             Media::PlayPause => session.TryTogglePlayPauseAsync(),
