@@ -818,6 +818,7 @@ impl Program for Desk {
         let moved = self.moved;
         self.drag(w);
         let going = self.with(w, |b, kit| b.step(kit));
+        w.slides(self.b.slides());
         self.serve(w);
         let lit = self.b.is_lit(now);
         self.is_new |= going || self.going || lit != self.lit || self.due.is_some_and(|t| now >= t);

@@ -3,6 +3,7 @@
 
 use crate::center::Dial;
 use crate::command::{Command, Panel};
+use crate::geom::Rect;
 use crate::template::{Snapshot, Source, Template};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -96,6 +97,11 @@ impl RectF {
         let holds = |x: f32, y: f32| past(x, o.x, o.right()).hypot(past(y, o.y, o.bottom())) <= r;
         // Es una forma convexa: basta con que estén dentro las cuatro esquinas.
         [self.x, self.right()].iter().all(|x| [self.y, self.bottom()].iter().all(|y| holds(*x, *y)))
+    }
+    /// Los píxeles que toca, aunque sea un poco.
+    pub fn pixels(&self, scale: f32) -> Rect {
+        let (x, y) = ((self.x * scale).floor() as i32, (self.y * scale).floor() as i32);
+        Rect::new(x, y, (self.right() * scale).ceil() as i32 - x, (self.bottom() * scale).ceil() as i32 - y)
     }
     /// De este rectángulo a otro, con `t` de 0 a 1.
     pub fn mix(&self, to: &RectF, t: f32) -> Self {
@@ -260,6 +266,13 @@ impl Scroll {
         RectF::new(self.clip.right() + 3.0, self.clip.y + y, 3.0, h)
     }
 
+    /// Lo que ha subido, en píxeles. Casi siempre son enteros, y aquí se quita lo que se desvían al contarlos en
+    /// puntos: así una misma letra cae siempre igual.
+    pub fn pixels(&self, scale: f32) -> f32 {
+        let by = self.by * scale;
+        if (by - by.round()).abs() < 0.1 { by.round() } else { by }
+    }
+
     /// Dónde se ve algo de la lista, si se ve.
     pub fn seen(&self, r: &RectF) -> Option<RectF> {
         RectF::new(r.x, r.y - self.by, r.w, r.h).common(&self.clip)
@@ -341,23 +354,37 @@ pub fn extent(ops: &[Op]) -> Option<RectF> {
     seen(ops).into_iter().map(|(_, r)| r).reduce(|a, b| a.union(&b))
 }
 
-/// Zonas que hay que volver a pintar para pasar de una lista de dibujo a otra.
+/// Zonas que hay que volver a pintar para pasar de una lista de dibujo a otra. Fuera de ellas, a cada punto lo
+/// pintan las mismas operaciones y en el mismo orden.
 pub fn changed(old: &[Op], new: &[Op]) -> Vec<RectF> {
+    /// Hasta cuántas pueden entrar o salir de un mismo sitio sin que se pierda la cuenta.
+    const NEAR: usize = 32;
     // Lo que no se ve no cuenta: al mover una lista, lo que sale de ella no descuadra lo demás.
     let (old, new) = (seen(old), seen(new));
     let same = |(a, b): &(&(&Op, RectF), &(&Op, RectF))| a == b;
     let head = old.iter().zip(&new).take_while(same).count();
     let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(same).count();
-    // Con la misma cantidad, casi siempre es la misma pieza con otro aspecto.
-    let paired = old.len() == new.len();
+    let (mut old, mut new) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
     let mut zones: Vec<RectF> = vec![];
-    for list in [&old, &new] {
-        for (i, (_, place)) in list.iter().enumerate().take(list.len() - tail).skip(head) {
-            if !paired || old[i] != new[i] {
-                add_zone(&mut zones, *place);
-            }
+    let mut mark = |ops: &[(&Op, RectF)]| ops.iter().for_each(|(_, place)| add_zone(&mut zones, *place));
+    while let (Some(a), Some(b)) = (old.first(), new.first()) {
+        if a == b {
+            (old, new) = (&old[1..], &new[1..]);
+            continue;
         }
+        // Se sigue por donde antes vuelvan a coincidir. Si no se ve cerca, es la misma pieza con otro aspecto.
+        let find = |ops: &[(&Op, RectF)], op| ops.iter().take(NEAR).position(|o| o == op);
+        let (gone, come) = match (find(old, b), find(new, a)) {
+            (Some(n), m) if m.is_none_or(|m| n <= m) => (n, 0),
+            (_, Some(m)) => (0, m),
+            _ => (1, 1),
+        };
+        mark(&old[..gone]);
+        mark(&new[..come]);
+        (old, new) = (&old[gone..], &new[come..]);
     }
+    mark(old);
+    mark(new);
     zones
 }
 
@@ -372,7 +399,16 @@ pub fn add_zone(zones: &mut Vec<RectF>, mut zone: RectF) {
     }
     zones.push(zone);
     if zones.len() > MANY {
-        *zones = zones.drain(..).reduce(|a, b| a.union(&b)).into_iter().collect();
+        // Cada una cuesta por sí misma: se juntan las dos que menos hacen pintar de más.
+        let pairs = (0..zones.len()).flat_map(|b| (0..b).map(move |a| (a, b)));
+        let extra = |&(a, b): &(usize, usize)| {
+            let (a, b) = (zones[a], zones[b]);
+            a.union(&b).area() - a.area() - b.area()
+        };
+        if let Some((a, b)) = pairs.min_by(|x, y| extra(x).total_cmp(&extra(y))) {
+            let both = zones.swap_remove(b).union(&zones.swap_remove(a));
+            add_zone(zones, both);
+        }
     }
 }
 
@@ -1215,6 +1251,37 @@ mod tests {
         let many: Vec<Op> = (0..40).map(|i| r(i as f32 * 100.0, 1)).collect();
         assert!(changed(&many, &[]).len() <= 8);
         assert!(changed(&many, &[]).iter().any(|z| z.meets(&grown(3900.0))));
+        // Se juntan las que están más cerca: entre dos franjas lejanas no se pinta nada.
+        let bit = |x: f32, y: f32| Op::Rect { rect: RectF::new(x, y, 10.0, 4.0), radius: 0.0, color: Color::default() };
+        let two: Vec<Op> = [0.0, 400.0].iter().flat_map(|y| (0..9).map(|i| bit(60.0 * i as f32, *y))).collect();
+        let all: f32 = changed(&two, &[]).iter().map(RectF::area).sum();
+        assert!(all <= 2.0 * 492.0 * 6.0, "{all}");
+    }
+
+    /// El resalte va delante de lo de su renglón: al saltar de uno a otro, lo de en medio sigue igual.
+    #[test]
+    fn lo_que_entra_o_sale_no_descuadra_lo_que_lo_sigue() {
+        let rows = |lit: &[usize]| {
+            let mut s = Scene::default();
+            for i in 0..12 {
+                let y = 20.0 * i as f32;
+                if lit.contains(&i) {
+                    s.rect(RectF::new(0.0, y, 90.0, 20.0), 4.0, Color::default());
+                }
+                (0..4).for_each(|n| s.rect(RectF::new(20.0 * n as f32, y + 4.0, 12.0, 12.0), 0.0, Color::default()));
+            }
+            s.ops
+        };
+        let own = |i: usize| RectF::new(-1.0, 20.0 * i as f32 - 1.0, 92.0, 22.0);
+        assert_eq!(changed(&rows(&[1]), &rows(&[6])), [own(1), own(6)]);
+        assert_eq!(changed(&rows(&[6]), &rows(&[1])), [own(1), own(6)]);
+        assert_eq!(changed(&rows(&[1, 9]), &rows(&[4, 9])), [own(1), own(4)]);
+        assert_eq!(changed(&rows(&[]), &rows(&[2, 5, 11])), [own(2), own(5), own(11)]);
+        assert_eq!(changed(&rows(&[2, 5, 11]), &rows(&[])), [own(2), own(5), own(11)]);
+        // Un renglón que cambia de aspecto mientras otro se enciende.
+        let mut other = rows(&[8]);
+        other[13] = Op::Rect { rect: RectF::new(20.0, 64.0, 12.0, 12.0), radius: 3.0, color: Color::default() };
+        assert_eq!(changed(&rows(&[]), &other), [RectF::new(19.0, 63.0, 14.0, 14.0), own(8)]);
     }
 
     /// Una lista de la que solo se ponen los renglones que se ven: al moverla salen unos por un lado y

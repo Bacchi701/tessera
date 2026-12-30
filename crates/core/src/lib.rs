@@ -81,6 +81,7 @@ pub mod seek;
 pub mod services;
 pub mod sheet;
 pub mod shelf;
+pub mod slide;
 pub mod spell;
 pub mod spread;
 pub mod start;

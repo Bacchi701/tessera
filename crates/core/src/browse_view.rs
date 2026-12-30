@@ -1008,6 +1008,7 @@ mod tests {
     use crate::folder::HIDDEN;
     use crate::panels::tests::paints;
     use crate::panels::{SYMBOLS, symbol};
+    use crate::slide::tests::Sheet;
     use crate::ui::{Flow, Hit};
 
     const ROOMS: [(f32, f32); 6] = [MIN, (519.0, 400.0), (520.0, 900.0), (760.0, 330.0), SIZE, (1920.0, 1040.0)];
@@ -1769,6 +1770,46 @@ mod tests {
                 let fit = ((r.h / own.h).ceil() + 1.0) * (r.w / own.w).floor().max(1.0);
                 assert!(all > 8 && all as f32 <= fit, "{all} con {view:?}: caben {fit}");
                 assert!(s.ops.len() < 80 + 12 * all, "{} para {all}", s.ops.len());
+            }
+        }
+    }
+
+    /// Con la rueda, lo que ya se veía no se vuelve a pintar: solo lo que asoma y, si lo hay, el aviso, que está
+    /// encima y no corre.
+    #[test]
+    fn al_correr_la_lista_solo_se_pinta_lo_que_asoma() {
+        let (rows, icons) = (Some(View::Rows), Some(View::Icons(48)));
+        for (scale, view, says) in
+            [(1.0, rows, false), (1.25, rows, true), (1.5, icons, false), (1.25, None, false), (2.0, icons, true)]
+        {
+            let mut d = full();
+            (d.scale, d.room, d.moves) = (scale, (560.0, 330.0), true);
+            (0..300).for_each(|i| _ = d.files.insert(format!(r"{TREE}\carta {i}.txt"), Thing::default()));
+            d.recent = (0..40).map(|i| format!(r"{TREE}\carta {i}.txt")).collect();
+            d.arrive();
+            d.act(view.map_or(Act::To(Place::Home), Act::View));
+            d.wait(1.0);
+            if says {
+                d.b.tell("Está en la Papelera".into(), Some(("Deshacer", Act::Undo)), d.now);
+            }
+            let over = d.find(&Act::Hush).map_or(0.0, |r| 2.0 * r.inset(-8.0).area());
+            assert_eq!(over > 0.0, says);
+            let r = whole(&d).list;
+            let mut s = Sheet::new(((d.room.0 * scale) as i32, (d.room.1 * scale) as i32), scale);
+            s.show(d.draw().0.ops, "al empezar");
+            for turns in [-3.0, 1.0] {
+                d.b.wheel(turns, 3.0, false, (r.x + 50.0, r.y + 50.0), &d.kit());
+                let mut goes_on = true;
+                while goes_on {
+                    let was = d.b.tab().roll.at(d.now, scale);
+                    d.now += 0.03;
+                    goes_on = d.step();
+                    let far = d.b.tab().roll.at(d.now, scale) - was;
+                    let what = format!("{view:?} a {scale}, de {was} a {}", was + far);
+                    s.show(d.draw().0.ops, &what);
+                    let (most, painted) = ((far.abs() + 16.0) * (r.w + 20.0) + over, s.painted as f32 / scale / scale);
+                    assert!(painted <= if far == 0.0 { 0.0 } else { most }, "{what}: {painted} y no {most}");
+                }
             }
         }
     }

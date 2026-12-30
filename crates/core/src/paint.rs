@@ -116,7 +116,7 @@ pub fn paint(on: &mut Paper, ops: &[Op], scale: f32, zone: Rect, from: &dyn Sour
         if let Op::Scroll(list) = op {
             b.by = 0.0;
             b.clip = list.map_or(zone, |s| b.cut(&s.clip, zone));
-            b.by = list.map_or(0.0, |s| s.by * scale);
+            b.by = list.map_or(0.0, |s| s.pixels(scale));
         } else if b.clip.w > 0 {
             b.op(op, from);
         }
@@ -694,7 +694,7 @@ fn spread(row: &mut [Dot], ink: Dot) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ui::{Align, Scroll};
 
@@ -702,7 +702,7 @@ mod tests {
     const HALF: Color = Color { r: 200, g: 100, b: 50, a: 128 };
 
     /// Letras de mentira: cada una es una caja de 6 x 8, y la primera imagen, un tablero.
-    struct Toys;
+    pub struct Toys;
 
     impl Source for Toys {
         fn image(&self, id: u64) -> Option<Rc<Pixels>> {

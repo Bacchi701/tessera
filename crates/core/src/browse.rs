@@ -1283,6 +1283,11 @@ impl Browse {
         self.strip.set(&all, self.tab().id, p.strip.w, kit.now, kit.seconds(SLIDE));
     }
 
+    /// Corre la lista o el panel de al lado.
+    pub fn slides(&self) -> bool {
+        self.tab().roll.slides() || self.side_roll.slides()
+    }
+
     /// Lo que se mueve en un cuadro. Devuelve si aún queda.
     pub fn step(&mut self, kit: &Kit) -> bool {
         self.go_back(kit.now);

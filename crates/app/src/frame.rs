@@ -332,6 +332,8 @@ pub struct Window {
     scroll: Track,
     /// Lo subida que estaba la lista cuando se dibujó.
     drawn_at: f32,
+    /// Corre alguna de las que mueve el programa.
+    slides: bool,
     /// Dónde está lo último que se quiso enseñar, para el menú del teclado.
     focus: Option<RectF>,
     /// Falta mover la lista hasta ello: se hace con el dibujo que ya lo tiene.
@@ -374,6 +376,21 @@ impl Window {
     /// Hay que volver a dibujar.
     pub fn refresh(&mut self) {
         self.stale = true;
+    }
+
+    /// Si corre alguna de las listas que mueve el programa. Mientras, lo que pasa por debajo del puntero no se
+    /// enciende.
+    pub fn slides(&mut self, on: bool) {
+        if std::mem::replace(&mut self.slides, on) != on {
+            self.run(self.now());
+        }
+    }
+
+    /// Pone la lista por donde va, y dice por dónde.
+    fn run(&mut self, now: f64) -> f32 {
+        let by = self.scroll.at(now);
+        self.surface.scroll(by, self.slides || self.scroll.moves(now), now);
+        by
     }
 
     /// Mueve la lista lo justo para que se vea una zona de ella.
@@ -763,8 +780,7 @@ impl Window {
     /// justo después.
     fn step(&mut self) {
         let now = self.now();
-        let by = self.scroll.at(now);
-        self.surface.scroll(by, self.scroll.moves(now), now);
+        let by = self.run(now);
         // Lo que asoma necesita sus iconos.
         let half = self.list().map_or(f32::MAX, |s| s.clip.h / 3.0);
         if (by - self.drawn_at).abs() > half || (by != self.drawn_at && !self.scroll.moves(now)) {
@@ -1844,6 +1860,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             stamp,
             scroll: Track::new(0.0),
             drawn_at: 0.0,
+            slides: false,
             focus: None,
             unseen: false,
             menu: vec![],

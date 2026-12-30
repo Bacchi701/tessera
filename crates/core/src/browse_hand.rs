@@ -946,6 +946,23 @@ mod tests {
         }
     }
 
+    /// Mientras corre una lista no se enciende lo que pasa por debajo del puntero.
+    #[test]
+    fn si_corre_alguna_lista() {
+        let mut d = many(60);
+        (d.moves, d.room.1) = (true, 320.0);
+        d.step();
+        let p = parts(&d.b, &d.kit());
+        assert!(!d.b.slides());
+        for r in [p.list, p.side] {
+            d.b.wheel(-1.0, 3.0, false, (r.x + r.w / 2.0, r.y + r.h / 2.0), &d.kit());
+            d.now += 0.01;
+            assert!(d.step() && d.b.slides(), "{r:?}");
+            d.wait(1.0);
+            assert!(!d.step() && !d.b.slides(), "{r:?}");
+        }
+    }
+
     /// Un nombre que no vale se deja, y no se queda en un sitio en el que ya no se ve.
     #[test]
     fn la_rueda_con_un_nombre_a_medias() {
