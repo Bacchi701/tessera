@@ -32,7 +32,7 @@ pub(crate) enum Late {
     /// Se ha encontrado algo.
     Found(u64, Listing, Stage),
     /// Ha acabado un encargo.
-    Done(Job, Outcome),
+    Done(u64, Job, Outcome),
 }
 
 impl Browse {
@@ -107,15 +107,15 @@ impl Browse {
     }
 
     /// Lo que ha hecho un encargo, en lo que se ha encontrado en las carpetas de dentro.
-    pub(crate) fn trace(&mut self, job: &Job, out: &Outcome, kit: &Kit) {
+    pub(crate) fn trace(&mut self, id: u64, job: &Job, out: &Outcome, kit: &Kit) {
         if self.is_held() {
-            return self.late.push(Late::Done(job.clone(), out.clone()));
+            return self.late.push(Late::Done(id, job.clone(), out.clone()));
         }
         let sight = self.sight(kit);
         for t in &mut self.tabs {
             t.follow(|folder| Trail::new(folder, job, out), &sight, kit.now);
         }
-        self.rename_deep(job, out);
+        self.rename_deep(id, job, out);
         self.arrived(kit);
     }
 
@@ -124,7 +124,7 @@ impl Browse {
         for late in std::mem::take(&mut self.late) {
             match late {
                 Late::Found(turn, got, stage) => self.found(turn, got, stage, kit),
-                Late::Done(job, out) => self.trace(&job, &out, kit),
+                Late::Done(id, job, out) => self.trace(id, &job, &out, kit),
             }
         }
         if let Some((turn, got)) = self.held.take() {
@@ -477,7 +477,7 @@ mod tests {
         d.slow = true;
         d.finish();
         assert_eq!((d.says(), d.b.label(1)), (r"nota.txt [dos\nota5.txt*] dos\tres\notas".into(), "nota5.txt"));
-        assert_eq!((d.hunts(), d.b.renamed.len(), d.note()), (vec![], 0, ""));
+        assert_eq!((d.hunts(), d.b.tab().renamed.len(), d.note()), (vec![], 0, ""));
         d.slow = false;
         d.key("ctrl+z");
         d.finish();
@@ -512,7 +512,7 @@ mod tests {
         call(&mut d, "f2", "pan");
         d.refuse(No::There);
         let list = r"dos nota.txt dos\nota2.txt dos\otra [dos\tres\nota2.txt*]";
-        assert_eq!((d.says().as_str(), d.b.label(4), d.b.renamed.len()), (list, "nota2.txt", 0));
+        assert_eq!((d.says().as_str(), d.b.label(4), d.b.tab().renamed.len()), (list, "nota2.txt", 0));
         assert_eq!(d.note(), taken("pan"));
         d.b.note = None;
         call(&mut d, "f2 ctrl+a", "con");
@@ -537,7 +537,7 @@ mod tests {
         d.write("nuevo");
         d.finish();
         assert_eq!((d.b.label(1), d.b.path(1).unwrap()), ("nota4.txt", r"C:\uno\mas\nota4.txt".into()));
-        assert_eq!((d.field(Field::Name), d.b.renamed.len()), ("nuevo".into(), 1));
+        assert_eq!((d.field(Field::Name), d.b.tab().renamed.len()), ("nuevo".into(), 1));
         d.asks();
         d.key("enter");
         assert_eq!(d.asks(), [renamed(r"C:\uno\mas\tres\notas", "nuevo")]);
@@ -546,7 +546,7 @@ mod tests {
         assert_eq!((d.b.label(1), d.b.path(1).unwrap()), ("nota2.txt", r"C:\uno\mas\nota2.txt".into()));
         d.finish();
         assert_eq!((d.says(), d.hunts()), (r"nota.txt mas\nota2.txt mas\otra [mas\tres\nuevo*]".into(), vec![]));
-        assert_eq!(d.b.renamed.len(), 0);
+        assert_eq!(d.b.tab().renamed.len(), 0);
         // Si se borra, se deja de escribir.
         d.key("f2");
         d.b.throw(all(&[r"C:\uno\mas\tres"]), false, d.now);

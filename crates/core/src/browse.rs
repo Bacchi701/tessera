@@ -6,7 +6,7 @@ use crate::album::{Disk, What};
 use crate::browse_drag::{Landed, Over};
 use crate::browse_hand::{Grip, Taps};
 use crate::browse_menu::{self, Act, Field, Menu, Verb};
-use crate::browse_name::{Naming, Renamed};
+use crate::browse_name::Naming;
 use crate::browse_prefs::{Known, Prefs, Usual, zoom};
 use crate::browse_seek::{Hunt, Late, Search};
 use crate::browse_view::{self, Parts};
@@ -293,8 +293,6 @@ pub struct Browse {
     pub(crate) note: Option<Note>,
     /// Lo que se acaba de crear: en cuanto esté, se le cambia el nombre.
     pub(crate) born: Option<String>,
-    /// Los nombres que se han cambiado y aún no se han vuelto a leer.
-    pub(crate) renamed: Vec<Renamed>,
     /// Lo que se está buscando en las carpetas de dentro.
     pub(crate) hunt: Option<Hunt>,
     /// Lo que se ha leído mientras el ratón tenía algo cogido o llevaba algo, y lo demás que ha pasado.
@@ -428,7 +426,6 @@ impl Browse {
             names: HashMap::new(),
             note: None,
             born: None,
-            renamed: vec![],
             hunt: None,
             held: None,
             late: vec![],
@@ -533,13 +530,12 @@ impl Browse {
 
     /// El que se lee de uno.
     pub(crate) fn label(&self, i: usize) -> &str {
-        let (n, show, list) = (self.tab().shown.all[i], self.show(), &self.tab().list);
-        match self.new_name(i) {
-            Some(new) => {
-                let new = route::last(new);
-                if list.hides(n, show) { &new[..route::stem(new)] } else { new }
-            }
-            None => list.label(n, show),
+        let (n, show, t) = (self.tab().shown.all[i], self.show(), self.tab());
+        let next = self.naming.as_ref().and_then(|own| own.next(t.name(i)));
+        match next.or_else(|| self.new_name(i).map(route::last)) {
+            Some(new) if t.list.hides(n, show) => &new[..route::stem(new)],
+            Some(new) => new,
+            None => t.list.label(n, show),
         }
     }
 
@@ -764,7 +760,7 @@ impl Browse {
     /// Lo que se ha leído, o por qué no se ha podido.
     pub fn read(&mut self, turn: u64, got: Result<Contents, Trouble>, kit: &Kit) {
         let Some(i) = self.tabs.iter().position(|t| t.turn == turn) else { return };
-        if i == self.at && self.is_held() {
+        if i == self.at && (self.is_held() || self.tab().is_tangled()) {
             return self.held = Some((turn, got));
         }
         if let Ok(got) = &got {
@@ -1326,7 +1322,7 @@ impl Browse {
             match field {
                 Field::Address => self.guess(),
                 Field::Seek => self.sift(kit),
-                Field::Name => {}
+                Field::Name => _ = self.naming.as_mut().map(Naming::spread),
             }
         }
     }
@@ -4899,7 +4895,7 @@ pub(crate) mod tests {
             let b = &self.d.b;
             assert_eq!(b.due(self.d.now), None);
             let t = b.tab();
-            assert!(b.works.is_empty() && !b.renamed.iter().any(|r| r.tab == t.id || r.work.is_some()));
+            assert!(b.works.is_empty() && t.renamed.is_empty());
             assert!(!self.landed.iter().any(|n| b.is_landing(*n)));
             assert!(!t.is_stale(), "{:?} y se ve {:?}", t.place, t.source());
             let Some(path) = t.place.path() else { return };

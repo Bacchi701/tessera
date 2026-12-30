@@ -189,6 +189,16 @@ struct Stay {
     filter: String,
 }
 
+/// Un nombre que se ha cambiado, mientras no se vuelva a leer la carpeta.
+pub(crate) struct Renamed {
+    /// El que tiene ya, o va a tener. De uno de las carpetas de dentro, por dónde se va hasta él.
+    pub new: String,
+    /// Su ruta al pedirlo, qué encargo se lo pone y si ha acabado.
+    pub from: String,
+    pub id: Option<u64>,
+    pub is_done: bool,
+}
+
 /// Un sitio al que se está yendo.
 #[derive(Clone, Debug)]
 struct Coming {
@@ -219,9 +229,13 @@ pub struct Tab {
     /// Lo que se está buscando o se ha buscado en las carpetas de dentro.
     deep: Option<Deep>,
     kept: Option<Kept>,
-    /// Los que hay que elegir en cuanto estén todos o, con `any`, los que haya en lo próximo que se lea.
+    /// Los que hay que elegir en cuanto estén todos o, con `any`, los que haya en lo próximo que se lea. El borde va al
+    /// primero de los que se ven, salvo que se diga a cuál.
     wants: Vec<String>,
     any: bool,
+    led: bool,
+    /// Los nombres que se han cambiado, por el que llevan en la lista.
+    pub(crate) renamed: HashMap<String, Renamed>,
     /// Las veces que se ha elegido algo, o que se ha dicho lo que hay que elegir.
     pub picks: u64,
     back: Vec<Stay>,
@@ -257,6 +271,8 @@ impl Tab {
             kept: None,
             wants: vec![],
             any: false,
+            led: false,
+            renamed: HashMap::new(),
             picks: 0,
             back: vec![],
             on: vec![],
@@ -349,6 +365,7 @@ impl Tab {
         let stay = self.stay();
         self.arrive(stay, self.form, now, false);
         (self.seen, self.kept) = (None, None);
+        self.renamed.clear();
         self.fill(Contents::default(), Shown::default());
     }
 
@@ -364,6 +381,14 @@ impl Tab {
     /// Lo que se ve no es de donde se está: aún se está leyendo.
     pub fn is_stale(&self) -> bool {
         self.coming.is_some()
+    }
+
+    /// Se están cambiando nombres, y alguno se queda con el de otro: en lo que se lea a la mitad no se sabría quién es
+    /// quién.
+    pub(crate) fn is_tangled(&self) -> bool {
+        let is_other = |(name, r): (&String, &Renamed)| !r.is_done && r.new != *name;
+        !self.is_stale()
+            && self.renamed.iter().any(|(name, r)| is_other((name, r)) && self.renamed.contains_key(&r.new))
     }
 
     /// De dónde es lo que se ve.
@@ -669,16 +694,28 @@ impl Tab {
     /// Los de las carpetas de dentro, cuando se encuentren.
     pub fn expect(&mut self, names: Vec<String>) {
         self.any = !names.iter().any(|name| is_deep(name));
-        self.wants = names;
+        (self.wants, self.led) = (names, false);
+    }
+
+    /// Lo mismo, y el borde es para el primero que haya de estos.
+    pub fn expect_led(&mut self, names: Vec<String>) {
+        self.expect(names);
+        self.led = true;
     }
 
     /// Elige estos en cuanto estén todos, y los enseña.
     pub fn want(&mut self, names: Vec<String>, now: f64) {
-        (self.wants, self.any) = (names, false);
-        self.picks += 1;
+        self.follow_names(names);
         if self.coming.is_none() {
             self.meet(now);
         }
+    }
+
+    /// Lo elegido se va a llamar así: en cuanto se lea, sigue elegido. En la lista de ahora esos nombres pueden ser de
+    /// otros.
+    pub fn follow_names(&mut self, names: Vec<String>) {
+        (self.wants, self.any) = (names, false);
+        self.picks += 1;
     }
 
     fn meet(&mut self, now: f64) {
@@ -689,7 +726,7 @@ impl Tab {
             return;
         }
         let mut all: Vec<usize> = found.into_iter().flatten().collect();
-        if self.any {
+        if self.any && !self.led {
             // Vienen en cualquier orden.
             all.sort_unstable();
         }

@@ -3,7 +3,7 @@
 
 use crate::browse::{Ask, Browse, Kit};
 use crate::browse_menu::Act;
-use crate::deeds::{Ended, Job, Outcome};
+use crate::deeds::{Ended, Job, Outcome, ends, nearest};
 use crate::route;
 use std::collections::HashSet;
 
@@ -26,6 +26,8 @@ pub(crate) struct Work {
     /// Lo que se lleva de donde está, y lo que crea.
     away: HashSet<String>,
     makes: Option<String>,
+    /// Los que cambian de nombre, y los elegidos con ellos: dónde estaban. El primero es el que se ha escrito.
+    pub names: Vec<String>,
     /// Si es de algo que se ha soltado, el número que se le ha dado.
     pub land: Option<u64>,
 }
@@ -41,7 +43,8 @@ impl Browse {
 
     fn run(&mut self, id: u64, job: Job) {
         let t = self.tab();
-        let mut work = Work { id, tab: t.id, picks: t.picks, away: HashSet::new(), makes: None, land: None };
+        let (away, names) = (HashSet::new(), vec![]);
+        let mut work = Work { id, tab: t.id, picks: t.picks, away, makes: None, names, land: None };
         match &job {
             Job::Bin(paths) | Job::Erase(paths) | Job::Move { paths, .. } => {
                 work.away = paths.iter().map(|p| route::key(p)).collect();
@@ -115,8 +118,8 @@ impl Browse {
         let Some(Ended { deed, way, is_kept }) = self.deeds.end(id, out) else { return };
         // Lo que se haya leído antes ya no vale.
         self.held = None;
-        if let Job::Put(all) = &deed.job {
-            self.names_put(id, all, out);
+        if let Job::Put(_) = &deed.job {
+            self.names_put(id, out);
         }
         if let Some(i) = self.works.iter().position(|w| w.id == id) {
             let w = self.works.remove(i);
@@ -128,15 +131,21 @@ impl Browse {
             // Si entretanto no se ha elegido otra cosa, queda elegido lo que haya dejado.
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == w.tab && t.picks == w.picks) {
                 let folder = t.place.path().unwrap_or_default();
-                let mut names = out.landed(folder);
+                let ends = ends(&out.steps);
+                let now = |path: &String| nearest(path, |key| ends.get(key)).unwrap_or_else(|| Some(path.clone()));
+                let own = |path: String| route::below(&path, folder).map(String::from);
+                let mut names: Vec<_> = w.names.iter().filter_map(now).filter_map(own).collect();
+                if names.is_empty() {
+                    names = out.landed(folder);
+                }
                 if let (Job::Put(_), true) = (&deed.job, names.is_empty()) {
-                    // Lo que se ha cambiado, o ha vuelto a donde estaba, en las carpetas de dentro.
+                    // Lo que ha vuelto a donde estaba en las carpetas de dentro.
                     names.extend(out.steps.iter().filter_map(|s| Some(route::below(&s.1, folder)?.into())));
                 }
-                t.expect(names);
+                if w.names.is_empty() { t.expect(names) } else { t.expect_led(names) }
             }
         }
-        self.trace(&deed.job, out, kit);
+        self.trace(id, &deed.job, out, kit);
         // Un botón de antes haría ahora otra cosa.
         let was = self.note.as_ref().and_then(|n| n.act.as_ref()).map(|a| a.1.clone());
         if let Some(a @ (Act::Undo | Act::Redo)) = was
@@ -493,7 +502,7 @@ mod tests {
         assert_eq!((labels(&d), d.says().as_str()), (all(&["0", "z", "b"]), "0 [a*] b"));
         d.finish();
         assert_eq!((labels(&d), d.says().as_str()), (all(&["0", "b", "z"]), "0 b [z*]"));
-        assert!(d.b.renamed.is_empty() && d.b.works.is_empty());
+        assert!(d.b.tab().renamed.is_empty() && d.b.works.is_empty());
         // Si lo ha hecho y aún no lo ha dicho, el que sale ahora con el nombre de antes es otro.
         call(&mut d, "home", "y");
         d.take(r"C:\uno\0");

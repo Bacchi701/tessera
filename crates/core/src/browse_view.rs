@@ -197,7 +197,7 @@ pub(crate) fn name_place(b: &Browse, i: usize, p: &Parts, kit: &Kit) -> RectF {
 
 /// Dónde se cambia un nombre, contando desde el principio de la lista.
 pub(crate) fn name_spot(b: &Browse, p: &Parts) -> Option<RectF> {
-    let c = cell(b, b.find(&b.naming.as_ref()?.name)?, columns(b, p)[0].1.w);
+    let c = cell(b, b.find(b.naming.as_ref()?.name())?, columns(b, p)[0].1.w);
     if b.tab().form.view == View::Rows {
         return Some(c.name);
     }
@@ -582,7 +582,7 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
         v.symbol(RectF::new(x, y, 14.0, high), "cloud", 11.0, dim);
         name.w -= if t.form.view == View::Rows { 20.0 } else { 0.0 };
     }
-    let is_named = b.naming.as_ref().is_some_and(|own| own.name == t.name(i));
+    let is_named = b.naming.as_ref().is_some_and(|own| own.name() == t.name(i));
     let label = if is_named { "" } else { b.label(i) };
     if is_home {
         return card(v, b, i, c, label);

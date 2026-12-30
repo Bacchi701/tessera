@@ -137,7 +137,7 @@ impl Trail {
 
 /// A dónde ha ido a parar uno: lo que haya pasado con él o, si no, con la carpeta más cercana que lo lleva. `at` dice a
 /// dónde ha ido cada cosa, si es que ha ido a alguna parte.
-fn nearest<'a>(path: &str, at: impl Fn(&str) -> Option<&'a Option<String>>) -> Option<Option<String>> {
+pub(crate) fn nearest<'a>(path: &str, at: impl Fn(&str) -> Option<&'a Option<String>>) -> Option<Option<String>> {
     let key = route::key(path);
     let ends = |text: &str| text.match_indices('\\').map(|(i, _)| i).chain([text.len()]).collect::<Vec<_>>();
     let mut all = ends(&key).into_iter().zip(ends(path)).rev();
@@ -145,7 +145,7 @@ fn nearest<'a>(path: &str, at: impl Fn(&str) -> Option<&'a Option<String>>) -> O
 }
 
 /// Dónde acaba lo que había en cada sitio, después de todos esos pasos. Uno puede ir a donde estaba otro antes.
-fn ends(steps: &[(String, String)]) -> BTreeMap<String, Option<String>> {
+pub(crate) fn ends(steps: &[(String, String)]) -> BTreeMap<String, Option<String>> {
     let mut all: BTreeMap<String, Option<String>> = BTreeMap::new();
     // Se empieza por el último, y así ya se sabe qué pasa después con lo que mueve cada uno.
     for (from, to) in steps.iter().rev().filter(|s| !s.0.is_empty()) {
