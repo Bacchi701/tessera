@@ -7,6 +7,7 @@ use crate::browse_drag::{Landed, Over};
 use crate::browse_hand::{Grip, Taps};
 use crate::browse_menu::{self, Act, App, Field, Fresh, Menu, Verb};
 use crate::browse_name::Naming;
+use crate::browse_peek::{Glance, Peek};
 use crate::browse_prefs::{Known, Prefs, Usual, zoom};
 use crate::browse_seek::{Hunt, Late, Search};
 use crate::browse_view::{self, Parts};
@@ -150,6 +151,9 @@ pub enum Ask {
     /// Buscar en las carpetas que hay dentro de una y contar lo que se vaya encontrando, con [`Browse::found`]. Lo que
     /// se estuviera buscando antes ya no hace falta, y puede que ahora nada.
     Search(Option<Search>),
+    /// Mirar qué hay dentro de algo, para [`Browse::peeked`]. Lo que se estuviera mirando antes ya no hace falta, y puede
+    /// que ahora nada.
+    Peek(Option<Glance>),
     /// Abrir archivos con su programa, con otro o preguntando con cuál.
     Open(Vec<String>),
     OpenWith(Vec<String>, Option<App>),
@@ -299,6 +303,8 @@ pub struct Browse {
     pub(crate) born: Option<String>,
     /// Lo que se está buscando en las carpetas de dentro.
     pub(crate) hunt: Option<Hunt>,
+    /// La vista rápida, si está abierta.
+    pub(crate) peek: Option<Peek>,
     /// Lo que se ha leído mientras el ratón tenía algo cogido o llevaba algo, y lo demás que ha pasado.
     pub(crate) held: Option<(u64, Result<Contents, Trouble>)>,
     pub(crate) late: Vec<Late>,
@@ -319,20 +325,20 @@ fn motion(vk: u16, ctrl: bool) -> Option<Move> {
 }
 
 const BACK: u16 = 0x08;
-const TAB: u16 = 0x09;
+pub(crate) const TAB: u16 = 0x09;
 const ENTER: u16 = 0x0D;
-const ESC: u16 = 0x1B;
+pub(crate) const ESC: u16 = 0x1B;
 const SPACE: u16 = 0x20;
-const PAGE_UP: u16 = 0x21;
-const PAGE_DOWN: u16 = 0x22;
-const END: u16 = 0x23;
-const HOME: u16 = 0x24;
-const LEFT: u16 = 0x25;
-const UP: u16 = 0x26;
-const RIGHT: u16 = 0x27;
-const DOWN: u16 = 0x28;
+pub(crate) const PAGE_UP: u16 = 0x21;
+pub(crate) const PAGE_DOWN: u16 = 0x22;
+pub(crate) const END: u16 = 0x23;
+pub(crate) const HOME: u16 = 0x24;
+pub(crate) const LEFT: u16 = 0x25;
+pub(crate) const UP: u16 = 0x26;
+pub(crate) const RIGHT: u16 = 0x27;
+pub(crate) const DOWN: u16 = 0x28;
 const DELETE: u16 = 0x2E;
-const F6: u16 = 0x75;
+pub(crate) const F6: u16 = 0x75;
 
 /// Lo que hay escrito en un campo.
 pub(crate) fn said(pad: &Pad) -> String {
@@ -391,6 +397,7 @@ fn is_of_files(a: &Act) -> bool {
             | Properties(None)
             | OpenWith(_)
             | More
+            | Peek
             | All
             | Unpick
             | Invert
@@ -433,6 +440,7 @@ impl Browse {
             note: None,
             born: None,
             hunt: None,
+            peek: None,
             held: None,
             late: vec![],
             awake: now,
@@ -563,7 +571,7 @@ impl Browse {
 
     /// Las rutas de lo elegido.
     fn picked(&self) -> Vec<String> {
-        self.tab().pick.all().filter_map(|i| self.path(i)).collect()
+        self.these().filter_map(|i| self.path(i)).collect()
     }
 
     /// Los sitios del panel de al lado.
@@ -637,8 +645,7 @@ impl Browse {
 
     /// Todo lo elegido está en ese grupo del inicio.
     fn is_all_of(&self, part: usize) -> bool {
-        let t = self.tab();
-        t.pick.all().all(|i| t.part(i) == Some(part))
+        self.these().all(|i| self.tab().part(i) == Some(part))
     }
 
     /// Cuál de las carpetas de la persona es.
@@ -675,6 +682,7 @@ impl Browse {
     pub fn open(&mut self, place: Place, names: Vec<String>, kit: &Kit) {
         self.leave(kit);
         self.let_go(kit);
+        self.shut_peek();
         match self.tabs.iter().position(|t| t.place.is(&place)) {
             Some(i) => self.turn_to(i, kit),
             None => {
@@ -865,8 +873,9 @@ impl Browse {
         let t = self.tab();
         let is_folder = t.source().path().is_some();
         let inside = is_folder && is_ready && t.trouble.is_none();
-        let many = if is_ready { t.pick.many() } else { 0 };
-        let one = || t.pick.all().next().filter(|_| many == 1).map(|i| t.list.is_folder(t.shown.all[i]));
+        let many = if is_ready { self.many() } else { 0 };
+        let is_folder_at = |i: usize| t.list.is_folder(t.shown.all[i]);
+        let one = || self.these().next().filter(|_| many == 1).map(is_folder_at);
         match a {
             Back => t.can(false),
             Forth => t.can(true),
@@ -876,7 +885,7 @@ impl Browse {
             CloseAfter(id) => self.tabs.last().is_some_and(|t| t.id != *id),
             Open | OpenBeside | OpenApart | CopyPaths => many > 0,
             // Una unidad entera no se copia de aquí a otro sitio. Solo las hay en el inicio, con toda su ruta.
-            Copy => many > 0 && (is_folder || !t.pick.all().any(|i| route::is_root(t.name(i)))),
+            Copy => many > 0 && (is_folder || !self.these().any(|i| route::is_root(t.name(i)))),
             Cut | Rename | Bin | Erase => inside && many > 0,
             Folder | Text | Fresh(_) => inside,
             Paste => inside && self.pastes,
@@ -884,11 +893,13 @@ impl Browse {
             Undo | Redo => self.deeds.has(*a == Redo),
             Properties(None) => many > 0 || inside,
             OpenWith(None) => one() == Some(false),
-            Share | OpenWith(_) => many > 0 && !t.pick.all().any(|i| t.list.is_folder(t.shown.all[i])),
+            Share | OpenWith(_) => many > 0 && !self.these().any(is_folder_at),
             Forget => many > 0 && (self.is_all_of(STARS) || self.is_all_of(RECENT)),
             // En el inicio cada cosa es de un sitio: el de Windows sale para una sola.
             More => inside || many == 1,
             Console(None) | Weigh(None) => inside,
+            Peek => self.peek.is_some() || is_ready && !t.shown.all.is_empty(),
+            PeekOn(on) => self.next_seen(*on).is_some(),
             All | Unpick | Invert => is_ready,
             View(_) | Zoom(_) | Sort(_) | Rising(_) | Group(_) | Same => inside,
             Column(_) => is_folder,
@@ -979,7 +990,10 @@ impl Browse {
             }
             Act::Beside(place) => self.beside(std::iter::once(place), kit.now),
             Act::Apart(place) => self.asks.push(Ask::Window(place)),
-            Act::Open => self.open_picked(How::Here, kit),
+            Act::Open => {
+                self.open_picked(How::Here, kit);
+                self.shut_peek();
+            }
             Act::OpenBeside => self.open_picked(How::Beside, kit),
             Act::OpenApart => self.open_picked(How::Apart, kit),
             Act::Address => self.write_address(kit),
@@ -1018,7 +1032,7 @@ impl Browse {
             Act::Bin | Act::Erase => self.toss(a == Act::Erase, kit),
             Act::Undo | Act::Redo => self.deeds.ask(a == Act::Redo),
             Act::Properties(Some(path)) => self.asks.push(Ask::Properties(vec![path])),
-            Act::Properties(None) if self.tab().pick.many() == 0 => {
+            Act::Properties(None) if self.many() == 0 => {
                 self.asks.extend(folder().map(|f| Ask::Properties(vec![f])));
             }
             Act::Properties(None) => self.with_picked(Ask::Properties, kit),
@@ -1032,7 +1046,7 @@ impl Browse {
             }
             Act::OpenWith(app) if self.are_few(kit.now) => self.with_picked(|paths| Ask::OpenWith(paths, app), kit),
             Act::More => {
-                let paths = if self.tab().pick.many() > 0 { self.usable(kit.now) } else { Some(vec![]) };
+                let paths = if self.many() > 0 { self.usable(kit.now) } else { Some(vec![]) };
                 let own = |p: &String| route::parent(p).unwrap_or(p).to_string();
                 self.asks.extend(paths.and_then(|paths| {
                     let folder = folder().or_else(|| paths.first().map(own))?;
@@ -1054,6 +1068,9 @@ impl Browse {
                     self.load(false);
                 }
             }
+
+            Act::Peek => self.turn_peek(kit),
+            Act::PeekOn(on) => _ = self.key_in_peek(if on { RIGHT } else { LEFT }, false, false, kit),
 
             Act::All => self.choose().every(),
             Act::Unpick => self.choose().none(),
@@ -1100,7 +1117,10 @@ impl Browse {
             }
             Act::Full => self.asks.push(Ask::Full),
 
-            Act::Menu(m) => self.asks.push(Ask::Menu(m)),
+            Act::Menu(m) => {
+                self.shut_peek();
+                self.asks.push(Ask::Menu(m));
+            }
             Act::Hush => self.note = None,
             Act::Land(how) => self.settle_landed(how, kit),
             Act::Hint(i) => {
@@ -1111,7 +1131,7 @@ impl Browse {
             }
             Act::CloseOthers(_) | Act::OpenWith(_) => {}
             Act::List | Act::Item(_) | Act::Edge(_) | Act::SideEdge | Act::Bar | Act::SideBar => {}
-            Act::Strip | Act::Blank | Act::Field(_) => {}
+            Act::Strip | Act::Blank | Act::Field(_) | Act::Peeked => {}
         }
     }
 
@@ -1156,7 +1176,7 @@ impl Browse {
 
     /// Las rutas de lo elegido, o ninguna si hay algún nombre de esos.
     pub(crate) fn usable(&mut self, now: f64) -> Option<Vec<String>> {
-        let odd = self.tab().pick.all().find(|i| self.is_odd(*i));
+        let odd = self.these().find(|i| self.is_odd(*i));
         if odd.is_some_and(|i| self.refuses(i, now)) {
             return None;
         }
@@ -1171,7 +1191,7 @@ impl Browse {
 
     /// Lo elegido se puede abrir de una vez. Si es demasiado, lo dice.
     fn are_few(&mut self, now: f64) -> bool {
-        let many = self.tab().pick.many();
+        let many = self.many();
         let are_few = many <= OPEN;
         if !are_few {
             let text = match self.here.spanish {
@@ -1191,7 +1211,7 @@ impl Browse {
         let Some(paths) = self.usable(kit.now) else { return };
         let t = self.tab();
         let is_folder = |i| t.list.is_folder(t.shown.all[i]) && !route::is_object(t.name(i));
-        let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().zip(t.pick.all().map(is_folder)).partition(|p| p.1);
+        let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().zip(self.these().map(is_folder)).partition(|p| p.1);
         if !files.is_empty() {
             self.asks.push(Ask::Open(files.into_iter().map(|f| f.0).collect()));
         }
@@ -1283,6 +1303,7 @@ impl Browse {
     pub fn step(&mut self, kit: &Kit) -> bool {
         self.go_back(kit.now);
         self.set_off(kit.now);
+        self.mind_peek(kit.now);
         self.spring(kit);
         let p = self.fit(kit);
         let mut goes_on = self.stretch(&p, kit) | self.drift(&p, kit);
@@ -1318,7 +1339,7 @@ impl Browse {
         let blink = blinks.map(|b| self.awake + (((long / b).floor() + 1.0) * b).min(REST));
         let undo = self.deeds.due().filter(|t| *t > now);
         let note = self.note.as_ref().map(|n| n.until);
-        let all = [blink, self.tab().due(now), self.due_hunt(), note, undo, self.due_over(now)];
+        let all = [blink, self.tab().due(now), self.due_hunt(), self.due_peek(), note, undo, self.due_over(now)];
         all.into_iter().flatten().min_by(f64::total_cmp)
     }
 
@@ -1382,7 +1403,7 @@ impl Browse {
             Focus::Field(_) => self.put(text, Pad::write, kit),
             // Ya lo ha hecho su tecla.
             _ if text == " " => {}
-            _ => self.letter(text, kit),
+            _ => _ = self.letter(text, kit),
         }
     }
 
@@ -1415,24 +1436,31 @@ impl Browse {
         }
     }
 
-    /// Una letra más del nombre al que se quiere ir.
-    fn letter(&mut self, text: &str, kit: &Kit) {
+    /// Una letra más del nombre al que se quiere ir. Falso si no hay ninguno que empiece así.
+    fn letter(&mut self, text: &str, kit: &Kit) -> bool {
         if let Focus::Side(at) = self.focus {
             let all = self.spots();
             let to = self.letters.typed(text, kit.now, Some(at), all.len(), |i| &all[i].name);
             self.focus = Focus::Side(to.unwrap_or(at));
-            return;
+            return to.is_some();
         }
         let (show, t) = (self.show(), &self.tabs[self.at]);
         if t.is_stale() {
-            return;
+            return false;
         }
         let name = |i: usize| t.list.label(t.shown.all[i], show);
         let to = self.letters.typed(text, kit.now, t.pick.focus(), t.shown.all.len(), name);
         if let Some(to) = to {
             self.choose().go(to, false, false);
-            self.tab_mut().reveal(to, kit.now, kit.moves);
+            self.bring(to, kit);
         }
+        to.is_some()
+    }
+
+    /// Mueve la lista hasta que se vea uno. Debajo de la vista rápida, sin que se note.
+    pub(crate) fn bring(&mut self, i: usize, kit: &Kit) {
+        let moves = kit.moves && self.peek.is_none();
+        self.tab_mut().reveal(i, kit.now, moves);
     }
 
     /// Vuelve a la lista. Un nombre a medio cambiar se da por bueno.
@@ -1560,6 +1588,7 @@ impl Browse {
         let Some(folder) = t.place.path().map(String::from) else { return };
         let is_taken = |n: &str| self.is_taken(n, "") || self.is_coming(&route::join(&folder, n));
         let name = route::free(name, seed == Seed::Folder, is_taken);
+        self.shut_peek();
         self.focus = Focus::List;
         self.want(vec![name.clone()], kit);
         let path = route::join(&folder, &name);
@@ -1576,7 +1605,7 @@ impl Browse {
             && match self.focus {
                 Focus::Field(field) => self.key_in_field(field, vk, ctrl, shift, kit),
                 Focus::Side(at) => self.key_in_side(at, vk, ctrl, shift, kit),
-                Focus::List => self.key_in_list(vk, ctrl, shift, kit),
+                Focus::List => self.key_in_peek(vk, ctrl, shift, kit) || self.key_in_list(vk, ctrl, shift, kit),
             };
         if is_own {
             return;
@@ -1662,13 +1691,16 @@ impl Browse {
             // Con Ctrl se pasa de pestaña.
             PAGE_UP if !ctrl => Step::PageUp(high),
             PAGE_DOWN if !ctrl => Step::PageDown(high),
-            SPACE if self.letters.going(kit.now) && !ctrl => {
-                self.letter(" ", kit);
-                return true;
-            }
             SPACE => {
-                self.point(ctrl, shift);
-                return true;
+                // El de un nombre que se está escribiendo es una letra más, si alguno sigue así.
+                if !ctrl && self.letters.going(kit.now) && self.letter(" ", kit) {
+                    return true;
+                }
+                self.letters = Letters::default();
+                if ctrl || shift {
+                    self.point(ctrl);
+                }
+                return ctrl || shift;
             }
             BACK if !ctrl => {
                 self.act(Act::Back, kit);
@@ -1702,16 +1734,16 @@ impl Browse {
         } else {
             pick.go(to, ctrl, shift)
         }
-        self.tab_mut().reveal(to, kit.now, kit.moves);
+        self.bring(to, kit);
         true
     }
 
-    /// Elige al que se ha ido con las flechas o, con Ctrl, le cambia si lo está.
-    fn point(&mut self, ctrl: bool, shift: bool) {
+    /// Elige hasta al que se ha ido con las flechas o, con Ctrl, le cambia a ese si lo está.
+    fn point(&mut self, ctrl: bool) {
         let t = self.tab();
         if let Some(at) = t.pick.focus().filter(|_| !t.is_stale()) {
             let pick = self.choose();
-            if ctrl { pick.turn(at) } else { pick.go(at, false, shift) }
+            if ctrl { pick.turn(at) } else { pick.go(at, false, true) }
         }
     }
 
@@ -1730,6 +1762,7 @@ impl Browse {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::browse_peek::Inside;
     use crate::browse_prefs::tests::known;
     use crate::browse_work::No;
     use crate::command::Command;
@@ -1830,6 +1863,9 @@ pub(crate) mod tests {
         /// Lo que se ha pedido buscar en las carpetas de dentro, y lo que aún se busca.
         hunts: Vec<Option<Search>>,
         pub hunted: Option<Search>,
+        /// Lo que se ha pedido mirar por dentro, y lo último de ello.
+        peeks: Vec<Option<Glance>>,
+        pub peeked: Option<Glance>,
         done: Vec<Ask>,
         /// Lo que se ha pedido hacer con algo que no está, sin contar lo que ya no está donde estaba.
         pub lost: Vec<Ask>,
@@ -1877,6 +1913,8 @@ pub(crate) mod tests {
                 reads: vec![],
                 hunts: vec![],
                 hunted: None,
+                peeks: vec![],
+                peeked: None,
                 done: vec![],
                 lost: vec![],
                 gone: BTreeSet::new(),
@@ -2001,6 +2039,11 @@ pub(crate) mod tests {
                     if !self.slow {
                         self.seek();
                     }
+                    return;
+                }
+                Ask::Peek(what) => {
+                    self.peeks.push(what.clone().map(|g| Glance { turn: 0, ..g }));
+                    self.peeked = what;
                     return;
                 }
                 Ask::Complete { turn, folder, start } => {
@@ -2267,6 +2310,18 @@ pub(crate) mod tests {
         /// Lo que se ha pedido buscar en las carpetas de dentro desde la última vez.
         pub fn hunts(&mut self) -> Vec<Option<Search>> {
             std::mem::take(&mut self.hunts)
+        }
+
+        /// Lo que se ha pedido mirar por dentro desde la última vez.
+        pub fn peeks(&mut self) -> Vec<Option<Glance>> {
+            std::mem::take(&mut self.peeks)
+        }
+
+        /// Cuenta lo que hay dentro de lo último que se ha pedido mirar.
+        pub fn tells(&mut self, got: Inside) {
+            let turn = self.peeked.as_ref().unwrap().turn;
+            self.b.peeked(turn, got);
+            self.serve();
         }
 
         /// Deja pasar un rato, y todo lo que se mueva mientras.
@@ -2877,7 +2932,7 @@ pub(crate) mod tests {
             ("ctrl+down", "a [b] [c] d* e"),
             ("ctrl+space", "a [b] [c] [d*] e"),
             ("ctrl+space", "a [b] [c] d* e"),
-            ("space", "a b c [d*] e"),
+            ("shift+space", "a b c [d*] e"),
             ("shift+home", "[a*] [b] [c] [d] e"),
             ("end", "a b c d [e*]"),
             ("ctrl+home", "a* b c d [e]"),
@@ -2895,12 +2950,12 @@ pub(crate) mod tests {
         }
         d.act(Act::Unpick);
         assert_eq!(d.says(), "a* b c d e");
-        d.keys("ctrl+down space");
+        d.keys("ctrl+down ctrl+space");
         d.act(Act::Invert);
         assert_eq!(d.says(), "[a] b* [c] [d] [e]");
         // Al principio no se está en ninguno: con Fin se va al último.
         let mut d = Desk::new(r"C:\uno", "a b c");
-        d.key("space");
+        d.key("ctrl+space");
         assert_eq!(d.says(), "a b c");
         d.key("end");
         assert_eq!(d.says(), "a b [c*]");

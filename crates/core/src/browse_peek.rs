@@ -1,0 +1,526 @@
+//! El explorador de archivos: la vista rápida. Con la barra espaciadora se ve lo que hay dentro del archivo al que se ha
+//! ido, y con las flechas se pasa a otros. De mirar dentro se encarga quien lo usa, con [`Ask::Peek`], y lo cuenta en
+//! [`Browse::peeked`].
+
+use crate::browse::{Ask, Browse, DOWN, END, ESC, F6, Focus, HOME, Kit, LEFT, PAGE_DOWN, PAGE_UP, RIGHT, TAB, UP};
+use crate::folder::AWAY;
+use crate::route;
+
+/// En qué hay que mirar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Glance {
+    /// Con qué número hay que contar lo que se vea.
+    pub turn: u64,
+    pub path: String,
+    pub is_folder: bool,
+}
+
+/// Lo que hay dentro.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Inside {
+    /// Se ve como una imagen.
+    Picture,
+    /// Cómo empieza, y si sigue.
+    Text { start: String, goes_on: bool },
+    /// Lo que se lleva contado, y si ya es todo.
+    Folder { folders: usize, files: usize, bytes: u64, is_over: bool },
+    /// Nada que se pueda enseñar.
+    Nothing,
+}
+
+/// La vista rápida, abierta. Lo que se ve es siempre lo que tiene el borde en la lista.
+pub(crate) struct Peek {
+    tab: u64,
+    /// Lo que se ve: su ruta, cuándo cambió y lo que ocupa.
+    of: Option<(String, i64, u64)>,
+    /// Las veces que se había elegido algo en la pestaña.
+    picks: u64,
+    turn: u64,
+    /// Cuándo se ha empezado a ver, y cuándo hay que mirar dentro, si aún no se ha mirado.
+    since: f64,
+    at: Option<f64>,
+    inside: Option<Inside>,
+}
+
+/// Si lo de antes se ha visto menos de esto, es que se va deprisa: hasta que no se para un poco, no se mira dentro. En
+/// segundos.
+const CALM: f64 = 0.3;
+const STILL: f64 = 0.12;
+
+impl Browse {
+    /// Cuál se ve en la vista rápida, si está abierta.
+    pub fn seen(&self) -> Option<usize> {
+        self.peek.as_ref().and(self.tab().pick.focus())
+    }
+
+    /// Lo que se sabe de lo que hay dentro.
+    pub fn seen_inside(&self) -> Option<&Inside> {
+        self.peek.as_ref().and_then(|p| p.inside.as_ref())
+    }
+
+    /// Los elegidos. Con la vista rápida, solo el que se ve: lo que se haga es de él.
+    pub(crate) fn these(&self) -> impl Iterator<Item = usize> + '_ {
+        let all = self.tab().pick.all().filter(|_| self.peek.is_none());
+        self.seen().into_iter().chain(all)
+    }
+
+    /// Cuántos son.
+    pub(crate) fn many(&self) -> usize {
+        self.seen().map_or(self.tab().pick.many(), |_| 1)
+    }
+
+    /// La abre o, si ya lo está, la cierra.
+    pub(crate) fn turn_peek(&mut self, kit: &Kit) {
+        if self.peek.is_some() {
+            return self.shut_peek();
+        }
+        self.focus = Focus::List;
+        let t = self.tab();
+        let (tab, first) = (t.id, t.pick.focus().or_else(|| t.pick.all().next()).unwrap_or(0));
+        let is_on = t.pick.has(first);
+        let pick = self.choose();
+        if is_on {
+            pick.look(first)
+        } else {
+            pick.go(first, false, false)
+        }
+        self.peek = Some(Peek { tab, of: None, picks: 0, turn: 0, since: f64::MIN, at: None, inside: None });
+        self.bring(first, kit);
+    }
+
+    pub(crate) fn shut_peek(&mut self) {
+        if self.peek.take().is_some() {
+            self.ask_peek(None);
+        }
+    }
+
+    fn ask_peek(&mut self, what: Option<Glance>) {
+        self.asks.retain(|a| !matches!(a, Ask::Peek(_)));
+        self.asks.push(Ask::Peek(what));
+    }
+
+    /// El de detrás del que se ve, o el de delante. Con varios elegidos, de entre ellos.
+    pub(crate) fn next_seen(&self, on: bool) -> Option<usize> {
+        let (t, at) = (self.tab(), self.seen()?);
+        let is_one = |i: &usize| t.pick.many() < 2 || t.pick.has(*i);
+        if on { (at + 1..t.shown.all.len()).find(is_one) } else { (0..at).rev().find(is_one) }
+    }
+
+    /// Las teclas que con ella abierta hacen otra cosa. Falso si no es de esas.
+    pub(crate) fn key_in_peek(&mut self, vk: u16, ctrl: bool, shift: bool, kit: &Kit) -> bool {
+        if self.peek.is_none() || ctrl || shift && !matches!(vk, TAB | F6) {
+            return false;
+        }
+        let pick = &self.tab().pick;
+        let are_many = pick.many() > 1;
+        let to = match vk {
+            ESC => {
+                self.shut_peek();
+                None
+            }
+            // Lo que hay al lado no se ve.
+            TAB | F6 => None,
+            LEFT => self.next_seen(false),
+            RIGHT => self.next_seen(true),
+            UP | PAGE_UP if are_many => self.next_seen(false),
+            DOWN | PAGE_DOWN if are_many => self.next_seen(true),
+            HOME if are_many => pick.all().next(),
+            END if are_many => pick.all().last(),
+            _ => return false,
+        };
+        if let Some(to) = to {
+            let pick = self.choose();
+            if are_many {
+                pick.look(to)
+            } else {
+                pick.go(to, false, false)
+            }
+            self.bring(to, kit);
+        }
+        true
+    }
+
+    /// Mira si sigue abierta y si lo que se ve ya es otro. Dentro de él se mira cuando se para.
+    pub(crate) fn mind_peek(&mut self, now: f64) {
+        let (Some(p), t) = (&self.peek, self.tab()) else { return };
+        let is_here = p.tab == t.id && self.focus == Focus::List && self.over.is_none() && !t.is_stale();
+        let Some(mut i) = t.pick.focus().filter(|_| is_here) else { return self.shut_peek() };
+        let is_other = self.identity(i) != p.of;
+        if is_other && p.picks == t.picks && !t.pick.has(i) {
+            // El que se veía ya no está: el siguiente de los elegidos o, si no queda ninguno, el que ocupa su lugar.
+            let near = (i..t.shown.all.len()).chain((0..i).rev()).find(|i| t.pick.has(*i));
+            i = near.unwrap_or(i);
+            let pick = self.choose();
+            if near.is_some() { pick.look(i) } else { pick.go(i, false, false) }
+        }
+        let (of, picks) = (self.identity(i), self.tab().picks);
+        let turn = if is_other { self.number() } else { 0 };
+        let Some(p) = &mut self.peek else { return };
+        p.picks = picks;
+        if is_other {
+            let when = if now - p.since > CALM { now } else { now + STILL };
+            if p.of.as_ref().map(|of| &of.0) == of.as_ref().map(|of| &of.0) {
+                // El mismo, que ha cambiado. Puede que no pare.
+                p.at.get_or_insert(when);
+            } else {
+                (p.at, p.inside) = (Some(when), None);
+            }
+            (p.of, p.turn, p.since) = (of, turn, now);
+        }
+        if p.at.is_some_and(|at| now >= at) {
+            p.at = None;
+            let turn = p.turn;
+            let what = self.glance(i, turn);
+            if what.is_none() {
+                self.peeked(turn, Inside::Nothing);
+            }
+            self.ask_peek(what);
+        }
+    }
+
+    /// Lo que dice si es el mismo, y si ha cambiado.
+    fn identity(&self, i: usize) -> Option<(String, i64, u64)> {
+        let t = self.tab();
+        let item = t.list.at(*t.shown.all.get(i)?);
+        Some((t.path(i)?, item.changed, item.size))
+    }
+
+    /// En qué hay que mirar, si se puede.
+    fn glance(&self, i: usize, turn: u64) -> Option<Glance> {
+        let (t, n) = (self.tab(), self.tab().shown.all[i]);
+        let item = t.list.at(n);
+        // Lo que solo está en la nube habría que bajarlo, y de una unidad ya se sabe todo.
+        let path = t.path(i).filter(|path| item.bits & AWAY == 0 && !item.odd && !route::is_root(path))?;
+        Some(Glance { turn, path, is_folder: t.list.is_folder(n) })
+    }
+
+    /// Cuándo toca mirar dentro.
+    pub(crate) fn due_peek(&self) -> Option<f64> {
+        self.peek.as_ref().and_then(|p| p.at)
+    }
+
+    /// Lo que hay dentro de lo que se ha pedido mirar.
+    pub fn peeked(&mut self, turn: u64, got: Inside) {
+        if let Some(p) = self.peek.as_mut().filter(|p| p.turn == turn) {
+            p.inside = Some(got);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browse::tests::{Desk, Thing, all, at, binned};
+    use crate::browse_menu::{Act, Field};
+    use crate::browse_prefs::Prefs;
+    use crate::tab::View;
+
+    /// El que se ve en la vista rápida. Si está cerrada, ninguno.
+    fn seen(d: &Desk) -> &str {
+        d.b.seen().map_or("", |i| d.b.tab().name(i))
+    }
+
+    fn glance(path: &str) -> Option<Glance> {
+        Some(Glance { turn: 0, path: path.into(), is_folder: false })
+    }
+
+    #[test]
+    fn con_espacio_se_abre_y_se_cierra() {
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        d.keys("down down space");
+        assert_eq!((seen(&d), d.says()), ("b", "a [b*] c".into()));
+        d.key("space");
+        assert_eq!((seen(&d), d.says()), ("", "a [b*] c".into()));
+        d.keys("space esc");
+        assert_eq!((seen(&d), d.says()), ("", "a [b*] c".into()));
+        // Donde no hay nada, no hay nada que ver. Tampoco mientras se va a otra carpeta.
+        let mut d = Desk::new(r"C:\uno", "");
+        d.key("space");
+        assert!(d.b.seen().is_none() && !d.b.can(&Act::Peek));
+        d.add(r"C:\uno", "a dos/");
+        d.arrive();
+        d.slow = true;
+        d.keys("home enter space");
+        assert_eq!((d.path(), seen(&d)), (r"C:\uno\dos".into(), ""));
+    }
+
+    /// Lo que hubiera elegido sigue elegido.
+    #[test]
+    fn al_abrirla_se_ve_uno_de_los_elegidos() {
+        let opens = [
+            ("space", "[a*] b c", "a"),
+            ("down down space", "a [b*] c", "b"),
+            ("down shift+down space", "[a] [b*] c", "b"),
+            // El borde está en uno que no lo está: se elige solo ese.
+            ("down ctrl+down space", "a [b*] c", "b"),
+            ("ctrl+a space", "[a*] [b] [c]", "a"),
+        ];
+        for (keys, says, name) in opens {
+            let mut d = Desk::new(r"C:\uno", "a b c");
+            d.keys(keys);
+            assert_eq!((seen(&d), d.says()), (name, says.into()), "{keys}");
+        }
+    }
+
+    /// El espacio de un nombre que se está escribiendo es una letra más, si alguno sigue así.
+    #[test]
+    fn el_espacio_de_un_nombre() {
+        let mut d = Desk::new(r"C:\uno", "alfa beta");
+        ["hola mundo", "hola otra vez"].iter().for_each(|n| d.put(&format!(r"C:\uno\{n}"), Thing::default()));
+        d.arrive();
+        d.write("hola o");
+        assert_eq!((seen(&d), d.says()), ("", "alfa beta hola mundo [hola otra vez*]".into()));
+        d.wait(2.0);
+        d.write("al ");
+        assert_eq!((seen(&d), d.says()), ("alfa", "[alfa*] beta hola mundo hola otra vez".into()));
+        // Las letras de después empiezan otro nombre, y se ve al que se va.
+        d.write("hola o");
+        assert_eq!(seen(&d), "hola otra vez");
+        d.write(" ");
+        assert_eq!(seen(&d), "");
+    }
+
+    #[test]
+    fn con_las_teclas_se_pasa_a_otro() {
+        let mut d = Desk::new(r"C:\uno", "a b c d e");
+        d.keys("down space");
+        // Las de los lados, también en los detalles.
+        let moves = [
+            ("down", "b"),
+            ("right", "c"),
+            ("left", "b"),
+            ("up", "a"),
+            ("up", "a"),
+            ("left", "a"),
+            ("end", "e"),
+            ("right", "e"),
+            ("home", "a"),
+            ("pagedown", "e"),
+            ("pageup", "a"),
+            // Lo de al lado no se ve.
+            ("tab", "a"),
+            ("f6", "a"),
+        ];
+        for (key, name) in moves {
+            d.key(key);
+            assert_eq!((seen(&d), d.b.tab().pick.many()), (name, 1), "{key}");
+        }
+        // Con Ctrl o Mayús, como en la lista.
+        for (key, says, name) in [
+            ("ctrl+down", "[a] b* c d e", "b"),
+            ("ctrl+space", "[a] [b*] c d e", "b"),
+            ("shift+down", "a [b] [c*] d e", "c"),
+        ] {
+            d.key(key);
+            assert_eq!((seen(&d), d.says()), (name, says.into()), "{key}");
+        }
+    }
+
+    /// Con varios elegidos se va de uno a otro, y siguen elegidos todos.
+    #[test]
+    fn con_varios_se_pasa_por_ellos() {
+        let mut d = Desk::new(r"C:\uno", "a b c d e");
+        d.keys("home ctrl+down ctrl+down ctrl+space ctrl+down ctrl+space space");
+        assert_eq!((seen(&d), d.says()), ("d", "[a] b [c] [d*] e".into()));
+        let moves = [
+            ("up", "c"),
+            ("left", "a"),
+            ("left", "a"),
+            ("pageup", "a"),
+            ("right", "c"),
+            ("down", "d"),
+            ("pagedown", "d"),
+            ("home", "a"),
+            ("end", "d"),
+        ];
+        for (key, name) in moves {
+            d.key(key);
+            assert_eq!((seen(&d), d.b.tab().pick.many()), (name, 3), "{key}");
+        }
+    }
+
+    /// Lo que se haga es de lo que se ve, aunque haya más elegidos.
+    #[test]
+    fn todo_es_del_que_se_ve() {
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        d.keys("ctrl+a space right");
+        let b = || all(&[r"C:\uno\b"]);
+        let keys = [
+            ("ctrl+c", Ask::Files { paths: b(), cut: false }),
+            ("ctrl+x", Ask::Files { paths: b(), cut: true }),
+            ("ctrl+shift+c", Ask::Text("\"C:\\uno\\b\"".into())),
+            ("alt+enter", Ask::Properties(b())),
+            ("shift+f10", Ask::More { folder: r"C:\uno".into(), paths: b() }),
+            ("ctrl+enter", Ask::Open(b())),
+            ("shift+enter", Ask::Open(b())),
+        ];
+        for (key, ask) in keys {
+            d.key(key);
+            assert_eq!((d.asks(), seen(&d)), (vec![ask], "b"), "{key}");
+        }
+        // Al abrirlo ya no hace falta verlo así.
+        d.key("enter");
+        assert_eq!((d.asks(), seen(&d), d.says()), (vec![Ask::Open(b())], "", "[a] [b*] [c]".into()));
+        // Al cambiarle el nombre se deja de ver, y a los demás no se les cambia.
+        d.keys("space f2");
+        assert_eq!((d.field(Field::Name), seen(&d)), ("[b]".into(), ""));
+        d.write("z");
+        d.key("enter");
+        assert_eq!(d.asks(), [crate::browse::tests::renamed(r"C:\uno\b", "z")]);
+        // Son más de los que se abren de una vez, y se abre uno.
+        let mut d = Desk::new(r"C:\uno", "");
+        (0..16).for_each(|i| d.put(&format!(r"C:\uno\a{i}"), Thing::default()));
+        d.arrive();
+        d.keys("ctrl+a space enter");
+        assert_eq!((d.asks(), d.note()), (vec![Ask::Open(all(&[r"C:\uno\a0"]))], ""));
+    }
+
+    #[test]
+    fn al_borrarlo_se_pasa_al_siguiente() {
+        let mut d = Desk::new(r"C:\uno", "a b c d");
+        d.keys("down down space delete");
+        assert_eq!((d.asks(), seen(&d), d.says()), (vec![binned(&[r"C:\uno\b"])], "c", "a [c*] d".into()));
+        // Lo que se deshace se vuelve a ver.
+        d.key("ctrl+z");
+        assert_eq!((seen(&d), d.says()), ("b", "a [b*] c d".into()));
+        d.keys("end delete");
+        assert_eq!((seen(&d), d.says()), ("c", "a b [c*]".into()));
+        // De varios, al siguiente de ellos.
+        d.asks();
+        d.keys("esc home ctrl+down ctrl+down ctrl+space home");
+        d.add(r"C:\uno", "a2 a3");
+        d.arrive();
+        d.keys("ctrl+a ctrl+down ctrl+space ctrl+home space");
+        assert_eq!((seen(&d), d.says()), ("a", "[a*] a2 [a3] [b] [c]".into()));
+        d.key("delete");
+        assert_eq!((d.asks(), seen(&d), d.says()), (vec![binned(&[r"C:\uno\a"])], "a3", "a2 [a3*] [b] [c]".into()));
+        // El último de ellos: al de antes.
+        d.keys("end delete");
+        assert_eq!((seen(&d), d.says()), ("b", "a2 [a3] [b*]".into()));
+        // Lo mismo si lo borra otro. Cuando no queda ninguno, se cierra.
+        for (gone, name) in [("b", "a3"), ("a3", "a2"), ("a2", "")] {
+            d.drop(&format!(r"C:\uno\{gone}"));
+            d.arrive();
+            assert_eq!(seen(&d), name, "{gone}");
+        }
+    }
+
+    #[test]
+    fn lo_que_la_cierra() {
+        let files = [(r"C:\uno", "a b"), (r"C:\dos", "c")];
+        let desk = || {
+            let mut d = Desk::with(Prefs::default(), &files, &[r"C:\uno", r"C:\dos"]);
+            d.keys("down space");
+            assert_eq!(seen(&d), "a");
+            d
+        };
+        for key in ["f2", "ctrl+f", "ctrl+l", "ctrl+t", "ctrl+tab", "alt+up", "f10", "ctrl+shift+n"] {
+            let mut d = desk();
+            d.key(key);
+            assert_eq!(seen(&d), "", "{key}");
+            // Al volver no se abre sola.
+            d.keys("esc ctrl+shift+tab");
+            assert_eq!(seen(&d), "", "{key}");
+        }
+        let mut d = desk();
+        d.b.open(at(r"C:\uno"), all(&["b"]), &d.kit());
+        d.serve();
+        assert_eq!((seen(&d), d.says()), ("", "a [b*]".into()));
+        // Lo que no la cambia de sitio la deja.
+        for key in ["f5", "ctrl+shift+b", "ctrl+plus", "ctrl+h", "f11", "ctrl+c"] {
+            let mut d = desk();
+            d.key(key);
+            assert_eq!((seen(&d), d.b.focus), ("a", Focus::List), "{key}");
+        }
+        d = desk();
+        d.act(Act::View(View::Icons(96)));
+        assert_eq!(seen(&d), "a");
+        // Con la tecla del menú no sale el de la lista, que está debajo.
+        assert_eq!(d.b.aim_here(), None);
+    }
+
+    /// Dentro de los que se van pasando deprisa no se mira.
+    #[test]
+    fn cuando_se_mira_dentro() {
+        let mut d = Desk::new(r"C:\uno", "dos/ a b c d");
+        d.keys("end space");
+        assert_eq!(d.peeks(), [glance(r"C:\uno\d")]);
+        d.wait(1.0);
+        d.key("up");
+        assert_eq!(d.peeks(), [glance(r"C:\uno\c")]);
+        d.key("up");
+        assert_eq!((d.peeks(), d.b.due(d.now)), (vec![], Some(d.now + 0.12)));
+        d.wait(0.1);
+        d.key("up");
+        d.wait(0.1);
+        assert_eq!((d.peeks(), seen(&d)), (vec![], "a"));
+        d.wait(0.1);
+        assert_eq!(d.peeks(), [glance(r"C:\uno\a")]);
+        d.wait(1.0);
+        d.key("up");
+        assert_eq!(d.peeks(), [Some(Glance { turn: 0, path: r"C:\uno\dos".into(), is_folder: true })]);
+        // Al cerrarla ya no hace falta. Ni al empezar otra cosa, si no se había mirado.
+        d.key("space");
+        assert_eq!(d.peeks(), [None]);
+        d.keys("space space");
+        assert_eq!(d.peeks().last(), Some(&None));
+    }
+
+    /// Lo que solo está en la nube habría que bajarlo, y al de nombre raro no se llega. De una unidad ya se sabe todo.
+    #[test]
+    fn donde_no_se_mira() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.put(r"C:\uno\nube", Thing { bits: AWAY, ..Thing::default() });
+        d.put(r"C:\uno\raro.", Thing { odd: true, ..Thing::default() });
+        d.arrive();
+        d.keys("home space");
+        assert_eq!((d.peeks(), d.b.seen_inside()), (vec![glance(r"C:\uno\a")], None));
+        for name in ["nube", "raro."] {
+            d.key("down");
+            d.wait(1.0);
+            assert_eq!((d.peeks(), seen(&d), d.b.seen_inside()), (vec![None], name, Some(&Inside::Nothing)));
+        }
+        let mut d = Desk::home();
+        d.keys("home space");
+        assert_eq!(d.peeks().len(), 1);
+        d.keys("down down");
+        d.wait(1.0);
+        assert_eq!((d.peeks(), seen(&d), d.b.seen_inside()), (vec![None], r"C:\", Some(&Inside::Nothing)));
+    }
+
+    #[test]
+    fn lo_que_llega_es_de_lo_que_se_ve() {
+        let mut d = Desk::new(r"C:\uno", "a b");
+        d.keys("down space");
+        let text = |t: &str| Inside::Text { start: t.into(), goes_on: false };
+        let old = d.peeked.clone();
+        d.wait(1.0);
+        d.key("down");
+        let new = std::mem::replace(&mut d.peeked, old);
+        d.tells(text("a"));
+        assert_eq!(d.b.seen_inside(), None);
+        d.peeked = new;
+        d.tells(Inside::Picture);
+        assert_eq!(d.b.seen_inside(), Some(&Inside::Picture));
+        // Si cambia mientras se ve, se vuelve a mirar. Hasta que se sepa, se queda lo que había.
+        d.peeks();
+        d.put(r"C:\uno\b", Thing { size: 7, ..Thing::default() });
+        d.arrive();
+        d.wait(1.0);
+        assert_eq!((d.peeks(), d.b.seen_inside()), (vec![glance(r"C:\uno\b")], Some(&Inside::Picture)));
+        // Aunque no pare de cambiar.
+        for size in 8..20 {
+            d.put(r"C:\uno\b", Thing { size, ..Thing::default() });
+            d.arrive();
+            d.wait(0.05);
+        }
+        assert!(!d.peeks().is_empty());
+        // Si es otro lo que cambia, no.
+        d.wait(1.0);
+        d.peeks();
+        d.put(r"C:\uno\a", Thing { size: 7, ..Thing::default() });
+        d.arrive();
+        d.wait(1.0);
+        assert_eq!(d.peeks(), []);
+    }
+}

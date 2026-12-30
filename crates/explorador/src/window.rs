@@ -572,6 +572,7 @@ impl Desk {
             }
             Ask::Menu(m) => self.menu(m, w),
             Ask::OpenWith(paths, app) => self.errands.shell(Task::With { paths, app }, w.hwnd()),
+            Ask::Peek(_) => {}
             Ask::Properties(paths) => self.errands.shell(Task::Properties(paths), w.hwnd()),
             Ask::Share { paths, title } => self.errands.shell(Task::Share { paths, title }, w.hwnd()),
             Ask::Forget { paths, stars } => {

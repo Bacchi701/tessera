@@ -145,7 +145,7 @@ impl Browse {
     pub(crate) fn rename(&mut self, kit: &Kit) {
         // Los raros se pueden cambiar, salvo si no se han podido leer enteros.
         let can = |i: &usize| is_whole(self.tab().name(*i)) || !self.is_odd(*i);
-        let (all, bad): (Vec<usize>, Vec<_>) = self.tab().pick.all().partition(can);
+        let (all, bad): (Vec<usize>, Vec<_>) = self.these().partition(can);
         if let Some(i) = bad.first() {
             self.refuses(*i, kit.now);
         }

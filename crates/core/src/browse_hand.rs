@@ -400,7 +400,8 @@ impl Browse {
                 Act::To(place) => Some(Menu::Place(place)),
                 _ => None,
             },
-            Focus::List if self.tab().is_stale() => None,
+            // Con la vista rápida, lo de la lista está debajo.
+            Focus::List if self.peek.is_some() || self.tab().is_stale() => None,
             Focus::List if self.tab().pick.many() > 0 => Some(Menu::Items),
             Focus::List => Some(Menu::Folder),
         }

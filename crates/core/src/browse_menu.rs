@@ -88,6 +88,9 @@ pub enum Act {
     Pin(String, bool),
     /// Que no salga más entre los recientes, o entre los favoritos.
     Forget,
+    /// Ver lo que hay dentro sin abrirlo, o dejar de verlo. Y pasar al siguiente o al anterior.
+    Peek,
+    PeekOn(bool),
     /// Lo que se ha soltado con el botón derecho: moverlo, copiarlo o dejarlo estar.
     Land(Option<bool>),
 
@@ -130,6 +133,8 @@ pub enum Act {
     Field(Field),
     /// Una de las carpetas que completan lo escrito.
     Hint(usize),
+    /// La vista rápida, donde no hay nada que pulsar.
+    Peeked,
 }
 
 /// Un programa que sabe abrir un tipo de archivo.
@@ -309,6 +314,7 @@ pub fn keys() -> Vec<(Chord, Act)> {
         (bare(MOD_SHIFT, ENTER), Act::OpenApart),
         (bare(0, DELETE), Act::Bin),
         (bare(MOD_SHIFT, DELETE), Act::Erase),
+        (bare(0, SPACE), Act::Peek),
     ];
     all.extend(PLAIN.into_iter().filter_map(|(k, a)| Some((parse(k).ok()?, a))));
     all.extend([
@@ -341,6 +347,7 @@ const SIZES: [View; 8] = [
 const ENTER: u32 = 0x0D;
 const DELETE: u32 = 0x2E;
 const INSERT: u32 = 0x2D;
+const SPACE: u32 = 0x20;
 
 /// La tecla que se pulsa. Con Ctrl, las del teclado numérico son las de arriba.
 pub fn chord(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Chord {
@@ -669,6 +676,7 @@ impl Browse {
             ]);
         }
         all.extend(self.openers(art));
+        all.push(self.item("", self.say("Vista rápida", "Quick view"), Act::Peek));
         if let Some((path, _)) = &one {
             // Lo que se ve está en más de una carpeta: en el inicio y al buscar.
             let is_deep = t.pick.all().any(|i| t.list.is_deep(t.shown.all[i]));
@@ -827,7 +835,7 @@ mod tests {
     fn el_de_un_archivo() {
         let mut d = Desk::new(r"C:\uno", "a.txt b.txt");
         d.key("home");
-        let own = "Abrir [Intro]; Abrir con…; -; Cortar [Ctrl+X]; Copiar [Ctrl+C]; -; Copiar la ruta [Ctrl+Mayús+C]; \
+        let own = "Abrir [Intro]; Abrir con…; Vista rápida [Espacio]; -; Cortar [Ctrl+X]; Copiar [Ctrl+C]; -; Copiar la ruta [Ctrl+Mayús+C]; \
                    Compartir…; -; Cambiar el nombre [F2]; Borrar [Supr]; -; Propiedades [Alt+Intro]; \
                    Más opciones [Mayús+F10]";
         assert_eq!(menu(&d, Menu::Items), own);
@@ -883,7 +891,11 @@ mod tests {
         d.keys("home down shift+down");
         assert_eq!(opens(&d).unwrap(), "txt");
         // Que esté apagado, y no que falte: si se sabe con el menú abierto, lo de debajo no cambia de sitio.
-        assert!(menu(&d, Menu::Items).starts_with("Abrir [Intro]; (Abrir con); -; "), "{}", menu(&d, Menu::Items));
+        assert!(
+            menu(&d, Menu::Items).starts_with("Abrir [Intro]; (Abrir con); Vista rápida [Espacio]; -; "),
+            "{}",
+            menu(&d, Menu::Items)
+        );
         d.b.know("txt".into(), vec![notes.clone()]);
         assert_eq!(inside(d.menu(&Menu::Items), "Abrir con"), "Bloc de notas");
         choose(&mut d, Menu::Items, "Bloc de notas");
@@ -899,7 +911,7 @@ mod tests {
     fn el_de_una_carpeta() {
         let mut d = Desk::new(r"C:\uno", "dos/ tres/ a.txt");
         d.key("home");
-        let open = "Abrir [Intro]; Abrir en otra pestaña [Ctrl+Intro]; Abrir en otra ventana [Mayús+Intro]; -; \
+        let open = "Abrir [Intro]; Abrir en otra pestaña [Ctrl+Intro]; Abrir en otra ventana [Mayús+Intro]; Vista rápida [Espacio]; -; \
                     Cortar [Ctrl+X]; Copiar [Ctrl+C]; ";
         let end = "-; Cambiar el nombre [F2]; Borrar [Supr]; -; Propiedades [Alt+Intro]; Más opciones [Mayús+F10]";
         let paths = "-; Copiar la ruta [Ctrl+Mayús+C]; ";
@@ -981,7 +993,7 @@ mod tests {
         d.act(Act::Again);
         d.b.set_copied(&[], true);
         let end = "-; Propiedades [Alt+Intro]; Más opciones [Mayús+F10]";
-        let folder = "Abrir [Intro]; Abrir en otra pestaña [Ctrl+Intro]; Abrir en otra ventana [Mayús+Intro]; ";
+        let folder = "Abrir [Intro]; Abrir en otra pestaña [Ctrl+Intro]; Abrir en otra ventana [Mayús+Intro]; Vista rápida [Espacio]; ";
         // Una anclada.
         d.key("home");
         let own = "Ver en su carpeta; -; Copiar [Ctrl+C]; Pegar dentro; -; \
@@ -995,7 +1007,7 @@ mod tests {
         assert_eq!(menu(&d, Menu::Items), format!("{folder}{own}{end}"));
         // Un archivo de los últimos.
         d.key("end");
-        let own = "Abrir [Intro]; Abrir con…; Ver en su carpeta; -; Copiar [Ctrl+C]; -; \
+        let own = "Abrir [Intro]; Abrir con…; Vista rápida [Espacio]; Ver en su carpeta; -; Copiar [Ctrl+C]; -; \
                    Copiar la ruta [Ctrl+Mayús+C]; Compartir…; -; Quitar de los recientes; ";
         assert_eq!(menu(&d, Menu::Items), format!("{own}{end}"));
         // De los favoritos, o de los dos sitios.
@@ -1024,7 +1036,9 @@ mod tests {
         assert!(!menu(&d, Menu::Items).contains("Ver en su carpeta"));
         d.key("down");
         assert!(
-            menu(&d, Menu::Items).starts_with("Abrir [Intro]; Abrir con…; Ver en su carpeta; -; Cortar [Ctrl+X]; ")
+            menu(&d, Menu::Items).starts_with(
+                "Abrir [Intro]; Abrir con…; Vista rápida [Espacio]; Ver en su carpeta; -; Cortar [Ctrl+X]; "
+            )
         );
         d.key("shift+up");
         assert!(!menu(&d, Menu::Items).contains("Ver en su carpeta"));
