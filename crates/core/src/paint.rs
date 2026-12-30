@@ -53,6 +53,20 @@ impl Pixels {
         }
         Self { side, data }
     }
+
+    /// Un dibujo todo blanco o todo negro está hecho para un fondo del otro color. En gris se ve en los dos.
+    pub fn on_any(mut self) -> Self {
+        const NEAR: u8 = 40;
+        let dots = self.data.as_chunks_mut::<4>().0;
+        let is_all = |white: bool| {
+            let is_near = |[b, g, r, a]: &[u8; 4]| [b, g, r].iter().all(|v| v.abs_diff(a * u8::from(white)) <= NEAR);
+            dots.iter().all(is_near)
+        };
+        if is_all(true) || is_all(false) {
+            dots.iter_mut().for_each(|d| *d = [d[3].div_ceil(2), d[3].div_ceil(2), d[3].div_ceil(2), d[3]]);
+        }
+        self
+    }
 }
 
 /// Una mancha ya hecha: una letra, o un texto con dibujos a color.
@@ -1076,6 +1090,22 @@ pub(crate) mod tests {
             }
             assert_eq!(Pixels::framed(&from, (w, h), side).data, want, "{w}×{h} en {side}");
         }
+    }
+
+    #[test]
+    fn lo_blanco_o_negro_se_ve_en_cualquier_fondo() {
+        let seen = |dots: &[[u8; 4]]| Pixels { side: 2, data: dots.concat() }.on_any().data;
+        let grey = [[128, 128, 128, 255], [64, 64, 64, 128], [0; 4], [128, 128, 128, 255]].concat();
+        // Cada uno con su borde suave, y casi blanco o casi negro.
+        assert_eq!(seen(&[[255; 4], [128; 4], [0; 4], [240, 240, 235, 255]]), grey);
+        assert_eq!(seen(&[[0, 0, 0, 255], [0, 0, 0, 128], [0; 4], [32, 28, 28, 255]]), grey);
+        // Lo que lleva algún color, o los dos, ya se ve.
+        for other in [[200, 90, 0, 255], [0, 0, 0, 255], [60, 60, 60, 255]] {
+            let dots = [[255; 4], [128; 4], [0; 4], other];
+            assert_eq!(seen(&dots), dots.concat(), "{other:?}");
+        }
+        let yellow = [[0, 255, 255, 255], [0, 128, 128, 128], [0; 4], [0, 255, 255, 255]];
+        assert_eq!(seen(&yellow), yellow.concat());
     }
 
     #[test]

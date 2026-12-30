@@ -13,7 +13,7 @@ use tessera_core::link;
 use tessera_core::route::{self, Typed};
 use windows::Win32::Storage::FileSystem::FindExSearchNameMatch;
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
-use windows::Win32::UI::Shell::FOLDERID_Recent;
+use windows::Win32::UI::Shell::{FOLDERID_Recent, SHARD_PATHW, SHAddToRecentDocs};
 use windows::core::{GUID, HSTRING};
 
 /// Su lista de archivos, y la de carpetas.
@@ -53,6 +53,11 @@ impl Files {
 
 fn is_among(own: &str, paths: &[String]) -> bool {
     paths.iter().any(|p| route::is_same(p, own))
+}
+
+/// Le dice a Windows que se ha usado un archivo.
+pub fn add(path: &str) {
+    unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(HSTRING::from(path).as_ptr().cast())) };
 }
 
 /// Las carpetas que hay ancladas en el explorador de Windows, en su orden y sin mirar si siguen ahí, que podría tardar.

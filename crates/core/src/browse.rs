@@ -5,7 +5,7 @@
 use crate::album::{Disk, What};
 use crate::browse_drag::{Landed, Over};
 use crate::browse_hand::{Grip, Taps};
-use crate::browse_menu::{self, Act, Field, Fresh, Menu, Verb};
+use crate::browse_menu::{self, Act, App, Field, Fresh, Menu, Verb};
 use crate::browse_name::Naming;
 use crate::browse_prefs::{Known, Prefs, Usual, zoom};
 use crate::browse_seek::{Hunt, Late, Search};
@@ -150,9 +150,9 @@ pub enum Ask {
     /// Buscar en las carpetas que hay dentro de una y contar lo que se vaya encontrando, con [`Browse::found`]. Lo que
     /// se estuviera buscando antes ya no hace falta, y puede que ahora nada.
     Search(Option<Search>),
-    /// Abrir archivos con su programa, o preguntar con cuál.
+    /// Abrir archivos con su programa, con otro o preguntando con cuál.
     Open(Vec<String>),
-    OpenWith(String),
+    OpenWith(Vec<String>, Option<App>),
     /// Otra ventana.
     Window(Place),
     /// Una consola en una carpeta: esa, o la de siempre.
@@ -282,8 +282,9 @@ pub struct Browse {
     /// El último número que se ha dado.
     last: u64,
     pub(crate) drives: Vec<Drive>,
-    /// Los tipos de archivo que se pueden crear.
+    /// Los tipos de archivo que se pueden crear, y con qué se abren los de cada extensión.
     pub(crate) fresh: Vec<Fresh>,
+    pub(crate) apps: HashMap<String, Vec<App>>,
     /// Lo que se ha cortado, en mayúsculas, y si hay algo que pegar.
     cut: HashSet<String>,
     pastes: bool,
@@ -388,7 +389,7 @@ fn is_of_files(a: &Act) -> bool {
             | Bin
             | Erase
             | Properties(None)
-            | OpenWith
+            | OpenWith(_)
             | More
             | All
             | Unpick
@@ -422,6 +423,7 @@ impl Browse {
             last: 0,
             drives: vec![],
             fresh: vec![],
+            apps: HashMap::new(),
             cut: HashSet::new(),
             pastes: false,
             works: vec![],
@@ -492,6 +494,11 @@ impl Browse {
     /// Los tipos de archivo que se pueden crear, en el orden en que se enseñan. El de texto está siempre, se diga o no.
     pub fn offer(&mut self, all: Vec<Fresh>) {
         self.fresh = all;
+    }
+
+    /// Con qué se abren los archivos con una extensión, en el orden en que se enseña.
+    pub fn know(&mut self, ext: String, apps: Vec<App>) {
+        self.apps.insert(ext, apps);
     }
 
     /// Lo que se ha copiado: los archivos cortados, si los hay, y si se puede pegar.
@@ -876,8 +883,8 @@ impl Browse {
             PasteIn => self.pastes && one() == Some(true),
             Undo | Redo => self.deeds.has(*a == Redo),
             Properties(None) => many > 0 || inside,
-            OpenWith => one() == Some(false),
-            Share => many > 0 && !t.pick.all().any(|i| t.list.is_folder(t.shown.all[i])),
+            OpenWith(None) => one() == Some(false),
+            Share | OpenWith(_) => many > 0 && !t.pick.all().any(|i| t.list.is_folder(t.shown.all[i])),
             Forget => many > 0 && (self.is_all_of(STARS) || self.is_all_of(RECENT)),
             // En el inicio cada cosa es de un sitio: el de Windows sale para una sola.
             More => inside || many == 1,
@@ -1023,11 +1030,7 @@ impl Browse {
                 };
                 self.with_picked(|paths| Ask::Share { title: title(&paths), paths }, kit);
             }
-            Act::OpenWith => {
-                if let Some([path]) = self.usable(kit.now).as_deref() {
-                    self.asks.push(Ask::OpenWith(path.clone()));
-                }
-            }
+            Act::OpenWith(app) if self.are_few(kit.now) => self.with_picked(|paths| Ask::OpenWith(paths, app), kit),
             Act::More => {
                 let paths = if self.tab().pick.many() > 0 { self.usable(kit.now) } else { Some(vec![]) };
                 let own = |p: &String| route::parent(p).unwrap_or(p).to_string();
@@ -1106,7 +1109,7 @@ impl Browse {
                     self.go(Place::Folder(path), kit);
                 }
             }
-            Act::CloseOthers(_) => {}
+            Act::CloseOthers(_) | Act::OpenWith(_) => {}
             Act::List | Act::Item(_) | Act::Edge(_) | Act::SideEdge | Act::Bar | Act::SideBar => {}
             Act::Strip | Act::Blank | Act::Field(_) => {}
         }
@@ -1166,15 +1169,24 @@ impl Browse {
         self.asks.extend(paths.map(ask));
     }
 
-    /// Abre lo elegido: las carpetas, donde se diga, y lo demás con su programa.
-    fn open_picked(&mut self, how: How, kit: &Kit) {
+    /// Lo elegido se puede abrir de una vez. Si es demasiado, lo dice.
+    fn are_few(&mut self, now: f64) -> bool {
         let many = self.tab().pick.many();
-        if many > OPEN {
+        let are_few = many <= OPEN;
+        if !are_few {
             let text = match self.here.spanish {
                 true => format!("Son {many}, y de una vez se pueden abrir {OPEN}"),
                 false => format!("That is {many}, and only {OPEN} can be opened at once"),
             };
-            return self.tell(text, None, kit.now);
+            self.tell(text, None, now);
+        }
+        are_few
+    }
+
+    /// Abre lo elegido: las carpetas, donde se diga, y lo demás con su programa.
+    fn open_picked(&mut self, how: How, kit: &Kit) {
+        if !self.are_few(kit.now) {
+            return;
         }
         let Some(paths) = self.usable(kit.now) else { return };
         let t = self.tab();
@@ -1962,9 +1974,8 @@ pub(crate) mod tests {
 
         fn do_ask(&mut self, a: Ask) {
             let on = match &a {
-                Ask::Open(all) | Ask::More { paths: all, .. } => all.clone(),
+                Ask::Open(all) | Ask::OpenWith(all, _) | Ask::More { paths: all, .. } => all.clone(),
                 Ask::Files { paths, .. } | Ask::Drag { paths, .. } => paths.clone(),
-                Ask::OpenWith(path) => vec![path.clone()],
                 // Lo que se pega o se deshace puede ser de hace mucho.
                 Ask::Do(id, _) if self.b.deeds.goes_back(*id) => vec![],
                 Ask::Do(_, Job::Bin(all) | Job::Erase(all)) => all.clone(),
@@ -2555,7 +2566,7 @@ pub(crate) mod tests {
         order.into_iter().for_each(|a| d.act(a));
         d.b.offer(vec![fresh("bmp", "Imagen", "Imagen.bmp")]);
         let new = [Act::Folder, Act::Text, Act::Fresh("bmp".into())];
-        let more = [Act::PasteIn, Act::OpenWith, Act::Unpick, Act::Invert];
+        let more = [Act::PasteIn, Act::OpenWith(None), Act::OpenWith(Some(app("Word"))), Act::Unpick, Act::Invert];
         new.into_iter().chain(more).for_each(|a| d.act(a));
         assert_eq!((d.path(), d.says(), d.asks()), (r"C:\uno\dos".into(), still.into(), vec![]));
         assert_eq!((d.names(), d.note()), ("[dos]".into(), ""));
@@ -2973,8 +2984,8 @@ pub(crate) mod tests {
         assert_eq!(d.asks(), [Ask::Window(at(r"C:\uno\dos")), Ask::Window(at(r"C:\uno\tres"))]);
         d.wait(2.0);
         d.write("b");
-        d.act(Act::OpenWith);
-        assert_eq!(d.asks(), [Ask::OpenWith(r"C:\uno\b.txt".into())]);
+        d.act(Act::OpenWith(None));
+        assert_eq!(d.asks(), [Ask::OpenWith(all(&[r"C:\uno\b.txt"]), None)]);
         // La que para Windows es otra cosa la abre él.
         let odd = "Todo.{ED7BA470-8E54-465E-825C-99712043E01C}";
         let mut own = Desk::new(r"C:\uno", &format!("{odd}/ dos/"));
@@ -2984,14 +2995,20 @@ pub(crate) mod tests {
             own.key("alt+left");
         }
         // Sin nada elegido, nada. Con qué abrir, solo un archivo.
+        let with = |d: &mut Desk| [None, Some(app("Word"))].into_iter().for_each(|own| d.act(Act::OpenWith(own)));
         d.act(Act::Unpick);
         d.key("enter");
-        d.act(Act::OpenWith);
-        d.keys("home");
-        d.act(Act::OpenWith);
-        d.key("ctrl+a");
-        d.act(Act::OpenWith);
+        with(&mut d);
+        for key in ["home", "ctrl+a"] {
+            d.key(key);
+            with(&mut d);
+        }
         assert_eq!((d.asks(), d.note()), (vec![], ""));
+        // Si ya se dice con cuál, los que sean.
+        d.keys("end shift+up");
+        with(&mut d);
+        let both = all(&[r"C:\uno\a.txt", r"C:\uno\b.txt"]);
+        assert_eq!(d.asks(), [Ask::OpenWith(both, Some(app("Word")))]);
     }
 
     /// Lo que se elige en el menú de Windows es para lo que lo tenía abierto.
@@ -3059,7 +3076,9 @@ pub(crate) mod tests {
             d.key("esc");
             assert_eq!(d.note(), "");
         }
-        d.keys("ctrl+home ctrl+space enter");
+        d.act(Act::OpenWith(Some(app("Word"))));
+        assert_eq!((d.asks(), d.note()), (vec![], "Son 16, y de una vez se pueden abrir 15"));
+        d.keys("esc ctrl+home ctrl+space enter");
         let asks = d.asks();
         assert!(matches!(&asks[..], [Ask::Open(all)] if all.len() == 15), "{asks:?}");
     }
@@ -3079,9 +3098,11 @@ pub(crate) mod tests {
             let why = "Windows no admite el nombre de «raro.». Cámbiaselo para poder usarlo";
             assert_eq!((d.asks(), d.note()), (vec![], why), "{pick} {key}");
         }
-        d.keys("esc end");
-        d.act(Act::OpenWith);
-        assert_eq!((d.asks(), d.note().is_empty()), (vec![], false));
+        for with in [None, Some(app("Word"))] {
+            d.keys("esc end");
+            d.act(Act::OpenWith(with));
+            assert_eq!((d.asks(), d.note().is_empty()), (vec![], false));
+        }
         // Su ruta sí se copia, y a la carpeta se la puede seguir mirando.
         d.keys("esc ctrl+shift+c");
         assert_eq!((d.asks(), d.note()), (vec![Ask::Text("\"C:\\uno\\raro.\"".into())], ""));
@@ -3439,6 +3460,11 @@ pub(crate) mod tests {
     /// Un tipo de los que otro programa deja crear.
     pub fn fresh(ext: &str, kind: &str, name: &str) -> Fresh {
         Fresh { kind: Kind::of(ext, kind), name: name.into(), seed: Seed::Bytes(ext.into()) }
+    }
+
+    /// Un programa de los que abren algo.
+    pub fn app(name: &str) -> App {
+        App { id: format!(r"C:\{name}.exe"), name: name.into(), icon: format!("{name}.exe,0") }
     }
 
     pub fn binned(paths: &[&str]) -> Ask {

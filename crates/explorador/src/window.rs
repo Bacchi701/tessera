@@ -9,6 +9,7 @@ use crate::reader::{News, Reader};
 use crate::recents::{self, Files};
 use crate::shell::Task;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 use tessera_app::copies::{self, Door, NEW};
@@ -100,8 +101,11 @@ pub struct Desk {
     open: Option<Menu>,
     /// Dónde ha salido, en la pantalla.
     opened: Option<(i32, i32)>,
-    /// Ya se sabe qué se puede crear, y si se ha sabido después de abrirlo.
+    /// Ya se sabe qué se puede crear.
     has_fresh: bool,
+    /// De qué extensiones se sabe con qué se abren, desde que se está en esta ventana.
+    known: HashSet<String>,
+    /// Algo de eso se ha sabido después de abrirlo.
     is_late: bool,
     /// Qué se ha pulsado, para poner su menú al lado.
     clicked: Option<usize>,
@@ -248,6 +252,7 @@ impl Desk {
             open: None,
             opened: None,
             has_fresh: false,
+            known: HashSet::new(),
             is_late: false,
             clicked: None,
             aimed: None,
@@ -372,6 +377,11 @@ impl Desk {
                     self.b.offer(all);
                     (self.has_fresh, self.is_late) = (true, true);
                 }
+                News::Apps(ext, all) => {
+                    self.b.know(ext.clone(), all);
+                    self.known.insert(ext);
+                    self.is_late = true;
+                }
             }
         }
         while let Some(done) = self.errands.done() {
@@ -439,6 +449,7 @@ impl Desk {
         self.saved = when;
         self.b.here.usual = here::usual(self.b.here.spanish);
         self.look_at_pins();
+        self.known.clear();
         self.m.monday = region::first_day();
         self.pictures.show_photos(here::photos());
         let show = here::show();
@@ -560,7 +571,7 @@ impl Desk {
                 self.with(w, |b, kit| b.paste(&text, kit));
             }
             Ask::Menu(m) => self.menu(m, w),
-            Ask::OpenWith(path) => self.errands.shell(Task::With(path), w.hwnd()),
+            Ask::OpenWith(paths, app) => self.errands.shell(Task::With { paths, app }, w.hwnd()),
             Ask::Properties(paths) => self.errands.shell(Task::Properties(paths), w.hwnd()),
             Ask::Share { paths, title } => self.errands.shell(Task::Share { paths, title }, w.hwnd()),
             Ask::Forget { paths, stars } => {
@@ -623,16 +634,25 @@ impl Desk {
         pixels(self.with(w, browse_view::focused), w)
     }
 
-    /// Lo que lleva un menú que se va a abrir. Si se puede crear algo en él se mira qué: pueden haber instalado un programa.
+    /// Lo que lleva un menú que se va a abrir.
     fn items_of(&mut self, m: Menu, w: &Window) -> Vec<Item<usize>> {
-        if self.b.offers(&m) {
-            self.reader.fresh();
-            let end = Instant::now() + FRESH;
-            while m == Menu::New && !self.has_fresh && Instant::now() < end {
-                self.hear(w, end.saturating_duration_since(Instant::now()));
-            }
+        self.prepare(&m);
+        let end = Instant::now() + FRESH;
+        while m == Menu::New && !self.has_fresh && Instant::now() < end {
+            self.hear(w, end.saturating_duration_since(Instant::now()));
         }
         self.list(m, w)
+    }
+
+    /// Pregunta lo que lleva un menú y depende de los programas instalados: qué se puede crear, que se mira siempre, o con
+    /// qué se abre lo elegido, que cuesta más.
+    fn prepare(&self, m: &Menu) {
+        if self.b.offers(m) {
+            self.reader.fresh();
+        }
+        if let Some(ext) = self.b.ext_of(m).filter(|ext| !self.known.contains(ext)) {
+            self.reader.apps(ext);
+        }
     }
 
     /// Lo que lleva ahora mismo.
@@ -697,7 +717,7 @@ impl Program for Desk {
         let (b, m, open) = (&mut self.b, self.m, &self.open);
         let draw = |art: &dyn Art| {
             // Los dibujos del menú abierto también se ven, y los que falten se piden.
-            open.iter().filter(|m| b.offers(m)).for_each(|m| _ = b.menu(m, art));
+            open.iter().filter(|m| b.awaits(m)).for_each(|m| _ = b.menu(m, art));
             with(b, m, room, look, r, art, browse_view::draw)
         };
         let (scene, acts) = self.pictures.draw(m.scale, m.now, r, draw);
@@ -727,7 +747,12 @@ impl Program for Desk {
                 self.pressed = true;
                 let on = on.and_then(|c| self.act_of(&c)).zip(self.at.map(|at| points(at, w)));
                 match on {
-                    Some((a, at)) if right => self.aimed = Some(self.with(w, |b, kit| b.aim(&a, at, kit))),
+                    Some((a, at)) if right => {
+                        let m = self.with(w, |b, kit| b.aim(&a, at, kit));
+                        // Así suele estar todo cuando se suelta y sale el menú.
+                        m.iter().for_each(|m| self.prepare(m));
+                        self.aimed = Some(m);
+                    }
                     None if right => self.aimed = Some(None),
                     Some((a, at)) => {
                         let m = Mods::held();
@@ -762,7 +787,7 @@ impl Program for Desk {
                     if Mods::held().shift && matches!(m, Menu::Items | Menu::Folder) {
                         self.act(Act::More, w);
                     } else {
-                        let items = self.items_of(m, w);
+                        let items = self.list(m, w);
                         w.menu(items, at);
                     }
                 }
@@ -844,7 +869,7 @@ impl Program for Desk {
         let has_pictures = self.pictures.hear(now, w.renderer());
         self.is_new |= has_pictures;
         if (has_pictures || self.is_late)
-            && let Some(m) = self.open.clone().filter(|m| self.b.offers(m))
+            && let Some(m) = self.open.clone().filter(|m| self.b.awaits(m))
         {
             let items = self.list(m, w);
             w.change_menu(items);

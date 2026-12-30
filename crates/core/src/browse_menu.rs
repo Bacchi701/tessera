@@ -76,7 +76,8 @@ pub enum Act {
     Redo,
     /// De eso, de lo elegido o, sin nada elegido, de la carpeta.
     Properties(Option<String>),
-    OpenWith,
+    /// Abrirlo con ese programa o, si no se dice, preguntar con cuál.
+    OpenWith(Option<App>),
     /// Mandárselos a otra persona, a otro equipo o a otro programa.
     Share,
     /// El menú de Windows, con lo que añaden otros programas.
@@ -129,6 +130,16 @@ pub enum Act {
     Field(Field),
     /// Una de las carpetas que completan lo escrito.
     Hint(usize),
+}
+
+/// Un programa que sabe abrir un tipo de archivo.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct App {
+    /// Cómo lo distingue Windows de los demás.
+    pub id: String,
+    pub name: String,
+    /// Dónde está su icono.
+    pub icon: String,
 }
 
 /// Un tipo de archivo de los que se pueden crear.
@@ -360,6 +371,12 @@ pub(crate) fn by_name(by: By, spanish: bool) -> &'static str {
 /// Por lo que se puede ordenar y agrupar.
 const ORDERS: [By; 5] = [By::Name, By::Changed, By::Kind, By::Size, By::Made];
 
+/// Con qué número se dibuja algo en un menú, si ya se tiene.
+fn image(art: &dyn Art, what: What, name: &str, kind: &Kind) -> Option<u64> {
+    let own = Piece { folder: None, name, what, item: None, kind, side: 16.0 };
+    art.of(&own).map(|p| p.image)
+}
+
 impl Browse {
     /// Con la tecla que hace lo mismo, si la hay. Si ahora no sirve, sale apagado.
     fn item(&self, icon: &'static str, text: impl Into<String>, act: Act) -> Item<Act> {
@@ -373,7 +390,7 @@ impl Browse {
         Item::switch("", text, on, act).only_if(can)
     }
 
-    /// Lo que lleva un menú. Con `art`, los dibujos de lo que se puede crear.
+    /// Lo que lleva un menú. Con `art`, los dibujos de lo que se puede crear y de los programas.
     pub fn menu(&self, m: &Menu, art: &dyn Art) -> Vec<Item<Act>> {
         let line = Item::line;
         let go = |place: &Place, act| Item::new(icon(self, place), self.called(place), act);
@@ -446,7 +463,7 @@ impl Browse {
                 all.extend(place.path().into_iter().flat_map(|path| self.folder(path)));
                 all
             }
-            Menu::Items => self.items(),
+            Menu::Items => self.items(art),
             // En el inicio no se crea nada, y cada cosa es de un sitio.
             Menu::Folder if self.is_home() => vec![
                 Item::more("layout", self.say("Ver", "View"), self.views()),
@@ -485,12 +502,48 @@ impl Browse {
         matches!(m, Menu::New | Menu::Folder) && self.can(&Act::Text)
     }
 
+    /// La extensión de los archivos que se abrirían con lo que se elija en un menú: antes hay que saber con qué se abren.
+    pub fn ext_of(&self, m: &Menu) -> Option<String> {
+        let t = self.tab();
+        let mut all = t.pick.all().map(|i| t.list.kind(t.shown.all[i]).ext.as_str());
+        // Las carpetas no llevan ninguna.
+        let first = all.next().filter(|ext| *m == Menu::Items && !ext.is_empty())?;
+        all.all(|ext| ext == first).then(|| first.into())
+    }
+
+    /// Lo que se puede crear o con qué se abre lo elegido, y sus dibujos, pueden llegar con un menú ya abierto.
+    pub fn awaits(&self, m: &Menu) -> bool {
+        self.offers(m) || self.ext_of(m).is_some()
+    }
+
+    /// Con qué se abre lo elegido.
+    fn openers(&self, art: &dyn Art) -> Option<Item<Act>> {
+        let ext = self.ext_of(&Menu::Items);
+        let (text, is_one) = (self.say("Abrir con", "Open with"), self.can(&Act::OpenWith(None)));
+        let apps = ext.as_ref().and_then(|ext| self.apps.get(ext)).filter(|apps| !apps.is_empty());
+        let Some(apps) = apps else {
+            // De varios, solo con los que se sepan.
+            return match is_one {
+                true => Some(self.item("", format!("{text}…"), Act::OpenWith(None))),
+                false => ext.map(|_| Item::more("", text, vec![]).only_if(false)),
+            };
+        };
+        let kind = Kind::default();
+        let one = |app: &App| {
+            let own = self.item("window", app.name.as_str(), Act::OpenWith(Some(app.clone())));
+            own.image(image(art, What::App, &app.icon, &kind))
+        };
+        let mut all: Vec<_> = apps.iter().take(MANY).map(one).collect();
+        if is_one {
+            let other = self.say("Elegir otra aplicación…", "Choose another app…");
+            all.extend([Item::line(), self.item("", other, Act::OpenWith(None))]);
+        }
+        Some(Item::more("", text, all))
+    }
+
     /// Lo que se puede crear. Debajo de lo de siempre, lo que apuntan otros programas.
     fn makes(&self, art: &dyn Art) -> Vec<Item<Act>> {
-        let image = |what, kind: &Kind| {
-            let own = Piece { folder: None, name: "", what, item: None, kind, side: 16.0 };
-            art.of(&own).map(|p| p.image)
-        };
+        let image = |what, kind: &Kind| image(art, what, "", kind);
         let is_text = |f: &&Fresh| f.kind.ext == "txt";
         let text = self.fresh.iter().find(is_text).and_then(|f| image(What::Kind, &f.kind));
         let folder = image(What::Folder, &Kind::default());
@@ -601,7 +654,7 @@ impl Browse {
     }
 
     /// Lo que se puede hacer con lo elegido.
-    fn items(&self) -> Vec<Item<Act>> {
+    fn items(&self, art: &dyn Art) -> Vec<Item<Act>> {
         let (t, is_home) = (self.tab(), self.is_home());
         let line = Item::line;
         let is_folder = |i: usize| t.list.is_folder(t.shown.all[i]);
@@ -615,10 +668,8 @@ impl Browse {
                 self.item("window", self.say("Abrir en otra ventana", "Open in new window"), Act::OpenApart),
             ]);
         }
-        if let Some((path, is_folder)) = &one {
-            if !is_folder {
-                all.push(self.item("", self.say("Abrir con…", "Open with…"), Act::OpenWith));
-            }
+        all.extend(self.openers(art));
+        if let Some((path, _)) = &one {
             // Lo que se ve está en más de una carpeta: en el inicio y al buscar.
             let is_deep = t.pick.all().any(|i| t.list.is_deep(t.shown.all[i]));
             if is_deep || is_home && !route::is_root(path) {
@@ -692,8 +743,8 @@ impl Browse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browse::Picture;
-    use crate::browse::tests::{Desk, Thing, at, fresh};
+    use crate::browse::tests::{Desk, Thing, all, app, at, fresh};
+    use crate::browse::{Ask, Picture};
     use crate::browse_prefs::Prefs;
     use crate::deeds::Deeds;
     use crate::menu::tidy;
@@ -782,11 +833,66 @@ mod tests {
         assert_eq!(menu(&d, Menu::Items), own);
         // De varios, sin lo que es de uno.
         d.key("ctrl+a");
-        assert_eq!(menu(&d, Menu::Items), own.replace("Abrir con…; ", ""));
+        assert_eq!(menu(&d, Menu::Items), own.replace("Abrir con…", "(Abrir con)"));
         // Mientras se va a otra carpeta, nada de esto vale.
         d.slow = true;
         d.go(r"C:\Users\yo");
         assert!(d.menu(&Menu::Items).iter().all(|i| !i.active()), "{}", menu(&d, Menu::Items));
+    }
+
+    /// Hasta que se sabe qué programas lo abren, y si no hay ninguno, se pregunta.
+    #[test]
+    fn con_que_se_abre_uno() {
+        let mut d = Desk::new(r"C:\uno", "dos/ a.txt b.TXT c.jpg raro");
+        let own = |d: &Desk| menu(d, Menu::Items).split("; ").find(|t| t.contains("Abrir con")).map(String::from);
+        let opens = |d: &Desk| d.b.ext_of(&Menu::Items);
+        d.key("home");
+        assert_eq!((own(&d), opens(&d)), (None, None));
+        d.key("down");
+        assert_eq!((own(&d).unwrap(), opens(&d).unwrap()), ("Abrir con…".into(), "txt".into()));
+        d.b.know("txt".into(), vec![]);
+        assert_eq!(own(&d).unwrap(), "Abrir con…");
+        let [notes, word] = ["Bloc de notas", "Word"].map(app);
+        d.b.know("txt".into(), vec![notes.clone(), word.clone()]);
+        assert_eq!(own(&d).unwrap(), "Abrir con >");
+        assert_eq!(inside(d.menu(&Menu::Items), "Abrir con"), "Bloc de notas; Word; -; Elegir otra aplicación…");
+        let a = || all(&[r"C:\uno\a.txt"]);
+        choose(&mut d, Menu::Items, "Word");
+        assert_eq!(d.asks(), [Ask::OpenWith(a(), Some(word))]);
+        choose(&mut d, Menu::Items, "Elegir otra aplicación…");
+        assert_eq!(d.asks(), [Ask::OpenWith(a(), None)]);
+        // Los de otro tipo no son estos.
+        d.keys("down down");
+        assert_eq!((own(&d).unwrap(), opens(&d).unwrap()), ("Abrir con…".into(), "jpg".into()));
+        // Sin extensión Windows no sabe de qué es.
+        d.key("end");
+        assert_eq!((own(&d).unwrap(), opens(&d)), ("Abrir con…".into(), None));
+        // Con muchos, los que caben.
+        d.b.know("jpg".into(), (0..=MANY).map(|i| app(&format!("Programa {i}"))).collect());
+        d.key("up");
+        let own = inside(d.menu(&Menu::Items), "Abrir con");
+        assert!(own.ends_with(&format!("; Programa {}; -; Elegir otra aplicación…", MANY - 1)), "{own}");
+    }
+
+    /// Windows solo deja elegir otra aplicación de uno en uno. Con las que ya se saben, los abre todos.
+    #[test]
+    fn con_que_se_abren_varios() {
+        let mut d = Desk::new(r"C:\uno", "dos/ a.txt b.TXT c.jpg raro raro2");
+        let opens = |d: &Desk| d.b.ext_of(&Menu::Items);
+        let notes = app("Bloc de notas");
+        d.keys("home down shift+down");
+        assert_eq!(opens(&d).unwrap(), "txt");
+        // Que esté apagado, y no que falte: si se sabe con el menú abierto, lo de debajo no cambia de sitio.
+        assert!(menu(&d, Menu::Items).starts_with("Abrir [Intro]; (Abrir con); -; "), "{}", menu(&d, Menu::Items));
+        d.b.know("txt".into(), vec![notes.clone()]);
+        assert_eq!(inside(d.menu(&Menu::Items), "Abrir con"), "Bloc de notas");
+        choose(&mut d, Menu::Items, "Bloc de notas");
+        assert_eq!(d.asks(), [Ask::OpenWith(all(&[r"C:\uno\a.txt", r"C:\uno\b.TXT"]), Some(notes))]);
+        // Si no son todos de lo mismo, o no son todos archivos, no hay con qué.
+        for keys in ["shift+down", "ctrl+a", "home shift+down", "end shift+up"] {
+            d.keys(keys);
+            assert_eq!((opens(&d), menu(&d, Menu::Items).contains("Abrir con")), (None, false), "{keys}");
+        }
     }
 
     #[test]
@@ -1013,6 +1119,45 @@ mod tests {
         }
         d.go("");
         assert!(!has(&d, Menu::Folder));
+    }
+
+    /// Lo que se sabe de cada tipo puede llegar con el menú abierto.
+    #[test]
+    fn que_menus_pueden_cambiar_solos() {
+        let mut d = Desk::new(r"C:\uno", "dos/ a.txt");
+        d.key("end");
+        for m in [Menu::New, Menu::Folder, Menu::Items] {
+            assert!(d.b.awaits(&m), "{m:?}");
+        }
+        for m in [Menu::View, Menu::Sort, Menu::More, Menu::Tab(d.id(0)), Menu::Place(at(r"D:\"))] {
+            assert_eq!((d.b.awaits(&m), d.b.ext_of(&m)), (false, None), "{m:?}");
+        }
+        d.key("home");
+        assert!(!d.b.awaits(&Menu::Items));
+        d.go("");
+        assert!(!d.b.awaits(&Menu::Folder));
+    }
+
+    #[test]
+    fn los_programas_llevan_su_dibujo() {
+        struct Own;
+        impl Art for Own {
+            fn of(&self, p: &Piece) -> Option<Picture> {
+                assert!(p.what == What::App && p.item.is_none() && p.folder.is_none());
+                let image = 100 + p.side as u64;
+                (p.name == "Word.exe,0").then_some(Picture { image, photo: None, over: None })
+            }
+        }
+        let mut d = Desk::new(r"C:\uno", "a.txt");
+        d.art = &Own;
+        d.key("home");
+        d.b.know("txt".into(), vec![app("Word"), app("Bloc de notas")]);
+        let all = d.menu(&Menu::Items);
+        assert!(all.iter().all(|i| i.image.is_none()));
+        let Some(Does::More(own)) = all.into_iter().find(|i| i.text == "Abrir con").map(|i| i.does) else { panic!() };
+        assert_eq!(own.iter().map(|i| i.image).collect::<Vec<_>>(), [Some(116), None, None, None]);
+        // Mientras no se tiene, su símbolo.
+        assert!(!own[0].icon.is_empty() && !own[1].icon.is_empty());
     }
 
     #[test]

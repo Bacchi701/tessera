@@ -6,6 +6,7 @@ use crate::fresh;
 use crate::names::{self, Names};
 use crate::recents::{self, Files};
 use crate::search;
+use crate::shell;
 use crate::watch::{State, Watch};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 use tessera_app::trash;
 use tessera_app::win::Signal;
 use tessera_core::browse::Drive;
-use tessera_core::browse_menu::Fresh;
+use tessera_core::browse_menu::{App, Fresh};
 use tessera_core::browse_seek::Search;
 use tessera_core::folder::{Draft, Listing, Raw};
 use tessera_core::route::{self, Wrong};
@@ -57,6 +58,8 @@ pub enum News {
     Files(Files),
     /// Los tipos de archivo que se pueden crear.
     Fresh(Vec<Fresh>),
+    /// Con qué se pueden abrir los que acaban así.
+    Apps(String, Vec<App>),
 }
 
 pub struct Reader {
@@ -70,6 +73,7 @@ pub struct Reader {
     drives: Arc<Drives>,
     files: Arc<Errand<()>>,
     fresh: Arc<Errand<()>>,
+    apps: Arc<Errand<String>>,
 }
 
 struct Shared {
@@ -93,8 +97,8 @@ impl Reader {
     pub fn new() -> Self {
         let (to, heard) = channel();
         let shared = Shared { to, changes: AtomicU64::new(0), names: Names::default(), wake: OnceLock::new() };
-        let (finder, drives, files, fresh) = Default::default();
-        Self { shared: Arc::new(shared), heard, now: None, hunt: None, finder, drives, files, fresh }
+        let (finder, drives, files, fresh, apps) = Default::default();
+        Self { shared: Arc::new(shared), heard, now: None, hunt: None, finder, drives, files, fresh, apps }
     }
 
     /// A quién se despierta cuando llega algo. Hasta entonces no se pierde nada.
@@ -217,6 +221,16 @@ impl Reader {
         self.fresh.ask((), move |()| shared.say(0, News::Fresh(fresh::all())));
     }
 
+    /// Pregunta con qué se pueden abrir los que acaban así, y lo cuenta. Si no se puede saber, no dice nada.
+    pub fn apps(&self, ext: String) {
+        let shared = self.shared.clone();
+        self.apps.ask(ext, move |ext| {
+            if let Some(all) = shell::apps(ext.clone()) {
+                shared.say(0, News::Apps(ext, all));
+            }
+        });
+    }
+
     /// Lo que ha llegado, esperando como mucho `most` a que haya algo.
     pub fn news(&self, most: Duration) -> Vec<News> {
         let first = if most.is_zero() { None } else { self.heard.recv_timeout(most).ok() };
@@ -226,7 +240,7 @@ impl Reader {
         let good = |(own, n): &(u64, News)| match n {
             News::Read(t, _) => *own == changes && Some(*t) == turn,
             News::Files(_) => *own == changes,
-            News::Found(..) | News::Deep(..) | News::Drives(_) | News::Fresh(_) => true,
+            News::Found(..) | News::Deep(..) | News::Drives(_) | News::Fresh(_) | News::Apps(..) => true,
         };
         let last = all.iter().rposition(|n| good(n) && matches!(n.1, News::Read(..)));
         let all = all.into_iter().enumerate();

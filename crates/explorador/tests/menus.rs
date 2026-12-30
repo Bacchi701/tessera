@@ -128,7 +128,18 @@ fn abrir_con(e: &Aparte, own: &Place) {
     for (name, shot) in [("a.txt", "m-abrir-con"), ("d.raro", "m-abrir-con-raro")] {
         let (x, y) = over(e, name);
         right_click(x, y);
-        let h = asks_with(e, own, name, || e.choose("Abrir con…"));
+        // Lo que puede tardar en saberse si hay programas donde elegir. Si los hay, la pregunta va detrás de ellos.
+        wait(1000);
+        let all = e.view();
+        println!("de «{name}»: {:?}", items(&all));
+        let h = asks_with(e, own, name, || {
+            if items(&all).contains(&"Abrir con") {
+                e.choose("Abrir con");
+                e.choose("Elegir otra aplicación…");
+            } else {
+                e.choose("Abrir con…");
+            }
+        });
         capture(shot);
         // Otro de los que ofrece.
         tap(VK_DOWN);

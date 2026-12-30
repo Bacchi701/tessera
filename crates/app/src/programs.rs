@@ -513,19 +513,34 @@ pub fn open_files(files: &[String]) -> windows::core::Result<()> {
     Ok(())
 }
 
+/// Abre un archivo desde su carpeta como si fuera de otro tipo, que se dice como en el registro de Windows. Si no se
+/// puede, no enseña nada.
+pub fn open_with(owner: HWND, class: &str, file: &str) -> windows::core::Result<()> {
+    let class = win::wide(class);
+    let how = SHELLEXECUTEINFOW {
+        fMask: SEE_MASK_CLASSNAME | SEE_MASK_FLAG_NO_UI,
+        hwnd: owner,
+        lpClass: PCWSTR(class.as_ptr()),
+        ..Default::default()
+    };
+    run(how, file, route::parent(file)).map(|_| ())
+}
+
 /// Abre algo con ese verbo o, si no se dice ninguno, con el que tenga. Devuelve el proceso que ha empezado, si
 /// ha empezado alguno.
 fn execute(owner: HWND, verb: PCWSTR, target: &str, from: Option<&str>) -> windows::core::Result<u32> {
+    run(SHELLEXECUTEINFOW { hwnd: owner, lpVerb: verb, ..Default::default() }, target, from)
+}
+
+fn run(how: SHELLEXECUTEINFOW, target: &str, from: Option<&str>) -> windows::core::Result<u32> {
     let (file, from) = (win::wide(target), from.map(win::wide));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
-        hwnd: owner,
-        lpVerb: verb,
+        fMask: how.fMask | SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
         lpFile: PCWSTR(file.as_ptr()),
         lpDirectory: from.as_ref().map_or(PCWSTR::null(), |f| PCWSTR(f.as_ptr())),
         nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
+        ..how
     };
     unsafe {
         ShellExecuteExW(&mut info)?;

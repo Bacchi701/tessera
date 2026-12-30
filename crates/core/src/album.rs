@@ -59,6 +59,8 @@ pub enum What {
     /// El icono que lleva dentro un archivo, y una miniatura de lo que hay en él.
     Own,
     Inside,
+    /// Un programa, por dónde está su icono.
+    App,
 }
 
 impl What {
@@ -73,7 +75,7 @@ impl What {
 pub struct Want {
     pub id: u64,
     pub what: What,
-    /// La extensión de un tipo, o la ruta de un archivo.
+    /// La extensión de un tipo, la ruta de un archivo o dónde está el icono de un programa.
     pub of: String,
     /// Lo que mide de lado, en píxeles.
     pub side: u32,
@@ -144,7 +146,7 @@ pub struct Album {
 }
 
 /// Una imagen, mida lo que mida: de qué es y, de un tipo, su extensión y su nombre; de un archivo, su carpeta y
-/// cómo se llama.
+/// cómo se llama; de un programa, dónde está su icono.
 #[derive(Hash)]
 struct Key<'a>(What, &'a str, &'a str);
 
@@ -158,6 +160,7 @@ impl Key<'_> {
     fn of(&self) -> String {
         match *self {
             Self(What::Kind, ext, _) => ext.into(),
+            Self(What::App, _, icon) => icon.into(),
             Self(What::Own | What::Inside, "", path) => path.into(),
             Self(What::Own | What::Inside, folder, name) => route::join(folder, name),
             _ => String::new(),
@@ -220,6 +223,7 @@ impl Album {
         let mut found = own.and_then(|key| self.one(&key, side, stamp, shelf));
         let general = match p.what {
             What::Kind => Key(What::Kind, ext, &p.kind.name),
+            What::App => Key(What::App, "", p.name),
             what => Key(what, "", ""),
         };
         found = found.or_else(|| self.one(&general, side, Stamp::default(), shelf));
@@ -708,6 +712,24 @@ pub(crate) mod tests {
         for ext in ["exe", "jpg", "txt"] {
             assert_eq!(see(ext), [(What::Kind, ext.to_string())]);
         }
+    }
+
+    /// La de cada programa se pide por dónde está su icono, y vale para todos los archivos que abra.
+    #[test]
+    fn la_de_un_programa() {
+        let mut a = Album::new(true);
+        let mut see = |name| {
+            a.begin(NOW);
+            let p = Piece { folder: None, name, what: What::App, item: None, kind: &Kind::default(), side: 16.0 };
+            (a.of(&p, 1.5, &mut Empty), a.asks(0.0))
+        };
+        let [one, two] = [r"C:\Notas\notas.exe,0", r"C:\Notas\notas.exe,3"];
+        let [(None, first), (None, second)] = [see(one), see(two)] else { panic!("nadie las ha hecho") };
+        let of = |all: &[Want]| all.iter().map(|w| (w.what, w.of.clone(), w.side)).collect::<Vec<_>>();
+        assert_eq!([of(&first), of(&second)], [one, two].map(|own| vec![(What::App, own.to_string(), 24)]));
+        assert_ne!(first[0].id, second[0].id);
+        first.iter().chain(&second).for_each(|w| assert!(a.answer(w.id, Got::Picture(None), 0.0)));
+        assert_eq!(a.general().count(), 2);
     }
 
     fn a_id(a: &mut Album, l: &Listing, what: What) -> Option<u64> {

@@ -8,6 +8,7 @@ use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+use tessera_app::programs::LISTED;
 use tessera_app::{icons, side, win};
 use tessera_core::album::{Disk, Got, Want, What};
 use tessera_core::browse_prefs::Known;
@@ -191,6 +192,7 @@ fn make(w: &Want) -> Made {
         What::Disk(disk) => of_windows(icon_of(disk), side),
         What::Kind => of_kind(&w.of, side),
         What::Own => own(&w.of, side),
+        What::App => of_app(&w.of, side),
         What::Inside => {
             let photo = image(&w.of, side, SIIGBF_THUMBNAILONLY);
             return photo.map_or(Made::Nothing, |(p, size)| Made::Picture(p, Some(size)));
@@ -298,6 +300,19 @@ fn of_lead(l: &Lead, side: u32) -> Option<Pixels> {
     };
     let app = || image(&format!(r"shell:AppsFolder\{}", l.app.as_ref()?), side, SIIGBF_ICONONLY).map(|(p, _)| p);
     said().or_else(there).or_else(app)
+}
+
+/// El de un programa con el que se abre algo: el de uno de la lista de instalados, o el que haga ese número en un archivo.
+fn of_app(of: &str, side: u32) -> Option<Pixels> {
+    if of.starts_with(LISTED) {
+        // Algunos son de un solo color, y Windows da el del tema de su barra.
+        return image(of, side, SIIGBF_ICONONLY).map(|(p, _)| p.on_any());
+    }
+    let (file, which) = of.rsplit_once(',')?;
+    // Los del propio Windows pueden venir sin carpeta.
+    let own = || win::windows_dir().join("System32").join(file).to_string_lossy().into_owned();
+    let file = if file.contains('\\') { here(file)? } else { own() };
+    from_file(&file, which.parse().ok()?, side)
 }
 
 /// Una ruta que puede llevar variables, si es de este equipo y no de una carpeta de la red puesta en una letra.
@@ -420,6 +435,30 @@ mod tests {
         let settings = app("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel");
         assert!(settings.is_some_and(|dots| dots != of_windows(FOLDER, 32).unwrap().data));
         assert!(app("no.existe!nada").is_none());
+    }
+
+    #[test]
+    fn el_de_cada_uno_de_abrir_con() {
+        let _com = Com::new();
+        let draw = |of: &str, side| {
+            let made = make(&Want { id: 1, what: What::App, of: of.into(), side });
+            if let Made::Picture(p, None) = made { Some(p) } else { None }
+        };
+        let blank = of_kind("zzqq", 20).unwrap().data;
+        for ext in ["txt", "html", "jpg", "msix"] {
+            for a in crate::apps::all(ext).unwrap() {
+                for side in [16, 20, 32] {
+                    let p = draw(&a.icon, side).unwrap_or_else(|| panic!("{a:?} a {side}"));
+                    assert!(p.side == side && p.data.iter().any(|v| *v > 0) && p.data != blank, "{a:?} a {side}");
+                }
+            }
+        }
+        // Por su número o por su nombre, y sin decir la carpeta.
+        assert!(draw("imageres.dll,-3", 16).is_some_and(|p| p.data == of_windows(FOLDER, 16).unwrap().data));
+        assert!(draw(r"%SystemRoot%\System32\imageres.dll,2", 16).is_some());
+        for none in ["", "x", ",0", "imageres.dll", "imageres.dll,x", r"C:\no está.exe,0", r"\\otro\x.exe,0"] {
+            assert!(draw(none, 16).is_none(), "{none}");
+        }
     }
 
     /// El de un programa se lee de su archivo. Tiene que ser el que enseña Windows, también cuando no lleva ninguno.

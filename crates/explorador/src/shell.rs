@@ -1,14 +1,15 @@
 //! Lo que enseña Windows: su menú entero, las propiedades, con qué abrir un archivo y con quién compartirlo. Ahí entra
 //! el código de todos los programas que se han apuntado a esos menús, y por eso va en un proceso que acaba con ello.
 
-use crate::{items, recents};
+use crate::{apps, items, recents};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 use tessera_app::{log, programs, side, win};
-use tessera_core::browse_menu::Verb;
+use tessera_core::browse_menu::{App, Verb};
 use tessera_core::route;
 use windows::ApplicationModel::DataTransfer::{DataPackageOperation, DataRequestedEventArgs, DataTransferManager};
 use windows::Foundation::TypedEventHandler;
@@ -55,8 +56,13 @@ pub struct Order {
 
 #[derive(Serialize, Deserialize)]
 pub enum Task {
-    /// Con qué se abre un archivo.
-    With(String),
+    /// Con qué se pueden abrir los archivos que acaban así.
+    Apps(String),
+    /// Que se abran con ese programa. Si no se dice cuál, Windows pregunta con qué abrir uno.
+    With {
+        paths: Vec<String>,
+        app: Option<App>,
+    },
     Properties(Vec<String>),
     /// El menú de esos archivos o, si no hay ninguno, el de la carpeta.
     Menu {
@@ -93,8 +99,17 @@ pub enum Said {
 
 /// Se lo encarga a ese proceso, y no espera más que a que conteste. Si se cae antes, es que no ha podido.
 pub fn ask(o: &Order) -> Said {
+    answer(o).unwrap_or(Said::Failed)
+}
+
+/// Con qué se pueden abrir los que acaban así, si se puede saber.
+pub fn apps(ext: String) -> Option<Vec<App>> {
+    answer(&Order { from: 0, task: Task::Apps(ext) })
+}
+
+fn answer<T: DeserializeOwned>(o: &Order) -> Option<T> {
     let said = programs::question(&[ORDER.as_ref()], |to| Ok(serde_json::to_writer(to, o)?));
-    serde_json::from_slice(&said).unwrap_or(Said::Failed)
+    serde_json::from_slice(&said).ok()
 }
 
 // ------------------------------------------------------------------ el proceso
@@ -102,12 +117,12 @@ pub fn ask(o: &Order) -> Said {
 /// Hace lo que le pidan.
 pub fn serve() {
     let Ok(Order { from, task }) = serde_json::from_reader(std::io::stdin().lock()) else { return };
-    follow_theme();
     if matches!(task, Task::Share { .. }) {
         // Si ya va como los demás, no cambia nada.
         let _ = lower();
     }
     let done = unsafe { OleInitialize(None) }.and_then(|()| match task {
+        Task::Apps(ext) => apps::all(&ext).map(|all| _ = side::tell(&all)),
         Task::Forget { paths, stars } => forget(&paths, stars).map(|()| say(Said::Done)),
         task => show(win::hwnd(from), task),
     });
@@ -121,10 +136,11 @@ pub fn serve() {
 
 /// Lo que enseña alguna ventana.
 fn show(from: HWND, task: Task) -> Result<()> {
+    follow_theme();
     let owner = programs::owner()?;
     let s = Stage::new(owner, from);
     match task {
-        Task::With(path) => s.leaves(Shows::There, || with(owner, path)),
+        Task::With { paths, app } => s.leaves(Shows::There, || with(owner, &paths, app.as_ref())),
         Task::Properties(paths) => {
             let menu = Open::new(owner, "", &paths, CMF_NORMAL)?;
             s.leaves(Shows::Here, || menu.run(SHEET, None, None, [false; 2]))
@@ -135,7 +151,7 @@ fn show(from: HWND, task: Task) -> Result<()> {
             Open::new(owner, &folder, &paths, how)?.choose(&s, at)
         }
         Task::Share { paths, title } => share(&s, &paths, title.into()),
-        Task::Forget { .. } => Ok(()),
+        Task::Apps(_) | Task::Forget { .. } => Ok(()),
     }
 }
 
@@ -292,10 +308,16 @@ fn may_cancel(done: Result<()>) -> Result<()> {
     if done.as_ref().is_err_and(is_no) { Ok(()) } else { done }
 }
 
-/// Pregunta con qué abrir un archivo.
-fn with(owner: HWND, path: String) -> Result<()> {
-    let file = HSTRING::from(&path);
-    let done = Open::new(owner, "", &[path], CMF_NORMAL)?.run("openas", None, None, [false; 2]);
+/// Abre unos archivos con un programa o, si no se dice cuál, pregunta con qué abrir uno.
+fn with(owner: HWND, paths: &[String], app: Option<&App>) -> Result<()> {
+    let first = paths.first().ok_or(E_INVALIDARG)?;
+    if let Some(app) = app {
+        // Lo que se abra puede ponerse delante.
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        return may_cancel(apps::open(owner, paths, app, || Ids::new(paths)?.together()));
+    }
+    let file = HSTRING::from(first);
+    let done = Open::new(owner, "", paths, CMF_NORMAL)?.run("openas", None, None, [false; 2]);
     if done.as_ref().is_err_and(|e| e.code() == ERROR_NO_ASSOCIATION.to_hresult()) {
         // Para un programa o un acceso directo Windows no lo ofrece. Se deja, pero solo por esta vez.
         let what = OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), oaifInFlags: OAIF_EXEC, ..Default::default() };

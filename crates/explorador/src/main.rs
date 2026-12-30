@@ -2,6 +2,8 @@
 //! archivos no salen del equipo ni quedan en el registro, y mirar una carpeta no hace nada con lo que hay en ella.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod apps;
 #[cfg(all(windows, test))]
 mod bag;
 #[cfg(windows)]

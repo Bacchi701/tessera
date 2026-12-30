@@ -9,7 +9,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
-use windows::Win32::UI::Shell::{IShellLinkW, SHARD_PATHW, SHAddToRecentDocs, ShellLink};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::core::{HSTRING, Interface};
 
 pub struct Place(pub PathBuf);
@@ -129,7 +129,7 @@ pub fn link(at: &str, to: &str) {
 
 /// Le dice a Windows que se ha usado un archivo, como cuando se abre.
 pub fn used(path: &str) {
-    unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(HSTRING::from(path).as_ptr().cast())) };
+    recents::add(path);
     // Que no caigan dos en el mismo instante.
     std::thread::sleep(Duration::from_millis(30));
 }
