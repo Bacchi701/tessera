@@ -14,6 +14,7 @@ pub mod browse;
 pub mod browse_drag;
 pub mod browse_hand;
 pub mod browse_menu;
+mod browse_name;
 pub mod browse_prefs;
 pub mod browse_seek;
 pub mod browse_view;

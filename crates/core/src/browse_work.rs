@@ -30,16 +30,6 @@ pub(crate) struct Work {
     pub land: Option<u64>,
 }
 
-/// Un nombre que se ha cambiado, mientras no se vuelva a leer la carpeta.
-pub(crate) struct Renamed {
-    pub tab: u64,
-    /// El que lleva en la lista, y el que tiene ahora. De uno de las carpetas de dentro, por dónde se va hasta él.
-    pub old: String,
-    pub new: String,
-    /// El encargo que se lo está poniendo, si no ha acabado.
-    pub work: Option<u64>,
-}
-
 impl Browse {
     /// Le encarga algo a Windows. Devuelve su número, si hay algo que hacer.
     pub(crate) fn start(&mut self, job: Job, now: f64) -> Option<u64> {
@@ -126,11 +116,7 @@ impl Browse {
         // Lo que se haya leído antes ya no vale.
         self.held = None;
         if let Job::Put(all) = &deed.job {
-            // Se llama como haya quedado, que puede ser como antes.
-            let now = out.steps.first().map(|s| &s.1).or(all.first().map(|a| &a.0));
-            for r in self.renamed.iter_mut().filter(|r| r.work == Some(id)) {
-                (r.new, r.work) = (route::beside(&r.new, now.map_or("", |p| route::name(p))), None);
-            }
+            self.names_put(id, all, out);
         }
         if let Some(i) = self.works.iter().position(|w| w.id == id) {
             let w = self.works.remove(i);

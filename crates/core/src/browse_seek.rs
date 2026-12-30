@@ -3,12 +3,9 @@
 //! contando lo que encuentra.
 
 use crate::browse::{Ask, Browse, Kit};
-use crate::browse_work::Renamed;
 use crate::deeds::{Job, Outcome, Trail};
 use crate::folder::{Listing, Wanted};
-use crate::tab::{Sought, Stage, is_deep};
-use std::borrow::Cow;
-use std::cell::LazyCell;
+use crate::tab::{Sought, Stage};
 
 /// Lo que se espera a que se siga escribiendo antes de empezar a buscar, en segundos.
 const TYPED: f64 = 0.2;
@@ -120,23 +117,6 @@ impl Browse {
         }
         self.rename_deep(job, out);
         self.arrived(kit);
-    }
-
-    /// Los nombres que se están cambiando, o que Windows está poniendo, siguen a su carpeta. Los que ya están puestos se
-    /// ven en la lista.
-    fn rename_deep(&mut self, job: &Job, out: &Outcome) {
-        let shown = self.tab().id;
-        for t in &self.tabs {
-            let Some(folder) = t.source().path() else { continue };
-            // Casi nunca hay ninguno.
-            let trail = LazyCell::new(|| Trail::new(folder, job, out));
-            let follow = |name: &mut String| trail.of(name).map(Cow::into_owned).map(|new| *name = new).is_some();
-            if let Some(n) = self.naming.as_mut().filter(|n| t.id == shown && is_deep(&n.name)) {
-                _ = follow(&mut n.name) && follow(&mut n.old);
-            }
-            let is_other = |r: &Renamed| r.tab != t.id || !is_deep(&r.old);
-            self.renamed.retain_mut(|r| is_other(r) || follow(&mut r.old) && follow(&mut r.new) && r.old != r.new);
-        }
     }
 
     /// Lo que ha pasado mientras la lista no podía cambiar.
