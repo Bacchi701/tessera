@@ -2,8 +2,11 @@
 //! ido, y con las flechas se pasa a otros. De mirar dentro se encarga quien lo usa, con [`Ask::Peek`], y lo cuenta en
 //! [`Browse::peeked`].
 
-use crate::browse::{Ask, Browse, DOWN, END, ESC, F6, Focus, HOME, Kit, LEFT, PAGE_DOWN, PAGE_UP, RIGHT, TAB, UP};
+use crate::browse::{
+    Ask, Browse, DOWN, END, ESC, F6, Focus, HOME, Kit, LEFT, Large, PAGE_DOWN, PAGE_UP, RIGHT, TAB, UP,
+};
 use crate::browse_peek_view;
+use crate::browse_view::piece;
 use crate::folder::AWAY;
 use crate::pad::Pad;
 use crate::roll::GLIDE;
@@ -46,14 +49,25 @@ pub(crate) struct Peek {
     inside: Option<Inside>,
     /// El texto, si es uno y tiene algo escrito.
     sheet: Option<Box<Pad>>,
+    /// Lo más que puede medir una imagen, y desde cuándo es eso.
+    hall: (u32, u32),
+    steady: f64,
+    /// Qué sitio ocupaba, y si se va hacia delante.
+    place: usize,
+    on: bool,
+    /// Las extensiones de lo que se ha visto como una imagen.
+    shown: Vec<String>,
 }
 
 /// Si lo de antes se ha visto menos de esto, es que se va deprisa: hasta que no se para un poco, no se mira dentro. En
 /// segundos.
 const CALM: f64 = 0.3;
 const STILL: f64 = 0.12;
-/// Lo que se espera a saber lo que hay dentro sin enseñar otra cosa.
+/// Lo que se espera a saber lo que hay dentro sin enseñar otra cosa, y a que esté una imagen: la primera tarda más.
 const LATE: f64 = 0.15;
+const SLOW: f64 = 0.5;
+/// Lo que tiene que llevar sin cambiar el tamaño de la ventana para pedir las imágenes de ese tamaño.
+const STEADY: f64 = 0.2;
 
 impl Browse {
     /// Cuál se ve en la vista rápida, si está abierta.
@@ -101,8 +115,21 @@ impl Browse {
         } else {
             pick.go(first, false, false)
         }
-        let (of, at, inside, sheet) = (None, None, None, None);
-        self.peek = Some(Peek { tab, of, picks: 0, turn: 0, since: f64::MIN, at, inside, sheet });
+        self.peek = Some(Peek {
+            tab,
+            of: None,
+            picks: 0,
+            turn: 0,
+            since: f64::MIN,
+            at: None,
+            inside: None,
+            sheet: None,
+            hall: browse_peek_view::hall(kit),
+            steady: f64::MIN,
+            place: 0,
+            on: true,
+            shown: vec![],
+        });
         self.bring(first, kit);
     }
 
@@ -162,7 +189,8 @@ impl Browse {
     }
 
     /// Mira si sigue abierta y si lo que se ve ya es otro. Dentro de él se mira cuando se para.
-    pub(crate) fn mind_peek(&mut self, now: f64) {
+    pub(crate) fn mind_peek(&mut self, kit: &Kit) {
+        let now = kit.now;
         let (Some(p), t) = (&self.peek, self.tab()) else { return };
         let is_here = p.tab == t.id && self.focus == Focus::List && self.over.is_none() && !t.is_stale();
         let Some(mut i) = t.pick.focus().filter(|_| is_here) else { return self.shut_peek() };
@@ -178,16 +206,21 @@ impl Browse {
         let turn = if is_other { self.number() } else { 0 };
         let Some(p) = &mut self.peek else { return };
         p.picks = picks;
+        let hall = browse_peek_view::hall(kit);
+        if p.hall != hall {
+            (p.hall, p.steady) = (hall, now);
+        }
         if is_other {
             let when = if now - p.since > CALM { now } else { now + STILL };
             if p.of.as_ref().map(|of| &of.0) == of.as_ref().map(|of| &of.0) {
                 // El mismo, que ha cambiado. Puede que no pare.
                 p.at.get_or_insert(when);
             } else {
-                (p.at, p.inside, p.sheet) = (Some(when), None, None);
+                (p.at, p.inside, p.sheet, p.on) = (Some(when), None, None, i >= p.place);
             }
             (p.of, p.turn, p.since) = (of, turn, now);
         }
+        p.place = i;
         if p.at.is_some_and(|at| now >= at) {
             p.at = None;
             let turn = p.turn;
@@ -218,15 +251,41 @@ impl Browse {
     /// Cuándo toca mirar dentro, o dejar de esperar a que se sepa.
     pub(crate) fn due_peek(&self, now: f64) -> Option<f64> {
         let p = self.peek.as_ref()?;
-        let late = p.inside.is_none().then_some(p.since + LATE).filter(|at| *at > now);
-        p.at.into_iter().chain(late).min_by(f64::total_cmp)
+        let late = match p.inside {
+            None => [p.since + LATE, f64::MIN],
+            Some(Inside::Picture) => [p.since + SLOW, p.steady + STEADY],
+            Some(_) => [f64::MIN; 2],
+        };
+        p.at.into_iter().chain(late.into_iter().filter(|at| *at > now)).min_by(f64::total_cmp)
     }
 
-    /// Se enseña su icono: lo que hay dentro no se puede ver, o tarda en saberse.
-    pub(crate) fn is_bare(&self, now: f64) -> bool {
+    /// Lo que se ve, en grande, si es una imagen o aún no se sabe. Si ya está, pide también la siguiente: así no hay que
+    /// esperarla.
+    pub(crate) fn seen_large(&self, kit: &Kit) -> Large {
+        let (Some(p), Some(i)) = (&self.peek, self.seen()) else { return Large::Never };
+        // El de lo que se está dibujando: puede haber cambiado desde que se miró.
+        let hall = browse_peek_view::hall(kit);
+        let asks = match p.inside {
+            None => false,
+            Some(Inside::Picture) => p.hall == hall && kit.now >= p.steady + STEADY,
+            Some(_) => return Large::Never,
+        };
+        let of = |i: usize| kit.art.large(&piece(self, i, 0.0), hall, asks);
+        let got = of(i);
+        let is_over = matches!(got, Large::Never | Large::Here { is_own: true, .. });
+        let t = self.tab();
+        let ext = |i: usize| &t.list.kind(t.shown.all[i]).ext;
+        if let Some(next) = self.next_seen(p.on).filter(|i| asks && is_over && p.shown.contains(ext(*i))) {
+            of(next);
+        }
+        got
+    }
+
+    /// Se enseña su icono: lo que hay dentro no se puede ver, o tarda en saberse. `large` es lo que hay de él en grande.
+    pub(crate) fn is_bare(&self, large: Large, now: f64) -> bool {
         let (Some(p), Some(i)) = (&self.peek, self.seen()) else { return false };
         match &p.inside {
-            Some(Inside::Picture) => false,
+            Some(Inside::Picture) => large == Large::Never || now >= p.since + SLOW,
             Some(_) => p.sheet.is_none(),
             None => now >= p.since + LATE || self.glance(i, 0).is_none_or(|own| own.is_folder),
         }
@@ -234,7 +293,11 @@ impl Browse {
 
     /// Lo que hay dentro de lo que se ha pedido mirar.
     pub fn peeked(&mut self, turn: u64, mut got: Inside) {
+        let ext = self.seen().map(|i| self.tab().list.kind(self.tab().shown.all[i]).ext.clone());
         let Some(p) = self.peek.as_mut().filter(|p| p.turn == turn) else { return };
+        if let Some(ext) = ext.filter(|ext| got == Inside::Picture && !p.shown.contains(ext)) {
+            p.shown.push(ext);
+        }
         p.sheet = match &mut got {
             Inside::Text { start, .. } if !start.is_empty() => {
                 let text = Text::new(std::mem::take(start));
@@ -275,7 +338,7 @@ impl Browse {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::browse::tests::{Desk, Thing, all, at, binned};
     use crate::browse_menu::{Act, Field};
@@ -289,6 +352,17 @@ mod tests {
 
     fn glance(path: &str) -> Option<Glance> {
         Some(Glance { turn: 0, path: path.into(), is_folder: false })
+    }
+
+    /// Lo que tiene que ser verdad siempre: se mira dentro solo de lo que se ve, y mientras está abierta.
+    pub fn check(d: &Desk) {
+        let Some(p) = &d.b.peek else { return assert_eq!(d.peeked, None) };
+        let (t, i) = (d.b.tab(), d.b.seen().expect("abierta y sin nada que ver"));
+        assert_eq!((p.tab, d.b.focus), (t.id, Focus::List));
+        assert_eq!(p.of.as_ref().map(|of| &of.0), t.path(i).as_ref());
+        if p.at.is_none() {
+            assert!(d.peeked.as_ref().is_none_or(|own| own.turn == p.turn && Some(&own.path) == t.path(i).as_ref()));
+        }
     }
 
     #[test]

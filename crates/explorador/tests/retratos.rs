@@ -3,8 +3,11 @@
 
 #[path = "../../app/tests/comun/mod.rs"]
 mod comun;
+#[path = "../../fotos/tests/muestras/mod.rs"]
+mod muestras;
 
 use comun::*;
+use muestras::{png, points};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -19,7 +22,7 @@ fn is_like(a: &Image, b: &Image) -> bool {
     a.side == b.side && a.dots.iter().zip(&b.dots).all(|(a, b)| a.abs_diff(*b) <= 3)
 }
 
-/// Una imagen: lo que mide de lado, lo que ocupa si es una foto y sus puntos.
+/// Una imagen: lo que mide de ancho, lo que ocupa si es una foto y sus puntos.
 struct Image {
     side: u32,
     photo: (u32, u32),
@@ -57,9 +60,11 @@ impl Maker {
             let mut head = [0; 21];
             while out.read_exact(&mut head).is_ok() {
                 let [side, w, h] = [9, 13, 17].map(|at| u32::from_le_bytes(*head[at..].first_chunk().unwrap()));
-                let mut dots = vec![0; (side * side * 4) as usize];
+                // Las grandes no van en un cuadro.
+                let (side, high) = if head[8] == 2 { (w, h) } else { (side, side) };
+                let mut dots = vec![0; (side * high * 4) as usize];
                 out.read_exact(&mut dots).unwrap();
-                let image = (head[8] == 1).then_some(Image { side, photo: (w, h), dots });
+                let image = (head[8] != 0).then_some(Image { side, photo: (w, h), dots });
                 let _ = to.send((u64::from_le_bytes(*head.first_chunk().unwrap()), image));
             }
         });
@@ -86,6 +91,14 @@ impl Maker {
 
     fn own(&mut self, path: &Path) -> Option<Image> {
         self.one(What::Own, path.to_str().unwrap(), 32)
+    }
+
+    /// Lo que hay en un archivo, para verlo en grande en ese hueco.
+    fn look(&mut self, path: &Path, (w, h): (u32, u32)) -> Option<Image> {
+        let id = self.ask(What::Look(w, h), path.to_str().unwrap(), w.max(h));
+        let (got, image) = self.next();
+        assert_eq!(got, id);
+        image
     }
 }
 
@@ -280,6 +293,57 @@ fn lo_que_hay_dentro() {
         assert!(see(&p.file(name, data), 96).is_none(), "{name}");
     }
     assert!(see(&p.0.join("no está.jpg"), 96).is_none());
+}
+
+/// Lo que ocupan en el disco las miniaturas grandes que guarda Windows.
+fn stored() -> Vec<u64> {
+    let dir = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join(r"Microsoft\Windows\Explorer");
+    let long = |side: &str| std::fs::metadata(dir.join(format!("thumbcache_{side}.db"))).map_or(0, |m| m.len());
+    ["768", "1280", "1920", "2560", "custom_stream", "sr"].map(long).to_vec()
+}
+
+/// Para verlo en grande cabe en el hueco, con su forma, y no queda guardado en ningún sitio.
+#[test]
+fn lo_que_hay_en_grande() {
+    let (mut m, p) = (Maker::new(), Place::new("grandes"));
+    let (red, room, was) = ([200, 30, 20], (900, 500), stored());
+    for (name, (w, h), want) in [
+        ("ancha.bmp", (3000, 1000), (900, 300)),
+        ("alta.bmp", (1000, 3000), (167, 500)),
+        ("justa.bmp", (900, 500), (900, 500)),
+        // Las pequeñas no se agrandan.
+        ("chica.bmp", (20, 10), (20, 10)),
+    ] {
+        let i = m.look(&p.file(name, &photo(w, h, red)), room).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(i.photo, want, "{name}");
+        let near = |[b, g, r, a]: [u8; 4]| [r, g, b].iter().zip(red).all(|(a, b)| a.abs_diff(b) <= 3) && a == 255;
+        for (x, y) in [(0, 0), (want.0 / 2, want.1 / 2), (want.0 - 1, want.1 - 1)] {
+            assert!(near(i.at(x, y)), "{name}, en {x},{y}: {:?}", i.at(x, y));
+        }
+    }
+    // Lo que se ve a través de una, también: la mitad de la izquierda es roja y a la derecha no hay nada.
+    let dots = points(40, 20, |x, _| if x < 20 { vec![255, 0, 0, 255] } else { vec![0; 4] });
+    let i = m.look(&p.file("clara.png", &png(40, 20, 8, 6, &dots, &[])), room).unwrap();
+    assert_eq!((i.photo, i.at(5, 5), i.at(35, 5)), ((40, 20), [0, 0, 255, 255], [0; 4]));
+    for (name, data) in [("rota.jpg", &b"nada"[..]), ("vacia.jpg", b""), ("hoja.txt", b"hola"), ("x.exe", b"MZ")] {
+        assert!(m.look(&p.file(name, data), room).is_none(), "{name}");
+    }
+    assert!(m.look(&p.0.join("no está.jpg"), room).is_none());
+    assert_eq!(stored(), was);
+}
+
+/// Lo que se está mirando no espera a las miniaturas de toda una carpeta.
+#[test]
+fn las_grandes_van_delante() {
+    let (mut m, p) = (Maker::new(), Place::new("delante"));
+    let all: Vec<_> = (0..30).map(|i| p.file(&format!("{i}.bmp"), &photo(2000, 1500, [i * 8, 90, 90]))).collect();
+    all.iter().for_each(|path| _ = m.ask(What::Inside, path.to_str().unwrap(), 128));
+    let looks: Vec<_> = all[..2].iter().map(|path| m.ask(What::Look(900, 500), path.to_str().unwrap(), 900)).collect();
+    let order: Vec<_> = (0..32).map(|_| m.next().0).collect();
+    let at = |id: &u64| order.iter().position(|own| own == id).unwrap();
+    println!("en qué orden: {order:?}");
+    // Alguna ya estaba a medias, y se hacen de dos en dos.
+    assert!(looks.iter().all(|id| at(id) < 8));
 }
 
 /// Al cerrarse la ventana acaba lo que tiene a medias y no se queda.

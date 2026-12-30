@@ -4,10 +4,14 @@
 mod ayudas;
 #[path = "../../app/tests/comun/mod.rs"]
 mod comun;
+#[path = "../../fotos/tests/muestras/mod.rs"]
+mod muestras;
 
 use ayudas::*;
 use comun::*;
+use muestras::{BLUE, GREEN, RED, SAND, png, points, quarters};
 use serde_json::Value;
+use std::time::Instant;
 use tessera_core::browse_menu::Act;
 use tessera_core::config::DEFAULT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -30,8 +34,10 @@ fn se_ve_lo_que_hay_dentro() {
     los_textos(&e, &own);
     lo_demas(&e, &own);
     como_se_cierra(&e, &own);
+    leave(&e, &dir);
+    las_imagenes(&e, &dir);
 
-    dir.is_silent(&["cosas", "a.txt", "Ñandú", "línea", "carpeta", "explorador-vista"]);
+    dir.is_silent(&["cosas", "a.txt", "Ñandú", "línea", "carpeta", "explorador-vista", "fotos", "a.png"]);
     std::fs::remove_dir_all(&dir.0).unwrap();
 }
 
@@ -101,6 +107,70 @@ fn lo_demas(e: &Aparte, own: &Place) {
     sees(e, own, "carpeta", "Folder { folders: 2, files: 3, bytes: 10, is_over: true }");
     wait(100);
     capture("v-carpeta");
+}
+
+/// Hace algo y espera a que en esos sitios, contando desde ese, se vean esos colores. Dice lo que ha tardado.
+fn shows(what: &str, (x, y): (i32, i32), all: &[((i32, i32), [u8; 3])], f: impl FnOnce()) {
+    let at: Vec<_> = all.iter().map(|((dx, dy), _)| (x + dx, y + dy)).collect();
+    let is_near =
+        |seen: &u32, want: &[u8; 3]| seen.to_be_bytes()[1..].iter().zip(want).all(|(a, b)| a.abs_diff(*b) < 5);
+    let start = Instant::now();
+    f();
+    until(what, || pixels(&at).iter().zip(all).all(|(seen, (_, want))| is_near(seen, want)));
+    println!("{what}: a los {:?}", start.elapsed());
+}
+
+fn las_imagenes(e: &Aparte, dir: &Place) {
+    let own = Place(dir.folder("fotos"));
+    let put = |name: &str, all: &[u8]| std::fs::write(own.at(name), all).unwrap();
+    put("a.png", &png(1500, 1000, 8, 2, &quarters(1500, 1000), &[]));
+    put("b.png", &png(700, 2100, 8, 2, &points(700, 2100, |_, _| GREEN.to_vec()), &[]));
+    let clear = points(60, 40, |x, _| if x < 30 { [&RED[..], &[255]].concat() } else { vec![0; 4] });
+    put("c.png", &png(60, 40, 8, 6, &clear, &[]));
+    put("d.png", b"nada");
+    own.file("e.txt", "un texto");
+    enter(e, dir, "fotos");
+    pick(e, "e.txt");
+    tap(VK_SPACE);
+    sees(e, &own, "e.txt", "Text { start: \"\", goes_on: false }");
+    wait(100);
+    // El medio de lo que se ve: por encima hay 12 puntos más que por debajo.
+    let card = e.place(&act(Act::Peeked)).unwrap();
+    let mid = (card.center().0, card.center().1 + 6);
+    let [_, r, g, b] = pixels(&[(card.x + 20, mid.1 + 100)])[0].to_be_bytes();
+    let (back, ready) = ([r, g, b], || _ = e.when("todas", |v| v["missing"] == 0 && v["drawn"] == true));
+    tap(VK_ESCAPE);
+    is_shut(e);
+
+    pick(e, "a.png");
+    let first = [((-200, -150), RED), ((200, -150), GREEN), ((-200, 150), BLUE), ((200, 150), SAND), ((420, 0), back)];
+    shows("la primera foto", mid, &first, || tap(VK_SPACE));
+    sees(e, &own, "a.png", "Picture");
+    capture("v-foto");
+    // La siguiente se pide antes de que haga falta.
+    ready();
+    let high = [((0, -200), GREEN), ((0, 200), GREEN), ((-200, 0), back), ((200, 0), back)];
+    shows("la segunda, que ya estaba", mid, &high, || tap(VK_RIGHT));
+    capture("v-alta");
+    ready();
+    // Una pequeña se ve a su tamaño, y por donde no tapa hay un gris.
+    let gray = [0x76; 3];
+    let clear =
+        [((-28, -18), RED), ((-3, 18), RED), ((3, -18), gray), ((28, 18), gray), ((0, -24), back), ((34, 0), back)];
+    shows("una pequeña", mid, &clear, || tap(VK_RIGHT));
+    capture("v-clara");
+    // De una rota, su icono.
+    tap(VK_RIGHT);
+    sees(e, &own, "d.png", "Picture");
+    ready();
+    wait(100);
+    capture("v-rota");
+    for _ in 0..2 {
+        tap(VK_LEFT);
+    }
+    shows("otra vez la primera", mid, &first, || tap(VK_LEFT));
+    tap(VK_ESCAPE);
+    is_shut(e);
 }
 
 fn como_se_cierra(e: &Aparte, own: &Place) {

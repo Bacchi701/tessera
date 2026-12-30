@@ -1,6 +1,7 @@
-//! Mirar dentro de algo para la vista rápida: lo que dice un texto y lo que lleva una carpeta. Solo lee: no cambia nada,
-//! no baja nada de la nube y no apunta en ningún sitio lo que ve.
+//! Mirar dentro de algo para la vista rápida: lo que dice un texto, lo que lleva una carpeta y si algo se ve como una
+//! imagen. Solo lee: no cambia nada, no baja nada de la nube y no apunta en ningún sitio lo que ve.
 
+use crate::portraits::has_inside;
 use crate::reader::{PART, each, is_near, within};
 use crate::search::is_shut;
 use std::fs::OpenOptions;
@@ -12,6 +13,9 @@ use tessera_core::browse_peek::{Glance, Inside};
 use tessera_core::codec;
 use tessera_core::route;
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::UI::Shell::AssocGetPerceivedType;
+use windows::Win32::UI::Shell::Common::{PERCEIVED, PERCEIVED_TYPE_IMAGE};
+use windows::core::HSTRING;
 
 /// Lo que se lee para saber si es un texto, y lo más que se enseña de él si está en este equipo.
 const START: usize = 1 << 16;
@@ -64,16 +68,19 @@ pub fn run(what: &Glance, stop: impl Fn() -> bool, say: impl Fn(Inside)) {
 fn inside(path: &str) -> io::Result<Inside> {
     let how = FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_NO_RECALL;
     let file = OpenOptions::new().read(true).custom_flags(how.0).open(route::long(path))?;
-    let (size, mut all) = (file.metadata()?.len(), vec![]);
+    let (size, ext, mut all) = (file.metadata()?.len(), route::ext(route::name(path)), vec![]);
+    let has_photo = size > 0 && has_inside(&ext);
+    if has_photo && is_image(&ext) {
+        return Ok(Inside::Picture);
+    }
     let read = |all: &mut Vec<u8>, most: usize| -> io::Result<bool> {
         Read::by_ref(&mut &file).take((most - all.len()) as u64).read_to_end(all)?;
         Ok(all.len() < size as usize)
     };
     let goes_on = read(&mut all, START)?;
-    if route::ext(route::name(path)) == CODED {
-        return Ok(Inside::Nothing);
-    }
-    let Some(start) = codec::start(all.clone(), goes_on, &Windows) else { return Ok(Inside::Nothing) };
+    // Antes que una imagen de él, lo que dice: un `.ts` es un vídeo o un programa.
+    let start = codec::start(all.clone(), goes_on, &Windows).filter(|_| ext != CODED);
+    let Some(start) = start else { return Ok(if has_photo { Inside::Picture } else { Inside::Nothing }) };
     if goes_on && is_near(path) {
         let goes_on = read(&mut all, MOST)?;
         // Si más adelante ya no es un texto, se enseña el principio.
@@ -82,6 +89,13 @@ fn inside(path: &str) -> io::Result<Inside> {
         }
     }
     Ok(Inside::Text { start, goes_on })
+}
+
+/// Windows tiene por imágenes los de ese tipo.
+fn is_image(ext: &str) -> bool {
+    let mut kind = PERCEIVED::default();
+    _ = unsafe { AssocGetPerceivedType(&HSTRING::from(format!(".{ext}")), &mut kind, &mut 0, None) };
+    kind == PERCEIVED_TYPE_IMAGE
 }
 
 #[cfg(test)]
@@ -136,6 +150,19 @@ mod tests {
         std::fs::write(&odd, "sí").unwrap();
         assert_eq!(see(&p.at("punto.")), text("sí", false));
         std::fs::remove_file(odd).unwrap();
+    }
+
+    /// De una imagen no se lee nada: hacerla es cosa de otro proceso.
+    #[test]
+    fn lo_que_se_ve_como_una_imagen() {
+        let p = Place::new("mirar imágenes");
+        for name in ["a.jpg", "b.PNG", "c.gif", "d.bmp", "e.tif"] {
+            assert_eq!(see(&p.file(name, "hola")), Inside::Picture, "{name}");
+        }
+        // De los demás, lo que digan. Si no son textos, la que sepa hacer Windows.
+        let odd = |ext: &str| see(&p.file(&format!("x.{ext}"), "\0\x01\0\x02"));
+        assert_eq!(see(&p.file("y.mp3", "hola")), text("hola", false));
+        assert_eq!([odd("mp3"), odd("zzqq")], [Inside::Picture, Inside::Nothing]);
     }
 
     /// De uno enorme no se lee más que el principio, y acaba en una letra entera.

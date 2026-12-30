@@ -15,7 +15,7 @@ use tessera_core::browse_prefs::Known;
 use tessera_core::link::{self, Lead};
 use tessera_core::paint::Pixels;
 use tessera_core::route;
-use windows::Win32::Foundation::{MAX_PATH, S_OK, SIZE};
+use windows::Win32::Foundation::{E_FAIL, MAX_PATH, S_OK, SIZE};
 use windows::Win32::Graphics::Gdi::{BITMAP, GetObjectW};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, GetDriveTypeW, WIN32_FIND_DATAW};
 use windows::Win32::System::Com::*;
@@ -31,8 +31,9 @@ use windows::core::{HSTRING, PWSTR, implement};
 pub const ORDER: &str = "--retratos";
 /// Las que se hacen a la vez.
 const HANDS: usize = 2;
-/// Lo más que miden de lado, en píxeles.
+/// Lo más que miden de lado, en píxeles: las que van en un cuadro y las que se ven en grande.
 const MOST: u32 = 1024;
+const LARGE: u32 = 4096;
 /// Lo que se espera al cerrarse la ventana a que acabe lo que está a medias, que puede estar guardándose.
 const ENDING: Duration = Duration::from_secs(2);
 
@@ -56,6 +57,8 @@ pub struct Reply {
 pub enum Made {
     /// Una foto dice también lo que ocupa a lo ancho y a lo alto, en píxeles.
     Picture(Pixels, Option<(u32, u32)>),
+    /// Una de las grandes. No va en un cuadro: mide lo que ocupa.
+    Large(Pixels),
     Nothing,
 }
 
@@ -65,6 +68,7 @@ impl Made {
             Made::Picture(p, photo) => {
                 Got::Picture(photo.map(|(w, h)| (w as f32 / p.side as f32, h as f32 / p.side as f32)))
             }
+            Made::Large(p) => Got::Large(p.side, p.high()),
             Made::Nothing => Got::Nothing,
         }
     }
@@ -76,6 +80,7 @@ impl Reply {
         let (how, side, (w, h), dots) = match &self.made {
             Made::Nothing => (0, 0, (0, 0), &[][..]),
             Made::Picture(p, photo) => (1, p.side, photo.unwrap_or_default(), &p.data[..]),
+            Made::Large(p) => (2, 0, (p.side, p.high()), &p.data[..]),
         };
         let mut head = self.id.to_le_bytes().to_vec();
         head.push(how);
@@ -90,13 +95,16 @@ impl Reply {
         from.read_exact(&mut head)?;
         let (id, rest) = head.split_first_chunk().expect("mide más");
         let [side, w, h] = [1, 5, 9].map(|at| u32::from_le_bytes(*rest[at..].first_chunk().expect("mide más")));
+        let mut dots = |side: u32, high: u32| {
+            let mut data = vec![0; (side * high * 4) as usize];
+            from.read_exact(&mut data).map(|_| Pixels { side, data })
+        };
         let made = match rest[0] {
             0 => Made::Nothing,
             1 if (1..=MOST).contains(&side) && w <= side && h <= side => {
-                let mut data = vec![0; (side * side * 4) as usize];
-                from.read_exact(&mut data)?;
-                Made::Picture(Pixels { side, data }, (w > 0 && h > 0).then_some((w, h)))
+                Made::Picture(dots(side, side)?, (w > 0 && h > 0).then_some((w, h)))
             }
+            2 if [w, h].iter().all(|long| (1..=LARGE).contains(long)) => Made::Large(dots(w, h)?),
             _ => return Err(Error::from(ErrorKind::InvalidData)),
         };
         Ok(Self { id: u64::from_le_bytes(*id), made })
@@ -134,7 +142,10 @@ pub fn serve() {
         std::thread::spawn(move || work.serve());
     }
     side::listen(|w: Want| {
-        work.lock().all.push_back(w);
+        let mut s = work.lock();
+        // Las grandes son lo que se está mirando: van delante de las demás.
+        let at = s.all.iter().take_while(|all| all.what.is_large() || !w.what.is_large()).count();
+        s.all.insert(at, w);
         work.changed.notify_one();
     });
     let mut s = work.lock();
@@ -196,6 +207,10 @@ fn make(w: &Want) -> Made {
         What::Inside => {
             let photo = image(&w.of, side, SIIGBF_THUMBNAILONLY);
             return photo.map_or(Made::Nothing, |(p, size)| Made::Picture(p, Some(size)));
+        }
+        What::Look(wide, high) => {
+            let room = (wide.clamp(1, LARGE), high.clamp(1, LARGE));
+            return look(&w.of, room).map_or(Made::Nothing, Made::Large);
         }
     };
     icon.map_or(Made::Nothing, |p| Made::Picture(p, None))
@@ -354,6 +369,23 @@ fn bitmap(of: &IShellItemImageFactory, side: u32, how: SIIGBF) -> Option<(Pixels
     Some((icons::from_bitmap(own, side)?, size))
 }
 
+/// Lo que hay en un archivo, sin salirse de ese hueco. Windows no la guarda: una ocupa en el disco más que mil iconos.
+fn look(path: &str, room: (u32, u32)) -> Option<Pixels> {
+    prepare();
+    let how = WTS_FLAGS(WTS_EXTRACTDONOTCACHE.0 | WTS_SCALETOREQUESTEDSIZE.0);
+    let make = || unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
+        let maker: IThumbnailCache = CoCreateInstance(&LocalThumbnailCache, None, CLSCTX_ALL)?;
+        let mut made = None;
+        maker.GetThumbnail(&item, room.0.max(room.1), how, Some(&mut made), None, None)?;
+        // El mapa de bits es suyo: al soltarla deja de valer.
+        let made: ISharedBitmap = made.ok_or(E_FAIL)?;
+        windows::core::Result::Ok(icons::dots(made.GetSharedBitmap()?, LARGE as i32))
+    };
+    let (dots, size) = make().ok()??;
+    Some(Pixels::fitted(dots, size, room))
+}
+
 /// Un archivo que no está, para que Windows no lo busque.
 #[implement(IFileSystemBindData)]
 struct Pretend(WIN32_FIND_DATAW);
@@ -376,33 +408,44 @@ mod tests {
 
     #[test]
     fn lo_que_se_contesta_se_entiende() {
-        let dots = |side: u32| (0..side * side * 4).map(|i| i as u8).collect::<Vec<_>>();
-        let all = [(1, Some((3, None))), (u64::MAX, None), (7, Some((16, Some((16, 9)))))];
+        let dots = |w: u32, h: u32| Pixels { side: w, data: (0..w * h * 4).map(|i| i as u8).collect() };
+        let all = || {
+            [
+                (1, Made::Picture(dots(3, 3), None)),
+                (u64::MAX, Made::Nothing),
+                (7, Made::Picture(dots(16, 16), Some((16, 9)))),
+                (8, Made::Large(dots(7, 5))),
+                (9, Made::Large(dots(2, 3000))),
+            ]
+        };
         let mut said = vec![];
-        for (id, image) in all {
-            let made =
-                image.map_or(Made::Nothing, |(side, photo)| Made::Picture(Pixels { side, data: dots(side) }, photo));
-            Reply { id, made }.write(&mut said).unwrap();
-        }
+        all().into_iter().for_each(|(id, made)| Reply { id, made }.write(&mut said).unwrap());
         let mut from = &said[..];
-        for (id, image) in all {
-            let got = Reply::read(&mut from).unwrap();
-            assert_eq!(got.id, id);
-            match (&got.made, image) {
-                (Made::Nothing, None) => {}
-                (Made::Picture(p, photo), Some((side, own))) => {
-                    assert_eq!((p.side, &p.data, *photo), (side, &dots(side), own));
-                }
-                _ => panic!("{id}"),
-            }
+        for (id, made) in all() {
+            let read = Reply::read(&mut from).unwrap();
+            assert_eq!((read.id, read.made.got()), (id, made.got()));
+            let data = |made: Made| match made {
+                Made::Picture(p, _) | Made::Large(p) => Some((p.side, p.data)),
+                Made::Nothing => None,
+            };
+            assert!(data(read.made) == data(made), "{id}");
         }
         assert!(Reply::read(&mut from).is_err());
         let wide = Made::Picture(Pixels { side: 16, data: vec![] }, Some((16, 9)));
         assert_eq!(wide.got(), Got::Picture(Some((1.0, 0.5625))));
+        assert_eq!(Made::Large(dots(7, 5)).got(), Got::Large(7, 5));
         // A medias, o si se ha colado otra cosa.
         assert!(Reply::read(&mut &said[..200][..]).is_ok_and(|r| r.id == 1));
         assert!(Reply::read(&mut &said[..40]).is_err());
         assert!(Reply::read(&mut &[b"hola, soy otro programa".as_slice(), &[0; 100]].concat()[..]).is_err());
+        let odd = |how: u8, sizes: [u32; 3]| {
+            let head = [&[0; 8][..], &[how], &sizes.map(u32::to_le_bytes).concat(), &[0; 100]].concat();
+            Reply::read(&mut &head[..]).is_err()
+        };
+        assert!(!odd(2, [0, 2, 3]) && !odd(1, [2, 2, 2]));
+        for (how, sizes) in [(2, [0, 0, 3]), (2, [0, 3, 0]), (2, [0, 1, LARGE + 1]), (1, [2, 3, 1]), (3, [0, 2, 3])] {
+            assert!(odd(how, sizes), "{how} {sizes:?}");
+        }
     }
 
     #[test]

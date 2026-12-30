@@ -53,7 +53,7 @@ impl Renderer {
 
     /// Guarda una imagen en BGRA, con el color multiplicado por la opacidad.
     pub fn add_image(&self, id: u64, mut p: Pixels) {
-        if p.side == 0 || p.data.len() != (p.side * p.side * 4) as usize {
+        if p.data.is_empty() || p.data.len() != (p.side * p.high() * 4) as usize {
             return;
         }
         // Al mezclar se da por hecho que ningún punto tiene más color que opacidad.

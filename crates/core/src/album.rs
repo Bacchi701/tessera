@@ -3,9 +3,9 @@
 //! Las hace otro proceso, y tarda. Mientras tanto se enseña otra que se parezca: la misma de otro tamaño o la de
 //! su tipo. Solo se pide lo que se está viendo.
 
-use crate::browse::{Picture, Piece};
+use crate::browse::{Large, Picture, Piece};
 use crate::browse_prefs::Known;
-use crate::folder::AWAY;
+use crate::folder::{AWAY, Item};
 use crate::paint::Pixels;
 use crate::route;
 use serde::{Deserialize, Serialize};
@@ -16,9 +16,13 @@ use std::rc::Rc;
 
 /// Las que se piden a la vez. Lo que deja de verse antes de pedirlo ya no hace falta.
 const MANY: usize = 8;
+/// Las grandes que se piden a la vez, aparte de las demás.
+const HANDS: usize = 2;
 /// Lo que pueden ocupar las que no se están viendo, y cuántas se recuerdan.
 const MOST: usize = 8 << 20;
 const COUNT: usize = 2000;
+/// Un archivo con menos bytes que uno por cada tantos píxeles del hueco puede ser una imagen más pequeña que él.
+const LIGHT: u64 = 4;
 /// Desde qué tamaño se enseña lo que hay dentro de un archivo, en puntos.
 const INSIDE: f32 = 48.0;
 /// Las veces que puede caerse quien las hace antes de dejar de pedirle nada.
@@ -61,12 +65,18 @@ pub enum What {
     Inside,
     /// Un programa, por dónde está su icono.
     App,
+    /// Lo que hay en un archivo, para verlo en grande sin salirse de un hueco de tantos píxeles.
+    Look(u32, u32),
 }
 
 impl What {
     /// Vale para muchos archivos.
     fn is_general(self) -> bool {
-        !matches!(self, What::Own | What::Inside)
+        !matches!(self, What::Own | What::Inside | What::Look(..))
+    }
+
+    pub fn is_large(self) -> bool {
+        matches!(self, What::Look(..))
     }
 }
 
@@ -86,6 +96,8 @@ pub struct Want {
 pub enum Got {
     /// Aquí está. De una foto, también lo que ocupa a lo ancho y a lo alto, de 0 a 1.
     Picture(Option<(f32, f32)>),
+    /// Una de las grandes, que mide eso.
+    Large(u32, u32),
     /// No tiene, o no se puede.
     Nothing,
 }
@@ -105,7 +117,11 @@ struct One {
     /// El número con que se dibuja. Cada una que llega lleva el suyo, también si es más nueva que otra: con el
     /// mismo no se sabría que hay que volver a pintarla.
     image: u64,
-    side: u32,
+    what: What,
+    /// De qué archivo es, si es de las grandes.
+    file: u64,
+    /// Lo que mide, en píxeles.
+    size: (u32, u32),
     is_here: bool,
     photo: Option<(f32, f32)>,
     stamp: Stamp,
@@ -115,7 +131,6 @@ struct One {
     is_old: bool,
     /// En qué dibujo se usó por última vez.
     used: u32,
-    is_general: bool,
 }
 
 pub struct Album {
@@ -139,6 +154,8 @@ pub struct Album {
     heard: f64,
     /// El último número que se ha dado a una.
     last: u64,
+    /// Se está viendo algo en grande.
+    is_large: bool,
     /// Sobra alguna, porque ha llegado otra más nueva.
     is_spare: bool,
     /// Hay alguna que se puede guardar para otra vez.
@@ -150,19 +167,23 @@ pub struct Album {
 #[derive(Hash)]
 struct Key<'a>(What, &'a str, &'a str);
 
+fn hash(of: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    of.hash(&mut h);
+    h.finish()
+}
+
 impl Key<'_> {
     fn id(&self, side: u32) -> u64 {
-        let mut h = DefaultHasher::new();
-        (self, side).hash(&mut h);
-        h.finish()
+        hash((self, side))
     }
 
     fn of(&self) -> String {
         match *self {
             Self(What::Kind, ext, _) => ext.into(),
             Self(What::App, _, icon) => icon.into(),
-            Self(What::Own | What::Inside, "", path) => path.into(),
-            Self(What::Own | What::Inside, folder, name) => route::join(folder, name),
+            Self(What::Own | What::Inside | What::Look(..), "", path) => path.into(),
+            Self(What::Own | What::Inside | What::Look(..), folder, name) => route::join(folder, name),
             _ => String::new(),
         }
     }
@@ -170,8 +191,15 @@ impl Key<'_> {
 
 impl One {
     fn bytes(&self) -> usize {
-        if self.is_here { self.side as usize * self.side as usize * 4 } else { 0 }
+        if self.is_here { self.size.0 as usize * self.size.1 as usize * 4 } else { 0 }
     }
+}
+
+/// Lo que mide algo en un hueco, con su forma: solo se encoge lo que haga falta o, si crece, llega a sus orillas.
+fn fit((w, h): (f32, f32), room: (u32, u32), grows: bool) -> (f32, f32) {
+    let by = (room.0 as f32 / w).min(room.1 as f32 / h);
+    let by = if grows { by } else { by.min(1.0) };
+    ((w * by).round().max(1.0), (h * by).round().max(1.0))
 }
 
 impl Album {
@@ -190,6 +218,7 @@ impl Album {
             clock: 0,
             heard: 0.0,
             last: 0,
+            is_large: false,
             is_spare: false,
             is_unsaved: false,
         }
@@ -197,9 +226,62 @@ impl Album {
 
     /// Se va a volver a dibujar todo lo que se ve. `clock`, los segundos desde 1970.
     pub fn begin(&mut self, clock: u64) {
-        (self.turn, self.clock) = (self.turn.wrapping_add(1), clock);
+        (self.turn, self.clock, self.is_large) = (self.turn.wrapping_add(1), clock, false);
         self.wanted.clear();
         self.marked.clear();
+    }
+
+    /// Lo que hay en un archivo, para verlo en grande en un hueco de tantos píxeles. Si falta y se dice que se pida, lo
+    /// apunta.
+    pub fn large(&mut self, p: &Piece, room: (u32, u32), asks: bool) -> Large {
+        self.is_large = true;
+        let is_file = |i: &&Item| p.what == What::Kind && !i.odd && i.bits & AWAY == 0;
+        let Some(item) = p.item.filter(is_file) else { return Large::Never };
+        let (stamp, turn) = ((item.changed, item.size), self.turn);
+        let (folder, side) = (p.folder.unwrap_or_default(), room.0.max(room.1));
+        let key = Key(What::Look(room.0, room.1), folder, p.name);
+        let id = key.id(side);
+        let known = self.all.get_mut(&id).map(|o| {
+            o.used = turn;
+            (o.stamp == stamp && !o.is_old, o.is_here.then_some((o.image, o.size)))
+        });
+        let is_right = known.is_some_and(|(is_right, _)| is_right);
+        if asks && !is_right {
+            self.want(id, &key, side, stamp);
+        }
+        let part = (1.0, 1.0);
+        match known {
+            Some((is_own, Some((image, (w, h))))) => {
+                return Large::Here { image, size: (w as f32, h as f32), part, is_own };
+            }
+            Some((true, None)) => return Large::Never,
+            _ => {}
+        }
+        // Mientras llega, la que se hizo para otro hueco. Si allí le sobraba sitio, es que no es más grande.
+        let file = hash(key.of());
+        let is_like = |o: &&mut One| o.is_here && o.stamp == stamp && o.file == file;
+        if let Some(o) = self.all.values_mut().filter(is_like).max_by_key(|o| o.size)
+            && let What::Look(wide, high) = o.what
+        {
+            o.used = turn;
+            let (w, h) = o.size;
+            let size = fit((w as f32, h as f32), room, w == wide || h == high);
+            return Large::Here { image: o.image, size, part, is_own: false };
+        }
+        // O la pequeña, si se ve que lo es.
+        let small = Key(What::Inside, folder, p.name);
+        let ids: Vec<_> = self.sides.iter().map(|side| small.id(*side)).collect();
+        let is_like = |id: &&u64| self.all.get(id).is_some_and(|o| o.is_here && o.stamp == stamp);
+        let Some(id) = ids.iter().filter(is_like).max_by_key(|id| self.all[id].size) else { return Large::Soon };
+        let o = self.all.get_mut(id).expect("se acaba de mirar");
+        let part = o.photo.unwrap_or(part);
+        let (is_whole, is_heavy) = (part.0 < 1.0 && part.1 < 1.0, item.size >= u64::from(room.0 * room.1) / LIGHT);
+        if !is_whole && !is_heavy {
+            return Large::Soon;
+        }
+        o.used = turn;
+        let size = fit((o.size.0 as f32 * part.0, o.size.1 as f32 * part.1), room, !is_whole);
+        Large::Here { image: o.image, size, part, is_own: false }
     }
 
     /// La que le toca ahora mismo a algo. Si falta la suya, apunta que hay que pedirla.
@@ -245,14 +327,15 @@ impl Album {
     }
 
     fn one(&mut self, key: &Key, side: u32, stamp: Stamp, shelf: &mut dyn Shelf) -> Option<(u64, Option<(f32, f32)>)> {
-        let (id, is_general, used) = (key.id(side), key.0.is_general(), self.turn);
-        if is_general
+        let (id, used) = (key.id(side), self.turn);
+        if key.0.is_general()
             && !self.all.contains_key(&id)
             && let Some(made) = shelf.take(id, self.last + 1)
         {
             self.last += 1;
             let (image, is_old) = (self.last, made > self.clock || self.clock - made > DAY);
-            let one = One { image, side, is_here: true, photo: None, stamp, made, is_old, used, is_general };
+            let (what, size) = (key.0, (side, side));
+            let one = One { image, what, file: 0, size, is_here: true, photo: None, stamp, made, is_old, used };
             self.all.insert(id, one);
         }
         let known = self.all.get_mut(&id);
@@ -285,20 +368,22 @@ impl Album {
         }
     }
 
-    /// Lo que hay que pedir ya de lo que falta. Primero las que valen para muchos.
+    /// Lo que hay que pedir ya de lo que falta. Primero las grandes y después las que valen para muchos.
     pub fn asks(&mut self, now: f64) -> Vec<Want> {
         let mut wanted = std::mem::take(&mut self.wanted);
         if self.falls >= FALLS {
             return vec![];
         }
-        wanted.sort_by_key(|w| !w.0.what.is_general());
+        wanted.sort_by_key(|w| (!w.0.what.is_large(), !w.0.what.is_general()));
         let mut out = vec![];
         for w in wanted {
+            let is_large = w.0.what.is_large();
+            let many = self.asked.values().filter(|a| a.0.what.is_large() == is_large).count();
             // Aquello por lo que se ha podido caer se pide solo, para saber si es por eso.
             let is_free = if self.doubts.contains(&w.0.id) {
                 self.asked.is_empty()
             } else {
-                self.asked.len() < MANY && !self.asked.keys().any(|id| self.doubts.contains(id))
+                many < if is_large { HANDS } else { MANY } && !self.asked.keys().any(|id| self.doubts.contains(id))
             };
             if is_free {
                 self.heard = now;
@@ -316,14 +401,20 @@ impl Album {
         let Some((w, stamp)) = self.asked.remove(&id) else { return false };
         self.heard = now;
         self.doubts.remove(&id);
-        let (is_here, photo) = if let Got::Picture(photo) = got { (true, photo) } else { (false, None) };
-        let (is_general, was) = (w.what.is_general(), self.image(id).is_some());
-        self.is_unsaved |= is_general && is_here;
+        let own = (w.side, w.side);
+        let (is_here, photo, size) = match got {
+            Got::Picture(photo) => (true, photo, own),
+            Got::Large(wide, high) => (true, None, (wide, high)),
+            Got::Nothing => (false, None, own),
+        };
+        let was = self.image(id).is_some();
+        self.is_unsaved |= w.what.is_general() && is_here;
         self.is_spare |= was;
         self.last += 1;
-        let (image, side, made, used) = (self.last, w.side, self.clock, self.turn);
-        self.all.insert(id, One { image, side, is_here, photo, stamp, made, is_old: false, used, is_general });
-        is_here || was
+        let (image, what, made, used) = (self.last, w.what, self.clock, self.turn);
+        let file = if what.is_large() { hash(w.of) } else { 0 };
+        self.all.insert(id, One { image, what, file, size, is_here, photo, stamp, made, is_old: false, used });
+        is_here || was || what.is_large()
     }
 
     /// El número con que se dibuja una, si se tiene.
@@ -336,13 +427,15 @@ impl Album {
         self.all.values().filter(|o| o.is_here).map(|o| o.image).collect()
     }
 
-    /// Olvida las que hace más que no se ven, si son muchas. Dice si ha olvidado alguna.
+    /// Olvida las que hace más que no se ven, si son muchas, y las grandes si ya no se ve ninguna. Dice si ha olvidado
+    /// alguna.
     pub fn trim(&mut self) -> bool {
+        let was = self.all.len();
+        self.all.retain(|_, o| self.is_large || !o.what.is_large());
         let old = self.all.iter().filter(|(_, o)| o.used != self.turn);
         let mut old: Vec<_> = old.map(|(id, o)| (self.turn.wrapping_sub(o.used), *id, o.bytes())).collect();
         old.sort_unstable();
         let (mut many, mut bytes) = (COUNT.saturating_sub(self.all.len() - old.len()), MOST);
-        let was = self.all.len();
         for (_, id, own) in old {
             if many == 0 || own > bytes {
                 self.all.remove(&id);
@@ -396,7 +489,7 @@ impl Album {
 
     /// Las que valen para otra vez: cuál es, el número con que se dibuja y cuándo se hizo.
     pub fn general(&self) -> impl Iterator<Item = (u64, u64, u64)> {
-        self.all.iter().filter(|(_, o)| o.is_general && o.is_here).map(|(id, o)| (*id, o.image, o.made))
+        self.all.iter().filter(|(_, o)| o.what.is_general() && o.is_here).map(|(id, o)| (*id, o.image, o.made))
     }
 }
 
@@ -539,6 +632,11 @@ pub(crate) mod tests {
         *a.all.iter().find(|(_, o)| o.is_here && o.image == image).unwrap().0
     }
 
+    fn piece<'a>(l: &'a Listing, folder: &'a str, i: u32, side: f32) -> Piece<'a> {
+        let what = if l.is_folder(i) { What::Folder } else { What::Kind };
+        Piece { folder: Some(folder), name: l.name(i), what, item: Some(l.at(i)), kind: l.kind(i), side }
+    }
+
     impl Desk {
         fn new(all: &[Raw], side: f32) -> Self {
             Self {
@@ -568,11 +666,8 @@ pub(crate) mod tests {
         /// Lo mismo, con los números.
         fn paint(&mut self, some: std::ops::Range<u32>) -> Vec<Option<Picture>> {
             self.a.begin(NOW);
-            let l = &self.list;
             let of = |i| {
-                let what = if l.is_folder(i) { What::Folder } else { What::Kind };
-                let (item, kind) = (Some(l.at(i)), l.kind(i));
-                let p = Piece { folder: Some(self.folder), name: l.name(i), what, item, kind, side: self.side };
+                let p = piece(&self.list, self.folder, i, self.side);
                 self.a.of(&p, self.scale, &mut *self.shelf)
             };
             let all = some.map(of).collect();
@@ -580,9 +675,18 @@ pub(crate) mod tests {
             all
         }
 
+        /// Uno en grande, en un hueco de esos píxeles.
+        fn large(&mut self, i: u32, room: (u32, u32), asks: bool) -> Large {
+            self.a.begin(NOW);
+            let got = self.a.large(&piece(&self.list, self.folder, i, self.side), room, asks);
+            self.ask();
+            got
+        }
+
         fn ask(&mut self) {
             self.asked.extend(self.a.asks(self.now));
-            assert!(self.asked.len() <= MANY);
+            let many = |is_large| self.asked.iter().filter(|w| w.what.is_large() == is_large).count();
+            assert!(many(false) <= MANY && many(true) <= HANDS);
         }
 
         /// Lo pedido, como se lee.
@@ -590,6 +694,7 @@ pub(crate) mod tests {
             let of = |w: &Want| match w.what {
                 What::Kind => format!(".{} {}", w.of, w.side),
                 What::Own | What::Inside => format!("{:?} {} {}", w.what, route::name(&w.of), w.side),
+                What::Look(wide, high) => format!("{} {wide}×{high} {}", route::name(&w.of), w.side),
                 what => format!("{what:?} {}", w.side),
             };
             self.asked.iter().map(of).collect()
@@ -622,6 +727,168 @@ pub(crate) mod tests {
 
     fn sized(name: &str, changed: i64) -> Raw<'_> {
         Raw { size: 5, changed, ..file(name) }
+    }
+
+    /// Una foto de cuatro megas.
+    fn photo(name: &str) -> Raw<'_> {
+        Raw { size: 4 << 20, changed: 1, ..file(name) }
+    }
+
+    const ROOM: (u32, u32) = (900, 500);
+
+    /// La suya, que mide eso.
+    fn own(image: u64, w: f32, h: f32) -> Large {
+        Large::Here { image, size: (w, h), part: (1.0, 1.0), is_own: true }
+    }
+
+    /// Otra que se parece, mientras llega la suya.
+    fn other(image: u64, w: f32, h: f32) -> Large {
+        Large::Here { image, size: (w, h), part: (1.0, 1.0), is_own: false }
+    }
+
+    #[test]
+    fn verla_en_grande() {
+        let mut d = Desk::new(&[photo("a.jpg"), photo("b.jpg"), folder("c")], 16.0);
+        // Aunque en la lista solo se vean los iconos.
+        d.a = Album::new(false);
+        assert_eq!((d.large(0, ROOM, false), d.says()), (Large::Soon, vec![]));
+        assert_eq!((d.large(0, ROOM, true), d.says()), (Large::Soon, vec!["a.jpg 900×500 900".into()]));
+        assert_eq!(d.asked[0].of, r"C:\uno\a.jpg");
+        assert_eq!((d.large(0, ROOM, true), d.asked.len()), (Large::Soon, 1));
+        assert!(d.answer(Got::Large(750, 500)));
+        assert_eq!(d.large(0, ROOM, true), own(1, 750.0, 500.0));
+        assert_eq!((d.large(0, ROOM, false), d.asked.len()), (own(1, 750.0, 500.0), 0));
+        // La de una que no se puede ver no se vuelve a pedir. Hay que dibujar otra cosa en su lugar.
+        d.large(1, ROOM, true);
+        assert!(d.answer(Got::Nothing));
+        assert_eq!([true, false].map(|asks| d.large(1, ROOM, asks)), [Large::Never; 2]);
+        assert_eq!((d.large(2, ROOM, true), d.says()), (Large::Never, vec![]));
+        // Lo que solo está en la nube y lo de nombre raro, tampoco.
+        let mut d = Desk::new(&[Raw { bits: AWAY, ..photo("a.jpg") }, Raw { odd: true, ..photo("b.jpg ") }], 16.0);
+        assert_eq!([0, 1].map(|i| d.large(i, ROOM, true)), [Large::Never; 2]);
+        assert_eq!(d.says(), Vec::<String>::new());
+    }
+
+    /// Si cambia mientras se ve, se sigue viendo como estaba hasta que llega la nueva.
+    #[test]
+    fn una_grande_que_cambia() {
+        let mut d = Desk::new(&[photo("a.jpg")], 16.0);
+        d.large(0, ROOM, true);
+        d.answer(Got::Large(750, 500));
+        d.list = listing(&[Raw { changed: 2, ..photo("a.jpg") }]);
+        assert_eq!((d.large(0, ROOM, true), d.says()), (other(1, 750.0, 500.0), vec!["a.jpg 900×500 900".into()]));
+        d.answer(Got::Large(300, 500));
+        assert_eq!((d.large(0, ROOM, true), d.asked.len()), (own(2, 300.0, 500.0), 0));
+        // Ahora está rota, y luego se arregla.
+        for (changed, got, want) in [(3, Got::Nothing, Large::Never), (4, Got::Large(900, 100), own(4, 900.0, 100.0))] {
+            d.list = listing(&[Raw { changed, ..photo("a.jpg") }]);
+            d.large(0, ROOM, true);
+            d.answer(got);
+            assert_eq!(d.large(0, ROOM, true), want);
+        }
+    }
+
+    /// Mientras llega la suya, la de otro hueco o la pequeña, estiradas.
+    #[test]
+    fn una_grande_antes_de_que_llegue() {
+        let mut d = Desk::new(&[photo("a.jpg"), photo("b.jpg"), Raw { size: 9000, ..photo("c.jpg") }], 96.0);
+        d.large(0, ROOM, true);
+        d.answer(Got::Large(750, 500));
+        // Al hacer la ventana más grande o más pequeña.
+        for (room, w, h) in [((1200, 1000), 1200.0, 800.0), ((300, 500), 300.0, 200.0), ((751, 501), 751.0, 501.0)] {
+            assert_eq!(d.large(0, room, false), other(1, w, h), "{room:?}");
+        }
+        assert_eq!(d.says(), Vec::<String>::new());
+        // La que en su hueco no llegaba a ninguna orilla es que no es más grande.
+        d.large(1, ROOM, true);
+        d.answer(Got::Large(300, 200));
+        assert_eq!(d.large(1, (1200, 1000), false), other(2, 300.0, 200.0));
+        assert_eq!(d.large(1, (150, 1000), false), other(2, 150.0, 100.0));
+
+        // La de los iconos: la más grande que haya.
+        let mut d = Desk::new(&[photo("a.jpg"), Raw { size: 9000, ..photo("b.jpg") }], 96.0);
+        for (side, part) in [(96.0, (1.0, 0.5)), (128.0, (1.0, 0.75)), (48.0, (1.0, 0.5))] {
+            d.side = side;
+            d.draw();
+            while !d.asked.is_empty() {
+                let is_inside = d.asked[0].what == What::Inside;
+                d.answer(Got::Picture(is_inside.then_some(part)));
+            }
+        }
+        let small = |d: &Desk, i: u32| {
+            let id = Key(What::Inside, HERE, d.list.name(i)).id(128);
+            d.a.image(id).unwrap()
+        };
+        let (a, b) = (small(&d, 0), small(&d, 1));
+        let small_one = |size, part| Large::Here { image: a, size, part, is_own: false };
+        assert_eq!(d.large(0, ROOM, false), small_one((667.0, 500.0), (1.0, 0.75)));
+        // La de un archivo que ocupa poco también será pequeña: estirarla y encogerla al llegar se vería mal.
+        assert_eq!((d.large(1, ROOM, false), d.a.images().contains(&b)), (Large::Soon, true));
+        // Si no llenaba el suyo, es así de grande.
+        let mut d = Desk::new(&[Raw { size: 900, ..photo("a.jpg") }], 128.0);
+        d.draw();
+        d.answer(Got::Picture(None));
+        d.answer(Got::Picture(Some((0.5, 0.25))));
+        let a = small(&d, 0);
+        let small_one = |size, part| Large::Here { image: a, size, part, is_own: false };
+        assert_eq!(d.large(0, ROOM, false), small_one((64.0, 32.0), (0.5, 0.25)));
+        // Y si ha cambiado, ya no es esa.
+        d.list = listing(&[Raw { size: 901, ..photo("a.jpg") }]);
+        assert_eq!(d.large(0, ROOM, false), Large::Soon);
+    }
+
+    /// Van antes que las pequeñas, y no esperan a que se acaben.
+    #[test]
+    fn las_grandes_primero() {
+        let names: Vec<_> = (0..20).map(|i| format!("{i}.jpg")).collect();
+        let all: Vec<_> = names.iter().map(|n| photo(n)).collect();
+        let mut d = Desk::new(&all, 96.0);
+        d.draw();
+        assert_eq!(d.asked.len(), MANY);
+        d.large(3, ROOM, true);
+        assert_eq!((d.asked.len(), d.says().pop().unwrap()), (MANY + 1, "3.jpg 900×500 900".into()));
+        // De una vez, las que se hacen a la vez.
+        d.asked.clear();
+        d.a = Album::new(true);
+        d.a.begin(NOW);
+        for i in 0..4 {
+            d.a.of(&piece(&d.list, HERE, i, 96.0), 1.0, &mut Empty);
+            d.a.large(&piece(&d.list, HERE, i, 96.0), ROOM, true);
+        }
+        d.ask();
+        let of = |i: u32| format!("{i}.jpg 900×500 900");
+        assert_eq!(d.says()[..3], [of(0), of(1), ".jpg 96".into()]);
+        assert_eq!(d.asked.len(), HANDS + 5);
+        d.answer(Got::Large(900, 500));
+        assert_eq!(d.says().pop().unwrap(), of(2));
+    }
+
+    /// Ocupan mucho: se sueltan en cuanto no se ve ninguna.
+    #[test]
+    fn las_grandes_se_sueltan() {
+        let names: Vec<_> = (0..9).map(|i| format!("{i}.jpg")).collect();
+        let all: Vec<_> = names.iter().map(|n| photo(n)).collect();
+        let mut d = Desk::new(&all, 16.0);
+        d.draw();
+        d.answer(Got::Picture(None));
+        for i in 0..9 {
+            d.large(i, (2000, 1000), true);
+            d.answer(Got::Large(1000, 1000));
+            assert!(matches!(d.large(i, (2000, 1000), true), Large::Here { .. }));
+            d.a.trim();
+            // La que se ve, las dos de antes y el icono.
+            assert_eq!(d.a.images().len(), 2 + (i as usize).min(2), "{i}");
+        }
+        d.draw();
+        assert!(d.a.trim());
+        assert_eq!(d.a.images().len(), 1);
+        // La que llega tarde, también.
+        d.large(0, ROOM, true);
+        d.draw();
+        d.answer(Got::Large(900, 500));
+        d.draw();
+        assert!(d.a.trim());
+        assert_eq!((d.a.images().len(), d.a.general().count()), (1, 1));
     }
 
     #[test]
@@ -983,7 +1250,7 @@ pub(crate) mod tests {
             d.draw_some(at..at + 10);
             assert!(d.asked.is_empty());
             d.a.trim();
-            let bytes: usize = d.a.all.values().map(|o| (o.side * o.side * 4) as usize).sum();
+            let bytes: usize = d.a.all.values().map(One::bytes).sum();
             assert!(bytes <= MOST + 11 * 256 * 1024, "{at}: {bytes}");
             at += 10;
         }

@@ -73,9 +73,26 @@ pub struct Picture {
     pub over: Option<u64>,
 }
 
+/// Lo que hay en un archivo, visto en grande.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Large {
+    /// Con esta imagen. Lo que se ve tiene que medir eso, en píxeles, y es esa parte de ella, de 0 a 1 y en medio. Puede
+    /// ser otra que se parece, mientras llega la suya.
+    Here { image: u64, size: (f32, f32), part: (f32, f32), is_own: bool },
+    /// Aún no está.
+    Soon,
+    /// No se puede ver.
+    Never,
+}
+
 /// Quien tiene las imágenes. Las que le falten las pide, y al llegar hay que volver a dibujar.
 pub trait Art {
     fn of(&self, p: &Piece) -> Option<Picture>;
+
+    /// Lo que hay en un archivo, en un hueco de tantos píxeles. Solo se pide con `asks`; si no, es lo que haya.
+    fn large(&self, _: &Piece, _room: (u32, u32), _asks: bool) -> Large {
+        Large::Never
+    }
 }
 
 /// Con qué se mide y se escribe, y qué hora es.
@@ -1307,7 +1324,7 @@ impl Browse {
     pub fn step(&mut self, kit: &Kit) -> bool {
         self.go_back(kit.now);
         self.set_off(kit.now);
-        self.mind_peek(kit.now);
+        self.mind_peek(kit);
         self.spring(kit);
         let p = self.fit(kit);
         let mut goes_on = self.stretch(&p, kit) | self.drift(&p, kit);
@@ -2022,7 +2039,11 @@ pub(crate) mod tests {
                 // Lo que se pega o se deshace puede ser de hace mucho.
                 Ask::Do(id, _) if self.b.deeds.goes_back(*id) => vec![],
                 Ask::Do(_, Job::Bin(all) | Job::Erase(all)) => all.clone(),
-                Ask::Do(_, Job::Put(all)) => all.iter().map(|(from, _)| from.clone()).collect(),
+                Ask::Do(_, Job::Put(all)) => {
+                    // Dos que se cambian el nombre pasan por otro, que no está hasta que se hace el paso de antes.
+                    let is_made = |i: usize| all[..i].iter().any(|(_, to)| *to == all[i].0);
+                    (0..all.len()).filter(|i| !is_made(*i)).map(|i| all[i].0.clone()).collect()
+                }
                 _ => vec![],
             };
             if on.iter().any(|p| self.get(p).is_none() && !self.gone.contains(p) && !self.is_coming(p)) {
@@ -4560,6 +4581,21 @@ pub(crate) mod tests {
         }
     }
 
+    /// En grande se ven algunos. De los demás, unos aún no están y otros no se pueden ver.
+    struct Frames;
+
+    impl Art for Frames {
+        fn of(&self, _: &Piece) -> Option<Picture> {
+            None
+        }
+
+        fn large(&self, p: &Piece, (w, h): (u32, u32), _: bool) -> Large {
+            let size = (w as f32, h as f32 / 2.0);
+            let own = [Large::Here { image: 1, size, part: (1.0, 1.0), is_own: true }, Large::Soon, Large::Never];
+            own[p.name.len() % 3]
+        }
+    }
+
     const WORLD: [(&str, &str); 7] = [
         (r"C:\a", "b/ c/ 1.txt 2.txt 10.txt Ñu.pdf x ab.txt ba.txt oculto.txt"),
         (r"C:\a\b", "d/ 1.txt 3.jpg"),
@@ -4578,6 +4614,7 @@ pub(crate) mod tests {
             d.stars = vec![r"C:\a\ab.txt".into()];
             d.recent = vec![r"C:\a\1.txt".into(), r"C:\a\b\3.jpg".into()];
             d.moves = seed.is_multiple_of(3);
+            d.art = &Frames;
             d.arrive();
             let log = vec![format!("vuelta {seed}")];
             let told = (0, BTreeSet::new());
@@ -4934,6 +4971,17 @@ pub(crate) mod tests {
             }
         }
 
+        /// Cuenta lo que hay dentro de lo que se ve en la vista rápida, o de lo que se veía antes.
+        fn tell_inside(&mut self) {
+            let Some(turn) = self.d.peeked.as_ref().map(|g| g.turn - self.dice.below(2) as u64) else { return };
+            let text = |start: String| Inside::Text { start, goes_on: true };
+            let folder = Inside::Folder { folders: 1, files: 2, bytes: 3, is_over: false };
+            let long = text("hola\n".repeat(99));
+            let got = self.of(&[Inside::Picture, Inside::Nothing, folder, text(String::new()), long.clone(), long]);
+            self.log.push(format!("dentro hay {got:.40?}"));
+            self.d.b.peeked(turn, got);
+        }
+
         /// Algo cambia en los discos, y a veces se cuenta.
         fn outside(&mut self) {
             let folder = self.a_folder();
@@ -4977,6 +5025,7 @@ pub(crate) mod tests {
                 let stage = self.of(&[Stage::Going, Stage::Going, Stage::Done, Stage::Full]);
                 self.tell(stage);
             }
+            self.tell_inside();
         }
 
         /// Lo que tiene que ser verdad siempre.
@@ -4985,6 +5034,7 @@ pub(crate) mod tests {
             assert!(is_open);
             let b = &self.d.b;
             let (t, focus) = (b.tab(), b.focus);
+            crate::browse_peek::tests::check(&self.d);
             assert_eq!(b.naming.is_some(), focus == Focus::Field(Field::Name), "{focus:?}");
             assert_eq!(b.going.is_some(), focus == Focus::Field(Field::Address), "{focus:?}");
             let len = t.shown.all.len();

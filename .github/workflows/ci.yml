@@ -51,7 +51,9 @@ jobs:
             solo() { ! grep -qvE "^crates/($1)" <<< "$codigo"; }
             if [ -z "$codigo" ]; then tocan=
             elif solo 'tareas/|core/src/(tasks|tasks_view|table|services|usage|startup)\.rs$'; then tocan=tareas
-            elif solo 'fotos/|core/src/(photo|photo_view)\.rs$'; then tocan=fotos
+            elif solo 'fotos/(src/|tests/[^/]+$)|core/src/photo\.rs$'; then tocan=fotos
+            # Las imágenes de muestra y lo que se ve detrás de una transparente son también de la vista rápida.
+            elif solo 'fotos/|core/src/(photo|photo_view)\.rs$'; then tocan='fotos explorador'
             elif solo 'disco/|core/src/(disk|disk_view|treemap)\.rs$'; then tocan=disco
             # Las cuentas en sí (`calc.rs` y lo que usa) las hace también el inicio.
             elif solo 'calculadora/|core/src/(calculator|calc_view|almanac|units|graph)\.rs$'; then tocan=calculadora

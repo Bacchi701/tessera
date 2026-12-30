@@ -560,6 +560,12 @@ pub(crate) fn face(v: &mut Brush<Act>, own: &Piece, r: RectF, is_low: bool, fain
     v.symbol(r, name, (r.w * 0.88).round(), color.faded(faint));
 }
 
+/// La raya que rodea a las fotos, para que se vea dónde acaban, sean del color que sean.
+pub(crate) fn rim(v: &mut Brush<Act>, r: RectF, alpha: f32, kit: &Kit) {
+    let line = kit.scale.floor().max(1.0) / kit.scale;
+    v.s.edge(r, 0.0, line, [kit.look.text.faded(0.16 * alpha); 4]);
+}
+
 /// La imagen de uno, en píxeles enteros para que no se vea borrosa. Las fotos apaisadas van en medio de su hueco o,
 /// si el nombre está debajo, abajo del todo.
 fn picture(v: &mut Brush<Act>, icon: &RectF, a: &Picture, is_low: bool, alpha: f32, kit: &Kit) {
@@ -574,9 +580,7 @@ fn picture(v: &mut Brush<Act>, icon: &RectF, a: &Picture, is_low: bool, alpha: f
             RectF::new(rect.x + x, rect.y + y, w, h)
         };
         v.s.ops.push(Op::Image { rect: at(0.0, down, side, side), image: a.image, alpha });
-        // Para que se vea dónde acaba, sea del color que sea.
-        let line = kit.scale.floor().max(1.0) / kit.scale;
-        v.s.edge(at(x, down + y, w, h), 0.0, line, [kit.look.text.faded(0.16 * alpha); 4]);
+        rim(v, at(x, down + y, w, h), alpha, kit);
     } else {
         v.s.ops.push(Op::Image { rect, image: a.image, alpha });
     }

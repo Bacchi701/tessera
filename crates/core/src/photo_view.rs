@@ -7,6 +7,9 @@ use crate::panels::{Look, glyph};
 use crate::photo::{Go, MOST};
 use crate::ui::{Align, Color, Font, Measure, RectF, Scene};
 
+/// Detrás de lo transparente: se distinguen en él tanto lo blanco como lo negro.
+pub const SHEER: Color = Color { r: 0x76, g: 0x76, b: 0x76, a: 255 };
+
 /// Lo que se puede pedir. Los botones responden con [`Command::Pick`] y su posición en la lista
 /// que devuelve [`draw`], y el menú con la suya.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

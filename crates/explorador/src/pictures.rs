@@ -11,7 +11,7 @@ use tessera_app::side::Side;
 use tessera_app::surface::Renderer;
 use tessera_app::{log, paths};
 use tessera_core::album::{Album, Kept, Shelf, pack};
-use tessera_core::browse::{Art, Picture, Piece};
+use tessera_core::browse::{Art, Large, Picture, Piece};
 use tessera_core::paint::Source;
 
 const FILE: &str = "explorador-iconos";
@@ -89,7 +89,7 @@ impl Pictures {
         for Reply { id, made } in maker.heard() {
             if album.answer(id, made.got(), now) {
                 is_new = true;
-                if let (Made::Picture(p, _), Some(image)) = (made, album.image(id)) {
+                if let (Made::Picture(p, _) | Made::Large(p), Some(image)) = (made, album.image(id)) {
                     r.add_image(image, p);
                 }
             }
@@ -163,6 +163,10 @@ impl Art for Wall<'_> {
     fn of(&self, p: &Piece) -> Option<Picture> {
         let mut shelf = self;
         self.album.borrow_mut().of(p, self.scale, &mut shelf)
+    }
+
+    fn large(&self, p: &Piece, room: (u32, u32), asks: bool) -> Large {
+        self.album.borrow_mut().large(p, room, asks)
     }
 }
 

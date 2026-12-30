@@ -1,17 +1,18 @@
 //! Cómo se ve la vista rápida, en puntos: una tarjeta por encima de toda la ventana. Cuándo se abre y qué se ve en ella
 //! está en [`crate::browse_peek`].
 
-use crate::browse::{Browse, Kit};
+use crate::browse::{Browse, Kit, Large};
 use crate::browse_menu::Act;
 use crate::browse_peek::Inside;
-use crate::browse_view::{BAR, CAP, GAP, above, bar, cap, face, free, piece, when};
+use crate::browse_view::{BAR, CAP, GAP, above, bar, cap, face, free, piece, rim, when};
 use crate::brush::{self, Brush, Face};
 use crate::disk_view::amount;
 use crate::folder::AWAY;
 use crate::notes_view::grouped;
 use crate::pad::Ink;
+use crate::photo_view::SHEER;
 use crate::route;
-use crate::ui::{Align, Color, Font, RectF};
+use crate::ui::{Align, Color, Font, Op, RectF, Scroll};
 
 /// Lo que se ve de la ventana alrededor de la tarjeta.
 const FAR: f32 = 24.0;
@@ -37,6 +38,12 @@ pub(crate) fn places((w, h): (f32, f32)) -> (RectF, RectF) {
     let far = if w < 520.0 || h < 400.0 { GAP } else { FAR };
     let card = RectF::new(0.0, 0.0, w, h).inset(far);
     (card, RectF { y: card.y + HEAD, h: card.h - HEAD - FOOT, ..card })
+}
+
+/// Lo más que puede medir una imagen, en píxeles.
+pub(crate) fn hall(kit: &Kit) -> (u32, u32) {
+    let r = places(kit.room).1.inset(GAP);
+    ((r.w * kit.scale) as u32, (r.h * kit.scale) as u32)
 }
 
 /// Dónde se lee un texto y, a su derecha, la barra.
@@ -69,8 +76,10 @@ pub(crate) fn draw(v: &mut Brush<Act>, b: &mut Browse, kit: &Kit) {
     above(v, card);
     v.area(card, Act::Peeked);
     head(v, b, i, &card, kit);
-    if b.is_bare(kit.now) {
-        bare(v, b, i, &inner, kit);
+    match b.seen_large(kit) {
+        Large::Here { image, size, part, .. } => large(v, &inner, image, size, part, kit),
+        got if b.is_bare(got, kit.now) => bare(v, b, i, &inner, kit),
+        _ => {}
     }
     if let Some(pad) = b.sheet_mut() {
         let ((r, all), font, text) = (sheet(kit), page_font(), kit.look.text);
@@ -130,6 +139,24 @@ fn foot(v: &mut Brush<Act>, b: &Browse, i: usize, card: &RectF, kit: &Kit) {
     v.text(RectF { w: wide, ..r }, &all.join("  ·  "), 12.0, k.dim, Align::Left);
 }
 
+/// Una imagen de ese tamaño en medio, en píxeles enteros. Solo es esa parte de la que se pinta; el resto no se ve.
+fn large(v: &mut Brush<Act>, r: &RectF, image: u64, (w, h): (f32, f32), part: (f32, f32), kit: &Kit) {
+    let place = |x: f32, y: f32, w: f32, h: f32| {
+        let [x, y, w, h] = [x, y, w, h].map(|v| v / kit.scale);
+        RectF::new(x, y, w, h)
+    };
+    let middle = |at: f32, long: f32, own: f32| ((at + long / 2.0) * kit.scale - own / 2.0).round();
+    let (x, y) = (middle(r.x, r.w, w), middle(r.y, r.h, h));
+    let (wide, high) = ((w / part.0).round(), (h / part.1).round());
+    let own = place(x, y, w, h);
+    v.s.rect(own, 0.0, SHEER);
+    v.s.list(Scroll { clip: own, by: 0.0, long: 0.0 });
+    let rect = place(x - ((wide - w) / 2.0).floor(), y - ((high - h) / 2.0).floor(), wide, high);
+    v.s.ops.push(Op::Image { rect, image, alpha: 1.0 });
+    v.s.end_list(Color::default());
+    rim(v, own, 1.0, kit);
+}
+
 /// Lo que no se puede enseñar: su icono y lo que se sabe de ello. El renglón tiene su sitio aunque aún no se sepa nada,
 /// para que el icono no se mueva al llegar.
 fn bare(v: &mut Brush<Act>, b: &Browse, i: usize, r: &RectF, kit: &Kit) {
@@ -179,8 +206,8 @@ fn known(b: &Browse, i: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browse::Ask;
     use crate::browse::tests::{Desk, all};
+    use crate::browse::{Art, Ask, Picture, Piece};
     use crate::browse_peek::Inside;
     use crate::browse_view::MIN;
     use crate::browse_view::tests::*;
@@ -188,6 +215,8 @@ mod tests {
     use crate::slide::tests::Sheet;
     use crate::tab::View;
     use crate::ui::{Align, Color, Flow, Op, Scene};
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
 
     fn window(d: &Desk) -> RectF {
         RectF::new(0.0, 0.0, d.room.0, d.room.1)
@@ -673,6 +702,256 @@ mod tests {
         assert_eq!(first(&mut d), "línea 9");
     }
 
+    /// Quien tiene las imágenes en grande, lo que se le ha pedido y el hueco que se le dijo la última vez.
+    #[derive(Default)]
+    struct Wall {
+        here: RefCell<HashMap<String, Large>>,
+        asked: RefCell<Vec<String>>,
+        room: Cell<(u32, u32)>,
+    }
+
+    /// La que se ve en grande.
+    const LARGE: u64 = 7;
+
+    impl Art for Wall {
+        fn of(&self, _: &Piece) -> Option<Picture> {
+            Some(Picture { image: 1, photo: None, over: None })
+        }
+
+        fn large(&self, p: &Piece, (w, h): (u32, u32), asks: bool) -> Large {
+            self.room.set((w, h));
+            let got = self.here.borrow().get(p.name).copied().unwrap_or(Large::Soon);
+            let says = format!("{} {w}×{h}", p.name);
+            let is_over = matches!(got, Large::Never | Large::Here { is_own: true, .. });
+            if asks && !is_over && !self.asked.borrow().contains(&says) {
+                self.asked.borrow_mut().push(says);
+            }
+            got
+        }
+    }
+
+    impl Wall {
+        fn put(&self, name: &str, what: Large) {
+            self.here.borrow_mut().insert(name.into(), what);
+        }
+
+        /// La suya, de ese tamaño.
+        fn has(&self, name: &str, w: f32, h: f32) {
+            self.put(name, Large::Here { image: LARGE, size: (w, h), part: (1.0, 1.0), is_own: true });
+        }
+    }
+
+    /// Lo que se ha pedido en grande desde la última vez, si se dibuja ahora.
+    fn asked(d: &mut Desk, wall: &Wall) -> Vec<String> {
+        d.draw();
+        wall.asked.take()
+    }
+
+    /// Una carpeta con fotos y algo más.
+    fn photos() -> (Desk, &'static Wall) {
+        let mut d = Desk::new(r"C:\uno", "a.jpg b.jpg c.txt d.jpg e.png f.png");
+        let wall: &Wall = Box::leak(Box::default());
+        (d.look, d.art) = (Box::leak(Box::new(paints())), wall);
+        (d, wall)
+    }
+
+    /// En medio de la tarjeta y a su tamaño. Detrás, un color en el que se distinguen lo blanco y lo negro, por si es
+    /// transparente, y alrededor una raya fina.
+    #[test]
+    fn una_imagen_se_ve_en_ella() {
+        for (scale, size, side) in [
+            (1.0, (300.0, 200.0), None),
+            (1.0, (301.0, 1.0), None),
+            (1.25, (936.0, 635.0), None),
+            (1.5, (301.0, 203.0), None),
+            (2.0, (16.0, 17.0), None),
+            // La pequeña de los iconos: es cuadrada, y ella está en medio.
+            (1.0, (64.0, 31.0), Some(128.0)),
+            (1.5, (63.0, 32.0), Some(96.0)),
+            (1.0, (667.0, 500.0), Some(667.0)),
+        ] {
+            let (mut d, wall) = photos();
+            d.scale = scale;
+            let all = side.map_or(size, |side| (side, side));
+            let part = (size.0 / all.0, size.1 / all.1);
+            wall.put("a.jpg", Large::Here { image: LARGE, size, part, is_own: true });
+            see(&mut d, "a.jpg");
+            d.tells(Inside::Picture);
+            let ops = card(&mut d).ops;
+            let at = ops.iter().position(|o| matches!(o, Op::Image { image: LARGE, .. })).expect("no se ve");
+            let px = |r: &RectF| {
+                let all = [r.x, r.y, r.w, r.h].map(|v| v * scale);
+                assert!(all.iter().all(|v| (v - v.round()).abs() < 0.01), "{all:?}");
+                all.map(f32::round)
+            };
+            let own = |o: &Op| match o {
+                Op::Rect { rect, radius: 0.0, color } if *color == SHEER => Some(px(rect)),
+                _ => None,
+            };
+            let [x, y, w, h] = ops[..at].iter().find_map(own).expect("sin fondo");
+            assert_eq!((w, h), size);
+            let (_, inner) = places(d.room);
+            assert!((x + w / 2.0 - (inner.x + inner.w / 2.0) * scale).abs() <= 0.5, "{x}, {scale}");
+            assert!((y + h / 2.0 - (inner.y + inner.h / 2.0) * scale).abs() <= 0.5, "{y}, {scale}");
+            // Lo que le sobra a la imagen no se ve.
+            let Op::Image { rect, alpha: 1.0, .. } = &ops[at] else { panic!() };
+            let [left, top] = [(all.0 - w) / 2.0, (all.1 - h) / 2.0].map(f32::floor);
+            assert_eq!(px(rect), [x - left, y - top, all.0, all.1]);
+            let Op::Scroll(Some(list)) = &ops[at - 1] else { panic!("no se corta") };
+            assert_eq!((px(&list.clip), list.by, &ops[at + 1]), ([x, y, w, h], 0.0, &Op::Scroll(None)));
+            let Op::Edge { rect, radius: 0.0, light, .. } = &ops[at + 2] else { panic!("sin raya") };
+            assert_eq!((px(rect), light[0]), ([x, y, w, h], d.look.text.faded(0.16)));
+            assert_eq!(icons(&mut d).len(), 1);
+        }
+    }
+
+    /// La más grande que se pide no llega a las rayas ni a las orillas.
+    #[test]
+    fn la_mas_grande_cabe() {
+        for (room, scale) in ROOMS.iter().flat_map(|room| [1.0, 1.25, 1.5, 1.75, 2.0].map(|scale| (*room, scale))) {
+            let (mut d, wall) = photos();
+            (d.room, d.scale) = (room, scale);
+            let (w, h) = hall(&d.kit());
+            wall.has("a.jpg", w as f32, h as f32);
+            see(&mut d, "a.jpg");
+            d.tells(Inside::Picture);
+            let [(own, LARGE)] = icons(&mut d)[..] else { panic!("{room:?}, {scale}") };
+            let inner = places(room).1.inset(GAP - 1.0);
+            assert!(inner.contains(own.x, own.y), "{room:?}, {scale}: {own:?}");
+            assert!(own.right() <= inner.right() && own.bottom() <= inner.bottom(), "{room:?}, {scale}: {own:?}");
+        }
+    }
+
+    /// Cuando se sabe que es una imagen, del tamaño del hueco. Si ya está, también la siguiente: así no hay que
+    /// esperarla.
+    #[test]
+    fn cuando_se_pide_una_imagen() {
+        let (mut d, wall) = photos();
+        see(&mut d, "a.jpg");
+        assert_eq!(asked(&mut d, wall), Vec::<String>::new());
+        d.tells(Inside::Picture);
+        assert_eq!(asked(&mut d, wall), ["a.jpg 936×508"]);
+        // Otra que se parece no es la suya.
+        wall.put("a.jpg", Large::Here { image: LARGE, size: (9.0, 9.0), part: (1.0, 1.0), is_own: false });
+        assert_eq!(asked(&mut d, wall), ["a.jpg 936×508"]);
+        wall.has("a.jpg", 900.0, 500.0);
+        assert_eq!(asked(&mut d, wall), ["b.jpg 936×508"]);
+        // Aunque no se pueda ver, la siguiente quizá sí.
+        wall.put("a.jpg", Large::Never);
+        assert_eq!(asked(&mut d, wall), ["b.jpg 936×508"]);
+        // Se ve en cuanto se va a ella, sin saber aún lo que es.
+        wall.has("b.jpg", 300.0, 200.0);
+        d.wait(1.0);
+        d.key("right");
+        assert_eq!((icons(&mut d)[0].1, asked(&mut d, wall)), (LARGE, vec![]));
+        // La siguiente no es de las que se sabe que son imágenes.
+        d.tells(Inside::Picture);
+        assert_eq!(asked(&mut d, wall), Vec::<String>::new());
+        // Hacia atrás, la de antes.
+        d.wait(1.0);
+        d.key("end");
+        d.tells(Inside::Picture);
+        assert_eq!(asked(&mut d, wall), ["f.png 936×508"]);
+        wall.has("f.png", 300.0, 200.0);
+        assert_eq!(asked(&mut d, wall), Vec::<String>::new());
+        d.wait(1.0);
+        d.key("left");
+        d.tells(Inside::Picture);
+        wall.has("e.png", 300.0, 200.0);
+        // De otro tipo, pero de los que ya se han visto.
+        assert_eq!(asked(&mut d, wall), ["d.jpg 936×508"]);
+        // Con varios elegidos, la que toca de ellos.
+        d.keys("esc home");
+        let b = d.b.find("b.jpg").unwrap();
+        d.click(Act::Item(b));
+        d.keys("ctrl+down ctrl+down ctrl+space ctrl+home ctrl+down space");
+        assert_eq!((d.b.seen(), d.b.tab().pick.many()), (Some(b), 2));
+        d.tells(Inside::Picture);
+        assert_eq!(asked(&mut d, wall), ["d.jpg 936×508"]);
+        // Al cerrarla, ninguna.
+        d.key("esc");
+        assert_eq!(asked(&mut d, wall), Vec::<String>::new());
+        // Lo que mide el hueco, en píxeles.
+        let (mut d, wall) = photos();
+        (d.room, d.scale) = (MIN, 1.5);
+        see(&mut d, "a.jpg");
+        d.tells(Inside::Picture);
+        assert_eq!(asked(&mut d, wall), ["a.jpg 582×300"]);
+    }
+
+    /// Mientras cambia el tamaño de la ventana se estira la que haya. La de ese tamaño se pide cuando se para.
+    #[test]
+    fn al_cambiar_de_tamano_la_ventana() {
+        let (mut d, wall) = photos();
+        see(&mut d, "a.jpg");
+        d.tells(Inside::Picture);
+        asked(&mut d, wall);
+        wall.put("a.jpg", Large::Here { image: LARGE, size: (9.0, 9.0), part: (1.0, 1.0), is_own: false });
+        for wide in [990.0, 980.0, 970.0] {
+            d.now += 0.05;
+            d.room.0 = wide;
+            d.serve();
+            assert_eq!((asked(&mut d, wall), icons(&mut d)[0].1), (vec![], LARGE), "{wide}");
+        }
+        assert_eq!(d.b.due(d.now), Some(d.now + 0.2));
+        d.now += 0.19;
+        d.serve();
+        assert_eq!(asked(&mut d, wall), Vec::<String>::new());
+        d.now += 0.02;
+        d.serve();
+        assert_eq!(asked(&mut d, wall), ["a.jpg 906×508"]);
+        // Aunque se dibuje antes de darse cuenta de que ha cambiado, tiene que caber.
+        d.room.0 = 700.0;
+        assert_eq!((asked(&mut d, wall), wall.room.get()), (vec![], (636, 508)));
+        // Al abrirla ya está quieta.
+        d.key("esc");
+        d.room.0 = 1000.0;
+        d.key("space");
+        d.tells(Inside::Picture);
+        assert_eq!(asked(&mut d, wall), ["a.jpg 936×508"]);
+    }
+
+    /// El icono, si no se puede ver o si tarda bastante más de lo normal.
+    #[test]
+    fn cuando_sale_el_icono_de_una_imagen() {
+        let (mut d, wall) = photos();
+        let all = |d: &mut Desk| icons(d).iter().map(|own| own.1).collect::<Vec<_>>();
+        see(&mut d, "a.jpg");
+        d.tells(Inside::Picture);
+        assert_eq!((all(&mut d), d.b.due(d.now)), (vec![], Some(d.now + 0.5)));
+        d.wait(0.45);
+        assert_eq!(all(&mut d), []);
+        d.wait(0.1);
+        assert_eq!((all(&mut d), d.b.due(d.now)), (vec![1], None));
+        wall.has("a.jpg", 300.0, 200.0);
+        assert_eq!(all(&mut d), [LARGE]);
+        // Si de la siguiente se sabe que no se puede, al momento.
+        wall.put("b.jpg", Large::Never);
+        d.wait(1.0);
+        d.key("right");
+        d.tells(Inside::Picture);
+        assert_eq!(all(&mut d), [1]);
+        // Mientras se va deprisa se ven las que ya se tienen, y de las demás, nada.
+        d.wait(1.0);
+        d.keys("end left");
+        assert_eq!(all(&mut d), []);
+        wall.has("d.jpg", 300.0, 200.0);
+        d.key("left");
+        assert_eq!((all(&mut d), d.b.seen_inside()), (vec![LARGE], None));
+        d.wait(0.1);
+        assert_eq!(all(&mut d), [LARGE]);
+        // Lo que no es una imagen no se enseña así, aunque pudiera hacerse.
+        wall.has("c.txt", 300.0, 200.0);
+        for got in [Inside::Nothing, text(3, false), text(0, false)] {
+            d.wait(1.0);
+            d.keys("home down down");
+            d.wait(1.0);
+            let is_text = matches!(&got, Inside::Text { start, .. } if !start.is_empty());
+            d.tells(got);
+            assert_eq!(all(&mut d), if is_text { vec![] } else { vec![1] });
+        }
+    }
+
     /// De un archivo, solo cuando se sabe que no hay más que enseñar, o si tarda en saberse.
     #[test]
     fn cuando_sale_el_icono() {
@@ -701,12 +980,6 @@ mod tests {
         assert_eq!(icons(&mut d), [(own, 11_128_008)]);
         d.tells(folder(1, 2, 3, true));
         assert_eq!(icons(&mut d), [(own, 11_128_008)]);
-        // Lo demás no se enseña con él.
-        d.wait(1.0);
-        d.key("end");
-        d.tells(Inside::Picture);
-        d.wait(1.0);
-        assert_eq!(icons(&mut d), []);
         // Sin imágenes, su símbolo.
         let mut d = with("Facturas");
         let sign = read(&card(&mut d)).1.into_iter().find(|w| w.text == "folder").unwrap();
