@@ -11,9 +11,12 @@ use std::sync::Mutex;
 use tessera_core::config::Tools;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
-use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO};
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
+
+/// Lo que se escribe en una clave: cuál, qué valor y su texto.
+type Entry = (String, String, String);
 
 /// Unos archivos que abre un programa de Tessera.
 struct Kind {
@@ -110,12 +113,12 @@ pub(crate) fn write(key: &str, name: &str, text: &str) -> Result<(), String> {
     if r == ERROR_SUCCESS { Ok(()) } else { Err(format!("{key}: {}", r.to_hresult().message())) }
 }
 
-/// Está todo eso: clave, valor y texto.
-pub(crate) fn written(list: &[(String, String, String)]) -> bool {
+/// Está todo eso.
+pub(crate) fn written(list: &[Entry]) -> bool {
     list.iter().all(|(key, name, text)| read(key, name).as_ref() == Some(text))
 }
 
-pub(crate) fn put(list: &[(String, String, String)]) -> Result<(), String> {
+pub(crate) fn put(list: &[Entry]) -> Result<(), String> {
     list.iter().try_for_each(|(key, name, text)| write(key, name, text))
 }
 
@@ -124,7 +127,7 @@ fn hollow(key: &str) -> bool {
 }
 
 /// Quita lo suyo y las claves que por eso se quedan vacías.
-pub(crate) fn remove(base: &str, list: &[(String, String, String)]) -> Result<(), String> {
+pub(crate) fn remove(base: &str, list: &[Entry]) -> Result<(), String> {
     let mut failed = vec![];
     for (key, name, _) in list {
         let (k, name) = (wide(key), wide(name));
@@ -144,6 +147,15 @@ pub(crate) fn remove(base: &str, list: &[(String, String, String)]) -> Result<()
     if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
 }
 
+/// Cómo llama Windows a los archivos de un tipo según el programa que los abre. Nada, si pregunta con cuál.
+fn owner(t: &str) -> Option<String> {
+    let (ext, mut id) = (wide(&format!(".{t}")), [0; 300]);
+    let (mut long, how) = (id.len() as u32, ASSOCF_INIT_IGNOREUNKNOWN);
+    let to = Some(PWSTR(id.as_mut_ptr()));
+    unsafe { AssocQueryStringW(how, ASSOCSTR_PROGID, PCWSTR(ext.as_ptr()), None, to, &mut long) }.ok().ok()?;
+    Some(String::from_utf16_lossy(id.get(..long.checked_sub(1)? as usize)?))
+}
+
 impl Opener {
     /// El que va con esta copia de Tessera, si no está en una carpeta que Windows va a borrar.
     pub fn path(&self) -> Option<PathBuf> {
@@ -156,8 +168,8 @@ impl Opener {
         format!("ms-settings:defaultapps?registeredAppUser={}", self.id)
     }
 
-    /// Lo que se escribe: clave, valor y texto. `base` es `Software` salvo en las pruebas.
-    fn entries(&self, base: &str, exe: &str) -> Vec<(String, String, String)> {
+    /// Lo que se escribe siempre. `base` es `Software` salvo en las pruebas.
+    fn entries(&self, base: &str, exe: &str) -> Vec<Entry> {
         let classes = format!(r"{base}\Classes");
         let about = format!(r"{base}\{}", self.about);
         let icons = win::windows_dir().join(r"System32\imageres.dll").display().to_string();
@@ -180,7 +192,6 @@ impl Opener {
             one(format!(r"{class}\Application"), "ApplicationIcon", &format!("{exe},0"));
             for t in kind.types {
                 one(format!(r"{about}\FileAssociations"), &format!(".{t}"), kind.id);
-                one(format!(r"{classes}\.{t}\OpenWithProgids"), kind.id, "");
             }
         }
         if self.any {
@@ -188,7 +199,28 @@ impl Opener {
             one(class.clone(), "FriendlyAppName", self.name.0);
             one(format!(r"{class}\shell\open\command"), "", &command);
         }
+        // Otro número si se apunta algo de otra manera: así lo hace también quien ya tenía una versión anterior.
+        one(about, "Formato", "2");
         all
+    }
+
+    /// Lo que dice de cada tipo que es suyo, y cómo llama a esos archivos.
+    fn claims(&self, base: &str) -> impl Iterator<Item = (&'static str, &'static str, Entry)> {
+        let base = base.to_string();
+        self.kinds.iter().flat_map(|k| k.types.iter().map(|t| (*t, k.id))).map(move |(t, id)| {
+            let key = format!(r"{base}\Classes\.{t}\OpenWithProgids");
+            (t, id, (key, id.into(), String::new()))
+        })
+    }
+
+    /// Dice que son suyos los que no abre nadie más, para que se abran con él sin preguntar. Los que ya tienen con qué
+    /// abrirse los ofrece Windows igual en «Abrir con». Si los dos dijeran que son suyos no sabría con cuál, y se
+    /// quedarían sin programa y sin su dibujo hasta que se eligiera uno.
+    fn claim(&self, base: &str, owner: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+        // Sin lo que ya hubiera dicho: antes lo decía de todos.
+        remove(base, &self.claims(base).map(|c| c.2).collect::<Vec<_>>())?;
+        let is_own = |t: &str, id: &str| owner(t).is_none_or(|now| now == id);
+        put(&self.claims(base).filter(|(t, id, _)| is_own(t, id)).map(|c| c.2).collect::<Vec<_>>())
     }
 
     /// Lo deja en las listas, o fuera de ellas. Si ya está como se pide, no escribe nada.
@@ -203,8 +235,10 @@ impl Opener {
             if written(&list) {
                 return Ok(());
             }
+            self.claim("Software", owner)?;
             put(&list)?;
         } else {
+            let list: Vec<_> = list.into_iter().chain(self.claims("Software").map(|c| c.2)).collect();
             if !list.iter().any(|(key, name, _)| read(key, name).is_some()) {
                 return Ok(());
             }
@@ -303,7 +337,6 @@ pub(crate) mod tests {
         assert!(written(&list));
         let open = r"Classes\Tessera.Foto\shell\open\command";
         assert_eq!(b.read(open, "").unwrap(), format!("\"{EXE}\" \"%1\""));
-        assert_eq!(b.read(other, "Tessera.Foto").as_deref(), Some(""));
         // De la lista sale lo que sabe abrir.
         let about = b.read("RegisteredApplications", "Tessera").unwrap();
         assert_eq!(read(&format!(r"{about}\FileAssociations"), ".heic").as_deref(), Some("Tessera.Foto"));
@@ -315,15 +348,44 @@ pub(crate) mod tests {
         assert!(b.read(open, "").unwrap().starts_with("\"D:"));
 
         remove(&b.0, &moved).unwrap();
-        for key in [r"Classes\Tessera.Foto", "Tessera", r"Classes\.png"] {
+        for key in [r"Classes\Tessera.Foto", "Tessera"] {
             assert!(!b.has(key), "queda {key}");
         }
         assert_eq!(b.read("RegisteredApplications", "Tessera"), None);
-        assert_eq!(b.read(other, "Tessera.Foto"), None);
         assert_eq!(b.read(other, "Otro.Foto").as_deref(), Some(""));
         assert_eq!(b.read("RegisteredApplications", "Otro").as_deref(), Some("x"));
         // Y si ya no está, no pasa nada.
         remove(&b.0, &moved).unwrap();
+    }
+
+    #[test]
+    fn solo_dice_que_son_suyos_los_que_no_abre_otro() {
+        let b = Branch::new("suyos");
+        let claims = |t: &str, id: &str| b.read(&format!(r"Classes\.{t}\OpenWithProgids"), id).is_some();
+        // Una versión anterior lo decía de todos. Lo de otro programa se queda.
+        put(&NOTES.claims(&b.0).map(|c| c.2).collect::<Vec<_>>()).unwrap();
+        write(&format!(r"{}\Classes\.json\OpenWithProgids", b.0), "Otro.Datos", "").unwrap();
+        assert!(claims("txt", "Tessera.Texto") && claims("ini", "Tessera.Datos"));
+        // Los .log los ha elegido el usuario, y los demás no los abre nadie.
+        let owner = |t: &str| match t {
+            "txt" => Some("txtfile".to_string()),
+            "ini" | "json" => Some("Otro.Datos".to_string()),
+            "log" => Some("Tessera.Texto".to_string()),
+            _ => None,
+        };
+        // Una y otra vez es lo mismo.
+        for _ in 0..2 {
+            NOTES.claim(&b.0, owner).unwrap();
+            assert!(!claims("txt", "Tessera.Texto") && !["ini", "json"].iter().any(|t| claims(t, "Tessera.Datos")));
+            assert!(claims("log", "Tessera.Texto") && claims("md", "Tessera.Datos") && claims("nfo", "Tessera.Datos"));
+            assert!(claims("json", "Otro.Datos") && !b.has(r"Classes\.txt") && !b.has(r"Classes\.ini"));
+        }
+    }
+
+    /// Lo que contesta Windows de verdad.
+    #[test]
+    fn con_que_se_abren() {
+        assert_eq!((owner("exe").as_deref(), owner("tessera-que-no-hay")), (Some("exefile"), None));
     }
 
     #[test]
@@ -351,7 +413,7 @@ pub(crate) mod tests {
         put(&photos).unwrap();
         remove(&b.0, &notes).unwrap();
         assert!(written(&photos));
-        for key in [r"Classes\Tessera.Texto", r"Classes\Tessera.Datos", r"Classes\.txt", r"Classes\Applications"] {
+        for key in [r"Classes\Tessera.Texto", r"Classes\Tessera.Datos", r"Classes\Applications"] {
             assert!(!b.has(key), "queda {key}");
         }
         assert!(!b.has(r"Tessera\Notas") && b.has(r"Tessera\Capabilities"));
