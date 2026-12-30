@@ -9,6 +9,7 @@ pub mod album;
 pub mod almanac;
 pub mod anim;
 pub mod bits;
+pub(crate) mod book;
 pub mod bridge;
 pub mod browse;
 pub mod browse_drag;

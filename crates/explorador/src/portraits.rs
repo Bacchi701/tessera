@@ -1,7 +1,7 @@
 //! El proceso que hace los iconos y las miniaturas. Para algunos Windows usa código de otros programas: así entra
 //! aquí y no en la ventana, y si se cae no se lleva nada. Vive mientras hace falta y unos segundos más.
 
-use crate::links;
+use crate::{links, pdf};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{Error, ErrorKind, Read, Result, Write};
@@ -21,19 +21,26 @@ use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, GetDriveTypeW, 
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows::Win32::System::JobObjects::*;
+use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
 use windows::Win32::System::WindowsProgramming::{DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, DRIVE_UNKNOWN};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
-use windows::core::{HSTRING, PWSTR, implement};
+use windows::core::{HSTRING, Owned, PWSTR, implement};
 
 /// Lo que se le dice al programa para que solo haga esto.
 pub const ORDER: &str = "--retratos";
 /// Las que se hacen a la vez.
 const HANDS: usize = 2;
-/// Lo más que miden de lado, en píxeles: las que van en un cuadro y las que se ven en grande.
+/// Lo más que miden de lado, en píxeles: las que van en un cuadro y las que se ven en grande. Una página puede ser más
+/// alta o más ancha, si no ocupa más.
 const MOST: u32 = 1024;
 const LARGE: u32 = 4096;
+const LONG: u32 = 16_384;
+/// Lo más que puede ocupar este proceso: lo que pida de más, falla. A un documento de un par de KB le caben millones de
+/// páginas, y leerlas todas llenaría la memoria del equipo.
+const FULL: usize = 1 << 30;
 /// Lo que se espera al cerrarse la ventana a que acabe lo que está a medias, que puede estar guardándose.
 const ENDING: Duration = Duration::from_secs(2);
 
@@ -59,6 +66,10 @@ pub enum Made {
     Picture(Pixels, Option<(u32, u32)>),
     /// Una de las grandes. No va en un cuadro: mide lo que ocupa.
     Large(Pixels),
+    /// Lo que mide cada página de un documento, en puntos.
+    Pages(Vec<(f32, f32)>),
+    /// Está protegido, y Windows no lo puede abrir.
+    Locked,
     Nothing,
 }
 
@@ -69,42 +80,59 @@ impl Made {
                 Got::Picture(photo.map(|(w, h)| (w as f32 / p.side as f32, h as f32 / p.side as f32)))
             }
             Made::Large(p) => Got::Large(p.side, p.high()),
+            Made::Pages(all) => Got::Pages(all.clone()),
+            Made::Locked => Got::Locked,
             Made::Nothing => Got::Nothing,
         }
     }
 }
 
 impl Reply {
-    /// Su número, cómo ha ido, lo que mide de lado y lo que ocupa si es una foto. Detrás, sus puntos.
+    /// Su número, cómo ha ido, lo que mide de lado y lo que ocupa si es una foto. Detrás, sus puntos. De un documento,
+    /// cuántas páginas son y lo que miden.
     fn write(&self, to: &mut impl Write) -> Result<()> {
-        let (how, side, (w, h), dots) = match &self.made {
+        let sizes: Vec<u8>;
+        let (how, side, (w, h), rest) = match &self.made {
             Made::Nothing => (0, 0, (0, 0), &[][..]),
             Made::Picture(p, photo) => (1, p.side, photo.unwrap_or_default(), &p.data[..]),
             Made::Large(p) => (2, 0, (p.side, p.high()), &p.data[..]),
+            Made::Pages(all) => {
+                sizes = all.iter().flat_map(|(w, h)| [*w, *h]).flat_map(f32::to_le_bytes).collect();
+                (3, all.len() as u32, (0, 0), &sizes[..])
+            }
+            Made::Locked => (4, 0, (0, 0), &[][..]),
         };
         let mut head = self.id.to_le_bytes().to_vec();
         head.push(how);
         head.extend([side, w, h].iter().flat_map(|n: &u32| n.to_le_bytes()));
         to.write_all(&head)?;
-        to.write_all(dots)?;
+        to.write_all(rest)?;
         to.flush()
     }
 
     pub fn read(from: &mut impl Read) -> Result<Self> {
         let mut head = [0; 21];
         from.read_exact(&mut head)?;
-        let (id, rest) = head.split_first_chunk().expect("mide más");
-        let [side, w, h] = [1, 5, 9].map(|at| u32::from_le_bytes(*rest[at..].first_chunk().expect("mide más")));
-        let mut dots = |side: u32, high: u32| {
-            let mut data = vec![0; (side * high * 4) as usize];
-            from.read_exact(&mut data).map(|_| Pixels { side, data })
+        let (id, own) = head.split_first_chunk().expect("mide más");
+        let [side, w, h] = [1, 5, 9].map(|at| u32::from_le_bytes(*own[at..].first_chunk().expect("mide más")));
+        let mut rest = |long: u32| {
+            let mut data = vec![0; long as usize];
+            from.read_exact(&mut data).map(|_| data)
         };
-        let made = match rest[0] {
+        let fits = |long: &u32| (1..=LONG).contains(long);
+        let made = match own[0] {
             0 => Made::Nothing,
             1 if (1..=MOST).contains(&side) && w <= side && h <= side => {
-                Made::Picture(dots(side, side)?, (w > 0 && h > 0).then_some((w, h)))
+                Made::Picture(Pixels { side, data: rest(side * side * 4)? }, (w > 0 && h > 0).then_some((w, h)))
             }
-            2 if [w, h].iter().all(|long| (1..=LARGE).contains(long)) => Made::Large(dots(w, h)?),
+            2 if [w, h].iter().all(fits) && w * h <= LARGE * LARGE => {
+                Made::Large(Pixels { side: w, data: rest(w * h * 4)? })
+            }
+            3 if (1..=pdf::MANY).contains(&side) => {
+                let all: Vec<_> = rest(side * 8)?.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+                Made::Pages(all.as_chunks().0.iter().map(|[w, h]| (*w, *h)).collect())
+            }
+            4 => Made::Locked,
             _ => return Err(Error::from(ErrorKind::InvalidData)),
         };
         Ok(Self { id: u64::from_le_bytes(*id), made })
@@ -136,6 +164,7 @@ pub fn serve() {
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
         let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     }
+    let _ = limit();
     let work = Arc::new(Work::default());
     for _ in 0..HANDS {
         let work = work.clone();
@@ -152,6 +181,26 @@ pub fn serve() {
     s.over = true;
     let _ = work.changed.wait_timeout_while(s, ENDING, |s| s.busy > 0);
     side::leave();
+}
+
+fn limit() -> windows::core::Result<()> {
+    let mut how = JOBOBJECT_EXTENDED_LIMIT_INFORMATION { ProcessMemoryLimit: FULL, ..Default::default() };
+    how.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    unsafe {
+        let job = Owned::new(CreateJobObjectW(None, None)?);
+        let long = size_of_val(&how) as u32;
+        SetInformationJobObject(*job, JobObjectExtendedLimitInformation, (&raw const how).cast(), long)?;
+        // Aunque se cierre, vale mientras dure el proceso.
+        AssignProcessToJobObject(*job, GetCurrentProcess())
+    }
+}
+
+/// Si le falta poco para llegar al tope.
+pub fn is_full() -> bool {
+    let mut now = PROCESS_MEMORY_COUNTERS::default();
+    let long = size_of_val(&now) as u32;
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut now, long) }.as_bool()
+        && now.PagefileUsage > FULL / 4 * 3
 }
 
 impl Work {
@@ -211,6 +260,16 @@ fn make(w: &Want) -> Made {
         What::Look(wide, high) => {
             let room = (wide.clamp(1, LARGE), high.clamp(1, LARGE));
             return look(&w.of, room).map_or(Made::Nothing, Made::Large);
+        }
+        What::Pages => {
+            return match pdf::pages(&w.of) {
+                Ok(all) if !all.is_empty() => Made::Pages(all),
+                Err(e) if pdf::is_locked(&e) => Made::Locked,
+                _ => Made::Nothing,
+            };
+        }
+        What::Page(n, wide, high) => {
+            return pdf::page(&w.of, n, (wide, high)).map_or(Made::Nothing, Made::Large);
         }
     };
     icon.map_or(Made::Nothing, |p| Made::Picture(p, None))
@@ -416,6 +475,9 @@ mod tests {
                 (7, Made::Picture(dots(16, 16), Some((16, 9)))),
                 (8, Made::Large(dots(7, 5))),
                 (9, Made::Large(dots(2, 3000))),
+                (10, Made::Pages(vec![(816.0, 1056.0), (0.5, 1e9), (400.0, 266.67)])),
+                (11, Made::Locked),
+                (12, Made::Large(dots(3, LONG))),
             ]
         };
         let mut said = vec![];
@@ -426,7 +488,7 @@ mod tests {
             assert_eq!((read.id, read.made.got()), (id, made.got()));
             let data = |made: Made| match made {
                 Made::Picture(p, _) | Made::Large(p) => Some((p.side, p.data)),
-                Made::Nothing => None,
+                Made::Pages(_) | Made::Locked | Made::Nothing => None,
             };
             assert!(data(read.made) == data(made), "{id}");
         }
@@ -442,8 +504,17 @@ mod tests {
             let head = [&[0; 8][..], &[how], &sizes.map(u32::to_le_bytes).concat(), &[0; 100]].concat();
             Reply::read(&mut &head[..]).is_err()
         };
-        assert!(!odd(2, [0, 2, 3]) && !odd(1, [2, 2, 2]));
-        for (how, sizes) in [(2, [0, 0, 3]), (2, [0, 3, 0]), (2, [0, 1, LARGE + 1]), (1, [2, 3, 1]), (3, [0, 2, 3])] {
+        assert!(!odd(2, [0, 2, 3]) && !odd(1, [2, 2, 2]) && !odd(3, [2, 0, 0]));
+        for (how, sizes) in [
+            (1, [2, 3, 1]),
+            (2, [0, 0, 3]),
+            (2, [0, 3, 0]),
+            (2, [0, 1, LONG + 1]),
+            (2, [0, LARGE, LARGE + 1]),
+            (3, [0, 0, 0]),
+            (3, [pdf::MANY + 1, 0, 0]),
+            (5, [0, 0, 0]),
+        ] {
             assert!(odd(how, sizes), "{how} {sizes:?}");
         }
     }

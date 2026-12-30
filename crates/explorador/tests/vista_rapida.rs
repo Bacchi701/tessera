@@ -4,13 +4,17 @@
 mod ayudas;
 #[path = "../../app/tests/comun/mod.rs"]
 mod comun;
+mod documentos;
 #[path = "../../fotos/tests/muestras/mod.rs"]
 mod muestras;
 
 use ayudas::*;
 use comun::*;
+use documentos::{BOX, locked, pdf};
 use muestras::{BLUE, GREEN, RED, SAND, png, points, quarters};
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::fs::File;
+use std::os::windows::fs::OpenOptionsExt;
 use std::time::Instant;
 use tessera_core::browse_menu::Act;
 use tessera_core::config::DEFAULT;
@@ -36,8 +40,12 @@ fn se_ve_lo_que_hay_dentro() {
     como_se_cierra(&e, &own);
     leave(&e, &dir);
     las_imagenes(&e, &dir);
+    leave(&e, &dir);
+    los_documentos(&e, &dir);
 
-    dir.is_silent(&["cosas", "a.txt", "Ñandú", "línea", "carpeta", "explorador-vista", "fotos", "a.png"]);
+    let names =
+        ["cosas", "a.txt", "Ñandú", "línea", "carpeta", "explorador-vista", "fotos", "a.png", "papeles", "a.pdf"];
+    dir.is_silent(&names);
     std::fs::remove_dir_all(&dir.0).unwrap();
 }
 
@@ -169,6 +177,62 @@ fn las_imagenes(e: &Aparte, dir: &Place) {
         tap(VK_LEFT);
     }
     shows("otra vez la primera", mid, &first, || tap(VK_LEFT));
+    tap(VK_ESCAPE);
+    is_shut(e);
+}
+
+fn los_documentos(e: &Aparte, dir: &Place) {
+    let own = Place(dir.folder("papeles"));
+    let put = |name: &str, all: &[u8]| std::fs::write(own.at(name), all).unwrap();
+    let [red, green, blue] = ["1 0 0", "0 1 0", "0 0 1"].map(|color| format!("{color} rg 0 0 300 200 re f"));
+    put("a.pdf", &pdf(&[(BOX, &red), (BOX, &green), (BOX, &blue)]));
+    put("b.pdf", &locked());
+    put("c.pdf", b"nada");
+    own.file("d.txt", "un texto");
+    enter(e, dir, "papeles");
+    pick(e, "d.txt");
+    tap(VK_SPACE);
+    sees(e, &own, "d.txt", "Text { start: \"\", goes_on: false }");
+    wait(100);
+    // Desde arriba del hueco, y en medio a lo ancho. Cada una mide 400 por 267, con 8 entre medias.
+    let card = e.place(&act(Act::Peeked)).unwrap();
+    let top = (card.center().0, card.y + 40);
+    let [_, r, g, b] = pixels(&[(card.x + 20, card.center().1)])[0].to_be_bytes();
+    let (back, ready) = ([r, g, b], || e.when("todas", |v| v["missing"] == 0 && v["drawn"] == true));
+    let ([red, green, blue], page) = ([[255, 0, 0], [0, 255, 0], [0, 0, 255]], |v: &Value| v["peek"]["page"].clone());
+    tap(VK_ESCAPE);
+    is_shut(e);
+
+    pick(e, "a.pdf");
+    let first = [((-195, 12), red), ((195, 270), red), ((0, 279), back), ((0, 290), green), ((210, 100), back)];
+    shows("un documento", top, &first, || tap(VK_SPACE));
+    sees(e, &own, "a.pdf", "Pages");
+    assert_eq!(page(&ready()), json!([1, 3]));
+    capture("v-pdf");
+    // Mientras se ve no está en uso.
+    File::options().read(true).write(true).share_mode(0).open(own.at("a.pdf")).unwrap();
+    let [wheeled, paged] = [moves(e, || wheel(1.0)), moves(e, || tap(VK_NEXT))];
+    println!("de la tarjeta cambia: con la rueda {wheeled} y con una página {paged}");
+    assert!(wheeled > 0.01 && paged > 0.01);
+    // Con la barra, hasta abajo del todo.
+    let (bar, high) = (e.place(&act(Act::PeekBar)).unwrap(), card.h - 40 - 28);
+    let last =
+        [((-195, high - 270), blue), ((195, high - 12), blue), ((0, high - 290), green), ((0, high - 279), back)];
+    shows("la última", top, &last, || click(bar.center().0, bar.bottom() - 3));
+    assert_eq!(page(&ready()), json!([3, 3]));
+    capture("v-pdf-abajo");
+    // Si cambia mientras se ve, se vuelve a mirar.
+    let sand = "0.8 0.6 0.4 rg 0 0 300 200 re f";
+    let new = [((0, high / 2), [204, 153, 102])];
+    shows("lo nuevo", top, &new, || put("a.pdf", &pdf(&[(BOX, sand)])));
+    assert_eq!(page(&ready()), json!([1, 1]));
+    for (name, picture) in [("b.pdf", "v-pdf-clave"), ("c.pdf", "v-pdf-roto")] {
+        tap(VK_RIGHT);
+        sees(e, &own, name, "Pages");
+        assert_eq!(page(&ready()), Value::Null);
+        wait(200);
+        capture(picture);
+    }
     tap(VK_ESCAPE);
     is_shut(e);
 }

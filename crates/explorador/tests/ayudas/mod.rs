@@ -58,9 +58,10 @@ pub fn double(e: &Aparte, i: usize) {
     click(x, y);
 }
 
-/// Elige uno de los que se ven.
+/// Elige uno de los que se ven. Si acaba de crearse, espera a que salga.
 pub fn pick(e: &Aparte, name: &str) {
-    let i = names(&e.view()).iter().position(|n| *n == name).unwrap_or_else(|| panic!("no está «{name}»"));
+    let v = e.when(&format!("«{name}» en la lista"), |v| names(v).contains(&name));
+    let i = names(&v).iter().position(|n| *n == name).unwrap();
     e.press(&act(Act::Item(i)));
     e.when(name, |v| list(v, "picked") == [name]);
 }

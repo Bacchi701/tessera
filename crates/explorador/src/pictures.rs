@@ -11,7 +11,7 @@ use tessera_app::side::Side;
 use tessera_app::surface::Renderer;
 use tessera_app::{log, paths};
 use tessera_core::album::{Album, Kept, Shelf, pack};
-use tessera_core::browse::{Art, Large, Picture, Piece};
+use tessera_core::browse::{Art, Large, Pages, Picture, Piece};
 use tessera_core::paint::Source;
 
 const FILE: &str = "explorador-iconos";
@@ -167,6 +167,14 @@ impl Art for Wall<'_> {
 
     fn large(&self, p: &Piece, room: (u32, u32), asks: bool) -> Large {
         self.album.borrow_mut().large(p, room, asks)
+    }
+
+    fn pages(&self, p: &Piece) -> Pages {
+        self.album.borrow_mut().pages(p)
+    }
+
+    fn page(&self, p: &Piece, n: u32, size: (u32, u32), asks: bool) -> Option<u64> {
+        self.album.borrow_mut().page(p, n, size, asks)
     }
 }
 

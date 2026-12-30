@@ -29,6 +29,7 @@ use crate::tab::{Contents, Next, Place, Sight, Tab, Trouble};
 use crate::text::{Eol, Text};
 use crate::ui::{Measure, RectF};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// Lo que se puede abrir de una vez: con más, lo normal es que se haya pulsado sin querer.
 const OPEN: usize = 15;
@@ -85,6 +86,19 @@ pub enum Large {
     Never,
 }
 
+/// Las páginas de un documento.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pages {
+    /// Lo que mide cada una, en puntos.
+    Here(Rc<[(f32, f32)]>),
+    /// Aún no se sabe.
+    Soon,
+    /// Está protegido, y Windows no lo puede abrir.
+    Locked,
+    /// No se pueden ver.
+    Never,
+}
+
 /// Quien tiene las imágenes. Las que le falten las pide, y al llegar hay que volver a dibujar.
 pub trait Art {
     fn of(&self, p: &Piece) -> Option<Picture>;
@@ -92,6 +106,17 @@ pub trait Art {
     /// Lo que hay en un archivo, en un hueco de tantos píxeles. Solo se pide con `asks`; si no, es lo que haya.
     fn large(&self, _: &Piece, _room: (u32, u32), _asks: bool) -> Large {
         Large::Never
+    }
+
+    /// Lo que miden las páginas de un documento.
+    fn pages(&self, _: &Piece) -> Pages {
+        Pages::Never
+    }
+
+    /// Una de ellas, contando desde cero, de tantos píxeles. Mientras no está, la que se hizo de otro tamaño. Solo se pide
+    /// con `asks`.
+    fn page(&self, _: &Piece, _n: u32, _size: (u32, u32), _asks: bool) -> Option<u64> {
+        None
     }
 }
 
@@ -1306,6 +1331,7 @@ impl Browse {
         if let Some(pad) = self.sheet_mut() {
             pad.fit(shape(&browse_peek_view::sheet(kit).0, kit.page, true));
         }
+        self.lay_book(kit);
         p
     }
 
@@ -1337,6 +1363,7 @@ impl Browse {
             goes_on |= pad.step(kit.now, kit.field);
         }
         goes_on |= self.sheet_mut().is_some_and(|pad| pad.step(kit.now, kit.page));
+        goes_on |= self.book_mut().and_then(|own| own.roll.step(kit.now, kit.scale)).is_some_and(|s| s.1);
         if self.note.as_ref().is_some_and(|n| kit.now >= n.until) {
             self.note = None;
         }
@@ -4581,8 +4608,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// En grande se ven algunos. De los demás, unos aún no están y otros no se pueden ver.
-    struct Frames;
+    /// En grande se ven algunos. De los demás, unos aún no están y otros no se pueden ver. Con las páginas de los
+    /// documentos, lo mismo.
+    struct Frames(Pages);
 
     impl Art for Frames {
         fn of(&self, _: &Piece) -> Option<Picture> {
@@ -4593,6 +4621,20 @@ pub(crate) mod tests {
             let size = (w as f32, h as f32 / 2.0);
             let own = [Large::Here { image: 1, size, part: (1.0, 1.0), is_own: true }, Large::Soon, Large::Never];
             own[p.name.len() % 3]
+        }
+
+        fn pages(&self, p: &Piece) -> Pages {
+            match p.name.len() % 7 {
+                3 => Pages::Soon,
+                4 => Pages::Locked,
+                6 => Pages::Never,
+                _ => self.0.clone(),
+            }
+        }
+
+        fn page(&self, _: &Piece, n: u32, (w, h): (u32, u32), _: bool) -> Option<u64> {
+            assert!(w > 0 && h > 0);
+            n.is_multiple_of(2).then_some(1)
         }
     }
 
@@ -4614,7 +4656,8 @@ pub(crate) mod tests {
             d.stars = vec![r"C:\a\ab.txt".into()];
             d.recent = vec![r"C:\a\1.txt".into(), r"C:\a\b\3.jpg".into()];
             d.moves = seed.is_multiple_of(3);
-            d.art = &Frames;
+            let sizes = [(300.0, 400.0), (900.0, 200.0), (20.0, 20.0), (600.0, 3000.0)].repeat(9);
+            d.art = Box::leak(Box::new(Frames(Pages::Here(sizes.into()))));
             d.arrive();
             let log = vec![format!("vuelta {seed}")];
             let told = (0, BTreeSet::new());
@@ -4977,7 +5020,10 @@ pub(crate) mod tests {
             let text = |start: String| Inside::Text { start, goes_on: true };
             let folder = Inside::Folder { folders: 1, files: 2, bytes: 3, is_over: false };
             let long = text("hola\n".repeat(99));
-            let got = self.of(&[Inside::Picture, Inside::Nothing, folder, text(String::new()), long.clone(), long]);
+            let long = [long.clone(), long];
+            let pages = [Inside::Pages, Inside::Pages];
+            let rest = [Inside::Picture, Inside::Nothing, folder, text(String::new())];
+            let got = self.of(&[&long[..], &pages, &rest].concat());
             self.log.push(format!("dentro hay {got:.40?}"));
             self.d.b.peeked(turn, got);
         }

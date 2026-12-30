@@ -9,7 +9,7 @@ use std::io::{self, Read};
 use std::os::windows::fs::OpenOptionsExt;
 use std::time::{Duration, Instant};
 use tessera_app::pages::Windows;
-use tessera_core::browse_peek::{Glance, Inside};
+use tessera_core::browse_peek::{Glance, Inside, PAPER};
 use tessera_core::codec;
 use tessera_core::route;
 use windows::Win32::Storage::FileSystem::*;
@@ -22,6 +22,8 @@ const START: usize = 1 << 16;
 const MOST: usize = 1 << 20;
 /// Son textos por dentro, y nadie los lee así.
 const CODED: &str = "rtf";
+/// Como empiezan los PDF, que pueden tener otro nombre: los de Illustrator, por ejemplo.
+const SHEETS: &[u8] = b"%PDF-";
 /// Cada cuánto se cuenta por dónde se va.
 const TICK: Duration = Duration::from_millis(100);
 
@@ -69,6 +71,9 @@ fn inside(path: &str) -> io::Result<Inside> {
     let how = FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_NO_RECALL;
     let file = OpenOptions::new().read(true).custom_flags(how.0).open(route::long(path))?;
     let (size, ext, mut all) = (file.metadata()?.len(), route::ext(route::name(path)), vec![]);
+    if size > 0 && ext == PAPER {
+        return Ok(Inside::Pages);
+    }
     let has_photo = size > 0 && has_inside(&ext);
     if has_photo && is_image(&ext) {
         return Ok(Inside::Picture);
@@ -78,6 +83,9 @@ fn inside(path: &str) -> io::Result<Inside> {
         Ok(all.len() < size as usize)
     };
     let goes_on = read(&mut all, START)?;
+    if all.starts_with(SHEETS) {
+        return Ok(Inside::Pages);
+    }
     // Antes que una imagen de él, lo que dice: un `.ts` es un vídeo o un programa.
     let start = codec::start(all.clone(), goes_on, &Windows).filter(|_| ext != CODED);
     let Some(start) = start else { return Ok(if has_photo { Inside::Picture } else { Inside::Nothing }) };
@@ -163,6 +171,18 @@ mod tests {
         let odd = |ext: &str| see(&p.file(&format!("x.{ext}"), "\0\x01\0\x02"));
         assert_eq!(see(&p.file("y.mp3", "hola")), text("hola", false));
         assert_eq!([odd("mp3"), odd("zzqq")], [Inside::Picture, Inside::Nothing]);
+    }
+
+    /// Tampoco de un PDF. Los que se llaman de otra manera se conocen por cómo empiezan.
+    #[test]
+    fn lo_que_se_ve_por_paginas() {
+        let p = Place::new("mirar documentos");
+        for (name, all) in [("a.pdf", "hola"), ("b.PDF", "hola"), ("c.ai", "%PDF-1.5\r\n"), ("d", "%PDF-1.4\n1 0 obj")]
+        {
+            assert_eq!(see(&p.file(name, all)), Inside::Pages, "{name}");
+        }
+        assert_eq!(see(&p.file("vacío.pdf", "")), text("", false));
+        assert_eq!(see(&p.file("e.txt", "un %PDF-1.5")), text("un %PDF-1.5", false));
     }
 
     /// De uno enorme no se lee más que el principio, y acaba en una letra entera.

@@ -6,7 +6,7 @@ use crate::ui::Scene;
 
 /// Lo que avanza por cada renglón de los que mueve la rueda, en puntos, y lo que tarda en llegar, en
 /// segundos.
-const LINE: f32 = 34.0;
+pub const LINE: f32 = 34.0;
 pub const GLIDE: f32 = 0.24;
 /// Lo que se deja ver más allá de lo que se busca.
 const AROUND: f32 = 8.0;

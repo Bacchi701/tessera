@@ -254,9 +254,7 @@ impl Browse {
             }
             Grip::PeekDown(hold) => {
                 let part = along(&browse_peek_view::sheet(kit).1, &browse_peek_view::mark(self, kit), at.1 - hold);
-                if let Some(pad) = self.sheet_mut() {
-                    pad.jump(part, kit.page);
-                }
+                self.jump_peek(part, kit);
             }
             Grip::Tab => {
                 if let Some((from, to)) = self.strip.drag(at.0 - p.strip.x, kit.now) {

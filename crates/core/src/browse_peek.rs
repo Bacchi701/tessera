@@ -2,14 +2,15 @@
 //! ido, y con las flechas se pasa a otros. De mirar dentro se encarga quien lo usa, con [`Ask::Peek`], y lo cuenta en
 //! [`Browse::peeked`].
 
+use crate::book::Book;
 use crate::browse::{
-    Ask, Browse, DOWN, END, ESC, F6, Focus, HOME, Kit, LEFT, Large, PAGE_DOWN, PAGE_UP, RIGHT, TAB, UP,
+    Ask, Browse, DOWN, END, ESC, F6, Focus, HOME, Kit, LEFT, Large, PAGE_DOWN, PAGE_UP, Pages, RIGHT, TAB, UP,
 };
 use crate::browse_peek_view;
 use crate::browse_view::piece;
 use crate::folder::AWAY;
 use crate::pad::Pad;
-use crate::roll::GLIDE;
+use crate::roll::{GLIDE, LINE};
 use crate::route;
 use crate::text::{Eol, Text};
 
@@ -27,6 +28,8 @@ pub struct Glance {
 pub enum Inside {
     /// Se ve como una imagen.
     Picture,
+    /// Un documento, que se ve por páginas.
+    Pages,
     /// Cómo empieza, y si sigue.
     Text { start: String, goes_on: bool },
     /// Lo que se lleva contado, y si ya es todo.
@@ -49,6 +52,9 @@ pub(crate) struct Peek {
     inside: Option<Inside>,
     /// El texto, si es uno y tiene algo escrito.
     sheet: Option<Box<Pad>>,
+    /// De un documento, lo que se sabe de sus páginas y dónde va cada una.
+    pages: Pages,
+    book: Book,
     /// Lo más que puede medir una imagen, y desde cuándo es eso.
     hall: (u32, u32),
     steady: f64,
@@ -68,6 +74,15 @@ const LATE: f64 = 0.15;
 const SLOW: f64 = 0.5;
 /// Lo que tiene que llevar sin cambiar el tamaño de la ventana para pedir las imágenes de ese tamaño.
 const STEADY: f64 = 0.2;
+/// El tipo de los documentos que se ven por páginas.
+pub const PAPER: &str = "pdf";
+
+impl Peek {
+    /// Se ven sus páginas.
+    fn has_pages(&self) -> bool {
+        self.inside == Some(Inside::Pages) && matches!(self.pages, Pages::Here(_))
+    }
+}
 
 impl Browse {
     /// Cuál se ve en la vista rápida, si está abierta.
@@ -87,6 +102,25 @@ impl Browse {
 
     pub(crate) fn sheet_mut(&mut self) -> Option<&mut Pad> {
         self.peek.as_mut()?.sheet.as_deref_mut()
+    }
+
+    /// Las páginas que se ven, si es un documento y ya se sabe lo que miden.
+    pub(crate) fn book(&self) -> Option<&Book> {
+        self.peek.as_ref().filter(|p| p.has_pages()).map(|p| &p.book)
+    }
+
+    pub(crate) fn book_mut(&mut self) -> Option<&mut Book> {
+        self.peek.as_mut().filter(|p| p.has_pages()).map(|p| &mut p.book)
+    }
+
+    /// Es un documento protegido.
+    pub(crate) fn is_locked(&self) -> bool {
+        self.peek.as_ref().is_some_and(|p| matches!(p.pages, Pages::Locked))
+    }
+
+    /// Por qué página se va, contando desde uno, y cuántas hay.
+    pub fn seen_page(&self, now: f64) -> Option<(usize, usize)> {
+        self.book().map(|own| (own.at(now) + 1, own.many()))
     }
 
     /// Los elegidos. Con la vista rápida, solo el que se ve: lo que se haga es de él.
@@ -124,6 +158,8 @@ impl Browse {
             at: None,
             inside: None,
             sheet: None,
+            pages: Pages::Soon,
+            book: Book::default(),
             hall: browse_peek_view::hall(kit),
             steady: f64::MIN,
             place: 0,
@@ -217,6 +253,7 @@ impl Browse {
                 p.at.get_or_insert(when);
             } else {
                 (p.at, p.inside, p.sheet, p.on) = (Some(when), None, None, i >= p.place);
+                (p.pages, p.book) = (Pages::Soon, Book::default());
             }
             (p.of, p.turn, p.since) = (of, turn, now);
         }
@@ -253,7 +290,7 @@ impl Browse {
         let p = self.peek.as_ref()?;
         let late = match p.inside {
             None => [p.since + LATE, f64::MIN],
-            Some(Inside::Picture) => [p.since + SLOW, p.steady + STEADY],
+            Some(Inside::Picture | Inside::Pages) => [p.since + SLOW, p.steady + STEADY],
             Some(_) => [f64::MIN; 2],
         };
         p.at.into_iter().chain(late.into_iter().filter(|at| *at > now)).min_by(f64::total_cmp)
@@ -262,23 +299,47 @@ impl Browse {
     /// Lo que se ve, en grande, si es una imagen o aún no se sabe. Si ya está, pide también la siguiente: así no hay que
     /// esperarla.
     pub(crate) fn seen_large(&self, kit: &Kit) -> Large {
-        let (Some(p), Some(i)) = (&self.peek, self.seen()) else { return Large::Never };
-        // El de lo que se está dibujando: puede haber cambiado desde que se miró.
-        let hall = browse_peek_view::hall(kit);
+        let (Some(p), Some(i), t) = (&self.peek, self.seen(), self.tab()) else { return Large::Never };
+        let ext = |i: usize| &t.list.kind(t.shown.all[i]).ext;
         let asks = match p.inside {
+            // La miniatura que haya no se parece a lo que se va a ver.
+            None if ext(i) == PAPER => return Large::Soon,
             None => false,
-            Some(Inside::Picture) => p.hall == hall && kit.now >= p.steady + STEADY,
+            Some(Inside::Picture) => self.is_steady(kit),
             Some(_) => return Large::Never,
         };
-        let of = |i: usize| kit.art.large(&piece(self, i, 0.0), hall, asks);
+        // El hueco de lo que se está dibujando: puede haber cambiado desde que se miró.
+        let of = |i: usize| kit.art.large(&piece(self, i, 0.0), browse_peek_view::hall(kit), asks);
         let got = of(i);
         let is_over = matches!(got, Large::Never | Large::Here { is_own: true, .. });
-        let t = self.tab();
-        let ext = |i: usize| &t.list.kind(t.shown.all[i]).ext;
         if let Some(next) = self.next_seen(p.on).filter(|i| asks && is_over && p.shown.contains(ext(*i))) {
             of(next);
         }
         got
+    }
+
+    /// La ventana lleva un rato midiendo lo mismo: ya se pueden pedir las imágenes que le van.
+    pub(crate) fn is_steady(&self, kit: &Kit) -> bool {
+        let hall = browse_peek_view::hall(kit);
+        self.peek.as_ref().is_some_and(|p| p.hall == hall && kit.now >= p.steady + STEADY)
+    }
+
+    /// Mira lo que se sabe de las páginas de lo que se ve, si es un documento, y las pone en su hueco.
+    pub(crate) fn open_book(&mut self, kit: &Kit) {
+        let Some(i) = self.seen().filter(|_| self.seen_inside() == Some(&Inside::Pages)) else { return };
+        let got = kit.art.pages(&piece(self, i, 0.0));
+        if let Some(p) = &mut self.peek {
+            p.pages = got;
+        }
+        self.lay_book(kit);
+    }
+
+    /// Las pone en el hueco que haya ahora.
+    pub(crate) fn lay_book(&mut self, kit: &Kit) {
+        let r = browse_peek_view::pages(kit);
+        if let Some(Peek { pages: Pages::Here(all), book, .. }) = &mut self.peek {
+            book.lay(all, (r.w, r.h), kit.scale, kit.now);
+        }
     }
 
     /// Se enseña su icono: lo que hay dentro no se puede ver, o tarda en saberse. `large` es lo que hay de él en grande.
@@ -286,6 +347,11 @@ impl Browse {
         let (Some(p), Some(i)) = (&self.peek, self.seen()) else { return false };
         match &p.inside {
             Some(Inside::Picture) => large == Large::Never || now >= p.since + SLOW,
+            Some(Inside::Pages) => match p.pages {
+                Pages::Here(_) => false,
+                Pages::Soon => now >= p.since + SLOW,
+                Pages::Locked | Pages::Never => true,
+            },
             Some(_) => p.sheet.is_none(),
             None => now >= p.since + LATE || self.glance(i, 0).is_none_or(|own| own.is_folder),
         }
@@ -313,21 +379,45 @@ impl Browse {
         p.inside = Some(got);
     }
 
-    /// Mueve el texto con la rueda.
+    /// Lo que se mueve con cada renglón de la rueda, y lo que se ve de una vez.
+    fn paces(&self, kit: &Kit) -> (f32, f32) {
+        match self.book() {
+            Some(_) => (LINE, browse_peek_view::pages(kit).h),
+            None => (kit.page.size().0 as f32 / kit.scale, browse_peek_view::sheet(kit).0.h),
+        }
+    }
+
+    /// Mueve el texto o las páginas con la rueda.
     pub(crate) fn wheel_peek(&mut self, turns: f32, lines: f32, kit: &Kit) {
-        let row = kit.page.size().0 as f32 / kit.scale;
-        let by = -turns * (lines * row).min(browse_peek_view::sheet(kit).0.h);
+        let (row, high) = self.paces(kit);
+        let by = -turns * (lines * row).min(high);
         self.move_peek(by, if turns.abs() < 1.0 { GLIDE / 4.0 } else { GLIDE }, kit);
     }
 
-    /// Lo mueve una página, menos un renglón. Falso si cabe entero.
+    /// Lo mueve todo lo que se ve, menos un renglón. Falso si cabe entero.
     fn page_peek(&mut self, down: bool, kit: &Kit) -> bool {
-        let by = browse_peek_view::sheet(kit).0.h - kit.page.size().0 as f32 / kit.scale;
+        let (row, high) = self.paces(kit);
+        let by = high - row;
         self.move_peek(if down { by } else { -by }, GLIDE, kit)
+    }
+
+    /// Lo lleva a una parte de él, de 0 a 1.
+    pub(crate) fn jump_peek(&mut self, part: f32, kit: &Kit) {
+        if let Some(pad) = self.sheet_mut() {
+            pad.jump(part, kit.page);
+        } else if let Some(own) = self.book_mut() {
+            own.roll.go(part * own.roll.most(), kit.now, 0.0);
+        }
     }
 
     fn move_peek(&mut self, by: f32, seconds: f32, kit: &Kit) -> bool {
         self.fit(kit);
+        if let Some(own) = self.book_mut() {
+            if own.moves() {
+                own.roll.go(own.roll.goal() + by, kit.now, kit.seconds(seconds));
+            }
+            return own.moves();
+        }
         let Some(pad) = self.sheet_mut() else { return false };
         let moves = pad.view(kit.page).bar().is_some();
         if moves {
@@ -343,6 +433,7 @@ pub(crate) mod tests {
     use crate::browse::tests::{Desk, Thing, all, at, binned};
     use crate::browse_menu::{Act, Field};
     use crate::browse_prefs::Prefs;
+    use crate::browse_view::GAP;
     use crate::tab::View;
 
     /// El que se ve en la vista rápida. Si está cerrada, ninguno.
@@ -362,6 +453,12 @@ pub(crate) mod tests {
         assert_eq!(p.of.as_ref().map(|of| &of.0), t.path(i).as_ref());
         if p.at.is_none() {
             assert!(d.peeked.as_ref().is_none_or(|own| own.turn == p.turn && Some(&own.path) == t.path(i).as_ref()));
+        }
+        if let Some((at, many)) = d.b.seen_page(d.now) {
+            let own = d.b.book().unwrap();
+            assert!((1..=many).contains(&at) && own.roll.goal() <= own.roll.most() + 0.1);
+            // De una a otra solo hay un hueco pequeño: siempre se ve alguna.
+            assert!(!own.seen(d.now, GAP).is_empty(), "{at} de {many}, a {}", own.roll.goal());
         }
     }
 

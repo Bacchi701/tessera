@@ -6,6 +6,9 @@
 mod apps;
 #[cfg(all(windows, test))]
 mod bag;
+#[cfg(all(windows, test))]
+#[path = "../tests/documentos/mod.rs"]
+mod documentos;
 #[cfg(windows)]
 mod doer;
 #[cfg(windows)]
@@ -24,6 +27,8 @@ mod links;
 mod loose;
 #[cfg(windows)]
 mod names;
+#[cfg(windows)]
+mod pdf;
 #[cfg(windows)]
 mod peek;
 #[cfg(windows)]

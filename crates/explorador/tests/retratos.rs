@@ -3,10 +3,12 @@
 
 #[path = "../../app/tests/comun/mod.rs"]
 mod comun;
+mod documentos;
 #[path = "../../fotos/tests/muestras/mod.rs"]
 mod muestras;
 
 use comun::*;
+use documentos::{BOX, DRAWN, locked, pdf, repeated};
 use muestras::{png, points};
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -47,7 +49,8 @@ impl Image {
 
 struct Maker {
     child: Child,
-    heard: Receiver<(u64, Option<Image>)>,
+    /// De cuál es, cómo ha ido y lo que viene.
+    heard: Receiver<(u64, u8, Image)>,
     last: u64,
 }
 
@@ -60,12 +63,16 @@ impl Maker {
             let mut head = [0; 21];
             while out.read_exact(&mut head).is_ok() {
                 let [side, w, h] = [9, 13, 17].map(|at| u32::from_le_bytes(*head[at..].first_chunk().unwrap()));
-                // Las grandes no van en un cuadro.
-                let (side, high) = if head[8] == 2 { (w, h) } else { (side, side) };
-                let mut dots = vec![0; (side * high * 4) as usize];
+                // Las grandes no van en un cuadro, y de cada página de un documento son dos números.
+                let (side, long) = match head[8] {
+                    2 => (w, w * h),
+                    3 => (side, side * 2),
+                    _ => (side, side * side),
+                };
+                let mut dots = vec![0; long as usize * 4];
                 out.read_exact(&mut dots).unwrap();
-                let image = (head[8] != 0).then_some(Image { side, photo: (w, h), dots });
-                let _ = to.send((u64::from_le_bytes(*head.first_chunk().unwrap()), image));
+                let id = u64::from_le_bytes(*head.first_chunk().unwrap());
+                let _ = to.send((id, head[8], Image { side, photo: (w, h), dots }));
             }
         });
         Self { child, heard, last: 0 }
@@ -78,8 +85,14 @@ impl Maker {
         self.last
     }
 
-    fn next(&self) -> (u64, Option<Image>) {
+    fn hear(&self) -> (u64, u8, Image) {
         self.heard.recv_timeout(Duration::from_secs(20)).expect("contesta")
+    }
+
+    fn next(&self) -> (u64, Option<Image>) {
+        let (id, how, image) = self.hear();
+        assert!(how <= 2);
+        (id, (how != 0).then_some(image))
     }
 
     fn one(&mut self, what: What, of: &str, side: u32) -> Option<Image> {
@@ -96,6 +109,24 @@ impl Maker {
     /// Lo que hay en un archivo, para verlo en grande en ese hueco.
     fn look(&mut self, path: &Path, (w, h): (u32, u32)) -> Option<Image> {
         let id = self.ask(What::Look(w, h), path.to_str().unwrap(), w.max(h));
+        let (got, image) = self.next();
+        assert_eq!(got, id);
+        image
+    }
+
+    /// Lo que miden las páginas de un documento o, si no se sabe, cómo ha ido.
+    fn pages(&mut self, path: &Path) -> Result<Vec<[f32; 2]>, u8> {
+        let id = self.ask(What::Pages, path.to_str().unwrap(), 0);
+        let (got, how, all) = self.hear();
+        assert_eq!(got, id);
+        let long = |b: &[u8; 4]| f32::from_le_bytes(*b);
+        let one = |b: &[u8; 8]| [long(b.first_chunk().unwrap()), long(b.last_chunk().unwrap())];
+        if how == 3 { Ok(all.dots.as_chunks().0.iter().map(one).collect()) } else { Err(how) }
+    }
+
+    /// Una de ellas, de ese tamaño.
+    fn page(&mut self, path: &Path, n: u32, (w, h): (u32, u32)) -> Option<Image> {
+        let id = self.ask(What::Page(n, w, h), path.to_str().unwrap(), w.max(h));
         let (got, image) = self.next();
         assert_eq!(got, id);
         image
@@ -330,6 +361,58 @@ fn lo_que_hay_en_grande() {
     }
     assert!(m.look(&p.0.join("no está.jpg"), room).is_none());
     assert_eq!(stored(), was);
+}
+
+#[test]
+fn las_paginas_de_un_documento() {
+    let (mut m, p) = (Maker::new(), Place::new("documentos"));
+    let path = p.file("ñandú 日本.pdf", &pdf(&[(BOX, DRAWN), ("", "")]));
+    let start = Instant::now();
+    let [first, second] = m.pages(&path).unwrap()[..] else { panic!("son dos") };
+    println!("lo que miden, en {:?}", start.elapsed());
+    assert!((first[0] - 400.0).abs() < 0.01 && (first[1] - 266.67).abs() < 0.01, "{first:?}");
+    assert_eq!(second, [816.0, 1056.0]);
+    for size in [(400, 267), (801, 534)] {
+        let start = Instant::now();
+        let i = m.page(&path, 0, size).unwrap();
+        println!("una a {size:?}, en {:?}, con {:.1} MB", start.elapsed(), memory(m.child.id()));
+        assert_eq!(i.photo, size);
+        let (blue, red, white) = ([255, 0, 0, 255], [0, 0, 255, 255], [255; 4]);
+        let dots = [(5, 5), (size.0 - 5, 5), (5, size.1 - 5), (size.0 - 5, size.1 - 5)].map(|(x, y)| i.at(x, y));
+        assert_eq!(dots, [blue, blue, red, white], "{size:?}");
+    }
+    // Una muy larga también cabe.
+    assert_eq!(m.page(&path, 1, (30, 16_000)).unwrap().photo, (30, 16_000));
+    assert!(m.page(&path, 2, (30, 30)).is_none());
+    // Mientras se mira no está en uso.
+    std::fs::remove_file(&path).unwrap();
+    assert!(m.page(&path, 0, (30, 30)).is_none());
+    assert_eq!(m.pages(&path), Err(0));
+    assert_eq!(m.pages(&p.file("roto.pdf", b"nada")), Err(0));
+    assert_eq!(m.pages(&p.file("clave.pdf", &locked())), Err(4));
+}
+
+/// Uno de 2 KB hecho con mala idea, con cien millones de páginas: no llena la memoria del equipo.
+#[test]
+fn un_documento_sin_fin() {
+    let (mut m, p) = (Maker::new(), Place::new("sin fin"));
+    let path = p.file("sin fin.pdf", &repeated(4, 100));
+    let (start, pid, mut most) = (Instant::now(), m.child.id(), 0.0f64);
+    m.ask(What::Pages, path.to_str().unwrap(), 0);
+    // O contesta que no se puede, o se acaba y la ventana sabe qué hacer.
+    let said = loop {
+        most = most.max(try_memory(pid).unwrap_or(0.0));
+        if let Ok((_, how, _)) = m.heard.try_recv() {
+            break how;
+        }
+        if m.child.try_wait().unwrap().is_some() {
+            break 0;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10) && most < 1000.0, "sigue, con {most:.0} MB");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    println!("lo deja a los {:?}, con {most:.0} MB como mucho", start.elapsed());
+    assert_eq!(said, 0);
 }
 
 /// Lo que se está mirando no espera a las miniaturas de toda una carpeta.

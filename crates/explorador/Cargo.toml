@@ -15,7 +15,9 @@ tessera = { path = "../app" }
 windows-core = "0.101.0"
 windows = { version = "0.101.0", features = [
   "ApplicationModel_DataTransfer",
+  "Data_Pdf",
   "Foundation",
+  "Storage_Streams",
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Foundation",
   "Win32_Globalization",
@@ -29,9 +31,12 @@ windows = { version = "0.101.0", features = [
   "Win32_System_Environment",
   "Win32_System_IO",
   "Win32_System_Ioctl",
+  "Win32_System_JobObjects",
   "Win32_System_Ole",
+  "Win32_System_ProcessStatus",
   "Win32_System_Registry",
   "Win32_System_Threading",
+  "Win32_System_WinRT",
   "Win32_System_WindowsProgramming",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",

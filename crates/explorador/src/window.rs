@@ -975,7 +975,8 @@ impl Program for Desk {
         let ([images, photos, missing], maker) = self.pictures.tally();
         let start = |text: &Text| text.read(0..text.near(200.min(text.len()))).into_owned();
         let sheet = b.sheet().map(|p| start(p.writer.text()));
-        let peek = |i| json!({"path": t.path(i), "inside": format!("{:?}", b.seen_inside()), "text": sheet});
+        let (inside, page) = (format!("{:?}", b.seen_inside()), b.seen_page(self.m.now));
+        let peek = |i| json!({"path": t.path(i), "inside": inside, "text": sheet, "page": page});
         let over = self.under.as_ref().map(|(_, fate)| fate.as_ref().map(|f| f.says.replace("%1", &f.name)));
         json!({
             "title": b.title(), "at": b.at(), "tabs": b.tabs().iter().map(tab).collect::<Vec<_>>(),

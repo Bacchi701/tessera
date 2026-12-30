@@ -1,0 +1,75 @@
+//! Documentos de muestra para las pruebas, escritos a mano.
+#![allow(dead_code)]
+
+/// Una página, y algo pintado en ella: una franja azul arriba, de lado a lado, y un trozo rojo abajo a la izquierda.
+pub const BOX: &str = "/MediaBox[0 0 300 200]";
+pub const DRAWN: &str = "1 0 0 rg 0 0 100 50 re f 0 0 1 rg 0 150 300 50 re f";
+
+/// Un PDF con esas páginas: lo que dice cada una de sí misma, y lo que pinta.
+pub fn pdf(pages: &[(&str, &str)]) -> Vec<u8> {
+    write(objects(pages), "")
+}
+
+/// Uno de una página que no se abre sin su contraseña.
+pub fn locked() -> Vec<u8> {
+    protected(
+        "/V 2/R 3/Length 128\
+         /O<bc3b611530b0d56d38f4fcc862ce862d43e7afcc8b346c78ed1c40bc023e7473>\
+         /U<54ff50b2895b075bbcd221d11b9c53ef28bf4e5e4e758a4164004e56fffa0108>",
+    )
+}
+
+/// Uno protegido de la manera más nueva.
+pub fn sealed() -> Vec<u8> {
+    let [short, long] = [32, 48].map(|many| "00".repeat(many));
+    protected(&format!(
+        "/V 5/R 6/Length 256/CF<</StdCF<</CFM/AESV3/AuthEvent/DocOpen/Length 32>>>>/StmF/StdCF/StrF/StdCF\
+         /O<{long}>/U<{long}>/OE<{short}>/UE<{short}>/Perms<{}>",
+        "00".repeat(16)
+    ))
+}
+
+/// Uno pequeñísimo con muchísimas páginas: cada nivel repite unas cuantas veces el que tiene debajo.
+pub fn repeated(levels: u32, times: u32) -> Vec<u8> {
+    let mut all = vec!["<</Type/Catalog/Pages 2 0 R>>".to_string()];
+    for l in 0..levels {
+        let up = if l > 0 { format!("/Parent {} 0 R", l + 1) } else { String::new() };
+        let kids = format!("{} 0 R ", l + 3).repeat(times as usize);
+        all.push(format!("<</Type/Pages{up}/Kids[{kids}]/Count {}>>", times.pow(levels - l)));
+    }
+    all.push(format!("<</Type/Page/Parent {} 0 R/Resources<<>>{BOX}>>", levels + 1));
+    write(all, "")
+}
+
+fn protected(how: &str) -> Vec<u8> {
+    let mut all = objects(&[(BOX, DRAWN)]);
+    all.push(format!("<</Filter/Standard/P -4{how}>>"));
+    let id = "<3336306430373465323736303331313630636335616130376465373437626365>";
+    let extra = format!("/Encrypt {} 0 R/ID[{id}{id}]", all.len());
+    write(all, &extra)
+}
+
+fn objects(pages: &[(&str, &str)]) -> Vec<String> {
+    let kids: String = (0..pages.len()).map(|i| format!("{} 0 R ", 3 + 2 * i)).collect();
+    let mut objects = vec![
+        "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+        format!("<</Type/Pages/Kids[{kids}]/Count {}>>", pages.len()),
+    ];
+    for (i, (says, draws)) in pages.iter().enumerate() {
+        objects.push(format!("<</Type/Page/Parent 2 0 R/Resources<<>>{says}/Contents {} 0 R>>", 4 + 2 * i));
+        objects.push(format!("<</Length {}>>stream\n{draws}\nendstream", draws.len()));
+    }
+    objects
+}
+
+fn write(objects: Vec<String>, extra: &str) -> Vec<u8> {
+    let (mut out, mut table) = (b"%PDF-1.4\n".to_vec(), String::from("0000000000 65535 f \n"));
+    for (i, o) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", out.len());
+        out.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+    }
+    let (start, many) = (out.len(), objects.len() + 1);
+    let end = format!("trailer\n<</Size {many}/Root 1 0 R{extra}>>\nstartxref\n{start}\n%%EOF\n");
+    out.extend(format!("xref\n0 {many}\n{table}{end}").bytes());
+    out
+}

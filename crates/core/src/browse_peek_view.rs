@@ -1,10 +1,11 @@
 //! Cómo se ve la vista rápida, en puntos: una tarjeta por encima de toda la ventana. Cuándo se abre y qué se ve en ella
 //! está en [`crate::browse_peek`].
 
+use crate::book::Book;
 use crate::browse::{Browse, Kit, Large};
 use crate::browse_menu::Act;
 use crate::browse_peek::Inside;
-use crate::browse_view::{BAR, CAP, GAP, above, bar, cap, face, free, piece, rim, when};
+use crate::browse_view::{self, BAR, CAP, GAP, above, bar, cap, face, free, piece, rim, when};
 use crate::brush::{self, Brush, Face};
 use crate::disk_view::amount;
 use crate::folder::AWAY;
@@ -27,6 +28,8 @@ const LINE: f32 = 20.0;
 /// A cuánto de la orilla y de las rayas va un texto.
 const SIDE: f32 = 16.0;
 const TOP: f32 = 10.0;
+/// El color de una página.
+const PAPER: Color = Color { r: 255, g: 255, b: 255, a: 255 };
 
 /// La letra de los textos, para [`Kit::page`].
 pub fn page_font() -> Font {
@@ -55,9 +58,19 @@ pub(crate) fn sheet(kit: &Kit) -> (RectF, RectF) {
     (RectF::new(x, y, right - x, bottom - y), bar)
 }
 
+/// Dónde se ven las páginas de un documento. Haya barra o no, van en medio.
+pub(crate) fn pages(kit: &Kit) -> RectF {
+    let r = places(kit.room).1;
+    let [x, y, right, bottom] = [r.x + BAR, r.y, r.right() - BAR, r.bottom()].map(|v| kit.snap(v));
+    RectF::new(x, y, right - x, bottom - y)
+}
+
 /// La marca de la barra. Si se ve todo, no mide nada.
 pub(crate) fn mark(b: &mut Browse, kit: &Kit) -> RectF {
     let all = sheet(kit).1;
+    if let Some(book) = b.book() {
+        return browse_view::mark(&book.roll, &all, kit);
+    }
     let bar = b.sheet_mut().and_then(|pad| pad.view(kit.page).bar());
     let place = |bar| {
         let (y, h) = brush::mark(all.h, bar);
@@ -69,6 +82,7 @@ pub(crate) fn mark(b: &mut Browse, kit: &Kit) -> RectF {
 /// Por encima de la ventana, que se ve apagada. Al pulsar fuera de la tarjeta se cierra.
 pub(crate) fn draw(v: &mut Brush<Act>, b: &mut Browse, kit: &Kit) {
     let Some(i) = b.seen() else { return };
+    b.open_book(kit);
     let (card, inner) = places(kit.room);
     let all = RectF::new(0.0, 0.0, kit.room.0, kit.room.1);
     v.s.rect(all, 0.0, kit.look.solid().faded(0.65));
@@ -86,6 +100,10 @@ pub(crate) fn draw(v: &mut Brush<Act>, b: &mut Browse, kit: &Kit) {
         let ink = Ink { font: &font, text, picked: Color::default(), caret: None, found: None, wrong: None };
         pad.draw(&mut v.s, (r.x, r.y), &ink, kit.page);
         bar(v, all, mark(b, kit), Act::PeekBar);
+    }
+    if let Some(book) = b.book() {
+        leaves(v, b, i, book, kit);
+        bar(v, sheet(kit).1, mark(b, kit), Act::PeekBar);
     }
     foot(v, b, i, &card, kit);
 }
@@ -121,8 +139,8 @@ fn foot(v: &mut Brush<Act>, b: &Browse, i: usize, card: &RectF, kit: &Kit) {
     let r = RectF::new(card.x + PAD, card.bottom() - FOOT, card.w - 2.0 * PAD, FOOT);
     v.line(RectF { x: card.x, w: card.w, h: 1.0, ..r });
     let (n, mut wide) = (t.shown.all[i], r.w);
+    let number = |n: usize| grouped(n, b.here.group);
     if t.pick.many() > 1 {
-        let number = |n: usize| grouped(n, b.here.group);
         let at = number(1 + t.pick.all().take_while(|own| *own < i).count());
         let text = format!("{at} {} {}", b.say("de", "of"), number(t.pick.many()));
         let own = v.wide(&text, 12.0);
@@ -133,7 +151,17 @@ fn foot(v: &mut Brush<Act>, b: &Browse, i: usize, card: &RectF, kit: &Kit) {
     let size = (!t.list.is_folder(n)).then(|| amount(item.size, b.here.spanish));
     let kind = (!is_drive).then(|| t.list.kind(n).name.clone());
     let goes_on = matches!(b.seen_inside(), Some(Inside::Text { goes_on: true, .. }));
-    let part = goes_on.then(|| b.say("Solo se ve el principio", "Only the beginning is shown").into());
+    let begins = goes_on.then(|| b.say("Solo se ve el principio", "Only the beginning is shown").into());
+    let part = begins.or_else(|| {
+        let ((at, many), moves) = (b.seen_page(kit.now)?, b.book()?.moves());
+        Some(match many {
+            1 => format!("1 {}", b.say("página", "page")),
+            _ if moves => {
+                format!("{} {} {} {}", b.say("Página", "Page"), number(at), b.say("de", "of"), number(many))
+            }
+            _ => format!("{} {}", number(many), b.say("páginas", "pages")),
+        })
+    });
     let all = [kind, size, Some(when(item.changed, b, kit)), part].into_iter().flatten();
     let all: Vec<_> = all.filter(|text| !text.is_empty()).collect();
     v.text(RectF { w: wide, ..r }, &all.join("  ·  "), 12.0, k.dim, Align::Left);
@@ -155,6 +183,26 @@ fn large(v: &mut Brush<Act>, r: &RectF, image: u64, (w, h): (f32, f32), part: (f
     v.s.ops.push(Op::Image { rect, image, alpha: 1.0 });
     v.s.end_list(Color::default());
     rim(v, own, 1.0, kit);
+}
+
+/// Las páginas que se ven de un documento, cada una con una raya alrededor. Las que aún no están, en blanco.
+fn leaves(v: &mut Brush<Act>, b: &Browse, i: usize, book: &Book, kit: &Kit) {
+    let (r, now, of, asks) = (pages(kit), kit.now, piece(b, i, 0.0), b.is_steady(kit));
+    let image = |n: usize| kit.art.page(&of, n as u32, book.size(n), asks);
+    let seen = book.seen(now, 0.0);
+    v.s.list(Scroll { clip: r, by: book.by(now), long: 0.0 });
+    for n in seen.clone() {
+        let own = book.place(n, now);
+        let own = RectF { x: r.x + own.x, y: r.y + own.y, ..own };
+        match image(n) {
+            Some(image) => v.s.ops.push(Op::Image { rect: own, image, alpha: 1.0 }),
+            None => v.s.rect(own, 0.0, PAPER),
+        }
+        rim(v, own, 1.0, kit);
+    }
+    v.s.end_list(Color::default());
+    // Las que están a punto de verse, para que no salgan en blanco.
+    book.seen(now, r.h / 2.0).filter(|n| !seen.contains(n)).for_each(|n| _ = image(n));
 }
 
 /// Lo que no se puede enseñar: su icono y lo que se sabe de ello. El renglón tiene su sitio aunque aún no se sepa nada,
@@ -185,6 +233,9 @@ fn known(b: &Browse, i: usize) -> String {
         Some(Inside::Folder { folders, files, bytes, is_over }) => (folders, files, bytes, is_over),
         // Un texto que no se lee.
         Some(Inside::Text { .. }) => return b.say("Está vacío", "Empty").into(),
+        Some(Inside::Pages) if b.is_locked() => {
+            return b.say("Está protegido y aquí no se puede ver", "Protected, so it can't be shown here").into();
+        }
         _ => return String::new(),
     };
     let part = |n: usize, (one, many): (&str, &str)| {
@@ -207,7 +258,7 @@ fn known(b: &Browse, i: usize) -> String {
 mod tests {
     use super::*;
     use crate::browse::tests::{Desk, all};
-    use crate::browse::{Art, Ask, Picture, Piece};
+    use crate::browse::{Art, Ask, Pages, Picture, Piece};
     use crate::browse_peek::Inside;
     use crate::browse_view::MIN;
     use crate::browse_view::tests::*;
@@ -216,7 +267,7 @@ mod tests {
     use crate::tab::View;
     use crate::ui::{Align, Color, Flow, Op, Scene};
     use std::cell::{Cell, RefCell};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     fn window(d: &Desk) -> RectF {
         RectF::new(0.0, 0.0, d.room.0, d.room.1)
@@ -312,8 +363,10 @@ mod tests {
     #[test]
     fn todo_cabe_en_la_tarjeta() {
         type Ready = fn() -> Desk;
-        let all: [(&str, Ready); 7] = [
+        let all: [(&str, Ready); 9] = [
             ("un archivo", || with("acta.docx")),
+            ("un documento", || paper(&[(794.0, 1123.0); 12345]).0),
+            ("una página", || paper(&[(20.0, 10.0)]).0),
             ("un texto", || {
                 let mut d = with("acta.docx");
                 d.tells(Inside::Text { start: "Un renglón de los largos. ".repeat(12), goes_on: true });
@@ -702,12 +755,17 @@ mod tests {
         assert_eq!(first(&mut d), "línea 9");
     }
 
-    /// Quien tiene las imágenes en grande, lo que se le ha pedido y el hueco que se le dijo la última vez.
+    /// Quien tiene las imágenes en grande, lo que se le ha pedido y el hueco que se le dijo la última vez. De los
+    /// documentos, lo que sabe de sus páginas y si están hechas.
     #[derive(Default)]
     struct Wall {
         here: RefCell<HashMap<String, Large>>,
         asked: RefCell<Vec<String>>,
         room: Cell<(u32, u32)>,
+        papers: RefCell<HashMap<String, Pages>>,
+        made: RefCell<HashSet<u32>>,
+        /// La primera de todas. Las demás van detrás.
+        all: Cell<Option<u64>>,
     }
 
     /// La que se ve en grande.
@@ -728,9 +786,30 @@ mod tests {
             }
             got
         }
+
+        fn pages(&self, p: &Piece) -> Pages {
+            let got = self.papers.borrow().get(p.name).cloned();
+            if got.is_none() {
+                self.asked.borrow_mut().push(format!("{} entero", p.name));
+            }
+            got.unwrap_or(Pages::Soon)
+        }
+
+        fn page(&self, p: &Piece, n: u32, (w, h): (u32, u32), asks: bool) -> Option<u64> {
+            let is_here = self.all.get().is_some() || self.made.borrow().contains(&n);
+            if asks && !is_here {
+                self.asked.borrow_mut().push(format!("{} {n} {w}×{h}", p.name));
+            }
+            is_here.then(|| self.all.get().unwrap_or(100) + u64::from(n))
+        }
     }
 
     impl Wall {
+        /// Las páginas de un documento.
+        fn opens(&self, name: &str, what: Pages) {
+            self.papers.borrow_mut().insert(name.into(), what);
+        }
+
         fn put(&self, name: &str, what: Large) {
             self.here.borrow_mut().insert(name.into(), what);
         }
@@ -949,6 +1028,369 @@ mod tests {
             let is_text = matches!(&got, Inside::Text { start, .. } if !start.is_empty());
             d.tells(got);
             assert_eq!(all(&mut d), if is_text { vec![] } else { vec![1] });
+        }
+    }
+
+    fn sized(all: &[(f32, f32)]) -> Pages {
+        Pages::Here(all.into())
+    }
+
+    /// Una carpeta con documentos y algo más, y a la vista el primero, con esas páginas. De ninguna está la imagen.
+    fn paper(all: &[(f32, f32)]) -> (Desk, &'static Wall) {
+        let mut d = Desk::new(r"C:\uno", "a.pdf b.pdf c.txt");
+        let wall: &Wall = Box::leak(Box::default());
+        (d.look, d.art) = (Box::leak(Box::new(paints())), wall);
+        wall.opens("a.pdf", sized(all));
+        see(&mut d, "a.pdf");
+        d.tells(Inside::Pages);
+        d.draw();
+        (d, wall)
+    }
+
+    /// Doce páginas de 400 × 600, con todas las imágenes: de la 100 a la 111. Caben casi 524 puntos.
+    fn twelve() -> (Desk, &'static Wall) {
+        let (d, wall) = paper(&[(400.0, 600.0); 12]);
+        wall.all.set(Some(100));
+        (d, wall)
+    }
+
+    /// Las páginas que se ven: dónde, en píxeles, y su imagen. Sin ella, en blanco.
+    fn leaves(d: &mut Desk) -> Vec<([f32; 4], Option<u64>)> {
+        let (ops, scale) = (card(d).ops, d.scale);
+        let Some(from) = ops.iter().position(|o| matches!(o, Op::Scroll(Some(_)))) else { return vec![] };
+        let Op::Scroll(Some(list)) = &ops[from] else { unreachable!() };
+        let px = |r: &RectF| {
+            let all = [r.x * scale, r.y * scale - (list.by * scale).round(), r.w * scale, r.h * scale];
+            assert!(all.iter().all(|v| (v - v.round()).abs() < 0.01), "{all:?}");
+            all.map(f32::round)
+        };
+        let (mut all, mut rims) = (vec![], vec![]);
+        for o in ops[from + 1..].iter().take_while(|o| **o != Op::Scroll(None)) {
+            match o {
+                Op::Image { rect, image, alpha: 1.0 } => all.push((px(rect), Some(*image))),
+                Op::Rect { rect, radius: 0.0, color: Color { r: 255, g: 255, b: 255, a: 255 } } => {
+                    all.push((px(rect), None))
+                }
+                Op::Edge { rect, radius: 0.0, light, .. } => {
+                    assert_eq!(light[0], d.look.text.faded(0.16));
+                    rims.push(px(rect));
+                }
+                _ => panic!("{o:?}"),
+            }
+        }
+        assert_eq!(all.iter().map(|own| own.0).collect::<Vec<_>>(), rims, "cada una con su raya");
+        all
+    }
+
+    /// La primera que se ve y a qué altura empieza, contando desde arriba del hueco.
+    fn upper(d: &mut Desk) -> (u64, f32) {
+        let all = leaves(d);
+        (all[0].1.unwrap(), all[0].0[1] - 64.0 * d.scale)
+    }
+
+    /// Lo que se dice de sus páginas, abajo.
+    fn number(d: &mut Desk) -> String {
+        says(d)[2].split("  ·  ").last().unwrap().into()
+    }
+
+    /// Una debajo de otra, a su tamaño y en medio. Las que aún no están, en blanco. Si se han hecho de otro tamaño, se
+    /// estiran.
+    #[test]
+    fn un_documento_se_ve_por_paginas() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let (mut d, wall) = paper(&[(400.0, 300.0), (200.0, 100.0), (900.0, 500.0), (100.0, 100.0)]);
+            d.scale = scale;
+            let all = [[300.0, 72.0, 400.0, 300.0], [400.0, 380.0, 200.0, 100.0], [50.0, 488.0, 900.0, 500.0]];
+            let all = all.map(|own| own.map(|v: f32| (v * scale).floor()));
+            assert_eq!(leaves(&mut d), all.map(|own| (own, None)), "{scale}");
+            wall.made.borrow_mut().extend([1, 2, 3]);
+            let made = [(all[0], None), (all[1], Some(101)), (all[2], Some(102))];
+            assert_eq!(leaves(&mut d), made, "{scale}");
+            // No llegan a la barra ni a las rayas.
+            let own = |o: &Op| if let Op::Scroll(Some(list)) = o { Some((list.clip, list.long)) } else { None };
+            let clip = card(&mut d).ops.iter().find_map(own).unwrap();
+            assert_eq!(clip, (RectF::new(36.0, 64.0, 928.0, 524.0), 0.0));
+        }
+        // Si no caben a lo ancho, encogidas todas igual.
+        let (mut d, _) = paper(&[(1824.0, 200.0), (912.0, 200.0)]);
+        assert_eq!(leaves(&mut d), [([44.0, 222.0, 912.0, 100.0], None), ([272.0, 330.0, 456.0, 100.0], None)]);
+    }
+
+    /// Por cuál se va, si hay que moverlas. Si no, cuántas son.
+    #[test]
+    fn lo_que_se_dice_de_sus_paginas() {
+        for (all, es, en) in [
+            (vec![(20.0, 10.0)], "1 página", "1 page"),
+            (vec![(20.0, 10.0); 2], "2 páginas", "2 pages"),
+            (vec![(20.0, 900.0)], "1 página", "1 page"),
+            (vec![(20.0, 900.0); 1234], "Página 1 de 1.234", "Page 1 of 1,234"),
+        ] {
+            let (mut d, _) = paper(&all);
+            assert_eq!(number(&mut d), es);
+            d.b.here.spanish = false;
+            d.b.here.group = Some(',');
+            assert_eq!(number(&mut d), en);
+        }
+        let (mut d, wall) = twelve();
+        assert_eq!(says(&mut d), ["a.pdf | Abrir", "", "Archivo PDF  ·  0 KB  ·  Página 1 de 12"]);
+        for (turns, n) in [(-6.0, 2), (-6.0, 3), (-99.0, 12), (6.0, 11), (99.0, 1)] {
+            d.b.wheel(turns, 3.0, false, (500.0, 300.0), &d.kit());
+            d.wait(1.0);
+            assert_eq!(number(&mut d), format!("Página {n} de 12"), "{turns}");
+        }
+        // Hasta que no se sabe, nada.
+        wall.opens("a.pdf", Pages::Soon);
+        assert_eq!(says(&mut d), ["a.pdf | Abrir", "", "Archivo PDF  ·  0 KB"]);
+    }
+
+    /// Cuando se sabe que es un documento, lo que miden. Después, las que se ven y las que están a punto de verse.
+    #[test]
+    fn cuando_se_piden_las_paginas() {
+        let mut d = Desk::new(r"C:\uno", "a.pdf b.pdf c.txt");
+        let wall: &Wall = Box::leak(Box::default());
+        (d.look, d.art) = (Box::leak(Box::new(paints())), wall);
+        see(&mut d, "a.pdf");
+        assert_eq!(asked(&mut d, wall), Vec::<String>::new());
+        d.tells(Inside::Pages);
+        assert_eq!(asked(&mut d, wall), ["a.pdf entero"]);
+        assert_eq!((leaves(&mut d), asked(&mut d, wall).len()), (vec![], 2));
+        wall.opens("a.pdf", sized(&[(400.0, 600.0); 12]));
+        // La primera va de 8 a 608, la segunda de 616 a 1216, y se ven 524.
+        assert_eq!(asked(&mut d, wall), ["a.pdf 0 400×600", "a.pdf 1 400×600"]);
+        wall.made.borrow_mut().insert(0);
+        assert_eq!(asked(&mut d, wall), ["a.pdf 1 400×600"]);
+        // Donde se empieza a ver la tercera. La de arriba ya no está cerca.
+        d.b.wheel(-9.0, 3.0, false, (500.0, 300.0), &d.kit());
+        d.wait(1.0);
+        wall.made.borrow_mut().clear();
+        assert_eq!(asked(&mut d, wall), ["a.pdf 1 400×600", "a.pdf 2 400×600"]);
+        // Primero las que se ven, y después las de los lados.
+        d.b.wheel(-3.0, 3.0, false, (500.0, 300.0), &d.kit());
+        d.wait(1.0);
+        assert_eq!(asked(&mut d, wall), ["a.pdf 2 400×600", "a.pdf 1 400×600", "a.pdf 3 400×600"]);
+        // Mientras cambia el tamaño de la ventana, ninguna.
+        for wide in [900.0, 440.0, 420.0] {
+            d.now += 0.05;
+            d.room.0 = wide;
+            d.serve();
+            assert_eq!(asked(&mut d, wall), Vec::<String>::new(), "{wide}");
+        }
+        assert_eq!(d.b.due(d.now), Some(d.now + 0.2));
+        d.wait(0.21);
+        assert!(asked(&mut d, wall).iter().all(|own| own.ends_with(" 364×546")));
+        // Al pasar a otro, nada hasta que se sepa lo que es. Al cerrarla, tampoco.
+        d.wait(1.0);
+        d.key("right");
+        assert_eq!((leaves(&mut d), asked(&mut d, wall)), (vec![], vec![]));
+        d.tells(Inside::Pages);
+        assert_eq!(asked(&mut d, wall), ["b.pdf entero"]);
+        d.key("esc");
+        assert_eq!(asked(&mut d, wall), Vec::<String>::new());
+    }
+
+    /// Como un texto: con la rueda, esté donde esté el ratón, y con las teclas de página.
+    #[test]
+    fn un_documento_se_mueve() {
+        let (mut d, _) = twelve();
+        assert_eq!(upper(&mut d), (100, 8.0));
+        for (at, turns, y) in [((5.0, 5.0), -1.0, -94.0), ((500.0, 300.0), -2.0, -298.0), ((980.0, 300.0), 1.0, -196.0)]
+        {
+            d.b.wheel(turns, 3.0, false, at, &d.kit());
+            d.wait(1.0);
+            assert_eq!(upper(&mut d), (100, y), "{at:?}");
+        }
+        d.b.wheel(-1.0, 3.0, true, (500.0, 300.0), &d.kit());
+        d.wait(1.0);
+        assert_eq!(upper(&mut d), (100, -196.0), "con Ctrl no hace nada");
+        d.b.wheel(9.0, 3.0, false, (500.0, 300.0), &d.kit());
+        d.wait(1.0);
+        // Una página de la ventana menos un renglón de la rueda: 490 puntos.
+        for (key, n, y) in [
+            ("pagedown", 100, -482.0),
+            ("pagedown", 101, -364.0),
+            ("pageup", 100, -482.0),
+            ("pageup", 100, 8.0),
+            ("pageup", 100, 8.0),
+        ] {
+            d.key(key);
+            d.wait(1.0);
+            assert_eq!(upper(&mut d), (n, y), "{key}");
+        }
+        (0..20).for_each(|_| d.key("pagedown"));
+        d.wait(1.0);
+        // La última, entera hasta el final y con su margen.
+        assert_eq!((upper(&mut d), d.b.seen()), ((111, 524.0 - 608.0), d.b.find("a.pdf")));
+        assert_eq!(d.b.tab().roll.goal(), 0.0);
+        // Poco a poco, si las cosas se mueven.
+        let (mut d, _) = twelve();
+        d.moves = true;
+        d.key("pagedown");
+        assert!(d.step());
+        d.now += 0.05;
+        assert!(d.step());
+        let (_, y) = upper(&mut d);
+        assert!(-482.0 < y && y < 8.0, "{y}");
+        d.wait(1.0);
+        assert!(!d.step() && upper(&mut d) == (100, -482.0));
+        // A otro archivo. El de vuelta empieza por el principio.
+        d.key("down");
+        assert_eq!((d.b.seen(), leaves(&mut d)), (d.b.find("b.pdf"), vec![]));
+        d.wait(1.0);
+        d.key("up");
+        d.tells(Inside::Pages);
+        assert_eq!(upper(&mut d), (100, 8.0));
+        // Si caben, las de página son las de la lista.
+        let (mut d, _) = paper(&[(400.0, 200.0); 2]);
+        d.key("pagedown");
+        assert_eq!(d.b.seen(), d.b.find("c.txt"));
+    }
+
+    #[test]
+    fn la_barra_de_un_documento() {
+        let (mut d, _) = twelve();
+        let bar = RectF::new(964.0, 64.0, 12.0, 524.0);
+        assert_eq!(d.find(&Act::PeekBar), Some(bar));
+        let mark = |d: &mut Desk| {
+            let own = |o: &Op| matches!(o, Op::Rect { rect, radius: 3.0, .. } if bar.contains(rect.x, rect.y));
+            card(d).ops.iter().find(|o| own(o)).unwrap().bounds().inset(1.0)
+        };
+        let (own, x) = (mark(&mut d), bar.x + 6.0);
+        assert_eq!((own.x, own.y, own.w), (bar.x + 3.0, bar.y + 2.0, 6.0));
+        // Cogida por donde sea, va con el ratón.
+        d.down((x, own.y + 20.0), false, false);
+        assert_eq!(mark(&mut d), own);
+        d.to((x, own.y + 60.0));
+        assert!((mark(&mut d).y - own.y - 40.0).abs() < 1.0);
+        d.to((x + 300.0, 2000.0));
+        assert_eq!(upper(&mut d), (111, -84.0));
+        d.to((x, 0.0));
+        assert_eq!(upper(&mut d), (100, 8.0));
+        d.up();
+        d.to((x, 2000.0));
+        assert_eq!(upper(&mut d), (100, 8.0));
+        // Fuera de la marca, la marca va al ratón.
+        d.click_at((x, bar.y + 300.0), false, false);
+        assert!((mark(&mut d).y + own.h / 2.0 - bar.y - 300.0).abs() < 1.0);
+        assert_eq!((d.b.seen(), d.b.tab().pick.many()), (d.b.find("a.pdf"), 1));
+        // Si se deja de ver con ella cogida, no pasa nada.
+        d.down((x, bar.y + 300.0), false, false);
+        d.tells(Inside::Nothing);
+        d.to((x, bar.y + 100.0));
+        d.up();
+        assert_eq!(d.find(&Act::PeekBar), None);
+        // Si caben, no hay.
+        let (mut d, _) = paper(&[(400.0, 200.0); 2]);
+        assert_eq!(d.find(&Act::PeekBar), None);
+    }
+
+    /// Si cambia el archivo o la ventana mientras se ve, se sigue por donde se iba.
+    #[test]
+    fn el_documento_que_cambia() {
+        let (mut d, wall) = twelve();
+        let go = |d: &mut Desk| {
+            d.keys("pagedown pagedown pagedown");
+            d.wait(1.0);
+            assert_eq!(upper(d), (102, -246.0));
+        };
+        go(&mut d);
+        wall.opens("a.pdf", sized(&[(400.0, 600.0); 30]));
+        assert_eq!((upper(&mut d), number(&mut d)), ((102, -246.0), "Página 3 de 30".into()));
+        // Mientras se escribe puede que no se pueda abrir.
+        for what in [Pages::Never, Pages::Soon, Pages::Locked] {
+            wall.opens("a.pdf", what);
+            assert_eq!(leaves(&mut d), []);
+        }
+        wall.opens("a.pdf", sized(&[(400.0, 600.0); 40]));
+        assert_eq!((upper(&mut d), number(&mut d)), ((102, -246.0), "Página 3 de 40".into()));
+        d.tells(Inside::Pages);
+        assert_eq!(upper(&mut d), (102, -246.0));
+        // Con menos, hasta donde se pueda.
+        wall.opens("a.pdf", sized(&[(400.0, 600.0)]));
+        assert_eq!(upper(&mut d), (100, 524.0 - 608.0));
+        // Al cambiar de tamaño la ventana. Las páginas se quedan en 312 de ancho.
+        let (mut d, _) = twelve();
+        go(&mut d);
+        d.room = (400.0, 640.0);
+        let (n, y) = upper(&mut d);
+        let part = (y - 8.0 + 24.0) / 507.0;
+        assert_eq!(n, 102);
+        assert!((part + 246.0 / 600.0).abs() < 0.1, "{y}");
+        // Y si se mueve antes de volver a dibujarla.
+        d.room = (1000.0, 640.0);
+        d.key("pageup");
+        d.wait(1.0);
+        assert_eq!(upper(&mut d).0, 101);
+    }
+
+    /// Al moverlo solo se pinta lo que asoma, también a otras escalas.
+    #[test]
+    fn mover_un_documento_cuesta_poco() {
+        for scale in [1.0, 1.25, 1.5] {
+            // Una imagen de cuatro puntos por cuatro, y las demás en blanco.
+            let (mut d, wall) = paper(&[(400.0, 300.0); 50]);
+            (d.moves, d.scale) = (true, scale);
+            wall.made.borrow_mut().insert(1);
+            wall.all.set(None);
+            let mut s = Sheet::new(((1000.0 * scale) as i32, (640.0 * scale) as i32), scale);
+            s.show(d.draw().0.ops, "al empezar");
+            d.b.wheel(-3.0, 3.0, false, (500.0, 300.0), &d.kit());
+            let (mut before, mut page) = (0.0, d.b.seen_page(d.now));
+            for n in 0.. {
+                let goes_on = d.step();
+                let s1 = d.draw().0;
+                let own = |o: &Op| if let Op::Scroll(Some(s)) = o { Some(s.by) } else { None };
+                let by = s1.ops.iter().rev().find_map(own).unwrap();
+                let far = by - before;
+                before = by;
+                s.show(s1.ops, &format!("a {scale}, cuadro {n}"));
+                // La franja, las rayas de la página que asoma y la barra. Al pasar a otra página, también lo que se dice.
+                let was = std::mem::replace(&mut page, d.b.seen_page(d.now));
+                let foot = if was == page { 0.0 } else { 36.0 };
+                let most = ((far + 10.0 + foot) * 940.0 + 12.0 * 200.0) * scale * scale;
+                assert!(s.painted as f32 <= most, "a {scale}, {n}: {far}, {}", s.painted);
+                if !goes_on {
+                    break;
+                }
+                d.now += 0.01;
+            }
+            assert_eq!(before, (306.0 * scale).round() / scale);
+        }
+    }
+
+    /// Si no se puede ver, y si tarda. Debajo se dice por qué, si es porque está protegido.
+    #[test]
+    fn cuando_sale_el_icono_de_un_documento() {
+        let (mut d, wall) = paper(&[(400.0, 300.0)]);
+        assert_eq!((icons(&mut d), says(&mut d)[1].clone()), (vec![], String::new()));
+        wall.opens("a.pdf", Pages::Never);
+        assert_eq!((icons(&mut d).len(), says(&mut d)[1].clone(), leaves(&mut d)), (1, String::new(), vec![]));
+        wall.opens("a.pdf", Pages::Locked);
+        assert_eq!((icons(&mut d).len(), says(&mut d)[1].as_str()), (1, "Está protegido y aquí no se puede ver"));
+        d.b.here.spanish = false;
+        assert_eq!(says(&mut d)[1], "Protected, so it can't be shown here");
+        d.wait(1.0);
+        d.key("right");
+        d.tells(Inside::Pages);
+        assert_eq!((icons(&mut d), d.b.due(d.now)), (vec![], Some(d.now + 0.5)));
+        d.wait(0.45);
+        assert_eq!(icons(&mut d), []);
+        d.wait(0.1);
+        assert_eq!((icons(&mut d).len(), d.b.due(d.now)), (1, None));
+        wall.opens("b.pdf", sized(&[(400.0, 300.0)]));
+        assert_eq!((icons(&mut d), leaves(&mut d).len()), (vec![], 1));
+    }
+
+    /// De un documento no se ve antes la miniatura: luego no se parece.
+    #[test]
+    fn la_miniatura_de_un_documento() {
+        let (mut d, wall) = photos();
+        d.add(r"C:\uno", "0.pdf 0.PDF.jpg");
+        d.arrive();
+        for (name, has) in [("0.pdf", false), ("0.PDF.jpg", true), ("a.jpg", true)] {
+            wall.put(name, Large::Here { image: LARGE, size: (9.0, 9.0), part: (1.0, 1.0), is_own: false });
+            see(&mut d, name);
+            assert_eq!(icons(&mut d).len(), usize::from(has), "{name}");
+            d.key("esc");
         }
     }
 
