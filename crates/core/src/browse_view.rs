@@ -508,14 +508,14 @@ fn what(b: &Browse, i: usize) -> What {
     b.known(&path).map(What::Known).or_else(disk).unwrap_or(What::Folder)
 }
 
-/// El icono de uno, el que se pide con ese lado, puesto en un hueco.
-fn face(v: &mut Brush<Act>, b: &Browse, i: usize, side: f32, r: RectF, faint: f32, kit: &Kit) {
-    let (t, k) = (b.tab(), kit.look);
+/// El icono de uno, el mismo que en la lista, puesto en un hueco.
+fn face(v: &mut Brush<Act>, b: &Browse, i: usize, r: RectF, is_low: bool, faint: f32, kit: &Kit) {
+    let (t, k, side) = (b.tab(), kit.look, cell(b, i, 0.0).icon.w);
     let n = t.shown.all[i];
     let (item, kind, is_folder) = (t.list.at(n), t.list.kind(n), t.list.is_folder(n));
     let own = Piece { folder: t.source().path(), name: t.name(i), what: what(b, i), item, kind, side };
     if let Some(a) = kit.art.of(&own) {
-        return picture(v, &r, &a, faint, kit);
+        return picture(v, &r, &a, is_low, faint, kit);
     }
     let name = match is_folder {
         // Solo las hay en el inicio, con toda su ruta.
@@ -527,17 +527,25 @@ fn face(v: &mut Brush<Act>, b: &Browse, i: usize, side: f32, r: RectF, faint: f3
     v.symbol(r, name, (r.w * 0.88).round(), color.faded(faint));
 }
 
-/// La imagen de uno, en píxeles enteros para que no se vea borrosa.
-fn picture(v: &mut Brush<Act>, icon: &RectF, a: &Picture, alpha: f32, kit: &Kit) {
+/// La imagen de uno, en píxeles enteros para que no se vea borrosa. Las fotos apaisadas van en medio de su hueco o,
+/// si el nombre está debajo, abajo del todo.
+fn picture(v: &mut Brush<Act>, icon: &RectF, a: &Picture, is_low: bool, alpha: f32, kit: &Kit) {
     let side = (icon.w * kit.scale).round();
     let rect = RectF::new(kit.snap(icon.x), kit.snap(icon.y), side / kit.scale, side / kit.scale);
-    v.s.ops.push(Op::Image { rect, image: a.image, alpha });
     if let Some((wide, high)) = a.photo {
-        // Para que se vea dónde acaba, sea del color que sea.
         let [w, h] = [wide, high].map(|part| (side * part).round());
-        let [x, y] = [w, h].map(|long| ((side - long) / 2.0).floor() / kit.scale);
-        let own = RectF::new(rect.x + x, rect.y + y, w / kit.scale, h / kit.scale);
-        v.s.edge(own, 0.0, kit.scale.floor().max(1.0) / kit.scale, [kit.look.text.faded(0.16 * alpha); 4]);
+        let [x, y] = [w, h].map(|long| ((side - long) / 2.0).floor());
+        let down = if is_low { side - h - y } else { 0.0 };
+        let at = |x: f32, y: f32, w: f32, h: f32| {
+            let [x, y, w, h] = [x, y, w, h].map(|v| v / kit.scale);
+            RectF::new(rect.x + x, rect.y + y, w, h)
+        };
+        v.s.ops.push(Op::Image { rect: at(0.0, down, side, side), image: a.image, alpha });
+        // Para que se vea dónde acaba, sea del color que sea.
+        let line = kit.scale.floor().max(1.0) / kit.scale;
+        v.s.edge(at(x, down + y, w, h), 0.0, line, [kit.look.text.faded(0.16 * alpha); 4]);
+    } else {
+        v.s.ops.push(Op::Image { rect, image: a.image, alpha });
     }
     if let Some(image) = a.over {
         v.s.ops.push(Op::Image { rect, image, alpha });
@@ -563,7 +571,7 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
     }
     // Lo cortado y lo oculto, más apagados.
     let faint = if b.is_cut(i) || t.list.is_hidden(n) { 0.5 } else { 1.0 };
-    face(v, b, i, c.icon.w, c.icon, faint, kit);
+    face(v, b, i, c.icon, c.name.y >= c.icon.bottom(), faint, kit);
     let (text, dim) = (k.text.faded(faint), k.dim.faded(faint));
     let mut name = c.name;
     let is_away = item.bits & AWAY != 0;
@@ -666,7 +674,7 @@ pub fn parcel(b: &Browse, many: usize, kit: &Kit) -> (Scene, (f32, f32)) {
     let whole = RectF::new(0.0, 0.0, badge.map_or(name.right(), |r| r.right()) + GAP, high);
     v.s.rect(whole, ROUND, k.background);
     v.s.edge(whole, ROUND, 1.0, [k.text.faded(0.16); 4]);
-    face(&mut v, b, i, own, RectF::new(GAP, (high - side) / 2.0, side, side), 1.0, kit);
+    face(&mut v, b, i, RectF::new(GAP, (high - side) / 2.0, side, side), false, 1.0, kit);
     v.text(name, label, 13.0, k.text, Align::Left);
     if let (Some(count), Some(r)) = (count, badge) {
         v.s.rect(r, r.h / 2.0, k.accent.faded(0.28));
@@ -1634,13 +1642,13 @@ mod tests {
         assert_eq!((all[3].1, all[3].2), (31_016_013, 1.0));
         // De símbolos, solo el de lo que está en la nube.
         assert_eq!(signs(&mut d, list), ["cloud"]);
-        // En iconos. Una foto lleva un borde por donde acaba ella, y no su hueco.
+        // En iconos, una foto apaisada baja hasta su nombre. Lleva un borde por donde acaba ella, y no su hueco.
         d.act(Act::View(View::Icons(96)));
         let (all, cell) = (images(&mut d), d.find(&Act::Item(2)).unwrap());
         let own = RectF::new(cell.x + (cell.w - 96.0) / 2.0, cell.y + 6.0, 96.0, 96.0);
-        assert_eq!(all[2], (own, 31_096_009, 0.5));
+        assert_eq!(all[2], (RectF { y: own.y + 24.0, ..own }, 31_096_009, 0.5));
         let edge = d.look.text.faded(0.16 * 0.5);
-        assert_eq!(edges(&mut d, edge), [RectF { y: own.y + 24.0, h: 48.0, ..own }]);
+        assert_eq!(edges(&mut d, edge), [RectF { y: own.y + 48.0, h: 48.0, ..own }]);
     }
 
     /// Las carpetas de la persona y las unidades tienen la suya, estén donde estén.
@@ -1670,6 +1678,10 @@ mod tests {
         let all = images(&mut d);
         assert_eq!(all.iter().map(|i| i.1).collect::<Vec<_>>(), [31_016_005, 7, 31_016_005]);
         assert_eq!((all[0].0, all[0].2, all[1].2), (all[1].0, 0.5, 0.5));
+        // La foto baja, y la flecha, que ya está abajo, no.
+        d.act(Act::View(View::Icons(96)));
+        let all = images(&mut d);
+        assert_eq!((all[1].1, all[0].0.y), (7, all[1].0.y + 24.0));
     }
 
     /// Con cualquier tamaño de letra caen en píxeles enteros, que si no se verían borrosas.
