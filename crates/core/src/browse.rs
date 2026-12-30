@@ -765,8 +765,8 @@ impl Browse {
         }
         if let Ok(got) = &got {
             self.names.extend(got.given.iter().map(|(path, name)| (route::key(path), name.clone())));
+            self.names_read(i, &got.list);
         }
-        self.names_read(i, got.as_ref().ok().map(|c| &c.list));
         let sight = self.sight(kit);
         let t = &mut self.tabs[i];
         let next = t.read(got, &sight, kit.now);
@@ -1213,7 +1213,8 @@ impl Browse {
         let p = browse_view::parts(self, kit);
         self.tab_mut().fit((p.list.w, p.list.h), kit.now);
         self.side_roll.fit(browse_view::side_long(self), p.side.h);
-        if let Some(r) = browse_view::name_spot(self, &p) {
+        let is_away = self.naming.as_ref().is_some_and(|n| n.is_away);
+        if let Some(r) = browse_view::name_spot(self, &p).filter(|_| !is_away) {
             // Aunque cambie de sitio, se ve lo que se escribe.
             self.tab_mut().roll.reveal(r.y, r.bottom(), kit.now, false);
         }
@@ -1312,6 +1313,7 @@ impl Browse {
 
     /// Hace algo en el campo en el que se está escribiendo.
     pub(crate) fn edit(&mut self, kit: &Kit, f: impl FnOnce(&mut Pad, &dyn Typist)) {
+        self.naming.iter_mut().for_each(|n| n.is_away = false);
         self.fit(kit);
         self.awake = kit.now;
         let Focus::Field(field) = self.focus else { return };
@@ -3403,6 +3405,12 @@ pub(crate) mod tests {
         Ask::Do(0, Job::Put(vec![(from.into(), route::join(route::parent(from).unwrap(), to))]))
     }
 
+    /// Lo que se encarga para cambiar varios nombres en una carpeta o en las de dentro, por ese orden.
+    pub fn put(folder: &str, all: &str) -> Ask {
+        let pair = |(from, to): (&str, &str)| (route::join(folder, from), route::join(folder, to));
+        Ask::Do(0, Job::Put(all.split(", ").map(|p| pair(p.split_once('>').unwrap())).collect()))
+    }
+
     pub fn made(folder: &str, name: &str, is_folder: bool) -> Ask {
         Ask::Do(0, Job::Make { path: route::join(folder, name), is_folder })
     }
@@ -4584,7 +4592,8 @@ pub(crate) mod tests {
                     self.d.key(key);
                 }
                 28..42 => {
-                    let text = self.of(&["a", "b", "1", "ñ", " ", ".", "\\", ":", "*", "?", "txt", r"C:\a", "nuevo"]);
+                    let all = ["a", "b", "1", "ñ", " ", ".", "#", "\\", ":", "*", "?", "txt", r"C:\a", "nuevo"];
+                    let text = self.of(&all);
                     self.log.push(format!("escribe «{text}»"));
                     self.d.write(text);
                 }
@@ -4927,11 +4936,8 @@ pub(crate) mod tests {
                 let lost = std::mem::take(&mut m.d.lost);
                 // Lo del inicio puede no estar: nadie avisa.
                 assert!(was_home || lost.is_empty(), "{lost:?}");
-                let old = asks.iter().filter_map(|a| match a {
-                    Ask::Do(_, Job::Put(all)) => Some(all[0].0.clone()),
-                    _ => None,
-                });
-                m.old.extend(old);
+                let put = asks.iter().filter_map(|a| if let Ask::Do(_, Job::Put(all)) = a { Some(all) } else { None });
+                m.old.extend(put.flatten().map(|(from, _)| from.clone()));
                 if m.d.b.tab().id != was_on {
                     m.d.gone.extend(m.old.drain(..));
                 }

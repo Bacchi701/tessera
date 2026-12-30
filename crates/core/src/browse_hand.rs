@@ -117,6 +117,7 @@ impl Browse {
         match on {
             Act::Field(field) if self.focus == Focus::Field(*field) => {}
             Act::Hint(_) => {}
+            Act::Bar | Act::SideBar if self.look_away() => {}
             // Pulsar en otra parte es dejar de escribir.
             _ => self.leave(kit),
         }
@@ -422,7 +423,9 @@ impl Browse {
             return self.strip.roll(-turns * NOTCH, kit.now, seconds);
         }
         // El hueco en el que se escribe un nombre no va con la lista.
-        self.settle(false, kit);
+        if !self.look_away() {
+            self.settle(false, kit);
+        }
         let is_side = p.side.contains(at.0, at.1);
         let roll = if is_side { &mut self.side_roll } else { &mut self.tab_mut().roll };
         roll.wheel(turns, lines, kit.now, kit.moves);
@@ -977,6 +980,48 @@ mod tests {
             let want = then.map(|n| renamed(r"C:\uno\a0", n));
             assert_eq!(d.asks(), Vec::from_iter(want), "{name}");
         }
+    }
+
+    /// Con varios nombres a la vez se puede mirar cómo quedarían los demás sin dejar de escribir.
+    #[test]
+    fn la_rueda_con_varios_nombres_a_medias() {
+        let mut d = many(60);
+        d.keys("home shift+end f2");
+        d.write("con");
+        let is_seen = |d: &Desk| browse_view::name_line(&d.b, &parts(&d.b, &d.kit()), &d.kit()).is_some();
+        let own = |d: &Desk| (d.field(Field::Name), d.b.focus);
+        let writing = ("con".to_string(), Focus::Field(Field::Name));
+        let p = parts(&d.b, &d.kit());
+        let (list, side) = ((500.0, 300.0), (p.side.x + 20.0, p.side.y + 20.0));
+        let bar = (p.down.x + 6.0, p.down.y + 5.0);
+        assert!(is_seen(&d));
+        for by in [list, bar] {
+            d.asks();
+            if by == bar {
+                press(&mut d, bar)
+            } else {
+                d.b.wheel(50.0, 3.0, false, by, &d.kit())
+            }
+            d.serve();
+            d.step();
+            assert_eq!((own(&d), d.asks(), d.b.tab().roll.goal()), (writing.clone(), vec![], 0.0));
+            d.up();
+            assert!(!is_seen(&d));
+            assert_eq!((d.b.label(0), d.b.label(59)), ("con (1)", "con (60)"));
+            // Al volver a escribir se ve lo que se escribe, y donde se estaba.
+            d.key("shift+left");
+            assert!(is_seen(&d) && d.b.tab().roll.goal() > 0.0);
+            assert_eq!(d.field(Field::Name), "co[n]");
+            d.key("end");
+        }
+        // Lo del panel no tiene que ver con la lista.
+        d.b.wheel(-1.0, 3.0, false, side, &d.kit());
+        assert!(own(&d) == writing && is_seen(&d));
+        // Pulsar en otra parte sí es dejarlo.
+        let on = name(&mut d, 58);
+        press(&mut d, on);
+        d.up();
+        assert_eq!(own(&d), ("-".into(), Focus::List));
     }
 
     /// Girarla con algo cogido no lo suelta.

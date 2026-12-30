@@ -8,6 +8,8 @@ mod comun;
 use ayudas::*;
 use comun::*;
 use serde_json::Value;
+use std::fs::File;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
@@ -15,6 +17,7 @@ use tessera_app::clipboard;
 use tessera_app::win::{self, hwnd};
 use tessera_core::browse_menu::Act;
 use tessera_core::config::DEFAULT;
+use tessera_core::folder::By;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// Lo que hay en la carpeta de la prueba.
@@ -33,6 +36,7 @@ fn se_hacen_cosas_con_los_archivos() {
     e.when("delante", |v| v["front"] == true);
     crear(&e, &own);
     nombres(&e, &own);
+    varios(&e, &own);
     papelera(&e, &own);
     copiar(&e, &own);
     cortar(&e, &own);
@@ -116,6 +120,70 @@ fn nombres(e: &Aparte, own: &Place) {
         back(e, VK_Z, &format!("Deshecho: cambiar el nombre de «{name}»"));
     }
     are(e, own, "", &ALL);
+}
+
+/// El nombre de varios a la vez, y lo que hace falta si uno se queda con el de otro o no se puede cambiar.
+fn varios(e: &Aparte, own: &Place) {
+    let rename = |name: &str| {
+        tap(VK_F2);
+        e.when("escribiendo", |v| v["focus"] == "Field(Name)");
+        write(name);
+        e.when(name, |v| writing(v, name));
+    };
+    // Lo que lleva cada uno dentro.
+    let hold = |all: [(&str, &str); 3]| {
+        until(&format!("{all:?}"), || all.iter().all(|(name, what)| own.read(name).as_deref() == Some(*what)));
+    };
+    pick(e, "a.txt");
+    chord(&[VK_SHIFT, VK_END]);
+    e.when("los tres", |v| list(v, "picked") == ALL[1..]);
+    rename("Viaje #");
+    wait(300);
+    capture("a-varios");
+    assert_eq!(names(&e.view()), ALL);
+    let start = Instant::now();
+    tap(VK_RETURN);
+    let v = are(e, own, "", &["alfa", "Viaje 1.txt", "Viaje 2.txt", "Viaje 3.txt"]);
+    println!("tres nombres, en {:?}", start.elapsed());
+    assert_eq!(list(&v, "picked"), ["Viaje 1.txt", "Viaje 2.txt", "Viaje 3.txt"]);
+    hold([("Viaje 1.txt", "a.txt"), ("Viaje 2.txt", "b.txt"), ("Viaje 3.txt", "c.txt")]);
+    says(e, "Se ha cambiado el nombre de 3 elementos");
+
+    // Al revés, el primero se queda con el nombre del último.
+    let sort = act(Act::Sort(By::Name));
+    e.press(&sort);
+    let turned = ["alfa", "Viaje 3.txt", "Viaje 2.txt", "Viaje 1.txt"];
+    e.when("al revés", |v| names(v) == turned && list(v, "picked").len() == 3);
+    rename("Viaje #");
+    tap(VK_RETURN);
+    hold([("Viaje 1.txt", "c.txt"), ("Viaje 2.txt", "b.txt"), ("Viaje 3.txt", "a.txt")]);
+    says(e, "Se ha cambiado el nombre de 2 elementos");
+    are(e, own, "", &turned);
+
+    // Uno está abierto en otro programa: lo dice Windows, y con los demás se sigue.
+    let held = File::options().read(true).share_mode(0).open(own.at("Viaje 2.txt")).unwrap();
+    rename("Mar #");
+    tap(VK_RETURN);
+    let q = Question::new("File In Use");
+    let all = ["Viaje 2.txt", "Mar 3.txt", "Mar 1.txt"];
+    // Mientras pregunta ya ha cambiado los otros, y siguen elegidos los tres.
+    e.when("los tres, mientras pregunta", |v| list(v, "picked") == all);
+    capture("a-varios-en-uso");
+    q.press("Skip");
+    q.is_gone();
+    let v = are(e, own, "", &["alfa", all[0], all[1], all[2]]);
+    assert_eq!(list(&v, "picked"), all);
+    drop(held);
+    hold([("Mar 1.txt", "a.txt"), ("Viaje 2.txt", "b.txt"), ("Mar 3.txt", "c.txt")]);
+
+    for _ in 0..2 {
+        back(e, VK_Z, "Deshecho: cambiar el nombre de 2 elementos");
+        e.when("ya no se dice nada", |v| v["note"].is_null());
+    }
+    back(e, VK_Z, "Deshecho: cambiar el nombre de 3 elementos");
+    e.press(&sort);
+    are(e, own, "", &ALL);
+    hold([("a.txt", "a.txt"), ("b.txt", "b.txt"), ("c.txt", "c.txt")]);
 }
 
 fn papelera(e: &Aparte, own: &Place) {
@@ -302,6 +370,8 @@ fn irse(mut e: Aparte, own: &Place) {
     pick(&e, "b.txt");
     tap(VK_F2);
     write("último");
+    // Pedido por otro programa, el cierre se atiende antes que las teclas que falten.
+    e.when("escrito", |v| writing(v, "último"));
     close(e.hwnd);
     gone(&mut e);
     assert_eq!((own.read("último.txt"), own.read("b.txt")), (Some("b.txt".into()), None));

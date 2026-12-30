@@ -4,6 +4,7 @@
 use crate::album::What;
 use crate::browse::{Browse, Focus, HINTS, Kit, Picture, Piece, Spot};
 use crate::browse_menu::{Act, Field, Menu, by_name};
+use crate::browse_name::{Fate, Naming};
 use crate::browse_prefs::{COLUMNS, Known};
 use crate::brush::{Brush, Face, ROUND, SHORT};
 use crate::dates::Date;
@@ -362,11 +363,35 @@ fn nothing(b: &Browse, kit: &Kit) -> Option<(String, Option<(&'static str, Act)>
     }
 }
 
+/// Al cambiar varios nombres a la vez, cuántos cambian y, si el que se escribe no va a quedar así, cómo queda.
+fn changes(b: &Browse, names: &Naming) -> String {
+    let number = |n: usize| grouped(n, b.here.group);
+    let (all, new) = (number(names.many()), number(names.changed));
+    let says = match (names.changed, b.here.spanish) {
+        (0, true) if names.is_same() => format!("{all} nombres a la vez  ·  # pone un número"),
+        (0, false) if names.is_same() => format!("{all} names at once  ·  # adds a number"),
+        (0, _) => b.say("No cambia ningún nombre", "No name will change").into(),
+        (n, true) if n == names.many() => format!("Cambian {all} nombres"),
+        (n, false) if n == names.many() => format!("{all} names will change"),
+        (1, true) => format!("Cambia 1 de {all} nombres"),
+        (_, true) => format!("Cambian {new} de {all} nombres"),
+        (_, false) => format!("{new} of {all} names will change"),
+    };
+    match (names.other(), b.here.spanish) {
+        (None, _) => says,
+        (Some(own), true) => format!("{says}  ·  Este queda «{own}»"),
+        (Some(own), false) => format!("{says}  ·  This one becomes “{own}”"),
+    }
+}
+
 /// Cuántos hay, cuántos están elegidos y lo que ocupan, y cómo va lo que se busca.
 fn counts(b: &Browse, now: f64) -> String {
     let t = b.tab();
     if t.is_blank(now) || t.trouble.is_some() {
         return String::new();
+    }
+    if let Some(names) = b.naming.as_ref().filter(|n| n.many() > 1) {
+        return changes(b, names);
     }
     let is_home = *t.source() == Place::Home;
     let number = |n: usize| grouped(n, b.here.group);
@@ -460,9 +485,12 @@ fn list(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
             v.line(RectF::new(own.x + wide, own.y + (own.h / 2.0).round(), own.w - wide, 1.0));
         }
         let columns = columns(b, p);
+        // El que se escribe, si se ve entero el hueco en el que se escribe.
+        let own = b.naming.as_ref().filter(|_| name_line(b, p, kit).is_some()).map(Naming::name);
         for i in t.spread.between(by, p.list.h) {
-            let c = cell(b, i, columns[0].1.w);
-            item(v, b, i, &Cell { whole: place(c.whole), icon: place(c.icon), name: place(c.name) }, &columns, kit);
+            let (c, is_named) = (cell(b, i, columns[0].1.w), own == Some(t.name(i)));
+            let c = Cell { whole: place(c.whole), icon: place(c.icon), name: place(c.name) };
+            item(v, b, i, &c, &columns, is_named, kit);
         }
         if let Some(r) = b.swept(p, kit).map(place) {
             v.s.rect(r, 2.0, k.accent.faded(0.16));
@@ -552,8 +580,8 @@ fn picture(v: &mut Brush<Act>, icon: &RectF, a: &Picture, is_low: bool, alpha: f
     }
 }
 
-/// Uno de la lista.
-fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, RectF)], kit: &Kit) {
+/// Uno de la lista. Con `is_named`, encima se está escribiendo su nombre.
+fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, RectF)], is_named: bool, kit: &Kit) {
     let (t, k) = (b.tab(), kit.look);
     let n = t.shown.all[i];
     let (item, kind, is_folder) = (t.list.at(n), t.list.kind(n), t.list.is_folder(n));
@@ -582,8 +610,13 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
         v.symbol(RectF::new(x, y, 14.0, high), "cloud", 11.0, dim);
         name.w -= if t.form.view == View::Rows { 20.0 } else { 0.0 };
     }
-    let is_named = b.naming.as_ref().is_some_and(|own| own.name() == t.name(i));
     let label = if is_named { "" } else { b.label(i) };
+    // Al cambiar varios a la vez, cuáles cambian y cuáles no pueden.
+    let ink = match b.naming.as_ref().and_then(|own| own.fate(t.name(i))) {
+        Some(Fate::Stays) => dim,
+        Some(Fate::Bad) => k.danger.faded(faint),
+        None => text,
+    };
     if is_home {
         return card(v, b, i, c, label);
     }
@@ -591,7 +624,7 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
     let folder = t.list.folder(n).filter(|_| !is_named);
     if t.form.view != View::Rows {
         let most = if folder.is_some() { 1 } else { 2 };
-        let own = rows(label, name.w, &k.font(12.5, 400), v.measure, most).into_iter().map(|line| (line, text));
+        let own = rows(label, name.w, &k.font(12.5, 400), v.measure, most).into_iter().map(|line| (line, ink));
         for (n, (line, color)) in (0..).zip(own.chain(folder.map(|folder| (folder, dim)))) {
             let r = RectF::new(name.x, name.y + LINE * n as f32, name.w, LINE);
             v.text(r, &line, 12.5, color, Align::Center);
@@ -606,7 +639,7 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
             name.w = own;
         }
     }
-    v.text(name, label, 13.0, text, Align::Left);
+    v.text(name, label, 13.0, ink, Align::Left);
     if let Some((r, folder)) = after {
         v.text(r, &folder, 13.0, dim, Align::Left);
     }
@@ -2146,6 +2179,53 @@ mod tests {
 
     // ---------------------------------------------------------------- lo que se dice
 
+    /// Al cambiar varios nombres, cuántos cambian y, si el que se escribe no va a quedar así, cómo queda.
+    #[test]
+    fn abajo_con_varios_nombres() {
+        let mut d = Desk::new(r"C:\uno", "IMG_1.txt IMG_2 VID_3 z");
+        let status = |d: &mut Desk| {
+            let r = whole(d).status;
+            lines(d, r).join("")
+        };
+        let (all, own) = ("Cambian 4 nombres", "4 names will change");
+        for (keys, text, spanish, english) in [
+            ("end", "", "4 nombres a la vez  ·  # pone un número", "4 names at once  ·  # adds a number"),
+            (
+                "ctrl+a",
+                "Mar",
+                &format!("{all}  ·  Este queda «Mar (1).txt»"),
+                &format!("{own}  ·  This one becomes “Mar (1).txt”"),
+            ),
+            (
+                "ctrl+a",
+                " Mar # ",
+                &format!("{all}  ·  Este queda «Mar 1.txt»"),
+                &format!("{own}  ·  This one becomes “Mar 1.txt”"),
+            ),
+            ("home delete delete delete", "Foto", "Cambian 2 de 4 nombres", "2 of 4 names will change"),
+            ("end", "x", "Cambia 1 de 4 nombres", "1 of 4 names will change"),
+            ("ctrl+a delete", "", "No cambia ningún nombre", "No name will change"),
+        ] {
+            d.keys("end shift+home f2");
+            d.keys(keys);
+            d.write(text);
+            assert_eq!(status(&mut d), spanish);
+            d.b.here.spanish = false;
+            assert_eq!(status(&mut d), english);
+            d.b.here.spanish = true;
+            d.key("esc");
+        }
+        // Sin su extensión, si no se enseña.
+        d.act(Act::Exts);
+        d.keys("end shift+home f2");
+        d.write("Mar");
+        assert_eq!(status(&mut d), "Cambian 4 nombres  ·  Este queda «Mar (1)»");
+        // De uno solo no se dice nada.
+        d.keys("esc home f2");
+        d.write("Mar");
+        assert_eq!(status(&mut d), "4 elementos  ·  1 elegido  ·  0 KB");
+    }
+
     #[test]
     fn lo_que_hay_abajo() {
         let mut d = full();
@@ -2411,6 +2491,51 @@ mod tests {
         d.write("nuevo");
         let list = whole(&d).list;
         assert_eq!(lines(&mut d, list)[2], "Hoy, 8:00 | Archivo DOCX | 48 KB | nuevo.docx");
+    }
+
+    /// Al cambiar varios a la vez, los que se quedan como están van más apagados, y los que no valen, de otro color.
+    #[test]
+    fn los_demas_nombres_que_se_cambian() {
+        let mut d = Desk::new(r"C:\uno", "IMG_1 IMG_2 VID_3 z");
+        d.look = full().look;
+        let k = d.look;
+        let of = |d: &mut Desk, all: [&str; 3]| all.map(|name| word(d, name).color);
+        for view in [View::Rows, View::Icons(48)] {
+            d.act(Act::View(view));
+            d.keys("end shift+home f2");
+            assert_eq!(of(&mut d, ["IMG_2", "VID_3", "z"]), [k.text; 3]);
+            d.keys("home delete delete delete");
+            d.write("Foto");
+            assert_eq!(of(&mut d, ["Foto_2", "VID_3", "z"]), [k.text, k.dim, k.dim]);
+            d.key("esc");
+            assert_eq!(of(&mut d, ["IMG_2", "VID_3", "z"]), [k.text; 3]);
+        }
+        let mut d = Desk::new(r"C:\uno", "a.md a.txt b");
+        d.look = k;
+        d.keys("home shift+down f2");
+        d.write("con");
+        assert_eq!([word(&mut d, "con.md").color, word(&mut d, "b").color], [k.danger, k.text]);
+        // Uno solo no se marca.
+        d.keys("esc home f2");
+        assert_eq!([word(&mut d, "a.txt").color, word(&mut d, "b").color], [k.text; 2]);
+    }
+
+    /// Al mirar los demás, el que se escribe puede no verse entero. Entonces se lee como los otros.
+    #[test]
+    fn el_que_se_escribe_si_no_se_ve_el_campo() {
+        let mut d = Desk::new(r"C:\uno", "");
+        (10..90).for_each(|i| d.put(&format!(r"C:\uno\a{i}"), Thing::default()));
+        d.arrive();
+        d.keys("end shift+home f2");
+        d.write("x#");
+        let p = whole(&d);
+        let field = |d: &Desk| name_line(&d.b, &whole(d), &d.kit());
+        assert!(field(&d).is_some());
+        word(&mut d, "x#");
+        d.b.wheel(-0.1, 3.0, false, (p.list.x + 10.0, p.list.y + 10.0), &d.kit());
+        d.step();
+        assert_eq!(field(&d), None);
+        word(&mut d, "x1");
     }
 
     /// Mientras se escribe un nombre, se ve lo que se escribe.

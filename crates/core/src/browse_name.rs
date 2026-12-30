@@ -17,7 +17,9 @@ use std::collections::{HashMap, HashSet};
 /// Los nombres que se están cambiando. Se escribe en uno, y los demás cambian con él.
 pub(crate) struct Naming {
     pub pad: Pad,
-    /// La extensión de ese, si no se enseña.
+    /// El nombre con el que se ha empezado, que puede que Windows no le haya llegado a poner, y su extensión, si no se
+    /// enseña.
+    base: String,
     tail: String,
     /// Todos, por el orden en que se ven, y cuál es ese.
     all: Vec<Named>,
@@ -26,6 +28,18 @@ pub(crate) struct Naming {
     places: HashMap<String, usize>,
     /// Los nombres que ya son de otros. Si solo se cambia uno, no se miran hasta el final.
     taken: HashSet<String>,
+    /// Cuántos cambian con lo que se ha escrito.
+    pub changed: usize,
+    /// Se están mirando los demás, y el que se escribe puede no verse.
+    pub is_away: bool,
+}
+
+/// Lo que le pasa a uno de los que se cambian a la vez, si no es que cambia.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fate {
+    Stays,
+    /// No se puede llamar así.
+    Bad,
 }
 
 /// Uno de ellos.
@@ -64,6 +78,31 @@ impl Naming {
         self.places.get(name).map(|i| self.all[*i].new.as_str())
     }
 
+    pub fn many(&self) -> usize {
+        self.all.len()
+    }
+
+    /// Qué hay que decir de ese de la lista.
+    pub fn fate(&self, name: &str) -> Option<Fate> {
+        let one = self.places.get(name).filter(|_| self.many() > 1 && self.changed > 0).map(|i| &self.all[*i])?;
+        match one.changes() {
+            false => Some(Fate::Stays),
+            true => route::wrong(&one.new).map(|_| Fate::Bad),
+        }
+    }
+
+    /// Todavía no se ha cambiado nada de lo escrito.
+    pub fn is_same(&self) -> bool {
+        self.pad.writer.changes().is_empty()
+    }
+
+    /// Cómo queda el que se escribe, si no es lo que se ha escrito.
+    pub fn other(&self) -> Option<&str> {
+        let one = &self.all[self.own];
+        let new = one.new.strip_suffix(self.tail.as_str()).unwrap_or(&one.new);
+        (one.changes() && new != route::tidy(&said(&self.pad))).then_some(new)
+    }
+
     /// Todos, y delante el que se escribe.
     fn led(&self) -> impl Iterator<Item = &Named> {
         let others = self.all.iter().enumerate().filter(|(i, _)| *i != self.own);
@@ -82,9 +121,11 @@ impl Naming {
         }
         let (new, changes) = (format!("{own}{}", self.tail), self.pad.writer.changes());
         let is_taken = |folder: &str, name: &str| self.taken.contains(&route::key(&format!("{folder}{name}")));
-        let all: Vec<_> = self.all.iter().map(Named::one).collect();
+        let mut all: Vec<_> = self.all.iter().map(Named::one).collect();
+        all[self.own].name = &self.base;
         let names = renames::names(&all, &Typed { own: self.own, new: &new, changes: &changes }, is_taken);
         self.all.iter_mut().zip(names).for_each(|(one, new)| one.new = new);
+        self.changed = self.all.iter().filter(|one| one.changes()).count();
     }
 }
 
@@ -119,15 +160,16 @@ impl Browse {
             Named { name: name.into(), old: old.into(), is_folder, new: route::last(old).into() }
         };
         let all: Vec<_> = all.into_iter().map(named).collect();
-        let name = all[own].new.as_str();
+        let base = all[own].new.clone();
         // Si no se le ve la extensión, se queda la que tiene.
-        let long = if t.list.hides(t.shown.all[i], show) { route::stem(name) } else { name.len() };
-        let (text, tail) = name.split_at(long);
+        let long = if t.list.hides(t.shown.all[i], show) { route::stem(&base) } else { base.len() };
+        let (text, tail) = base.split_at(long);
         let picked = if all[own].is_folder { text.len() } else { route::stem(text) };
         let (mut pad, tail) = (blank(), tail.into());
         pad.load(Text::new(text.into()));
         pad.pick(0..picked, kit.field);
-        self.name(Naming { pad, tail, all, own, places: HashMap::new(), taken: HashSet::new() });
+        let (places, taken) = (HashMap::new(), HashSet::new());
+        self.name(Naming { pad, base, tail, all, own, places, taken, changed: 0, is_away: false });
         self.focus = Focus::Field(Field::Name);
         self.tab_mut().reveal(i, kit.now, false);
     }
@@ -142,6 +184,12 @@ impl Browse {
             n.taken = others.map(|name| route::key(now(name))).collect();
         }
         self.naming = Some(n);
+    }
+
+    /// Si se están cambiando varios, se pueden mirar los demás sin dejar de escribir.
+    pub(crate) fn look_away(&mut self) -> bool {
+        let several = self.naming.as_mut().filter(|n| n.many() > 1);
+        several.map(|n| n.is_away = true).is_some()
     }
 
     /// Da por buenos los nombres. Si alguno no vale se dice por qué y, con `stays`, se sigue escribiendo. Devuelve si se
@@ -209,30 +257,24 @@ impl Browse {
         }
     }
 
-    /// Se ha vuelto a leer la carpeta de una pestaña: los nombres nuevos ya están en ella, salvo los que Windows aún esté
-    /// poniendo.
-    pub(crate) fn names_read(&mut self, i: usize, got: Option<&Listing>) {
+    /// Se ha vuelto a leer la carpeta de una pestaña. Si se les está cambiando el nombre otra vez a unos que ya lo llevan
+    /// nuevo en ella, se les sigue por ese.
+    pub(crate) fn names_read(&mut self, i: usize, got: &Listing) {
         let t = &mut self.tabs[i];
-        if t.renamed.is_empty() {
-            return;
-        }
-        let got = got.filter(|_| !t.is_stale());
-        let there: HashSet<&str> = got.iter().flat_map(|list| (0..list.len() as u32).map(|n| list.name(n))).collect();
+        let is_own = i == self.at && !t.renamed.is_empty();
+        let Some(n) = self.naming.as_mut().filter(|_| is_own) else { return };
+        let there: HashSet<&str> = (0..got.len() as u32).map(|n| got.name(n)).collect();
         let mut is_other = false;
-        if let Some(n) = self.naming.as_mut().filter(|_| i == self.at) {
-            for one in &mut n.all {
-                let has = |name: &String| there.contains(name.as_str());
-                let is_new = |r: &&Renamed| r.is_done || !has(&one.name) && has(&r.new);
-                if let Some(r) = t.renamed.get(&one.name).filter(is_new) {
-                    one.name.clone_from(&r.new);
-                    is_other = true;
-                }
-            }
-            if is_other {
-                t.expect_led(n.led().map(|one| one.name.clone()).collect());
+        for one in &mut n.all {
+            let is_new = |r: &&Renamed| r.is_done || !there.contains(one.name.as_str());
+            if let Some(r) = t.renamed.get(&one.name).filter(is_new) {
+                one.name.clone_from(&r.new);
+                is_other = true;
             }
         }
-        t.renamed.retain(|name, r| got.is_some() && !r.is_done && (is_deep(name) || there.contains(name.as_str())));
+        if is_other {
+            t.expect_led(n.led().map(|one| one.name.clone()).collect());
+        }
     }
 
     /// La lista es otra. Los que ya no estén en ella no cambian de nombre, y si falta el que se escribe se deja.
@@ -305,7 +347,7 @@ impl Browse {
 mod tests {
     use super::*;
     use crate::browse::Ask;
-    use crate::browse::tests::{Desk, Thing, all, at, binned, renamed};
+    use crate::browse::tests::{Desk, Thing, all, at, binned, put, renamed};
     use crate::browse_menu::Act;
     use crate::folder::HIDDEN;
 
@@ -361,12 +403,6 @@ mod tests {
     /// Lo que se lee de cada uno, por el orden en que están.
     fn labels(d: &Desk) -> String {
         (0..d.b.tab().shown.all.len()).map(|i| d.b.label(i)).collect::<Vec<_>>().join(", ")
-    }
-
-    /// Lo que se encarga para cambiar esos nombres en una carpeta, por ese orden.
-    fn put(folder: &str, all: &str) -> Ask {
-        let pair = |(from, to): (&str, &str)| (route::join(folder, from), route::join(folder, to));
-        Ask::Do(0, Job::Put(all.split(", ").map(|p| pair(p.split_once('>').unwrap())).collect()))
     }
 
     /// Se ve al momento cómo quedarían todos, y se cambian y se deshacen de una vez.
@@ -482,8 +518,10 @@ mod tests {
         d.files = own;
         d.finish();
         assert_eq!((labels(&d), d.says()), ("b, a3, a2, a1".into(), "b [a3] [a2] [a1*]".into()));
+        assert_eq!(d.note(), "Se ha cambiado el nombre de 2 elementos");
         d.key("ctrl+z");
         d.finish();
+        assert_eq!(d.note(), "Deshecho: cambiar el nombre de 2 elementos");
         assert_eq!(d.says(), "b [a3*] a2 [a1]");
     }
 
@@ -523,11 +561,27 @@ mod tests {
         d.take(r"C:\uno\a");
         d.put(r"C:\uno\x (1)", Thing::default());
         d.arrive();
-        // El que ya lo tiene está en su sitio, y el otro donde estaba.
-        assert_eq!(labels(&d), "x (2), x (1), z");
+        // El que ya lo tiene está en su sitio, y el otro donde estaba. Siguen elegidos los dos.
+        assert_eq!((labels(&d), d.says()), ("x (2), x (1), z".into(), "[b*] [x (1)] z".into()));
         d.files = own;
         d.finish();
         assert_eq!(d.says(), "[x (1)] [x (2)*] z");
+    }
+
+    /// Se elige uno mientras dos se cambian el nombre. Sigue elegido ese, y no el que se llama ahora como se llamaba él.
+    #[test]
+    fn se_elige_un_archivo_y_no_un_nombre() {
+        let mut d = Desk::new(r"C:\uno", "a1 a2 b");
+        d.act(Act::Rising(false));
+        d.frozen = true;
+        d.keys("end shift+up f2");
+        d.write("a#");
+        d.key("enter");
+        assert_eq!(labels(&d), "b, a1, a2");
+        d.keys("home down");
+        assert_eq!(d.says(), "b [a2*] a1");
+        d.finish();
+        assert_eq!((labels(&d), d.says()), ("b, a2, a1".into(), "b a2 [a1*]".into()));
     }
 
     #[test]
@@ -577,6 +631,53 @@ mod tests {
         d.asks();
         d.key("enter");
         assert_eq!(d.asks(), [put(r"C:\uno", "a2>y (1), a1>y (2)")]);
+    }
+
+    /// Lo mismo, si Windows ya los ha cambiado y aún no lo ha dicho.
+    #[test]
+    fn a_varios_se_les_sigue_antes_de_que_lo_diga_windows() {
+        let mut d = Desk::new(r"C:\uno", "a b c");
+        d.frozen = true;
+        d.keys("home shift+down f2");
+        d.write("x");
+        d.keys("enter f2");
+        d.write("y");
+        // De los dos solo ha llegado a uno.
+        let [(_, thing)] = d.take(r"C:\uno\a").try_into().unwrap();
+        d.put(r"C:\uno\x (1)", thing);
+        d.arrive();
+        assert_eq!((d.field(Field::Name), labels(&d).as_str()), ("y".into(), "y (1), c, y (2)"));
+        // El que se llama ahora como se iba a llamar el otro lo ha hecho alguien.
+        d.put(r"C:\uno\x (2)", thing);
+        d.arrive();
+        assert_eq!(labels(&d), "y (1), c, y (2), x (2)");
+    }
+
+    /// Se les está cambiando otra vez cuando Windows dice que no a lo primero. Vale lo que se ha escrito, aunque el nombre
+    /// en el que se escribía ya no sea de nadie.
+    #[test]
+    fn a_varios_se_les_vuelve_a_cambiar_y_lo_primero_falla() {
+        for (keys, then) in [
+            ("end x", "viaje (1)x, bx"),
+            ("ctrl+a x", "x (1), x (2)"),
+            ("home delete delete delete delete delete", "(1), b"),
+            ("", "viaje (1), b"),
+        ] {
+            let mut d = Desk::new(r"C:\uno", "a b");
+            d.frozen = true;
+            d.keys("ctrl+a f2");
+            d.write("viaje");
+            d.keys("enter f2");
+            assert_eq!((d.field(Field::Name), labels(&d)), ("[viaje (1)]".into(), "viaje (1), viaje (2)".into()));
+            for key in keys.split_whitespace() {
+                if key == "x" { d.write(key) } else { d.key(key) }
+            }
+            d.asks();
+            d.refuse(No::Name);
+            assert_eq!(labels(&d), then, "{keys}");
+            d.key("enter");
+            assert_eq!(d.b.focus, Focus::List);
+        }
     }
 
     /// Los que no valen se dicen, y se sigue escribiendo. Con Tab se acaba: no hay siguiente.

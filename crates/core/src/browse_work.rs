@@ -4,7 +4,9 @@
 use crate::browse::{Ask, Browse, Kit};
 use crate::browse_menu::Act;
 use crate::deeds::{Ended, Job, Outcome, ends, nearest};
+use crate::folder::Wanted;
 use crate::route;
+use crate::tab::is_deep;
 use std::collections::HashSet;
 
 /// Por qué no se le ha podido poner un nombre a algo.
@@ -131,17 +133,18 @@ impl Browse {
             // Si entretanto no se ha elegido otra cosa, queda elegido lo que haya dejado.
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == w.tab && t.picks == w.picks) {
                 let folder = t.place.path().unwrap_or_default();
-                let ends = ends(&out.steps);
+                let (ends, own) = (ends(&out.steps), |path: &String| route::below(path, folder).map(String::from));
                 let now = |path: &String| nearest(path, |key| ends.get(key)).unwrap_or_else(|| Some(path.clone()));
-                let own = |path: String| route::below(&path, folder).map(String::from);
-                let mut names: Vec<_> = w.names.iter().filter_map(now).filter_map(own).collect();
-                if names.is_empty() {
-                    names = out.landed(folder);
-                }
-                if let (Job::Put(_), true) = (&deed.job, names.is_empty()) {
-                    // Lo que ha vuelto a donde estaba en las carpetas de dentro.
-                    names.extend(out.steps.iter().filter_map(|s| Some(route::below(&s.1, folder)?.into())));
-                }
+                let mut names: Vec<_> = match &deed.job {
+                    Job::Put(_) if w.names.is_empty() => {
+                        ends.values().flatten().chain(&out.over).filter_map(own).collect()
+                    }
+                    Job::Put(_) => w.names.iter().filter_map(now).filter_map(|path| own(&path)).collect(),
+                    _ => out.landed(folder),
+                };
+                // Los que se vean. De las carpetas de dentro solo se ve lo que se busca.
+                let sought = Wanted::new(t.sought());
+                names.retain(|name| if sought.is_nothing() { !is_deep(name) } else { sought.fits(route::last(name)) });
                 if w.names.is_empty() { t.expect(names) } else { t.expect_led(names) }
             }
         }

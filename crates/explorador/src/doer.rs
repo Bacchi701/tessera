@@ -519,8 +519,20 @@ mod tests {
     /// Lo que se puede hacer de las dos maneras acaba igual, y se cuenta igual.
     #[test]
     fn da_igual_quien_lo_haga() {
-        let jobs: [fn(&Place) -> Job; 7] = [
+        let jobs: [fn(&Place) -> Job; 8] = [
             |p| Job::Put(p.pairs(&[("a.txt", "ñandú 日本.txt")])),
+            // Varios nombres a la vez. Dos se quedan con el del otro, y lo de dentro va antes que su carpeta.
+            |p| {
+                Job::Put(p.pairs(&[
+                    (r"d\x\uno.txt", r"d\x\1.txt"),
+                    (r"d\dos.txt", r"d\dos (2).txt"),
+                    (r"d\tres.txt", r"d\dos.txt"),
+                    (r"d\dos (2).txt", r"d\tres.txt"),
+                    (r"d\x", r"d\y"),
+                    ("a.txt", "b.txt"),
+                    ("d", "a.txt"),
+                ]))
+            },
             |p| Job::Put(p.pairs(&[("a.txt", "A.TXT")])),
             |p| Job::Put(p.pairs(&[("d", "car")])),
             |p| Job::Move { paths: p.all(&["a.txt", "nada", "d"]), to: p.at("e") },

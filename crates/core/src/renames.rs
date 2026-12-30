@@ -152,9 +152,7 @@ fn split<'a>(own: &One, typed: &Typed<'a>) -> (Vec<Piece<'a>>, Ext<'a>) {
         (Some((old, own)), None) if long < whole && old.start == whole && own.start - ext.len() != end => {
             (own.start - ext.len(), Ext::Same(&typed.new[own.clone()]))
         }
-        (Some((old, own)), None) if long < whole && *old == (long..whole) && own.is_empty() => {
-            (own.start, Ext::Other(""))
-        }
+        (Some((old, own)), None) if *old == (long..whole) && own.is_empty() => (own.start, Ext::Other("")),
         (Some((_, own)), None) if long == whole && end >= own.start => (end, Ext::Other(&new[end..])),
         (Some(first), last) if long < whole => {
             let (old, own) = last.unwrap_or(first);
@@ -270,7 +268,7 @@ impl<'a> Change<'a> {
             })
         };
         let before = |b: &usize| {
-            let is_next = many > 0 || own.kind(*b) == other.kind(*b);
+            let is_next = own.kind(*b) == other.kind(*b);
             is_next && b + many <= m && (0..*b).all(|i| own.kind(i) == other.kind(i)) && fits(other, *b)
         };
         let tail = n - self.at.end;
@@ -508,7 +506,7 @@ pub fn steps(mut all: Vec<(String, String)>, is_taken: impl Fn(&str) -> bool) ->
             next = owner(i).filter(|n| *n != i);
         }
         let mut turns: Vec<_> = line.iter().rev().map(|i| all[*i].clone()).collect();
-        if line.len() > 1 && next == Some(first) {
+        if !line.is_empty() && next == Some(first) {
             // Todos esperan a otro: el primero se aparta mientras tanto.
             let (from, to) = turns.pop().unwrap_or_default();
             let path = |name: &str| route::beside(&from, name);
@@ -589,6 +587,8 @@ mod tests {
         assert_eq!(named("a 1, a 2", "{a 1|a 1 b}"), "a 1 b (1), a 1 b (2)");
         // Con el mismo que tenía no se cambia ninguno.
         assert_eq!(named("a.jpg, b.jpg", "{a|a}.jpg"), "a.jpg, b.jpg");
+        // Las que ahora tienen la misma extensión ya no pueden ir juntas.
+        assert_eq!(named("a.txt, a.raw, a.md", "{a|x}.{txt|md}"), "x (1).md, x (1).raw, x (2).md");
     }
 
     #[test]
@@ -608,6 +608,8 @@ mod tests {
         // Se puede añadir a los nombres que tienen.
         assert_eq!(named("uno.txt, dos.txt", "{|# - }uno.txt"), "1 - uno.txt, 2 - dos.txt");
         assert_eq!(named("uno.txt, dos.txt", "uno{| ##}.txt"), "uno 01.txt, dos 02.txt");
+        // Si era lo último, también en los demás.
+        assert_eq!(named("foto 1, mar 5 a 2", "foto {1|##}"), "foto 01, mar 5 a 02");
     }
 
     #[test]
@@ -645,8 +647,15 @@ mod tests {
         // Si está dos veces, la misma de las dos.
         assert_eq!(named("a - a 1, a - a 2, a - b 3, b - a 4", "a - {a|x} 1"), "a - x 1, a - x 2, a - b 3, b - x 4");
         assert_eq!(named("a - a 1, a - a 2, a - b 3", "{a|x} - a 1"), "x - a 1, x - a 2, x - b 3");
+        assert_eq!(named("Juan Pérez acta, mi Juan Pérez", "{Juan Pérez|Ana} acta"), "Ana acta, mi Ana");
         // Varios cambios, cada uno en los que lo tengan.
         assert_eq!(named("IMG_1 a, IMG_2 b, VID_3 a", "{IMG|Foto}_1 {a|x}"), "Foto_1 x, Foto_2 b, VID_3 x");
+        assert_eq!(named("IMG_1, IMG-2, VID_3", "{I|X}MG{_| }1"), "XMG 1, XMG-2, VID 3");
+        assert_eq!(named("a 1, 1a", "{a|x} {1|y}"), "x y, yx");
+        // Los que tocan el mismo trozo van juntos.
+        assert_eq!(named("IMG_1, IMG-2", "{I|X}M{G_|a}1"), "XMa1, IMG-2");
+        // Si en otro serían lo mismo, el primero.
+        assert_eq!(named("a b a, a", "{a|x} b {a|y}"), "x b y, x");
         // Un signo no se busca por todas partes.
         assert_eq!(named("a_1, b_2, c 3_4, d", "a{_| }1"), "a 1, b 2, c 3 4, d");
         assert_eq!(named("a_1, b.c_2 d", "a{_| }1"), "a 1, b.c_2 d");
@@ -664,6 +673,7 @@ mod tests {
         assert_eq!(named("a1, b2", "a1{|0}"), "a10, b20");
         // Si lo que cambia es una palabra que llevan otros, la palabra.
         assert_eq!(named("foto, foto (2), Mi foto, monte", "foto{|s}"), "fotos, fotos (2), Mi fotos, monte");
+        assert_eq!(named("foto, mi foto 2, monte", "foto{|s}"), "fotos, mi fotos 2, monte");
         // Las dos cosas a la vez.
         assert_eq!(named("a 1, b 2", "{|x }a 1{| y}"), "x a 1 y, x b 2 y");
     }
@@ -688,6 +698,18 @@ mod tests {
         assert_eq!(named("20240101, 20240102, 20231231", "{2024|}0101"), "0101, 0102, 20231231");
         assert_eq!(named("0001, 0002, 0010", "{000|}1"), "1, 2, 0010");
         assert_eq!(named("a 2013, b 2023", "a 201{3|4}"), "a 2014, b 2023");
+        assert_eq!(named("a 2024, b 2023", "a 20{24|}"), "a 20, b 2023");
+        assert_eq!(named("a 20, b 31", "a 2{0|}"), "a 2, b 31");
+        assert_eq!(named("a 20, b 31", "a {2|}0"), "a 0, b 31");
+        assert_eq!(named("a 2023, b 2013", "a {20|}2{3|4}"), "a 24, b 2013");
+        // Con lo de al lado, cualquiera.
+        assert_eq!(named("a 23 b, a 45 c", "{a 23 |}b"), "b, c");
+        assert_eq!(named("a 1 x, b 23 x", "a 1{ x|2#}"), "a 121, b 2322");
+        assert_eq!(named("a x 1, b x 23", "a {x |#2}1"), "a 121, b 2223");
+        // Se quita un trozo y se pone otra cosa: en los que tengan los dos, y al numerar en todos.
+        let all = "Acta 23 a, Acta 23 a b, Acta 25 a c";
+        assert_eq!(named(all, "Acta {2|}3{ a|4 b}"), "Acta 34 b, Acta 34 b b, Acta 25 a c");
+        assert_eq!(named(all, "Acta {2|}3{ a|4#}"), "Acta 341, Acta 342 b, Acta 543 c");
     }
 
     #[test]
@@ -696,6 +718,15 @@ mod tests {
         assert_eq!(named(all, "enero{| de} 2024"), "enero de 2024, febrero de 2024, 2023, 5 mayo");
         assert_eq!(named(all, "enero {|de }2024"), "enero de 2024, febrero de 2024, 2023, 5 mayo");
         assert_eq!(named("IMG_1, DSC_22, a b_3, c-4", "IMG_{|x}1"), "IMG_x1, DSC_x22, a b_x3, c-4");
+        // Contando desde el principio o desde el final, con lo mismo al lado.
+        assert_eq!(named("a 1, b 2 c", "a{| x} 1"), "a x 1, b x 2 c");
+        assert_eq!(named("mi foto 1, foto 2", "mi foto{| de} 1"), "mi foto de 1, foto de 2");
+        assert_eq!(named("a 1, b c", "a {|x }1"), "a x 1, b c");
+        // Si se junta con una palabra, los que la tengan.
+        assert_eq!(
+            named("Mi foto 1, Mi casa 2, Mi foto 3", "Mi {|super}foto 1"),
+            "Mi superfoto 1, Mi casa 2, Mi superfoto 3"
+        );
     }
 
     #[test]
@@ -724,6 +755,8 @@ mod tests {
         assert_eq!(named("a 1.txt, a 2.txt, a 3.jpg", "{a|x} 1.{txt|md}"), "x 1.md, x 2.md, x 3.jpg");
         // Lo que va detrás de un punto en una carpeta es de su nombre.
         assert_eq!(named("v1.2/, v1.3/, b.2", "v1{.2|}"), "v1 (1), v1 (2), b.2");
+        // Y en un archivo, si no lo era y ahora lo parece.
+        assert_eq!(named("v.1 x, w x", "v.1{ x|y}"), "v.1y, wy");
         // Solo cambia ella: los demás que se llaman igual siguen igual.
         assert_eq!(among("a.md", "a.txt, a.jpg", "a.{txt|md}"), "a (2).md, a.jpg");
     }
@@ -833,6 +866,7 @@ mod tests {
         assert_eq!(ordered("a>b, b>a"), "a>a (3), b>a, a (3)>b");
         assert_eq!(ordered("a>b, b>c, c>a, x>a (3)"), "a>a (4), c>a, b>c, a (4)>b, x>a (3)");
         assert_eq!(ordered("a>b, b>a, a (3)>a (3)"), "a>a (4), b>a, a (4)>b");
+        assert_eq!(ordered("a.x>b, b>a.x"), "a.x>a (2).x, b>a.x, a (2).x>b");
         // Al cambiar solo las mayúsculas no hay otro. Y lo que no cambia no se pide.
         assert_eq!(ordered("a>A, b>b, c>d"), "a>A, c>d");
         // Lo de dentro de una carpeta, antes que ella.

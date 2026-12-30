@@ -144,7 +144,7 @@ impl Browse {
 mod tests {
     use super::*;
     use crate::browse::Focus;
-    use crate::browse::tests::{Desk, Thing, all, at, binned, renamed};
+    use crate::browse::tests::{Desk, Thing, all, at, binned, put, renamed};
     use crate::browse_menu::{Act, Field};
     use crate::browse_prefs::Prefs;
     use crate::browse_work::No;
@@ -493,6 +493,67 @@ mod tests {
         d.keys(keys);
         d.write(name);
         d.key("enter");
+    }
+
+    /// Varios, cada uno en su carpeta. Siguen elegidos los que se vean.
+    #[test]
+    fn cambiar_el_nombre_de_varios() {
+        let mut d = sought("no");
+        d.keys("enter home shift+end f2 home");
+        d.write("mi ");
+        d.key("enter");
+        let own = r"dos\tres\notas>dos\tres\mi notas, dos\nota2.txt>dos\mi nota2.txt, nota.txt>mi nota.txt";
+        assert_eq!(d.asks(), [put(r"C:\uno", own)]);
+        let list = r"[mi nota.txt] [dos\mi nota2.txt] [dos\tres\mi notas*]";
+        assert_eq!((d.says().as_str(), d.hunts()), (list, vec![]));
+        d.key("ctrl+z");
+        assert_eq!((d.says().as_str(), d.hunts()), (r"[nota.txt*] [dos\nota2.txt] [dos\tres\notas]", vec![]));
+        // Dos dejan de llevar lo que se busca.
+        d.keys("ctrl+down f2 home shift+right shift+right shift+right shift+right");
+        assert_eq!(d.field(Field::Name), "[nota]2.txt");
+        d.write("casa");
+        d.key("enter");
+        assert_eq!(d.asks().pop(), Some(put(r"C:\uno", r"dos\nota2.txt>dos\casa2.txt, nota.txt>casa.txt")));
+        assert_eq!((d.says().as_str(), d.hunts()), (r"[dos\tres\notas*]", vec![]));
+        d.key("ctrl+z");
+        assert_eq!((d.says().as_str(), d.hunts()), (r"[nota.txt*] [dos\nota2.txt] dos\tres\notas", vec![]));
+        d.key("ctrl+y");
+        assert_eq!((d.says().as_str(), d.hunts()), (r"dos\tres\notas*", vec![]));
+    }
+
+    /// Una carpeta y lo que tiene dentro, a la vez: primero lo de dentro, que después está en otra ruta.
+    #[test]
+    fn cambiar_el_nombre_de_una_carpeta_y_de_lo_de_dentro() {
+        let mut d = sought("o");
+        d.keys("enter end shift+home f2 home");
+        d.write("x");
+        d.frozen = true;
+        d.key("enter");
+        let own = [
+            r"dos\tres\notas>dos\tres\xnotas, dos\nota2.txt>dos\xnota2.txt, dos\otra>dos\xotra",
+            "dos>xdos, nota.txt>xnota.txt",
+        ];
+        assert_eq!(d.asks(), [put(r"C:\uno", &own.join(", "))]);
+        // Mientras tanto se le empieza a cambiar otra vez a uno de los de dentro.
+        d.keys("end f2");
+        assert_eq!(d.field(Field::Name), "[xnotas]");
+        d.write("nota9");
+        d.finish();
+        let list = r"xdos xnota.txt xdos\xnota2.txt xdos\xotra [xdos\tres\xnotas*]";
+        assert_eq!((d.says().as_str(), d.field(Field::Name), d.hunts()), (list, "nota9".into(), vec![]));
+        d.key("enter");
+        assert_eq!(d.asks(), [put(r"C:\uno", r"xdos\tres\xnotas>xdos\tres\nota9")]);
+        d.finish();
+        d.keys("ctrl+z");
+        d.finish();
+        d.keys("ctrl+z");
+        d.finish();
+        let list = r"[dos*] [nota.txt] [dos\nota2.txt] [dos\otra] [dos\tres\notas]";
+        assert_eq!((d.says().as_str(), d.hunts()), (list, vec![]));
+        d.keys("ctrl+y");
+        d.finish();
+        let list = r"[xdos*] [xnota.txt] [xdos\xnota2.txt] [xdos\xotra] [xdos\tres\xnotas]";
+        assert_eq!((d.says().as_str(), d.hunts()), (list, vec![]));
     }
 
     /// Lo que no se puede poner sigue como estaba.

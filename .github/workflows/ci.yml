@@ -59,7 +59,7 @@ jobs:
             elif solo 'notas/|core/src/(notes\w*|pad|text|writer|find|seek|strip|docs|codec|paper|spell)\.rs$'; then
               tocan=notas
             # `route.rs`, `deeds.rs`, `visit.rs` y `album.rs` los usan más programas.
-            elif solo 'explorador/|core/src/(browse\w*|tab|folder|pick|spread|dive|jumps|loose)\.rs$'; then
+            elif solo 'explorador/|core/src/(browse\w*|tab|folder|pick|spread|dive|jumps|loose|renames)\.rs$'; then
               tocan=explorador
             fi
           fi
