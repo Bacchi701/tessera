@@ -3,10 +3,11 @@
 
 use crate::album::What;
 use crate::browse::{Browse, Drive, Focus, HINTS, Kit, Picture, Piece, Spot};
+use crate::browse_facts;
 use crate::browse_menu::{Act, Field, Menu, by_name};
 use crate::browse_name::{Fate, Naming};
 use crate::browse_peek_view;
-use crate::browse_prefs::{COLUMNS, Known};
+use crate::browse_prefs::{COLUMNS, FACTS, Known};
 use crate::brush::{self, Brush, Face, ROUND};
 use crate::dates::Date;
 use crate::disk_view::amount;
@@ -78,9 +79,13 @@ pub struct Parts {
     pub find: RectF,
     pub seek: RectF,
     pub tools: RectF,
-    /// El panel de al lado, y la barra para bajar por él.
+    /// El botón del panel de detalles.
+    pub info: RectF,
+    /// El panel de al lado y el de detalles, y las barras para bajar por ellos.
     pub side: RectF,
     pub side_down: RectF,
+    pub facts: RectF,
+    pub facts_down: RectF,
     pub heads: RectF,
     pub list: RectF,
     pub down: RectF,
@@ -112,12 +117,22 @@ pub fn parts(b: &Browse, kit: &Kit) -> Parts {
         p.side = RectF::new(0.0, top, kit.snap(b.prefs.side_wide.min(w - LEAST)), high);
         p.side_down = RectF::new(p.side.w - BAR, top, BAR, high);
     }
+    let room = w - p.side.w - LEAST;
+    if room >= FACTS.0 && (p.side.w > 0.0 || !b.prefs.side) {
+        p.info = RectF::new(w - GAP - CAP, p.tools.y + (TOOLS - CAP) / 2.0, CAP, CAP);
+        if b.prefs.facts {
+            let wide = kit.snap(b.prefs.facts_wide.min(room));
+            p.facts = RectF::new(w - wide, top, wide, high);
+            p.facts_down = RectF::new(w - BAR, top, BAR, high);
+        }
+    }
+    let end = w - p.facts.w;
     let has_heads = t.form.view == View::Rows && *t.source() != Place::Home && t.trouble.is_none();
     let heads = if has_heads { HEADS.min(high) } else { 0.0 };
     let y = kit.snap(top + heads);
-    p.list = RectF::new(p.side.w + GAP, y, w - p.side.w - GAP - BAR, p.status.y - y);
+    p.list = RectF::new(p.side.w + GAP, y, end - p.side.w - GAP - BAR, p.status.y - y);
     p.heads = RectF { y: top, h: heads, ..p.list };
-    p.down = RectF::new(w - BAR, p.list.y, BAR, p.list.h);
+    p.down = RectF::new(end - BAR, p.list.y, BAR, p.list.h);
     p
 }
 
@@ -443,6 +458,7 @@ pub fn draw(b: &mut Browse, kit: &Kit) -> (Scene, Vec<Act>) {
     }
     heads(&mut v, b, &p);
     side(&mut v, b, &p, kit);
+    browse_facts::draw(&mut v, b, &p, kit);
     head(&mut v, b, &p, kit);
     way(&mut v, b, &p, kit);
     tools(&mut v, b, &p, kit.now);
@@ -942,7 +958,8 @@ fn tools(v: &mut Brush<Act>, b: &Browse, p: &Parts, now: f64) {
     let bare = 8.0 + 16.0 + 6.0 + 10.0 + 6.0;
     let texts = menus.each_ref().map(|m| v.wide(m.1, 13.0) + 4.0);
     let rest = 2.0 * GAP + 3.0 * (bare + 4.0) + 6.0 * (CAP + 4.0) + 2.0 * APART;
-    let says = rest + texts.iter().sum::<f32>() <= p.tools.w;
+    let end = if p.info.w > 0.0 { p.info.x } else { p.tools.w };
+    let says = rest + texts.iter().sum::<f32>() <= end;
     let (mut x, y) = (GAP, p.tools.y + (TOOLS - CAP) / 2.0);
     let apart = |v: &mut Brush<Act>, x: &mut f32| {
         v.line(RectF::new(*x + (APART - 5.0) / 2.0, y + 6.0, 1.0, CAP - 12.0));
@@ -972,6 +989,9 @@ fn tools(v: &mut Brush<Act>, b: &Browse, p: &Parts, now: f64) {
         }
     }
     v.cap(RectF::new(x, y, CAP, CAP), Face::Symbol("more"), Act::Menu(Menu::More), false);
+    if p.info.w > 0.0 {
+        v.cap(p.info, Face::Symbol("info"), Act::Facts, b.prefs.facts);
+    }
     v.line(RectF::new(0.0, p.tools.bottom() - 1.0, p.tools.w, 1.0));
 }
 
@@ -1053,8 +1073,8 @@ fn hints(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
 pub(crate) mod tests {
     use super::*;
     use crate::album::Disk;
-    use crate::browse::Art;
     use crate::browse::tests::{Desk, Thing, all, at};
+    use crate::browse::{Art, Ask};
     use crate::browse_prefs::Prefs;
     use crate::command::Command;
     use crate::deeds::Deeds;
@@ -1234,14 +1254,20 @@ pub(crate) mod tests {
     #[test]
     fn todo_cabe() {
         type Ready = fn(&mut Desk);
-        let all: [(&str, Ready); 20] = [
+        let all: [(&str, Ready); 22] = [
             ("filas", |_| {}),
             ("todas las columnas", |d| d.act(Act::Column(By::Made))),
             ("grupos", |d| d.act(Act::Group(Some(By::Changed)))),
             ("iconos pequeños", |d| d.act(Act::View(View::Icons(48)))),
             ("iconos enormes", |d| d.act(Act::View(View::Icons(256)))),
             ("sin panel", |d| d.act(Act::Side)),
-            ("panel ancho", |d| d.b.prefs.wide(480.0)),
+            ("panel ancho", |d| d.b.prefs.side_to(480.0)),
+            ("los detalles", |d| d.b.prefs.facts = true),
+            ("los dos paneles, anchos", |d| {
+                d.b.prefs.facts = true;
+                d.b.prefs.side_to(480.0);
+                d.b.prefs.facts_to(480.0);
+            }),
             ("un nombre", |d| d.keys("end f2")),
             ("el nombre de un icono", |d| {
                 d.act(Act::View(View::Icons(48)));
@@ -1324,7 +1350,7 @@ pub(crate) mod tests {
             for (scale, wide) in [(1.0, 140.0), (1.25, 200.0), (1.5, 333.0), (2.0, 480.0)] {
                 let mut d = full();
                 (d.room, d.scale) = (room, scale);
-                d.b.prefs.wide(wide);
+                d.b.prefs.side_to(wide);
                 let p = whole(&d);
                 let all = [p.strip, p.path, p.find, p.tools, p.side, p.heads, p.list, p.down, p.status];
                 for (i, a) in all.iter().enumerate() {
@@ -1347,6 +1373,78 @@ pub(crate) mod tests {
         // Ni la que no se puede ver.
         d.go(r"C:\no está");
         assert_eq!(whole(&d).heads.h, 0.0);
+    }
+
+    /// Sale si a la lista le queda sitio, y antes va el de al lado.
+    #[test]
+    fn donde_va_el_panel_de_detalles() {
+        for room in ROOMS.into_iter().chain([(499.0, 640.0), (500.0, 640.0), (699.0, 640.0), (700.0, 640.0)]) {
+            for (scale, wide, side) in
+                [(1.0, 200.0, true), (1.25, 260.0, false), (1.5, 333.0, true), (2.0, 480.0, false)]
+            {
+                let mut d = full();
+                (d.room, d.scale, d.b.prefs.side) = (room, scale, side);
+                let bare = whole(&d);
+                assert_eq!((bare.facts.w, bare.facts_down.w, bare.down.right()), (0.0, 0.0, room.0));
+                d.b.prefs.facts = true;
+                d.b.prefs.facts_to(wide);
+                let (p, fits) = (whole(&d), room.0 >= if side { 700.0 } else { 500.0 });
+                // El botón está si cabe, se vea o no.
+                assert_eq!((p.info, p.info.w > 0.0), (bare.info, fits), "{room:?}");
+                if !fits {
+                    assert_eq!(format!("{p:?}"), format!("{bare:?}"));
+                    continue;
+                }
+                let all = [p.strip, p.path, p.find, p.tools, p.side, p.heads, p.list, p.down, p.facts, p.status];
+                for (i, a) in all.iter().enumerate() {
+                    assert!(all[i + 1..].iter().all(|b| !a.inset(0.01).meets(b)), "{i} en {room:?}: {p:?}");
+                }
+                assert_eq!((p.facts.y, p.facts.bottom()), (p.tools.bottom(), p.status.y), "{room:?}");
+                for (at, then) in [(p.facts.right(), room.0), (p.down.right(), p.facts.x)] {
+                    assert!((at - then).abs() < 0.01, "{room:?}: {p:?}");
+                }
+                assert_eq!(p.facts_down, RectF::new(room.0 - BAR, p.facts.y, BAR, p.facts.h));
+                assert!((p.facts.w - wide.min(room.0 - p.side.w - LEAST)).abs() < 1.0, "{room:?}: {p:?}");
+                assert!(p.list.w > LEAST - GAP - BAR - 1.0, "{room:?}: {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn el_boton_de_los_detalles() {
+        let mut d = full();
+        let is_lit = |d: &mut Desk| {
+            let r = d.find(&Act::Facts).unwrap();
+            assert_eq!((r.right(), signs(d, r)), (d.room.0 - GAP, vec!["info".into()]));
+            let color = d.look.accent.faded(0.28);
+            boxes(d, color).contains(&r)
+        };
+        assert!(!is_lit(&mut d));
+        d.click(Act::Facts);
+        assert_eq!((is_lit(&mut d), whole(&d).facts.w, d.asks()), (true, 260.0, vec![Ask::Prefs]));
+        // Donde no cabe el panel, tampoco.
+        d.room.0 = 699.0;
+        assert_eq!(d.find(&Act::Facts), None);
+        d.room.0 = 700.0;
+        d.click(Act::Facts);
+        assert_eq!((is_lit(&mut d), whole(&d).facts.w, d.asks()), (false, 0.0, vec![Ask::Prefs]));
+        // En el inicio, igual.
+        d.go("");
+        d.click(Act::Facts);
+        assert_eq!((is_lit(&mut d), whole(&d).facts.w, d.note()), (true, 200.0, ""));
+    }
+
+    /// Con las teclas se puede poner en una ventana en la que no cabe, y se dice.
+    #[test]
+    fn los_detalles_que_no_caben() {
+        let mut d = full();
+        d.room.0 = 600.0;
+        for (key, note) in [("alt+p", true), ("alt+shift+p", false)] {
+            d.key(key);
+            assert_eq!((d.b.prefs.facts, d.asks()), (note, vec![Ask::Prefs]));
+            assert_eq!(d.note().contains("no cabe"), note, "{:?}", d.note());
+            d.wait(7.0);
+        }
     }
 
     // ---------------------------------------------------------------- las columnas
@@ -2109,7 +2207,7 @@ pub(crate) mod tests {
         let tools = |d: &mut Desk| {
             let p = whole(d);
             let way = RectF::new(0.0, p.path.y, p.path.x, p.path.h);
-            (acts(d, way), acts(d, p.tools))
+            (acts(d, way), acts(d, RectF { w: p.info.x, ..p.tools }))
         };
         let menus = [Act::Menu(Menu::New), Act::Menu(Menu::Sort), Act::Menu(Menu::View), Act::Menu(Menu::More)];
         assert_eq!(tools(&mut d), (vec![Act::Up, Act::Again], menus.to_vec()));
@@ -2127,7 +2225,7 @@ pub(crate) mod tests {
         let own = signs(&mut d, p.tools);
         #[rustfmt::skip]
         let all = [
-            "add", "down", "cut", "copy", "paste", "rename", "delete", "swap", "down", "layout", "down", "more",
+            "add", "down", "cut", "copy", "paste", "rename", "delete", "swap", "down", "layout", "down", "more", "info",
         ];
         assert_eq!(own, all);
         assert_eq!(lines(&mut d, p.tools), ["Nuevo | Ordenar | Ver"]);
@@ -2143,10 +2241,10 @@ pub(crate) mod tests {
         let [first, second] = rules[..] else { panic!("{rules:?}") };
         assert!(word(&mut d, "Nuevo").at.right() < first && first < at(&mut d, "cut"), "{rules:?}");
         assert!(at(&mut d, "delete") < second && second < at(&mut d, "swap"), "{rules:?}");
-        // Si no cabe lo que dicen, queda el dibujo.
+        // Si no cabe lo que dicen, queda el dibujo. El de los detalles no, porque tampoco caben ellos.
         d.room.0 = 420.0;
         let p = whole(&d);
-        assert_eq!((lines(&mut d, p.tools), signs(&mut d, p.tools).len()), (vec![], all.len()));
+        assert_eq!((lines(&mut d, p.tools), signs(&mut d, p.tools).join(" ")), (vec![], all[..12].join(" ")));
     }
 
     #[test]
@@ -2339,7 +2437,7 @@ pub(crate) mod tests {
         d.wait(0.1);
         let (tools, status) = (whole(&d).tools, whole(&d).status);
         // Lo que no es de ella, sí.
-        let own = vec![Act::Menu(Menu::View), Act::Menu(Menu::More)];
+        let own = vec![Act::Menu(Menu::View), Act::Menu(Menu::More), Act::Facts];
         assert_eq!((acts(&mut d, tools), lines(&mut d, status)), (own, vec![]));
     }
 

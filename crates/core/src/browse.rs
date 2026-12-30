@@ -4,6 +4,7 @@
 
 use crate::album::{Disk, What};
 use crate::browse_drag::{Landed, Over};
+use crate::browse_facts::Facts;
 use crate::browse_hand::{Grip, Taps};
 use crate::browse_menu::{self, Act, App, Field, Fresh, Menu, Verb};
 use crate::browse_name::Naming;
@@ -340,6 +341,7 @@ pub struct Browse {
     pub(crate) works: Vec<Work>,
     pub(crate) deeds: Deeds,
     pub(crate) side_roll: Roll,
+    pub(crate) facts: Facts,
     /// Las carpetas que Windows llama de otra manera, por su ruta en mayúsculas.
     names: HashMap<String, String>,
     pub(crate) note: Option<Note>,
@@ -480,6 +482,7 @@ impl Browse {
             works: vec![],
             deeds: Deeds::default(),
             side_roll: Roll::default(),
+            facts: Facts::default(),
             names: HashMap::new(),
             note: None,
             born: None,
@@ -1159,6 +1162,15 @@ impl Browse {
                 self.prefs.side ^= true;
                 self.asks.push(Ask::Prefs);
             }
+            Act::Facts => {
+                self.prefs.facts ^= true;
+                self.asks.push(Ask::Prefs);
+                if self.prefs.facts && self.fit(kit).facts.w == 0.0 {
+                    let es = "El panel de detalles no cabe en esta ventana. Sale en cuanto sea más ancha.";
+                    let en = "The details panel does not fit in this window. It will show once the window is wider.";
+                    self.tell(self.say(es, en).into(), None, kit.now);
+                }
+            }
             Act::Full => self.asks.push(Ask::Full),
 
             Act::Menu(m) => {
@@ -1174,7 +1186,8 @@ impl Browse {
                 }
             }
             Act::CloseOthers(_) | Act::OpenWith(_) => {}
-            Act::List | Act::Item(_) | Act::Edge(_) | Act::SideEdge | Act::Bar | Act::SideBar => {}
+            Act::List | Act::Item(_) | Act::Edge(_) | Act::SideEdge | Act::FactsEdge => {}
+            Act::Bar | Act::SideBar | Act::FactsBar => {}
             Act::Strip | Act::Blank | Act::Field(_) | Act::Peeked | Act::PeekBar => {}
         }
     }
@@ -1341,9 +1354,9 @@ impl Browse {
         self.strip.set(&all, self.tab().id, p.strip.w, kit.now, kit.seconds(SLIDE));
     }
 
-    /// Corre la lista o el panel de al lado.
+    /// Corre la lista o uno de los paneles.
     pub fn slides(&self) -> bool {
-        self.tab().roll.slides() || self.side_roll.slides()
+        [&self.tab().roll, &self.side_roll, &self.facts.roll].iter().any(|r| r.slides())
     }
 
     /// Lo que se mueve en un cuadro. Devuelve si aún queda.
@@ -1357,6 +1370,7 @@ impl Browse {
         self.lay_tabs(&p, kit);
         let mut roll = |r: &mut Roll| goes_on |= r.step(kit.now, kit.scale).is_some_and(|s| s.1);
         roll(&mut self.side_roll);
+        roll(&mut self.facts.roll);
         roll(&mut self.tabs[self.at].roll);
         let pads = [self.going.as_mut().map(|g| &mut g.pad), Some(&mut self.seek)];
         for pad in pads.into_iter().flatten().chain(self.naming.as_mut().map(|n| &mut n.pad)) {
@@ -4732,7 +4746,7 @@ pub(crate) mod tests {
         }
 
         fn one(&mut self) {
-            const KEYS: [&str; 70] = [
+            const KEYS: [&str; 71] = [
                 "up",
                 "down",
                 "left",
@@ -4803,6 +4817,7 @@ pub(crate) mod tests {
                 "ctrl+left",
                 "ctrl+backspace",
                 "ctrl+shift+c",
+                "alt+p",
             ];
             match self.dice.below(110) {
                 0..28 => {
@@ -4865,6 +4880,7 @@ pub(crate) mod tests {
                     // Los ajustes que ha dejado otra ventana.
                     let mut prefs = self.d.b.prefs.clone();
                     prefs.side ^= self.is(2);
+                    prefs.facts ^= self.is(2);
                     prefs.columns.change(By::Made, |c| c.on ^= true);
                     prefs.turn_hidden(self.d.b.here.show);
                     self.d.b.adjust(prefs, &self.d.kit());

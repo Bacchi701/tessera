@@ -376,7 +376,8 @@ fn past(p: &Parts, at: (f32, f32), is_side: bool) -> f32 {
         true => (p.side, p.side.y, p.side.bottom()),
         false => (p.list, p.heads.y, p.status.bottom()),
     };
-    if at.1 < top || at.1 > bottom {
+    let is_off = p.facts.w > 0.0 && at.0 >= p.facts.x;
+    if is_off || at.1 < top || at.1 > bottom {
         return 0.0;
     }
     let near = EDGE.min(r.h / 4.0);
@@ -1151,6 +1152,26 @@ mod tests {
         over(&mut d, (60.0, p.side.y + 2.0), "");
         d.wait(2.0);
         assert_eq!(d.b.side_roll.goal(), 0.0);
+    }
+
+    /// En el panel de detalles no se puede soltar nada, y desde él no corre la lista.
+    #[test]
+    fn el_panel_de_detalles_no_recibe_nada() {
+        let mut d = many(60);
+        d.b.prefs.facts = true;
+        d.b.enter(load(&[r"C:\otra\x"]));
+        let p = d.b.fit(&d.kit());
+        for y in [p.facts.y + 2.0, p.facts.y + 200.0, p.facts.bottom() - 2.0] {
+            for x in [p.facts.x + 6.0, p.facts.right() - 40.0] {
+                assert_eq!(over(&mut d, (x, y), ""), "no");
+                d.wait(1.0);
+                assert_eq!((d.b.tab().roll.goal(), d.b.due(d.now), d.path().as_str()), (0.0, None, r"C:\uno"));
+            }
+        }
+        // Al lado, sí.
+        over(&mut d, (p.down.x - 20.0, p.list.bottom() - 2.0), "");
+        d.wait(1.0);
+        assert!(d.b.tab().roll.goal() > 100.0);
     }
 
     // ---------------------------------------------------------------- mientras tanto

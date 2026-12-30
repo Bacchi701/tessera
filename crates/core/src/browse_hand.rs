@@ -48,8 +48,7 @@ pub(crate) enum Grip {
         since: Option<f64>,
     },
     /// La marca de una barra, y a cuánto de su principio.
-    Down(f32),
-    SideDown(f32),
+    Down(Act, f32),
     PeekDown(f32),
     Tab,
     /// La raya que hay a la izquierda de una columna: dónde estaba, y lo que medían ella y la de ese lado.
@@ -59,8 +58,9 @@ pub(crate) enum Grip {
         own: f32,
         left: (By, f32),
     },
-    /// La del panel, y a cuánto de ella.
+    /// La de un panel, y a cuánto de ella.
     SideEdge(f32),
+    FactsEdge(f32),
     Field(Field),
 }
 
@@ -129,7 +129,7 @@ impl Browse {
         match on {
             Act::Field(field) if self.focus == Focus::Field(*field) => {}
             Act::Hint(_) => {}
-            Act::Bar | Act::SideBar if self.look_away() => {}
+            Act::Bar | Act::SideBar | Act::FactsBar if self.look_away() => {}
             // Pulsar en otra parte es dejar de escribir.
             _ => self.leave(kit),
         }
@@ -152,10 +152,9 @@ impl Browse {
                 self.grip = Grip::Field(field);
             }
             Act::Blank => self.write_address(kit),
-            Act::Bar | Act::SideBar => {
-                let (all, roll) = self.bar(*on == Act::SideBar, &p);
-                let hold = held(&browse_view::mark(roll, &all, kit), at);
-                self.grip = if *on == Act::Bar { Grip::Down(hold) } else { Grip::SideDown(hold) };
+            Act::Bar | Act::SideBar | Act::FactsBar => {
+                let (all, roll) = self.bar(on, &p);
+                self.grip = Grip::Down(on.clone(), held(&browse_view::mark(roll, &all, kit), at));
                 self.moved(at, kit);
             }
             Act::PeekBar => {
@@ -180,13 +179,19 @@ impl Browse {
                 }
             }
             Act::SideEdge => self.grip = Grip::SideEdge(at.0 - p.side.right()),
+            Act::FactsEdge => self.grip = Grip::FactsEdge(at.0 - p.facts.x),
             _ => return false,
         }
         true
     }
 
-    fn bar(&mut self, side: bool, p: &Parts) -> (RectF, &mut Roll) {
-        if side { (p.side_down, &mut self.side_roll) } else { (p.down, &mut self.tab_mut().roll) }
+    /// Dónde va una barra, y lo que corre con ella.
+    fn bar(&mut self, on: &Act, p: &Parts) -> (RectF, &mut Roll) {
+        match on {
+            Act::SideBar => (p.side_down, &mut self.side_roll),
+            Act::FactsBar => (p.facts_down, &mut self.facts.roll),
+            _ => (p.down, &mut self.tab_mut().roll),
+        }
     }
 
     /// Se aprieta en uno de la lista.
@@ -247,8 +252,8 @@ impl Browse {
                 self.grip = Grip::Sweep { from, start, ctrl, to: at, since };
                 self.sweep(&p, kit);
             }
-            Grip::Down(hold) | Grip::SideDown(hold) => {
-                let (all, roll) = self.bar(matches!(self.grip, Grip::SideDown(_)), &p);
+            Grip::Down(on, hold) => {
+                let (all, roll) = self.bar(&on, &p);
                 let part = along(&all, &browse_view::mark(roll, &all, kit), at.1 - hold);
                 roll.go(part * roll.most(), kit.now, 0.0);
             }
@@ -269,7 +274,8 @@ impl Browse {
                 self.prefs.columns.change(by, |c| c.wide = own - by_so);
                 self.prefs.columns.change(left, |c| c.wide = wide + by_so);
             }
-            Grip::SideEdge(hold) => self.prefs.wide(at.0 - hold),
+            Grip::SideEdge(hold) => self.prefs.side_to(at.0 - hold),
+            Grip::FactsEdge(hold) => self.prefs.facts_to(p.status.right() - at.0 + hold),
             Grip::Field(field) => {
                 let r = browse_view::line(self, field, &p, kit);
                 self.edit(kit, |pad, t| pad.drag(within(&r, at), t));
@@ -315,7 +321,7 @@ impl Browse {
                 let pick = self.choose();
                 if ctrl { pick.turn(i) } else { pick.go(i, false, false) }
             }
-            Grip::Edge { .. } | Grip::SideEdge(_) => self.asks.push(Ask::Prefs),
+            Grip::Edge { .. } | Grip::SideEdge(_) | Grip::FactsEdge(_) => self.asks.push(Ask::Prefs),
             Grip::Field(_) => self.edit(kit, |pad, t| _ = pad.release(copy, t)),
             _ => {}
         }
@@ -451,18 +457,21 @@ impl Browse {
         if !self.look_away() {
             self.settle(false, kit);
         }
-        let is_side = p.side.contains(at.0, at.1);
-        let roll = if is_side { &mut self.side_roll } else { &mut self.tab_mut().roll };
-        roll.wheel(turns, lines, kit.now, kit.moves);
+        let on = match at.0 {
+            x if p.side.contains(x, at.1) => Act::SideBar,
+            x if p.facts.contains(x, at.1) => Act::FactsBar,
+            _ => Act::Bar,
+        };
+        self.bar(&on, &p).1.wheel(turns, lines, kit.now, kit.moves);
         self.sweep(&p, kit);
     }
 
     /// Qué puntero toca encima de algo, o con algo cogido.
     pub fn hover(&mut self, on: Option<&Act>, at: (f32, f32), kit: &Kit) -> Hover {
         let field = match (&self.grip, on) {
-            (Grip::Edge { .. } | Grip::SideEdge(_), _) => return Hover::Sides,
+            (Grip::Edge { .. } | Grip::SideEdge(_) | Grip::FactsEdge(_), _) => return Hover::Sides,
             (Grip::Field(field), _) => *field,
-            (Grip::None, Some(Act::Edge(_) | Act::SideEdge)) => return Hover::Sides,
+            (Grip::None, Some(Act::Edge(_) | Act::SideEdge | Act::FactsEdge)) => return Hover::Sides,
             (Grip::None, Some(Act::Field(field))) => *field,
             _ => return Hover::Arrow,
         };
@@ -1213,6 +1222,30 @@ mod tests {
         assert_eq!(d.path(), r"D:\");
     }
 
+    #[test]
+    fn el_ancho_del_panel_de_detalles() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.room.0 = 1400.0;
+        d.act(Act::Facts);
+        d.asks();
+        for (by, then) in [(-30.0, 290.0), (500.0, 200.0), (-900.0, 480.0)] {
+            pull(&mut d, Act::FactsEdge, by);
+            assert_eq!((d.b.prefs.facts_wide, d.asks()), (then, vec![Ask::Prefs]), "{by}");
+        }
+        assert_eq!(parts(&d.b, &d.kit()).facts.w, 480.0);
+        // Se coja por donde se coja, va con el ratón.
+        let on = d.place(&Act::FactsEdge);
+        press(&mut d, (on.0 + 2.0, on.1));
+        assert_eq!(d.b.prefs.facts_wide, 480.0);
+        d.to((on.0 + 82.0, on.1));
+        assert_eq!(d.b.prefs.facts_wide, 400.0);
+        d.to((on.0 + 2.0, on.1));
+        d.up();
+        // A la lista siempre le queda algo.
+        d.room.0 = 800.0;
+        assert_eq!(parts(&d.b, &d.kit()).facts.w, 300.0);
+    }
+
     // ---------------------------------------------------------------- los campos
 
     #[test]
@@ -1283,7 +1316,7 @@ mod tests {
         assert_eq!(hover(&mut d, Some(&field), address), Hover::Arrow);
         d.key("end");
         assert_eq!(hover(&mut d, Some(&field), address), Hover::Text);
-        for on in [&edge, &Act::SideEdge] {
+        for on in [&edge, &Act::SideEdge, &Act::FactsEdge] {
             assert_eq!(hover(&mut d, Some(on), address), Hover::Sides);
         }
         for on in [None, Some(&Act::Item(0)), Some(&Act::Blank), Some(&Act::New)] {

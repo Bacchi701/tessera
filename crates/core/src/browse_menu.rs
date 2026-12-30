@@ -113,7 +113,9 @@ pub enum Act {
     Exts,
     /// Los archivos recientes, en el inicio.
     Recent,
+    /// El panel de al lado, y el de detalles.
     Side,
+    Facts,
     Full,
 
     Menu(Menu),
@@ -121,13 +123,15 @@ pub enum Act {
     Hush,
 
     /// Los sitios en los que cuenta dónde se pulsa: la lista y lo que hay en ella, el borde de una columna y
-    /// el del panel, las barras, el hueco que dejan las pestañas, el de la dirección y los campos.
+    /// los de los paneles, las barras, el hueco que dejan las pestañas, el de la dirección y los campos.
     List,
     Item(usize),
     Edge(By),
     SideEdge,
+    FactsEdge,
     Bar,
     SideBar,
+    FactsBar,
     Strip,
     Blank,
     Field(Field),
@@ -258,7 +262,7 @@ impl Verb {
 }
 
 /// Las teclas que se pueden decir con palabras.
-const PLAIN: [(&str, Act); 45] = [
+const PLAIN: [(&str, Act); 47] = [
     ("ctrl+t", Act::New),
     ("ctrl+n", Act::Window),
     ("ctrl+w", Act::Close(None)),
@@ -302,6 +306,9 @@ const PLAIN: [(&str, Act); 45] = [
     ("ctrl+shift+plus", Act::Zoom(1)),
     ("ctrl+minus", Act::Zoom(-1)),
     ("ctrl+shift+b", Act::Side),
+    // En el de Windows, una es la vista previa y la otra los detalles. Aquí van juntas.
+    ("alt+p", Act::Facts),
+    ("alt+shift+p", Act::Facts),
     ("ctrl+h", Act::Hidden),
     ("f11", Act::Full),
     ("f10", Act::Menu(Menu::More)),
@@ -597,11 +604,12 @@ impl Browse {
     fn views(&self) -> Vec<Item<Act>> {
         let (form, show) = (self.tab().form, self.show());
         let side = self.switch(self.say("Panel de al lado", "Side panel"), self.prefs.side, Act::Side);
+        let facts = self.switch(self.say("Panel de detalles", "Details panel"), self.prefs.facts, Act::Facts);
         let exts = self.switch(self.say("Extensiones de los nombres", "File name extensions"), show.exts, Act::Exts);
         let full = self.item("full", self.say("Pantalla completa", "Full screen"), Act::Full);
         if self.is_home() {
             let recent = self.switch(self.say("Archivos recientes", "Recent files"), self.has_recent(), Act::Recent);
-            return vec![side, exts, recent, Item::line(), full];
+            return vec![side, facts, exts, recent, Item::line(), full];
         }
         // Los tamaños que no salen se cuentan con el que más se les parece.
         let near = |least, most| matches!(form.view, View::Icons(side) if (least..=most).contains(&side));
@@ -613,6 +621,7 @@ impl Browse {
             icons("Iconos muy grandes", "Extra large icons", 256, near(129, u16::MAX)),
             Item::line(),
             side,
+            facts,
             self.switch(self.say("Archivos ocultos", "Hidden files"), show.hidden, Act::Hidden),
             exts,
             Item::more("", self.say("Columnas", "Columns"), self.columns()),
@@ -1207,7 +1216,7 @@ mod tests {
     fn como_se_ve_y_como_se_ordena() {
         let mut d = Desk::new(r"C:\uno", "a.txt");
         let own = "✓ Detalles; · Iconos medianos; · Iconos grandes; · Iconos muy grandes; -; ✓ Panel de al lado; \
-                   · Archivos ocultos; ✓ Extensiones de los nombres; Columnas >; -; · Todas las carpetas así; \
+                   · Panel de detalles; · Archivos ocultos; ✓ Extensiones de los nombres; Columnas >; -; · Todas las carpetas así; \
                    Pantalla completa [F11]";
         assert_eq!(menu(&d, Menu::View), own);
         // Los tamaños que no salen, con el que más se les parece.
@@ -1225,7 +1234,8 @@ mod tests {
             choose(&mut d, Menu::View, &text);
             assert_eq!((marked(&d), d.b.tab().form.view), (i, view), "{text}");
         }
-        for text in ["Panel de al lado", "Archivos ocultos", "Extensiones de los nombres", "Todas las carpetas así"] {
+        let turns = ["Panel de al lado", "Panel de detalles", "Archivos ocultos", "Extensiones de los nombres"];
+        for text in turns.into_iter().chain(["Todas las carpetas así"]) {
             let is_on = |d: &Desk| menu(d, Menu::View).contains(&format!("✓ {text}"));
             let was = is_on(&d);
             choose(&mut d, Menu::View, text);
@@ -1258,7 +1268,8 @@ mod tests {
         d.go("");
         let is_off = |m: Menu| d.menu(&m).iter().all(|i| !i.active() || matches!(i.does, Does::Line));
         assert!(is_off(Menu::Sort) && is_off(Menu::Columns), "{}", menu(&d, Menu::Sort));
-        let own = "✓ Panel de al lado; ✓ Extensiones de los nombres; ✓ Archivos recientes; -; Pantalla completa [F11]";
+        let own = "✓ Panel de al lado; · Panel de detalles; ✓ Extensiones de los nombres; ✓ Archivos recientes; -; \
+                   Pantalla completa [F11]";
         assert_eq!(menu(&d, Menu::View), own);
         choose(&mut d, Menu::View, "Archivos recientes");
         assert_eq!(menu(&d, Menu::View), own.replace("✓ Archivos recientes", "· Archivos recientes"));
