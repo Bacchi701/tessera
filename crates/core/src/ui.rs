@@ -108,6 +108,13 @@ pub struct Font {
     pub family: String,
     pub size: f32,
     pub weight: u16,
+    pub italic: bool,
+}
+
+impl Font {
+    pub fn new(family: impl Into<String>, size: f32, weight: u16) -> Self {
+        Self { family: family.into(), size, weight, italic: false }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
@@ -117,6 +124,15 @@ pub enum Align {
     Left,
     Center,
     Right,
+}
+
+/// Cómo se reparte un texto en su hueco.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Flow {
+    /// En una línea, centrada a lo alto. Si no cabe, acaba en puntos suspensivos.
+    Line(Align),
+    /// En renglones de la misma altura, desde arriba. Con un ancho, lo que no cabe en él sigue en otro.
+    Rows(Option<f32>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -181,7 +197,7 @@ pub enum Op {
         text: String,
         font: Font,
         color: Color,
-        align: Align,
+        flow: Flow,
     },
     Ring {
         rect: RectF,
@@ -216,6 +232,11 @@ pub enum Op {
         color: Color,
         clip: RectF,
     },
+    /// Una línea que sube y baja, de lado a lado de su caja.
+    Wave {
+        rect: RectF,
+        color: Color,
+    },
     /// Lo que sigue está en una lista que se desplaza, hasta que llega otra sin nada.
     Scroll(Option<Scroll>),
 }
@@ -226,7 +247,7 @@ pub enum Op {
 pub struct Scroll {
     pub clip: RectF,
     pub by: f32,
-    /// Lo que mide la lista entera.
+    /// Lo que mide la lista entera. Cero es que la mueve el programa, y no la ventana.
     pub long: f32,
 }
 
@@ -248,9 +269,11 @@ impl Op {
     /// Lo que puede llegar a pintar, con el suavizado de los bordes incluido.
     pub fn bounds(&self) -> RectF {
         match self {
-            Op::Rect { rect, .. } | Op::Edge { rect, .. } | Op::Ring { rect, .. } | Op::Image { rect, .. } => {
-                rect.inset(-1.0)
-            }
+            Op::Rect { rect, .. }
+            | Op::Edge { rect, .. }
+            | Op::Ring { rect, .. }
+            | Op::Image { rect, .. }
+            | Op::Wave { rect, .. } => rect.inset(-1.0),
             // Algunas letras se salen un poco de su caja.
             Op::Text { rect, .. } => rect.inset(-4.0),
             Op::Graph { points, base, .. } => {
@@ -267,40 +290,39 @@ impl Op {
     }
 }
 
-/// Dónde pinta cada operación, contando con las listas que se desplazan. Ninguna
-/// zona es que no se ve.
-fn places(ops: &[Op]) -> Vec<Option<RectF>> {
+/// Las operaciones que se ven y dónde pinta cada una, contando con las listas que se desplazan.
+fn seen(ops: &[Op]) -> Vec<(&Op, RectF)> {
     let mut within: Option<Scroll> = None;
-    let place = |op: &Op| {
+    let place = |op| {
+        let r = Op::bounds(op);
         if let Op::Scroll(s) = op {
             within = *s;
-            return s.map(|s| s.clip);
+            return Some((op, r));
         }
-        let r = op.bounds();
-        within.map_or(Some(r), |s| s.seen(&r))
+        Some((op, within.map_or(Some(r), |s| s.seen(&r))?))
     };
-    ops.iter().map(place).collect()
+    ops.iter().filter_map(place).filter(|(_, r)| r.area() > 0.0).collect()
 }
 
 /// El menor rectángulo en el que cabe todo lo que se ve. Ninguno si no se dibuja nada.
 pub fn extent(ops: &[Op]) -> Option<RectF> {
-    places(ops).into_iter().flatten().filter(|r| r.area() > 0.0).reduce(|a, b| a.union(&b))
+    seen(ops).into_iter().map(|(_, r)| r).reduce(|a, b| a.union(&b))
 }
 
 /// Zonas que hay que volver a pintar para pasar de una lista de dibujo a otra.
 pub fn changed(old: &[Op], new: &[Op]) -> Vec<RectF> {
-    let same = |(a, b): &(&Op, &Op)| a == b;
-    let head = old.iter().zip(new).take_while(same).count();
+    // Lo que no se ve no cuenta: al mover una lista, lo que sale de ella no descuadra lo demás.
+    let (old, new) = (seen(old), seen(new));
+    let same = |(a, b): &(&(&Op, RectF), &(&Op, RectF))| a == b;
+    let head = old.iter().zip(&new).take_while(same).count();
     let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(same).count();
     // Con la misma cantidad, casi siempre es la misma pieza con otro aspecto.
     let paired = old.len() == new.len();
     let mut zones: Vec<RectF> = vec![];
-    for list in [old, new] {
-        for (i, place) in places(list).into_iter().enumerate().take(list.len() - tail).skip(head) {
-            if (!paired || old[i] != new[i])
-                && let Some(p) = place.filter(|p| p.area() > 0.0)
-            {
-                add_zone(&mut zones, p);
+    for list in [&old, &new] {
+        for (i, (_, place)) in list.iter().enumerate().take(list.len() - tail).skip(head) {
+            if !paired || old[i] != new[i] {
+                add_zone(&mut zones, *place);
             }
         }
     }
@@ -401,7 +423,9 @@ impl Scene {
     pub fn scroll(&mut self, by: f32) -> bool {
         let mut list = None;
         for op in &mut self.ops {
-            if let Op::Scroll(Some(s)) = op {
+            if let Op::Scroll(Some(s)) = op
+                && s.long > 0.0
+            {
                 list = Some(std::mem::replace(&mut s.by, by) != by).map(|moved| (moved, *s));
             }
         }
@@ -460,7 +484,7 @@ impl Scene {
     }
 
     pub fn text(&mut self, rect: RectF, text: impl Into<String>, font: &Font, color: Color, align: Align) {
-        self.ops.push(Op::Text { rect, text: text.into(), font: font.clone(), color, align });
+        self.ops.push(Op::Text { rect, text: text.into(), font: font.clone(), color, flow: Flow::Line(align) });
     }
 
     /// Hace pulsable lo que se dibuje a continuación.
@@ -873,7 +897,7 @@ mod tests {
         }
     }
     fn text(t: &str) -> Node {
-        let font = Font { family: "x".into(), size: 10.0, weight: 400 };
+        let font = Font::new("x", 10.0, 400);
         node(Kind::Text { text: Template::parse(t).unwrap(), font, align: Align::Left })
     }
     fn app(i: usize) -> AppCell {
@@ -884,7 +908,9 @@ mod tests {
             .iter()
             .map(|o| match o {
                 Op::Text { rect, .. } | Op::Rect { rect, .. } | Op::Ring { rect, .. } | Op::Image { rect, .. } => *rect,
-                Op::Edge { .. } | Op::Graph { .. } | Op::Line { .. } | Op::Scroll(_) => RectF::default(),
+                Op::Edge { .. } | Op::Graph { .. } | Op::Line { .. } | Op::Wave { .. } | Op::Scroll(_) => {
+                    RectF::default()
+                }
             })
             .collect()
     }
@@ -975,7 +1001,7 @@ mod tests {
     #[test]
     fn la_marca_del_escritorio_pasa_por_medio() {
         let accent = Color::parse("#ff0000").unwrap();
-        let font = Font { family: "x".into(), size: 10.0, weight: 400 };
+        let font = Font::new("x", 10.0, 400);
         let n = node(Kind::Workspaces { font, accent });
         let cell = |index| WsCell { index, shown: 1.0, leaving: false };
         let mut d = Data { workspaces: [1, 2, 5].map(cell).into(), ..Default::default() };
@@ -1030,6 +1056,36 @@ mod tests {
         let many: Vec<Op> = (0..40).map(|i| r(i as f32 * 100.0, 1)).collect();
         assert!(changed(&many, &[]).len() <= 8);
         assert!(changed(&many, &[]).iter().any(|z| z.meets(&grown(3900.0))));
+    }
+
+    /// Una lista de la que solo se ponen los renglones que se ven: al moverla salen unos por un lado y
+    /// entran otros por el otro.
+    #[test]
+    fn al_mover_un_texto_solo_se_pinta_lo_que_asoma() {
+        let clip = RectF::new(0.0, 0.0, 90.0, 100.0);
+        let page = |from: usize, by: f32| {
+            let mut s = Scene::default();
+            s.ops.push(Op::Scroll(Some(Scroll { clip, by, long: 0.0 })));
+            for i in from..from + 6 {
+                s.rect(RectF::new(2.0, 20.0 * i as f32 + 2.0, 50.0 + i as f32, 16.0), 0.0, Color::default());
+            }
+            s.rect(RectF::new(70.0, 62.0, 2.0, 16.0), 0.0, Color::default());
+            s.ops.push(Op::Scroll(None));
+            s.ops
+        };
+        // Lo ya pintado se ha movido con la lista, y por eso lo de antes lleva puesto lo que ha subido.
+        assert_eq!(changed(&page(0, 20.0), &page(1, 20.0)), [], "lo de abajo aún no asoma");
+        assert_eq!(changed(&page(0, 25.0), &page(1, 25.0)), [RectF::new(1.0, 96.0, 58.0, 4.0)]);
+        assert_eq!(changed(&page(2, 25.0), &page(1, 25.0)), [RectF::new(1.0, 0.0, 53.0, 14.0)]);
+    }
+
+    /// Las listas que mueve el programa se quedan como están cuando se mueve la de la ventana.
+    #[test]
+    fn la_ventana_no_mueve_las_listas_del_programa() {
+        let own = Op::Scroll(Some(Scroll { clip: RectF::new(0.0, 0.0, 90.0, 100.0), by: 25.0, long: 0.0 }));
+        let mut s = Scene { ops: vec![own.clone(), Op::Scroll(None)], ..Scene::default() };
+        assert!(!s.scroll(0.0));
+        assert_eq!(s.ops[0], own);
     }
 
     #[test]

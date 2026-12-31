@@ -2,10 +2,10 @@
 //! Siempre se lanzan directamente, sin `cmd` ni PowerShell de por medio.
 
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tessera_core::bridge;
@@ -14,12 +14,13 @@ use tessera_core::config::{Program, Tools};
 use tessera_core::files::discreet;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE, SetStdHandle};
 use windows::Win32::System::Threading::{GetProcessId, OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use crate::{log, photos, replace, win};
+use crate::{log, openers, replace, win};
 
 /// Clase de la ventana desde la que se abren los programas: Tessera no la toma por uno.
 pub const OWNER: &str = "TesseraAbrir";
@@ -113,16 +114,18 @@ pub fn open_as(how: How, target: &str) -> Result<(), String> {
 }
 
 /// Se llama a sí mismo para algo que Windows hace cargando decenas de bibliotecas: así se van con ese
-/// proceso, y lo que enseñe no para la ventana. Espera a que termine: con qué código, y lo que ha
-/// escrito.
-pub fn errand(args: &[&OsStr]) -> (Option<i32>, Vec<u8>) {
+/// proceso, y lo que enseñe no para la ventana. `input` es lo que no puede ir en la orden, que la ve
+/// cualquiera. Espera a que termine: con qué código, y lo que ha escrito.
+pub fn errand(args: &[&OsStr], input: &[u8]) -> (Option<i32>, Vec<u8>) {
     let run = || {
-        let mut c = Command::new(std::env::current_exe()?);
-        c.args(args).creation_flags(CREATE_NO_WINDOW);
-        let child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-        // Quien recibió el clic es este, y así lo que salga puede ponerse delante.
-        let _ = unsafe { AllowSetForegroundWindow(child.id()) };
-        child.wait_with_output()
+        let mut child = begin(args, if input.is_empty() { Stdio::null() } else { Stdio::piped() })?;
+        // Desde otro hilo: el que no lo lea todo antes de contestar no se queda esperando, ni este a él.
+        std::thread::scope(|s| {
+            if let Some(mut to) = child.stdin.take() {
+                s.spawn(move || to.write_all(input));
+            }
+            child.wait_with_output()
+        })
     };
     match run() {
         Ok(o) => (o.status.code(), o.stdout),
@@ -131,6 +134,45 @@ pub fn errand(args: &[&OsStr]) -> (Option<i32>, Vec<u8>) {
             (None, vec![])
         }
     }
+}
+
+/// Lo mismo, pero solo hasta que contesta: lo que le quede por hacer lo acaba él solo. `tell` le dice lo que
+/// no puede ir en la orden.
+pub fn question(args: &[&OsStr], tell: impl FnOnce(&mut ChildStdin) -> std::io::Result<()> + Send) -> Vec<u8> {
+    let run = || {
+        let mut child = begin(args, Stdio::piped())?;
+        let (to, from, mut said) = (child.stdin.take(), child.stdout.take(), vec![]);
+        std::thread::scope(|s| {
+            s.spawn(move || to.map(|mut to| tell(&mut to)));
+            from.map_or(Ok(0), |mut from| from.read_to_end(&mut said))
+        })?;
+        Ok::<_, std::io::Error>(said)
+    };
+    run().unwrap_or_else(|e| {
+        log::line(&format!("encargo: {e}"));
+        vec![]
+    })
+}
+
+/// Quien hace un encargo ya ha contestado, y quien se lo pidió deja de esperar.
+pub fn answered() {
+    let _ = std::io::stdout().flush();
+    // SAFETY: por ahí ya no va a decir nada más: se cierra lo que se quita.
+    unsafe {
+        if let Ok(own) = GetStdHandle(STD_OUTPUT_HANDLE) {
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, HANDLE::default());
+            let _ = CloseHandle(own);
+        }
+    }
+}
+
+fn begin(args: &[&OsStr], input: Stdio) -> std::io::Result<Child> {
+    let mut c = Command::new(std::env::current_exe()?);
+    let c = c.args(args).creation_flags(CREATE_NO_WINDOW);
+    let child = c.stdin(input).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    // Quien recibió el clic es este, y así lo que salga puede ponerse delante.
+    let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+    Ok(child)
 }
 
 /// Un programa de Tessera que ocupa el lugar de uno de Windows.
@@ -182,7 +224,25 @@ pub const CALCULATOR: Own = Own {
     enabled: |t| t.calculator,
 };
 
+/// Solo ocupa su lugar en Tessera. En el del registro hay ya algo del propio Windows, que lleva al de la
+/// Tienda, y con cuál se abren los textos se elige en su Configuración ([`openers`]).
+pub const NOTES: Own = Own {
+    key: "notepad",
+    exe: "tessera-notas.exe",
+    name: ("Bloc de notas", "Notepad"),
+    windows: &[r"System32\notepad.exe", "notepad.exe", r"SysWOW64\notepad.exe"],
+    exact: true,
+    listed: Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+    older: None,
+    keeps: "",
+    setting: "notepad",
+    enabled: |t| t.notepad,
+};
+
+/// Los que ocupan su lugar en todo Windows, con el puente.
 pub static OWN: [Own; 2] = [TASKS, CALCULATOR];
+/// Los que lo ocupan en Tessera.
+pub static HERE: [Own; 3] = [TASKS, CALCULATOR, NOTES];
 
 impl Own {
     pub fn by_key(key: &str) -> Option<&'static Own> {
@@ -192,7 +252,7 @@ impl Own {
     /// El que ocupa el lugar de ese programa de Windows, por su ruta o por su dirección en la lista
     /// de programas.
     pub fn instead_of(target: &str) -> Option<&'static Own> {
-        OWN.iter().find(|o| o.is_original(target.strip_prefix(LISTED).unwrap_or_default(), target))
+        HERE.iter().find(|o| o.is_original(target.strip_prefix(LISTED).unwrap_or_default(), target))
     }
 
     /// Si el de Windows es ese, por su identificador en la lista de programas o por su ruta.
@@ -204,7 +264,7 @@ impl Own {
     /// El que es este ejecutable.
     pub fn of(path: &str) -> Option<&'static Own> {
         let dir = own_dir()?;
-        OWN.iter().find(|o| dir.join(o.exe).display().to_string().eq_ignore_ascii_case(path))
+        HERE.iter().find(|o| dir.join(o.exe).display().to_string().eq_ignore_ascii_case(path))
     }
 
     /// Dónde está, si está junto a `tessera.exe`.
@@ -252,15 +312,20 @@ const PHOTOS: Extra = Extra {
     id: "tessera:fotos",
     exe: "tessera-fotos.exe",
     // Como sale en la lista de Windows para abrir una foto.
-    name: photos::NAME,
+    name: openers::PHOTOS.name,
     group: Group::Media,
 };
 
-/// La Calculadora, cuando Windows no tiene la suya.
-const SPARE: Extra =
-    Extra { id: "tessera:calculadora", exe: CALCULATOR.exe, name: CALCULATOR.name, group: Group::Utilities };
+/// La Calculadora y el Bloc de notas, cuando Windows no tiene el suyo.
+const SPARE: [Extra; 2] = [
+    Extra { id: "tessera:calculadora", exe: CALCULATOR.exe, name: CALCULATOR.name, group: Group::Utilities },
+    Extra { id: "tessera:notas", exe: NOTES.exe, name: NOTES.name, group: Group::Utilities },
+];
 
-pub const EXTRA: [Extra; 3] = [DISK, PHOTOS, SPARE];
+pub const EXTRA: [Extra; 4] = {
+    let [calculator, notes] = SPARE;
+    [DISK, PHOTOS, calculator, notes]
+};
 
 impl Extra {
     /// Dónde está, si está junto a `tessera.exe`.
@@ -483,6 +548,55 @@ mod tests {
         assert_eq!([verdict(None, false, at(4)), verdict(None, false, at(5))], [None, Some(false)]);
     }
 
+    /// Es el otro proceso de la prueba siguiente: dice cuánto le ha llegado y con qué acaba.
+    #[test]
+    #[ignore = "la llama otra prueba"]
+    fn quien_hace_un_encargo() {
+        let mut all = vec![];
+        std::io::stdin().read_to_end(&mut all).unwrap();
+        println!("[{} {:?}]", all.len(), all.last());
+    }
+
+    #[test]
+    fn a_quien_hace_un_encargo_le_llega_todo() {
+        let run = |input: &[u8]| {
+            let args = ["--ignored", "--exact", "--nocapture", "programs::tests::quien_hace_un_encargo"];
+            let (code, out) = errand(&args.map(OsStr::new), input);
+            assert_eq!(code, Some(0));
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let long = "ñandú\r\n".repeat(200_000);
+        let out = run(long.as_bytes());
+        assert!(out.contains(&format!("[{} Some(10)]", long.len())), "{out}");
+        assert!(run(&[]).contains("[0 None]"));
+        // El que acaba sin querer saber nada no deja esperando, por mucho que diga.
+        assert_eq!(errand(&[OsStr::new("--list")], long.as_bytes()).0, Some(0));
+    }
+
+    /// No es una prueba: contesta con lo que le digan y luego sigue con lo suyo un buen rato.
+    #[test]
+    #[ignore]
+    fn quien_contesta_y_sigue() {
+        let mut all = vec![];
+        std::io::stdin().read_to_end(&mut all).unwrap();
+        println!("[{} {:?}]", all.len(), all.last());
+        answered();
+        std::thread::sleep(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_quien_pregunta_le_basta_la_respuesta() {
+        let start = Instant::now();
+        let args = ["--ignored", "--exact", "--nocapture", "programs::tests::quien_contesta_y_sigue"];
+        let long = "ñandú\r\n".repeat(200_000);
+        let out = question(&args.map(OsStr::new), |to| to.write_all(long.as_bytes()));
+        assert!(String::from_utf8_lossy(&out).contains(&format!("[{} Some(10)]", long.len())));
+        assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+        // Tampoco se queda esperando a quien no escucha.
+        let deaf = question(&[OsStr::new("--list")], |to| to.write_all(long.as_bytes()));
+        assert!(!deaf.is_empty());
+    }
+
     #[test]
     fn a_quien_reemplaza_cada_uno() {
         let of = |target: &str| Own::instead_of(target).map(|o| o.key);
@@ -491,19 +605,24 @@ mod tests {
         assert_eq!([of(&windows(r"System32\calc.exe")), of(&windows(r"syswow64\Calc.exe"))], [Some("calc"); 2]);
         assert_eq!(of(r"shell:AppsFolder\microsoft.windowscalculator_8wekyb3d8bbwe!app"), Some("calc"));
         assert_eq!(of(&windows(r"System32\win32calc.exe")), Some("calc"));
-        let notepad = windows(r"System32\notepad.exe");
-        for other in [notepad.as_str(), r"D:\otro\taskmgr.exe", r"D:\otro\calc.exe", "calc.exe", LISTED, ""] {
+        assert_eq!([of(&windows(r"system32\notepad.exe")), of(&windows("Notepad.exe"))], [Some("notepad"); 2]);
+        assert_eq!(of(r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"), Some("notepad"));
+        let write = windows(r"System32\write.exe");
+        for other in [write.as_str(), r"D:\otro\taskmgr.exe", r"D:\otro\calc.exe", "calc.exe", LISTED, ""] {
             assert_eq!(of(other), None, "{other}");
         }
         assert_eq!(CALCULATOR.original(), windows(r"System32\calc.exe"));
         let off = Tools { task_manager: false, ..Default::default() };
-        assert_eq!(OWN.each_ref().map(|o| (o.enabled)(&off)), [false, true]);
+        assert_eq!(HERE.each_ref().map(|o| (o.enabled)(&off)), [false, true, true]);
+        // El puente no sabe nada del bloc de notas: Windows ya tiene algo puesto en su sitio.
+        assert_eq!(OWN.each_ref().map(|o| Own::by_key(o.key).is_some()), [true; 2]);
+        assert!(Own::by_key(NOTES.key).is_none());
     }
 
     /// En una sola prueba, porque hay programas que están en las dos listas y corren a la vez.
     #[test]
     fn los_de_tessera_cuentan_si_esta_su_ejecutable() {
-        for own in &OWN {
+        for own in &HERE {
             assert_eq!(own.path(), None);
             let path = own_dir().unwrap().join(own.exe);
             std::fs::write(&path, "").unwrap();

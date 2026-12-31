@@ -103,9 +103,9 @@ fn se_usa_con_el_raton_y_con_el_teclado() {
     right_click(x, y);
     c.when("el menú", |v| v["menu"].is_array());
     c.choose("Copiar la operación");
-    until("copiado", || clipboard::paste(HWND::default()) == "192 + 34");
+    until("copiado", || clipboard::paste(HWND::default(), clipboard::LINE) == "192 + 34");
     chord(&[VK_CONTROL, VK_C]);
-    until("copiado el resultado", || clipboard::paste(HWND::default()) == "226");
+    until("copiado el resultado", || clipboard::paste(HWND::default(), clipboard::LINE) == "226");
     // Lo pegado va donde esté el cursor.
     clipboard::copy(HWND::default(), "0*");
     chord(&[VK_CONTROL, VK_V]);

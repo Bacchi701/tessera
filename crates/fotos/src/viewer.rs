@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tessera_app::board::{Board, Id, PLAIN, Picture, Place};
-use tessera_app::frame::{Input, Mods, Program, Waker, Window};
+use tessera_app::frame::{Input, Mods, Pointer, Program, Waker, Window};
 use tessera_app::log;
 use tessera_app::programs::{self, How};
 use tessera_app::surface::Renderer;
@@ -710,7 +710,7 @@ impl Viewer {
         let (to, seconds) = if bar || says { (1.0, 0.12) } else { (0.0, 0.28) };
         self.veil.go(to, now, seconds * self.pace);
         w.veil(self.veil.at(now));
-        w.hide_pointer(w.is_full() && !bar && !says);
+        w.pointer(if w.is_full() && !bar && !says { Pointer::Hidden } else { Pointer::Arrow });
 
         let next = [
             self.asked.since.map(|t| t + SLOW).filter(|_| !late),
@@ -845,7 +845,7 @@ impl Program for Viewer {
                     self.reader.rest();
                 }
             }
-            Input::Front => self.look(),
+            Input::Front(true) => self.look(),
             Input::Pointer(at) => {
                 // Windows también avisa cuando lo que se mueve es lo de debajo.
                 let moved = at.is_some() && at != self.pointer;

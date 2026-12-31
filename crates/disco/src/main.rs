@@ -49,6 +49,7 @@ fn main() {
         board: true,
         live: true,
         many,
+        drops: true,
     };
     std::process::exit(frame::run(options, |waker, own| Box::new(window::Browser::new(root, &own, waker))));
 }

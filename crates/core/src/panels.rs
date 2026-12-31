@@ -92,6 +92,11 @@ pub fn symbol(name: &str) -> Option<char> {
         "refresh" => '\u{E72C}',
         "exit" => '\u{F3B1}',
         "undo" => '\u{E7A7}',
+        "redo" => '\u{E7A6}',
+        "save" => '\u{E74E}',
+        "cut" => '\u{E8C6}',
+        "paste" => '\u{E77F}',
+        "font" => '\u{E8D2}',
         "new" => '\u{E8A7}',
         "move" => '\u{E7C2}',
         "float" => '\u{E8A0}',
@@ -129,10 +134,10 @@ pub(crate) fn glyph(name: &str) -> String {
 
 impl Look {
     pub(crate) fn font(&self, size: f32, weight: u16) -> Font {
-        Font { family: self.font.clone(), size, weight }
+        Font::new(&self.font, size, weight)
     }
     pub(crate) fn symbols(&self, size: f32) -> Font {
-        Font { family: SYMBOLS.into(), size, weight: 400 }
+        Font::new(SYMBOLS, size, 400)
     }
     pub fn hover(&self) -> Color {
         self.text.faded(0.09)

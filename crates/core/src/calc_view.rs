@@ -1533,7 +1533,7 @@ mod tests {
     use crate::calculator::{Shift, What};
     use crate::graph;
     use crate::panels::tests::{Mono, inside, look};
-    use crate::ui::{Hit, Op};
+    use crate::ui::{Flow, Hit, Op};
     use crate::units::FAMILIES;
 
     const ES: Marks = Marks { point: ',', group: Some('.') };
@@ -1571,12 +1571,12 @@ mod tests {
                 Op::Scroll(l) => listed = l.is_some(),
                 // Un rectángulo opaco, si no es el cursor.
                 Op::Rect { rect, color, .. } if color.a == 255 && rect.w > 2.0 => out.retain(|(_, r)| !r.meets(rect)),
-                Op::Text { rect, text, font, align, .. } if !listed => {
+                Op::Text { rect, text, font, flow, .. } if !listed => {
                     let w = Mono.text(text, font).0;
-                    let x = match align {
-                        Align::Left => rect.x,
-                        Align::Center => rect.x + (rect.w - w) / 2.0,
-                        Align::Right => rect.right() - w,
+                    let x = match flow {
+                        Flow::Line(Align::Center) => rect.x + (rect.w - w) / 2.0,
+                        Flow::Line(Align::Right) => rect.right() - w,
+                        _ => rect.x,
                     };
                     out.push((text.clone(), RectF::new(x, rect.y + (rect.h - font.size) / 2.0, w, font.size)));
                 }

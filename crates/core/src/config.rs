@@ -243,10 +243,12 @@ pub struct Tools {
     pub calculator: bool,
     /// El visor de fotos está en la lista de Windows de los que las abren. Cuál las abre se elige allí.
     pub photos: bool,
+    /// Lo mismo con el bloc de notas y los textos. Y en Tessera se abre él y no el de Windows.
+    pub notepad: bool,
 }
 impl Default for Tools {
     fn default() -> Self {
-        Self { task_manager: true, calculator: true, photos: true }
+        Self { task_manager: true, calculator: true, photos: true, notepad: true }
     }
 }
 
@@ -565,11 +567,9 @@ impl Ctx<'_> {
         let color = n.color.as_deref().map_or(Ok(self.text_color()), |c| self.color(c))?;
         let accent = n.accent.as_deref().map_or(Ok(color), |c| self.color(c))?;
         let track = n.track.as_deref().map_or(Ok(color.faded(0.2)), |c| self.color(c))?;
-        let font = Font {
-            family: n.font.clone().unwrap_or_else(|| self.theme.font.clone()),
-            size: within("size", n.size.unwrap_or(self.theme.font_size), 4.0, 400.0)?,
-            weight: n.weight.unwrap_or(400).clamp(1, 999),
-        };
+        let size = within("size", n.size.unwrap_or(self.theme.font_size), 4.0, 400.0)?;
+        let family = n.font.as_ref().unwrap_or(&self.theme.font);
+        let font = Font::new(family, size, n.weight.unwrap_or(400).clamp(1, 999));
         let max = within("max", n.max.unwrap_or(100.0), 0.001, 1e12)?;
         let value = || Source::numeric(n.value.as_deref().ok_or("falta «value»")?);
         let kind = match n.kind {
@@ -589,7 +589,7 @@ impl Ctx<'_> {
                 let name = n.icon.as_deref().ok_or("falta «icon»")?;
                 let glyph = panels::symbol(name).ok_or_else(|| format!("icono desconocido «{name}»"))?;
                 let size = within("size", n.size.unwrap_or(self.theme.font_size + 3.0), 4.0, 400.0)?;
-                let font = Font { family: panels::SYMBOLS.into(), size, weight: 400 };
+                let font = Font::new(panels::SYMBOLS, size, 400);
                 Kind::Text { text: Template::literal(glyph), font, align: Align::Center }
             }
             RawKind::Apps => {
@@ -907,12 +907,13 @@ mod tests {
         assert_eq!(s.shortcut(&Command::Close), "Win+A");
         assert_eq!(s.shortcut(&Command::Panel(crate::command::Panel::Controls)), "");
         assert!(Settings::parse("[keyboard]\nwin_shortcuts = false").unwrap().win_keys.is_empty());
-        let all = Tools { task_manager: true, calculator: true, photos: true };
+        let all = Tools { task_manager: true, calculator: true, photos: true, notepad: true };
         assert_eq!(s.tools, all);
         let no = |tool: &str| Settings::parse(&format!("[tools]\n{tool} = false")).unwrap().tools;
         assert_eq!(no("task_manager"), Tools { task_manager: false, ..all.clone() });
         assert_eq!(no("calculator"), Tools { calculator: false, ..all.clone() });
-        assert_eq!(no("photos"), Tools { photos: false, ..all });
+        assert_eq!(no("photos"), Tools { photos: false, ..all.clone() });
+        assert_eq!(no("notepad"), Tools { notepad: false, ..all });
     }
 
     #[test]

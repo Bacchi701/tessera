@@ -8,7 +8,7 @@ use super::{App, NoGlass, T_MENU};
 use crate::programs::How;
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, Screen, id};
-use crate::{autostart, clipboard, helper, input, paths, photos, programs, replace, tweaks};
+use crate::{autostart, clipboard, helper, input, openers, paths, programs, replace, tweaks};
 use tessera_core::bridge::State;
 use tessera_core::catalog::Group;
 use tessera_core::command::{Command, Panel, Power, WORKSPACES};
@@ -418,21 +418,25 @@ impl App {
             v.push(Item::more("", "Widgets", widgets));
         }
         v.push(flag("", tr("Archivos en el inicio", "Files in Start"), s.launcher.files, one("launcher", "files")));
-        for own in programs::OWN.iter().filter(|o| o.path().is_some()) {
+        for own in programs::HERE.iter().filter(|o| o.path().is_some()) {
             let text = match s.spanish {
                 true => format!("{} de Tessera", own.name.0),
                 false => format!("Tessera's {}", own.name.1),
             };
             v.push(flag("", &text, (own.enabled)(&s.tools), one("tools", own.setting)));
         }
-        let viewer = photos::viewer().is_some();
-        if viewer {
+        if openers::PHOTOS.path().is_some() {
             let text = tr("Visor de fotos de Tessera", "Tessera's photo viewer");
             v.push(flag("", text, s.tools.photos, one("tools", "photos")));
         }
         v.push(Item::line());
-        if viewer && s.tools.photos {
-            v.push(open("", tr("Con qué se abren las fotos", "What opens your photos"), photos::CHOOSE));
+        for (o, es, en) in [
+            (openers::PHOTOS, "Con qué se abren las fotos", "What opens your photos"),
+            (openers::NOTES, "Con qué se abren los textos", "What opens your text files"),
+        ] {
+            if o.path().is_some() && (o.enabled)(&s.tools) {
+                v.push(open("", tr(es, en), o.screen()));
+            }
         }
         v.extend([
             open("", tr("Fondo de pantalla", "Wallpaper"), "ms-settings:personalization-background"),
@@ -867,7 +871,9 @@ impl App {
             }
             Act::Pin(key) => self.toggle_pin(&key),
             Act::SeeThrough => self.report(tweaks::set_transparent(true)),
-            Act::Copy(text) => clipboard::copy(self.main, &text),
+            Act::Copy(text) => {
+                clipboard::copy(self.main, &text);
+            }
             Act::Home(id, what) => self.tweak_home(&id, what),
             Act::Set(all) => self.configure(|text| {
                 all.iter().try_fold(text.to_string(), |text, (at, value)| edit::set(&text, *at, value))

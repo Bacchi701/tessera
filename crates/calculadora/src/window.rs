@@ -54,8 +54,10 @@ impl Desk {
     fn act(&mut self, a: Act, w: &mut Window) {
         let was = self.list();
         match self.c.act(a) {
-            Some(Ask::Copy(text)) => clipboard::copy(w.hwnd(), &text),
-            Some(Ask::Paste) => self.c.paste(&clipboard::paste(w.hwnd())),
+            Some(Ask::Copy(text)) => {
+                clipboard::copy(w.hwnd(), &text);
+            }
+            Some(Ask::Paste) => self.c.paste(&clipboard::paste(w.hwnd(), clipboard::LINE)),
             Some(Ask::Menu(m)) => self.menu(m, a, w),
             Some(Ask::Top(on)) => w.stay_on_top(on),
             None => {}
@@ -204,7 +206,7 @@ impl Program for Desk {
                 }
                 self.follow(was, w);
             }
-            Input::Seen(true) | Input::Front => self.look_again(w),
+            Input::Seen(true) | Input::Front(true) => self.look_again(w),
             _ => {}
         }
     }

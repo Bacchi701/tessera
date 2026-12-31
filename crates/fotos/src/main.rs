@@ -56,6 +56,7 @@ fn main() {
         board: true,
         live: true,
         many: true,
+        drops: true,
     };
     std::process::exit(frame::run(options, |waker, _| Box::new(viewer::Viewer::new(reader, first, waker))));
 }

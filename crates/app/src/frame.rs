@@ -27,13 +27,16 @@ use tessera_core::ui::{Color, Op, RectF, Scene, Scroll};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::RemoteDesktop::*;
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, INFINITE, ReleaseMutex, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -44,6 +47,8 @@ pub const WM_DESCRIBE: u32 = WM_APP + 1;
 const WM_WAKE: u32 = WM_APP + 2;
 /// Le pasa algo a la ventana de otro programa: qué aviso es y de cuál.
 const WM_OTHER: u32 = WM_APP + 3;
+/// Otra copia ha pasado unos archivos, que están en [`HANDED`].
+const WM_HANDED: u32 = WM_APP + 4;
 
 /// `DWMWA_REDIRECTIONBITMAP_ALPHA`, desde Windows 11 24H2.
 const SEE_THROUGH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(39);
@@ -94,6 +99,30 @@ pub struct Options {
     pub live: bool,
     /// Puede haber varias abiertas.
     pub many: bool,
+    /// Se le pueden soltar archivos encima, y pasárselos otra copia: [`Input::Dropped`].
+    pub drops: bool,
+}
+
+/// El puntero del ratón sobre la ventana.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pointer {
+    #[default]
+    Arrow,
+    /// El de escribir.
+    Text,
+    Hidden,
+}
+
+impl Pointer {
+    fn show(self) {
+        let load = |shape| unsafe { LoadCursorW(None, shape) }.ok();
+        let shape = match self {
+            Pointer::Arrow => load(IDC_ARROW),
+            Pointer::Text => load(IDC_IBEAM),
+            Pointer::Hidden => None,
+        };
+        unsafe { SetCursor(shape) };
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -104,7 +133,8 @@ pub struct Mods {
 }
 
 impl Mods {
-    fn held() -> Self {
+    /// Las que están pulsadas en el aviso que se está atendiendo.
+    pub fn held() -> Self {
         let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
         Self { ctrl: down(VK_CONTROL), shift: down(VK_SHIFT), alt: down(VK_MENU) }
     }
@@ -129,12 +159,15 @@ pub enum Input {
     Menu((i32, i32)),
     /// Elemento elegido del menú abierto con [`Window::menu`].
     Chosen(usize),
+    /// Con un menú abierto, las flechas que no sirven en él: hacia la derecha, verdadero. Es para pasar al
+    /// de al lado.
+    Beside(bool),
     Key(VIRTUAL_KEY, Mods),
     Text(String),
     /// Empieza o deja de verse.
     Seen(bool),
-    /// Pasa a ser la ventana activa.
-    Front,
+    /// Pasa a ser la ventana activa, o deja de serlo.
+    Front(bool),
     Woken,
     /// Se abrió, o se volvió a abrir, para algo concreto: [`Options::ask`].
     Asked(usize),
@@ -149,7 +182,15 @@ pub enum Input {
         at: (i32, i32),
         mods: Mods,
     },
-    /// Con tablero, se sueltan archivos encima.
+    /// Con [`Options::live`], la rueda que va a los lados, o dos dedos en un panel táctil: hacia la
+    /// derecha, positivo.
+    Sideways {
+        turns: f32,
+        at: (i32, i32),
+    },
+    /// El botón del medio, pulsado y soltado sobre lo mismo.
+    Middle(Command),
+    /// Con [`Options::drops`], unos archivos para abrir.
     Dropped(Vec<PathBuf>),
 }
 
@@ -162,6 +203,16 @@ pub trait Program {
     /// otro dibujo, sale con ese mismo cuadro. Devuelve si lo suyo sigue moviéndose.
     fn step(&mut self, _w: &mut Window, _now: f64) -> bool {
         false
+    }
+    /// Se pide cerrarla: con la «x», con el teclado o desde la barra de tareas.
+    fn close(&mut self, w: &mut Window) {
+        w.close();
+    }
+    /// Windows se apaga o cierra la sesión, y puede que después no haya otra ocasión: hay que dejarlo
+    /// todo guardado antes de volver. Si no se puede, devuelve por qué, y Windows se lo pregunta a quien
+    /// lo use.
+    fn ending(&mut self, _w: &mut Window) -> Option<String> {
+        None
     }
     /// Lo que quiere recordar para la próxima vez.
     fn keep(&self) -> Value;
@@ -196,6 +247,9 @@ struct Desk {
     painted: Option<Color>,
 }
 
+/// Dónde se pone un menú, con lo que mide y el sitio que hay.
+type Place = Box<dyn Fn(i32, i32, Rect) -> (i32, i32)>;
+
 /// Un menú abierto, o el submenú de un elemento del anterior.
 struct Level {
     surface: Surface,
@@ -203,6 +257,9 @@ struct Level {
     selected: Option<usize>,
     /// De qué elemento salió.
     from: usize,
+    place: Place,
+    /// Lo que puede ocupar de su pantalla.
+    area: Rect,
 }
 
 pub struct Window {
@@ -244,8 +301,12 @@ pub struct Window {
     dragging: bool,
     /// Lo pulsado lo arrastra el programa: se sigue dibujando, y al soltarlo no es un clic.
     grabbed: bool,
+    /// Lo mismo con el botón del medio, que no detiene nada.
+    middle: Option<Command>,
     /// Media letra de las que Windows manda en dos partes.
     half: Option<u16>,
+    /// Dónde se le ha dicho a Windows que está el cursor de escribir.
+    caret: Option<Rect>,
     moved_at: Option<Instant>,
     seen: bool,
     locked: bool,
@@ -290,14 +351,41 @@ impl Window {
 
     /// Abre un menú. Lo elegido llega como [`Input::Chosen`].
     pub fn menu(&mut self, items: Vec<Item<usize>>, at: (i32, i32)) {
-        self.close_menu();
-        let screens = win::screens();
-        let Some(screen) = screens.iter().find(|s| s.full.contains(at.0, at.1)).or(screens.first()) else { return };
-        self.open_level(items, 0, screen, |w, h, area| {
+        let place = move |w, h, area: Rect| {
             let x = if at.0 + w > area.right() { at.0 - w } else { at.0 };
             let y = if at.1 + h > area.bottom() { at.1 - h } else { at.1 };
             (x, y)
-        });
+        };
+        self.open_menu(items, at, Box::new(place));
+    }
+
+    /// Lo mismo, pegado a un botón y sin taparlo: debajo o, si no cabe o se prefiere con `up`, encima.
+    pub fn menu_by(&mut self, items: Vec<Item<usize>>, r: Rect, up: bool) {
+        let place = move |_, h, area: Rect| {
+            let (above, below) = (r.y - h, r.bottom());
+            let is_up = above >= area.y && (up || below + h > area.bottom());
+            (r.x, if is_up { above } else { below })
+        };
+        self.open_menu(items, r.center(), Box::new(place));
+    }
+
+    /// En la pantalla en la que está `at`.
+    fn open_menu(&mut self, items: Vec<Item<usize>>, at: (i32, i32), place: Place) {
+        self.close_menu();
+        let screens = win::screens();
+        let Some(screen) = screens.iter().find(|s| s.full.contains(at.0, at.1)).or(screens.first()) else { return };
+        self.open_level(items, 0, screen, place);
+    }
+
+    /// Cambia lo que lleva el menú abierto. Sigue marcado lo mismo, si aún está.
+    pub fn change_menu(&mut self, items: Vec<Item<usize>>) {
+        self.menu.truncate(1);
+        let Some(l) = self.menu.first_mut() else { return };
+        let items = menu::tidy(items);
+        let was = l.selected.map(|n| &l.items[n].text);
+        l.selected = was.and_then(|t| items.iter().position(|i| i.text == *t));
+        l.items = items;
+        self.draw_level(0);
     }
 
     /// Al atender [`Input::Chosen`]: el menú no se cierra, y enseña cómo queda ahora.
@@ -322,14 +410,7 @@ impl Window {
         let _ = unsafe { KillTimer(Some(self.surface.hwnd), T_MENU) };
     }
 
-    /// `at` dice dónde ponerlo, con lo que mide y el sitio que hay.
-    fn open_level(
-        &mut self,
-        items: Vec<Item<usize>>,
-        from: usize,
-        screen: &win::Screen,
-        at: impl FnOnce(i32, i32, Rect) -> (i32, i32),
-    ) {
+    fn open_level(&mut self, items: Vec<Item<usize>>, from: usize, screen: &win::Screen, place: Place) {
         let items = menu::tidy(items);
         if items.is_empty() {
             return;
@@ -340,12 +421,7 @@ impl Window {
         };
         (surface.animated, surface.hover) = (false, self.look.hover());
         surface.glass = self.glazier.glass.clone();
-        let ((w, h), _) = menu::draw(&items, None, &self.look, &self.renderer);
-        let px = |v: f32| (v * screen.scale).round() as i32;
-        let (w, h, area) = (px(w), px(h), screen.work);
-        let (x, y) = at(w, h, area);
-        surface.rect = Rect::new(x.min(area.right() - w).max(area.x), y.min(area.bottom() - h).max(area.y), w, h);
-        self.menu.push(Level { surface, items, selected: None, from });
+        self.menu.push(Level { surface, items, selected: None, from, place, area: screen.work });
         let last = self.menu.len() - 1;
         self.draw_level(last);
         self.menu[last].surface.show(true);
@@ -362,12 +438,13 @@ impl Window {
         let (items, parent, scale) = (items.clone(), l.surface.rect, l.surface.scale);
         let top = parent.y + ((menu::top_of(&l.items, n) - menu::top_of(&items, 0)) * scale).round() as i32;
         let Some(screen) = win::screens().into_iter().find(|s| s.id == l.surface.monitor) else { return };
-        self.open_level(items, n, &screen, |w, _, area| {
+        let place = move |w, _, area: Rect| {
             // Se monta un poco sobre el otro; si no cabe a la derecha, sale a la izquierda.
             let lap = (4.0 * scale).round() as i32;
             let right = parent.right() - lap;
             (if right + w > area.right() { parent.x - w + lap } else { right }, top)
-        });
+        };
+        self.open_level(items, n, &screen, Box::new(place));
     }
 
     /// El puntero se ha movido hace nada, o hay un menú abierto: que no cambie el orden.
@@ -431,12 +508,37 @@ impl Window {
         }
     }
 
-    /// Esconde el puntero mientras esté sobre la ventana.
-    pub fn hide_pointer(&self, on: bool) {
-        if HIDDEN.replace(on) != on {
-            let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.ok();
-            unsafe { SetCursor(arrow.filter(|_| !on)) };
+    /// Qué puntero se ve mientras esté sobre la ventana.
+    pub fn pointer(&self, p: Pointer) {
+        if POINTER.replace(p) != p {
+            p.show();
         }
+    }
+
+    /// Dónde está el cursor de escribir, si lo hay. Lo dibuja el programa; se le dice a Windows para que
+    /// lo sigan la lupa y los lectores de pantalla, y para que salgan al lado las ventanas que ayudan a
+    /// escribir, como la de los emojis o las del japonés.
+    pub fn caret(&mut self, at: Option<RectF>) {
+        let h = self.surface.hwnd;
+        let px = |v: f32| (v * self.surface.scale).round() as i32;
+        // Solo hay uno para todas las ventanas: es de la que tiene el teclado.
+        let at = at.filter(|_| unsafe { GetFocus() } == h);
+        let at = at.map(|r| Rect::new(px(r.x), px(r.y), px(r.w).max(1), px(r.h).max(1)));
+        if at == self.caret {
+            return;
+        }
+        let size = |r: Option<Rect>| r.map(|r| (r.w, r.h));
+        unsafe {
+            if let Some(r) = at {
+                if size(at) != size(self.caret) {
+                    let _ = CreateCaret(h, None, r.w, r.h);
+                }
+                let _ = SetCaretPos(r.x, r.y);
+            } else {
+                let _ = DestroyCaret();
+            }
+        }
+        self.caret = at;
     }
 
     pub fn is_full(&self) -> bool {
@@ -658,8 +760,12 @@ impl Window {
     fn draw_level(&mut self, n: usize) {
         let now = self.now();
         let Some(l) = self.menu.get_mut(n) else { return };
-        let (_, scene) = menu::draw(&l.items, l.selected, &self.look, &self.renderer);
-        if let Err(e) = l.surface.present(&self.renderer, l.surface.rect, scene, now) {
+        let ((w, h), scene) = menu::draw(&l.items, l.selected, &self.look, &self.renderer);
+        let px = |v: f32| (v * l.surface.scale).round() as i32;
+        let (w, h, area) = (px(w), px(h), l.area);
+        let (x, y) = (l.place)(w, h, area);
+        let rect = Rect::new(x.min(area.right() - w).max(area.x), y.min(area.bottom() - h).max(area.y), w, h);
+        if let Err(e) = l.surface.present(&self.renderer, rect, scene, now) {
             log::line(&format!("menú: {}", e.message()));
         }
     }
@@ -844,13 +950,14 @@ impl Window {
                 self.settle(p);
             }
             WM_ACTIVATE => {
-                if wp & 0xFFFF == WA_INACTIVE as usize {
+                let on = wp & 0xFFFF != WA_INACTIVE as usize;
+                if on {
+                    self.reload();
+                } else {
                     self.close_menu();
                     self.release(p);
-                } else {
-                    self.reload();
-                    p.on(Input::Front, self);
                 }
+                p.on(Input::Front(on), self);
                 self.look_behind();
             }
             WM_TIMER if wp == T_BEHIND => self.look_behind(),
@@ -934,6 +1041,22 @@ impl Window {
                 let mods = Mods { ctrl: wp & 0x8 != 0, shift: wp & 0x4 != 0, alt: false };
                 p.on(Input::Wheel { turns, at: (x - at.x, y - at.y), mods }, self);
             }
+            WM_MOUSEHWHEEL if self.options.live => {
+                self.close_menu();
+                let (turns, at) = ((wp >> 16) as i16 as f32 / WHEEL_DELTA as f32, self.surface.rect);
+                p.on(Input::Sideways { turns, at: (x - at.x, y - at.y) }, self);
+            }
+            WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+                let had = !self.menu.is_empty();
+                self.close_menu();
+                self.middle = self.at((x, y)).filter(|_| !had).cloned();
+            }
+            WM_MBUTTONUP => {
+                let on = self.middle.take().filter(|on| self.at((x, y)) == Some(on));
+                if let Some(on) = on {
+                    p.on(Input::Middle(on), self);
+                }
+            }
             // Los botones del ratón para ir atrás y adelante valen lo que sus teclas.
             WM_XBUTTONDOWN => {
                 self.close_menu();
@@ -942,10 +1065,15 @@ impl Window {
             }
             WM_DROPFILES => {
                 let files = dropped(HDROP(wp as _));
-                if self.desk.is_some() && !files.is_empty() {
+                if self.options.drops && !files.is_empty() {
                     win::to_front(self.surface.hwnd);
                     p.on(Input::Dropped(files), self);
                 }
+            }
+            WM_HANDED => {
+                let files = HANDED.take();
+                self.to_front();
+                p.on(Input::Dropped(files), self);
             }
             WM_MOUSEWHEEL => {
                 self.close_menu();
@@ -962,9 +1090,11 @@ impl Window {
                     let by = self.list().map_or(0.0, |s| s.by);
                     let at = self.focus.unwrap_or_default();
                     let r = self.surface.on_screen(RectF { y: at.y - by, ..at });
-                    return p.on(Input::Menu(r.center()), self);
+                    p.on(Input::Menu(r.center()), self);
+                } else {
+                    p.on(Input::Key(key, mods), self);
                 }
-                p.on(Input::Key(key, mods), self);
+                self.mark_first();
             }
             WM_CHAR => {
                 let c = wp as u16;
@@ -1008,17 +1138,25 @@ impl Window {
                 v["menu"] = if items.is_empty() { Value::Null } else { items.into() };
                 let _ = paths::save(&name, &v);
             }
-            WM_CLOSE => self.close(),
-            _ if msg == come() => unsafe {
-                if IsIconic(self.surface.hwnd).as_bool() {
-                    let _ = ShowWindow(self.surface.hwnd, SW_RESTORE);
-                }
-                win::to_front(self.surface.hwnd);
+            WM_CLOSE => p.close(self),
+            _ if msg == come() => {
+                self.to_front();
                 if wp != 0 {
                     p.on(Input::Asked(wp), self);
                 }
-            },
+            }
             _ => {}
+        }
+    }
+
+    /// Se pone delante, aunque estuviera minimizada. Si está preguntando algo en otra ventana, se pone esa:
+    /// es la que hay que contestar.
+    pub fn to_front(&self) {
+        unsafe {
+            if IsIconic(self.surface.hwnd).as_bool() {
+                let _ = ShowWindow(self.surface.hwnd, SW_RESTORE);
+            }
+            win::to_front(GetLastActivePopup(self.surface.hwnd));
         }
     }
 
@@ -1124,6 +1262,23 @@ impl Window {
         }
     }
 
+    /// En un menú recién abierto con el teclado se marca el primero, y así se ve por dónde se va.
+    fn mark_first(&mut self) {
+        if let Some(l) = self.menu.first() {
+            self.select(0, menu::step(&l.items, None, 1));
+        }
+    }
+
+    /// Las flechas que no sirven en el menú abierto: el programa puede abrir otro en su lugar.
+    fn beside(&mut self, right: bool, p: &mut dyn Program) {
+        let first = |w: &Self| w.menu.first().map(|l| l.surface.hwnd);
+        let was = first(self);
+        p.on(Input::Beside(right), self);
+        if first(self) != was {
+            self.mark_first();
+        }
+    }
+
     fn menu_key(&mut self, key: VIRTUAL_KEY, p: &mut dyn Program) {
         let level = self.menu_level();
         let l = &self.menu[level];
@@ -1134,12 +1289,15 @@ impl Window {
             VK_END => menu::step(&l.items, None, -1),
             VK_RETURN | VK_RIGHT => {
                 let has_more = |n: &usize| matches!(l.items[*n].does, Does::More(_));
-                if let Some(n) = l.selected.filter(|n| key == VK_RETURN || has_more(n)) {
-                    self.choose(level, n, true, p);
+                match l.selected.filter(|n| key == VK_RETURN || has_more(n)) {
+                    Some(n) => self.choose(level, n, true, p),
+                    None if key == VK_RIGHT => self.beside(true, p),
+                    None => {}
                 }
                 return;
             }
             VK_LEFT | VK_ESCAPE if level > 0 => return self.menu.truncate(level),
+            VK_LEFT => return self.beside(false, p),
             VK_ESCAPE | VK_APPS => return self.close_menu(),
             _ => return,
         };
@@ -1163,8 +1321,10 @@ thread_local! {
     /// Tamaño mínimo, con el marco, y color del fondo.
     static MIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static BACK: Cell<u32> = const { Cell::new(0) };
-    /// El puntero no se ve sobre la ventana.
-    static HIDDEN: Cell<bool> = const { Cell::new(false) };
+    static POINTER: Cell<Pointer> = const { Cell::new(Pointer::Arrow) };
+    /// Lo de [`Options::drops`], y los archivos que ha pasado otra copia, hasta que les toque.
+    static DROPS: Cell<bool> = const { Cell::new(false) };
+    static HANDED: RefCell<Vec<PathBuf>> = const { RefCell::new(vec![]) };
 }
 
 /// Mensaje con el que otra copia pide que esta se ponga delante.
@@ -1229,12 +1389,45 @@ impl Drop for Hook {
     }
 }
 
+fn is_menu(h: HWND) -> bool {
+    win::style(h).1.contains(WS_EX_NOACTIVATE)
+}
+
+/// Windows se apaga, o cierra la sesión, y no espera a que nos toque: lo que haya que guardar se guarda
+/// ahora. Devuelve si por esta ventana puede seguir. Con `for_sure`, ya no hay vuelta atrás.
+fn ending(h: HWND, for_sure: bool) -> bool {
+    attend();
+    FRAME.with(|f| {
+        let Ok(mut f) = f.try_borrow_mut() else { return true };
+        let Some(Frame { window, program }) = f.as_mut() else { return true };
+        let why = program.ending(window).filter(|_| !for_sure);
+        if let Some(why) = &why {
+            let _ = unsafe { ShutdownBlockReasonCreate(h, PCWSTR(wide(why).as_ptr())) };
+        } else {
+            window.remember(program.keep());
+        }
+        why.is_none()
+    })
+}
+
+/// Lleva al lado del cursor la ventana que ayuda a escribir.
+fn follow_caret(h: HWND) {
+    let mut at = POINT::default();
+    unsafe {
+        let ime = ImmGetContext(h);
+        if GetCaretPos(&mut at).is_ok() && !ime.is_invalid() {
+            let form = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: at, ..Default::default() };
+            let _ = ImmSetCompositionWindow(ime, &form);
+        }
+        let _ = ImmReleaseContext(h, ime);
+    }
+}
+
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let mut out = LRESULT(0);
         match msg {
-            // Los menús.
-            WM_MOUSEACTIVATE if win::style(h).1.contains(WS_EX_NOACTIVATE) => return LRESULT(MA_NOACTIVATE as isize),
+            WM_MOUSEACTIVATE if is_menu(h) => return LRESULT(MA_NOACTIVATE as isize),
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT if win::style(h).0.contains(WS_CAPTION) => {
                 let mut ps = PAINTSTRUCT::default();
@@ -1263,13 +1456,35 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let r = win::from_rect(*(lp.0 as *const RECT));
                 let _ = SetWindowPos(h, None, r.x, r.y, r.w, r.h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
-            WM_SETCURSOR if HIDDEN.get() && lp.0 as u16 as u32 == HTCLIENT => {
-                SetCursor(None);
+            WM_SETCURSOR if lp.0 as u16 as u32 == HTCLIENT && POINTER.get() != Pointer::Arrow && !is_menu(h) => {
+                POINTER.get().show();
+                return LRESULT(1);
+            }
+            // La ventana en la que Windows va juntando las letras del chino o del japonés.
+            WM_IME_STARTCOMPOSITION => {
+                follow_caret(h);
+                return DefWindowProcW(h, msg, wp, lp);
+            }
+            WM_QUERYENDSESSION if !is_menu(h) => return LRESULT(ending(h, false) as isize),
+            WM_ENDSESSION if !is_menu(h) => {
+                if wp.0 != 0 {
+                    ending(h, true);
+                } else {
+                    let _ = ShutdownBlockReasonDestroy(h);
+                }
+                return out;
+            }
+            WM_COPYDATA => {
+                let Some(files) = handed(lp) else { return out };
+                HANDED.with(|all| all.borrow_mut().extend(files));
+                QUEUE.with(|q| q.borrow_mut().push_back((h.0 as isize, WM_HANDED, 0, 0)));
                 return LRESULT(1);
             }
             // Alt con una tecla lo atiende el programa: que Windows no pite. Con el espacio saca el menú
             // de la ventana.
             WM_SYSCHAR if wp.0 as u16 != VK_SPACE.0 => {}
+            // Alt solo, o F10. No hay más menú que ese, y Windows se quedaría esperando una letra suya.
+            WM_SYSCOMMAND if wp.0 as u32 & 0xFFF0 == SC_KEYMENU && lp.0 == 0 => return out,
             WM_DROPFILES => {}
             WM_ENTERSIZEMOVE => MODAL.set(true),
             WM_EXITSIZEMOVE => MODAL.set(false),
@@ -1318,19 +1533,58 @@ fn call(class: PCWSTR, ask: usize, only: HANDLE) -> Other {
         if matches!(unsafe { WaitForSingleObject(only, 50) }, WAIT_OBJECT_0 | WAIT_ABANDONED) {
             return Other::Gone;
         }
-        if let Ok(h) = unsafe { FindWindowW(class, None) } {
-            unsafe {
-                let _ = AllowSetForegroundWindow(win::pid(h));
-                let mut answer = 0;
-                let flags = SMTO_ABORTIFHUNG;
-                SendMessageTimeoutW(h, come(), WPARAM(ask), LPARAM(0), flags, 2000, Some(&mut answer));
-                if answer == 1 {
-                    return Other::Answered;
-                }
-            }
+        if let Ok(h) = unsafe { FindWindowW(class, None) }
+            && summon(h, ask)
+        {
+            return Other::Answered;
         }
     }
     Other::Stuck
+}
+
+/// Le pide a una ventana abierta que se ponga delante y, si `ask` no es cero, que haga algo:
+/// [`Input::Asked`]. Devuelve si ha contestado.
+pub fn summon(h: HWND, ask: usize) -> bool {
+    let mut answer = 0;
+    unsafe {
+        let _ = AllowSetForegroundWindow(win::pid(h));
+        SendMessageTimeoutW(h, come(), WPARAM(ask), LPARAM(0), SMTO_ABORTIFHUNG, 2000, Some(&mut answer));
+    }
+    answer == 1
+}
+
+/// Distingue lo que pasa [`hand`] de lo que pueda mandar cualquier otro programa.
+const FILES: usize = 0x5445_5353;
+/// Lo que pueden medir entre todos los nombres que se pasan, en letras.
+const MOST: usize = 1 << 20;
+
+/// Le pasa unos archivos a una ventana abierta que los admita, que se pone delante. Devuelve si los ha
+/// cogido.
+pub fn hand(h: HWND, files: &[PathBuf]) -> bool {
+    let all: Vec<u16> = files.iter().flat_map(|f| wide(&f.to_string_lossy())).collect();
+    let data = COPYDATASTRUCT { dwData: FILES, cbData: (all.len() * 2) as u32, lpData: all.as_ptr() as _ };
+    let mut answer = 0;
+    unsafe {
+        let _ = AllowSetForegroundWindow(win::pid(h));
+        let (flags, data) = (SMTO_ABORTIFHUNG, LPARAM(&raw const data as isize));
+        SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), data, flags, 2000, Some(&mut answer));
+    }
+    all.len() <= MOST && answer == 1
+}
+
+/// Lo que manda [`hand`]. Windows ya lo ha copiado en la memoria de este proceso.
+fn handed(lp: LPARAM) -> Option<Vec<PathBuf>> {
+    use std::os::windows::ffi::OsStringExt;
+    let data = unsafe { (lp.0 as *const COPYDATASTRUCT).as_ref() }.filter(|d| d.dwData == FILES && DROPS.get())?;
+    let long = data.cbData as usize / 2;
+    let mut all = vec![0u16; long];
+    if long > MOST || data.lpData.is_null() && long > 0 {
+        return None;
+    }
+    // Puede no estar alineado.
+    unsafe { std::ptr::copy_nonoverlapping(data.lpData as *const u8, all.as_mut_ptr() as *mut u8, long * 2) };
+    let names = all.split(|c| *c == 0).filter(|n| !n.is_empty());
+    Some(names.map(|n| std::ffi::OsString::from_wide(n).into()).collect())
 }
 
 /// Dónde abrirla: donde estaba, si sigue siendo una pantalla, o en el centro de la que
@@ -1424,8 +1678,9 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         };
         if let Some(d) = &desk {
             surface.host(d.board.clone(), FRONT_LAYER);
-            DragAcceptFiles(hwnd, true);
         }
+        DROPS.set(o.drops);
+        DragAcceptFiles(hwnd, o.drops);
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let mut window = Window {
             look: settings.look.clone(),
@@ -1451,7 +1706,9 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             held: None,
             dragging: false,
             grabbed: false,
+            middle: None,
             half: None,
+            caret: None,
             moved_at: None,
             // Se dibuja antes de enseñarla: así no aparece vacía.
             seen: true,

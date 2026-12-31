@@ -740,7 +740,7 @@ impl App {
                         true
                     }
                     0x16 => {
-                        let text = clipboard::paste(main);
+                        let text = clipboard::paste(main, clipboard::LINE);
                         h.query.extend(text.chars().filter(|c| !c.is_control()).take(200));
                         true
                     }

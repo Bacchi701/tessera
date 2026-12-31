@@ -5,7 +5,7 @@
 
 use crate::board::{self, Board, Picture, Place};
 use crate::glass::{Glass, Pane, Piece};
-use crate::letters::Letters;
+use crate::letters::{Letters, Setter};
 use crate::log;
 use crate::win::{self, wide};
 use std::cell::{Cell, RefCell};
@@ -73,8 +73,14 @@ impl Renderer {
         Ok(p)
     }
 
+    /// Quien coloca un texto en renglones con esa letra.
+    pub fn setter<'a>(&'a self, font: &'a Font, scale: f32) -> Setter<'a> {
+        self.letters.setter(font, scale)
+    }
+
     /// Vuelve a pintar unas zonas, en píxeles de la ventana. La imagen tiene de ella `area`.
     fn draw(&self, on: &mut Picture, area: Rect, ops: &[Op], scale: f32, zones: &[Rect]) {
+        self.letters.turn();
         let mut on = Paper { dots: on.pixels().as_chunks_mut().0, area };
         zones.iter().for_each(|z| paint(&mut on, ops, scale, *z, self));
     }
@@ -744,7 +750,7 @@ mod tests {
         s.rect(RectF::new(20.5, 6.0, 38.0, 36.0), 8.0, light.faded(0.2));
         s.ops.push(Op::Image { rect: RectF::new(27.0, 12.0, 24.0, 24.0), image: 7, alpha: 0.8 });
         s.rect(RectF::new(32.3, 39.5, 14.0, 3.0), 1.5, light);
-        let f = Font { family: "Segoe UI Variable Text".into(), size: 13.0, weight: 500 };
+        let f = Font::new("Segoe UI Variable Text", 13.0, 500);
         s.text(RectF::new(80.0, 14.0, 200.0, 20.0), "sáb 26 dic, 04:19 🙂", &f, light, Align::Right);
         let runs = vec![vec![(60.0, 40.0), (90.0, 6.0), (120.0, 44.0)], vec![(130.0, 20.0), (300.0, 24.5)]];
         s.ops.push(Op::Line { runs, width: 2.0, color: light, clip: RectF::new(70.0, 8.0, 200.0, 36.0) });

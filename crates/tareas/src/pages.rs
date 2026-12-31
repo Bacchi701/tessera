@@ -905,7 +905,9 @@ impl Tasks {
                 w.refresh();
             }
             (Do::Folder, _) => return Some(programs::open_as(programs::How::Folder, &r.path)),
-            (Do::CopyPath, _) => clipboard::copy(w.hwnd(), &r.path),
+            (Do::CopyPath, _) => {
+                clipboard::copy(w.hwnd(), &r.path);
+            }
             (Do::Efficiency(on), _) => return each(&|i| act::set_efficiency(i, on)),
             (Do::Priority(class), _) => return each(&|i| act::set_priority(i, class)),
             (Do::Affinity(mask), k) => {
@@ -1035,7 +1037,7 @@ impl Tasks {
                 return self.filter(cut, w);
             }
             VK_V if m.ctrl => {
-                let text = clipboard::paste(w.hwnd());
+                let text = clipboard::paste(w.hwnd(), clipboard::LINE);
                 return self.filter(|f| f.extend(text.chars().filter(|c| !c.is_control()).take(100)), w);
             }
             _ => return,
@@ -1142,9 +1144,9 @@ impl Program for Tasks {
             Input::Key(k, m) => self.key(k, m, w),
             Input::Text(t) if self.tab.sheet().is_some() => self.filter(|f| f.push_str(&t), w),
             Input::Text(_) => {}
-            // Son de las ventanas con tablero.
-            Input::Pointer(_) | Input::Release | Input::Wheel { .. } | Input::Dropped(_) => {}
-            Input::Front => {}
+            Input::Front(_) | Input::Middle(_) | Input::Beside(_) => {}
+            // Son de las ventanas que los piden.
+            Input::Pointer(_) | Input::Release | Input::Wheel { .. } | Input::Sideways { .. } | Input::Dropped(_) => {}
         }
     }
 

@@ -44,7 +44,7 @@ impl Target {
 pub fn start(target: Target, done: impl FnOnce(Target, End) + Send + 'static) {
     let body = move || {
         let args = target.args();
-        let (code, _) = programs::errand(&args.each_ref().map(|a| a.as_os_str()));
+        let (code, _) = programs::errand(&args.each_ref().map(|a| a.as_os_str()), &[]);
         let end = match code {
             Some(0) => End::Binned,
             Some(GONE) => End::Gone,

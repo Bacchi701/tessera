@@ -118,6 +118,12 @@ pub struct Track {
     began: f64,
 }
 
+impl Default for Track {
+    fn default() -> Self {
+        Self::new(0.0)
+    }
+}
+
 impl Track {
     pub fn new(v: f32) -> Self {
         Self { motion: Motion::still(v), began: 0.0 }

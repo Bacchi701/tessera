@@ -8,6 +8,7 @@ use crate::menu::Item;
 use crate::panels::{Look, glyph};
 use crate::treemap::{Cell, Item as Piece, TITLE, What};
 use crate::ui::{Align, Color, Font, Measure, Op, RectF, Scene, Scroll};
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// Lo que se puede pedir. Lo pulsable responde con [`Command::Pick`] y su posición en la lista que
@@ -69,6 +70,16 @@ pub fn row(cells: &[Cell], n: usize, top: Id) -> Row {
     let at = cells[n].from.map(|f| cells[f].item.what);
     let at = if let Some(What::Folder(id)) = at { id } else { top };
     Row { item: cells[n].item.clone(), at, note: String::new() }
+}
+
+/// Las filas de ahora, cada una en el sitio que tenía. Las que no estaban van detrás.
+pub fn in_place(was: &[Row], mut now: Vec<Row>) -> Vec<Row> {
+    let places: HashMap<_, _> = was.iter().enumerate().map(|(i, r)| ((r.at, &r.item.name), i)).collect();
+    now.sort_by_key(|r| match r.item.what {
+        What::Rest => usize::MAX,
+        _ => places.get(&(r.at, &r.item.name)).copied().unwrap_or(was.len()),
+    });
+    now
 }
 
 /// En qué caja está.
@@ -1085,6 +1096,22 @@ mod tests {
             assert_eq!(cell(&cells, 3, &later), Some(n));
             assert_eq!(cells.iter().enumerate().filter(|(m, _)| row(&cells, *m, 3).is(&r)).count(), 1);
         }
+    }
+
+    #[test]
+    fn las_filas_se_quedan_donde_estaban() {
+        let row = |name: &str, what, size| Row {
+            item: Piece { what, name: name.as_bytes().into(), size, files: 1 },
+            at: 3,
+            note: String::new(),
+        };
+        let (dir, file, rest) = (What::Folder(5), What::File(Kind::Other), What::Rest);
+        let was = [row("a", dir, 9), row("b", file, 5), row("c", file, 4), row("", rest, 1)];
+        let now = [row("d", file, 20), row("c", file, 12), row("a", dir, 11), row("e", file, 7), row("", rest, 9)];
+        let got = in_place(&was, now.to_vec());
+        // La que ya no está deja sitio, y las nuevas van detrás, de más a menos.
+        assert_eq!(got, [2, 1, 0, 3, 4].map(|i| now[i].clone()));
+        assert_eq!(in_place(&[], now.to_vec()), now);
     }
 
     #[test]
