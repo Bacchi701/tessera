@@ -384,7 +384,7 @@ impl App {
                 if !o.renderer.has_image(image) {
                     let icon = app.map(|a| self.picture(a));
                     let icon = icon.unwrap_or_else(|| icons::or_blank(h, &win::exe_path(win::hwnd(h)), side));
-                    o.renderer.add_image(image, &icon);
+                    o.renderer.add_image(image, icon);
                 }
                 image
             };

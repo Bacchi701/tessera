@@ -9,7 +9,7 @@ use std::time::Duration;
 use tessera_core::config::DEFAULT;
 
 /// Muy por debajo de los 80 MB que son la meta, para notar pronto si algo engorda.
-const RAM_MB: f64 = 16.0;
+const RAM_MB: f64 = 8.0;
 /// Lo que puede quedar de más, en MB, tras usar los paneles y cerrarlos.
 const LEFT_MB: f64 = 2.0;
 const CPU_PERCENT: f64 = 0.5;

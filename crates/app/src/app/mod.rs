@@ -409,7 +409,7 @@ impl App {
                 None,
             )
             .map_err(err)?;
-            let renderer = Renderer::new().map_err(|e| format!("No se pudo iniciar Direct2D: {}", e.message()))?;
+            let renderer = Renderer::new().map_err(|e| format!("No se pudieron cargar las letras: {}", e.message()))?;
             let (animator, animator_thread) = animator::spawn(id(main));
             let mut sampler = Sampler::default();
             sampler.audio.listen(main, WM_VOLUME);

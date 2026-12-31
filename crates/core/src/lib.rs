@@ -33,6 +33,7 @@ pub mod menu;
 pub mod notify;
 pub mod number;
 pub mod overview;
+pub mod paint;
 pub mod panels;
 pub mod photo;
 pub mod photo_view;

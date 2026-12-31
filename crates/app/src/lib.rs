@@ -26,6 +26,7 @@ pub mod icons;
 pub mod index;
 pub mod input;
 pub mod ipc;
+pub mod letters;
 pub mod log;
 pub mod music;
 pub mod notify;

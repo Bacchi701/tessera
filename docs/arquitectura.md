@@ -1,7 +1,7 @@
 # Arquitectura
 
 ```
-crates/core   Lógica pura: disposición, escritorios, configuración, widgets.
+crates/core   Lógica pura: disposición, escritorios, configuración, widgets y dibujo.
               Sin Windows y sin código unsafe. Se prueba en cualquier sistema.
 crates/app    Capa de Windows. Produce tessera.exe y tesserac.exe.
 crates/tareas El Administrador de tareas. Produce tessera-tareas.exe con las dos primeras.
@@ -102,16 +102,25 @@ uno dormido, de menos de 1 MB.
 - **Barra y paneles.** Solo se repinta y se entrega a Windows la zona que cambia. Una
   lista que se desplaza mueve lo que ya estaba pintado y pinta la franja que asoma.
   Cuando no se mueve nada no hay ningún temporizador de animación.
-- **Memoria.** La barra y los widgets se dibujan por CPU y solo cuando cambia el
-  resultado. Crear un dispositivo de GPU costaría decenas de MB para pintar unas
-  pocas veces por minuto. Cada panel carga lo suyo al abrirse y lo suelta entero al
-  cerrarse.
+- **Dibujo.** Todas las ventanas se pintan con el procesador, con código propio y solo cuando
+  cambia el resultado. Un dispositivo de GPU costaría decenas de MB para pintar unas pocas
+  veces por minuto. Direct2D sabe pintar sin ella, pero carga uno por programa: 3 MB y cuatro
+  hilos más, y al mover algo se llevaba ocho de cada diez partes del gasto.
+  - `core/paint.rs` pinta las cajas, los bordes, las curvas y las imágenes sobre la memoria de
+    la ventana. No tiene nada de Windows.
+  - `letters.rs` le pregunta a DirectWrite, que es quien coloca las letras en Windows, dónde va
+    cada una y qué tapa, y lo guarda. Volver a pintar un texto es poner manchas ya hechas.
+  - Tiene que verse como lo deja Direct2D, y las pruebas comparan los textos con él punto por
+    punto. Se aparta en tres cosas, a propósito: los bordes que caen entre dos puntos se tapan
+    con su parte exacta, las líneas se doblan y acaban en redondo, y los emojis salen a color
+    pero sin degradados, que piden cargarlo entero.
+- **Memoria.** Cada panel carga lo suyo al abrirse y lo suelta entero al cerrarse.
 - **Juegos.** Con una ventana a pantalla completa se detienen temporizadores,
   dibujo y animaciones, y se oculta la barra de ese monitor con su vidrio. También con la
   sesión bloqueada o la pantalla apagada. El ahorro de batería quita las animaciones.
 
 Los límites se comprueban en cada cambio: `crates/app/tests/consumo.rs` falla si el
-programa pasa de 16 MB o del 0,5 % de un núcleo en reposo, o si los paneles no devuelven
+programa pasa de 8 MB o del 0,5 % de un núcleo en reposo, o si los paneles no devuelven
 lo que ocuparon.
 
 ## Inicio
@@ -172,8 +181,9 @@ de Tessera solo con el reemplazo puesto.
   puede dejar el equipo sin responder. Finalizar un árbol de procesos enseña antes cuáles son.
 - **Ventana.** `frame.rs` es una ventana corriente con el marco de Windows, el dibujo de los
   paneles y el mismo vidrio. Entra en el mosaico como cualquier otra.
-- **Límites comprobados** (`crates/tareas/tests/consumo.rs`): 20 MB y 3 % de un núcleo con
-  cualquiera de las listas a la vista, 25 MB y 5 % con las gráficas, y 0,1 % sin verse.
+- **Límites comprobados** (`crates/tareas/tests/consumo.rs`): 12 MB con la lista de
+  procesos a la vista y 15 con las demás páginas; 3 % de un núcleo, 5 con las gráficas y 0,1 sin
+  verse.
 
 ## Visor de fotos
 
@@ -197,7 +207,7 @@ Es un programa aparte, con la misma ventana (`frame.rs`) que el Administrador de
 - **Con cuál se abren tus fotos** (`photos.rs`) lo eliges tú en la Configuración de Windows, que no
   deja que un programa lo cambie. Tessera solo se apunta en esa lista, en tu cuenta y sin permisos
   de administrador, y se borra de ella con `photos = false` o al dejar Windows como estaba.
-- **Límites comprobados** (`crates/fotos/tests/consumo.rs`): 16 MB y 0,1 % de un núcleo con una foto
+- **Límites comprobados** (`crates/fotos/tests/consumo.rs`): 8 MB y 0,1 % de un núcleo con una foto
   de 24 megapíxeles a la vista, y lo mismo minimizado.
 
 ## Mapa del disco
@@ -224,7 +234,7 @@ Papelera lo que se le pida.
 - **Lo que no se ofrece borrar**: lo de Windows, los programas, las carpetas de cada usuario y lo
   marcado como del sistema. Tampoco nada antes de haberlo leído todo, ni lo que tenga un nombre
   acabado en punto o en espacio: Windows se lo quita, y borraría otra cosa.
-- **Límites comprobados** (`crates/disco/tests/consumo.rs`): 24 MB y 0,1 % de un núcleo con la
+- **Límites comprobados** (`crates/disco/tests/consumo.rs`): 18 MB y 0,1 % de un núcleo con la
   carpeta de Windows entera ya leída, y lo mismo minimizado.
 
 ## Calculadora
@@ -244,7 +254,7 @@ Windows, y las que se escriben en el inicio de Tessera las hace el mismo código
   hasta donde se ve. Lo que pide el ratón se hace una vez por cuadro, aunque avise más veces.
 - **Comparada con otros programas**: las cuentas y las funciones, con `decimal` y `mpmath`, y los
   conversores, con `pint`, todos de Python.
-- **Límites comprobados** (`crates/calculadora/tests/consumo.rs`): 12 MB y 0,05 % de un núcleo
+- **Límites comprobados** (`crates/calculadora/tests/consumo.rs`): 6 MB y 0,05 % de un núcleo
   quieta, también con una gráfica a la vista, y lo mismo minimizada.
 
 ## En el lugar de las herramientas de Windows
@@ -350,6 +360,7 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
 | --- | --- |
 | Rust con Win32 directo | Sin runtime ni recolector de basura; el ejecutable es pequeño |
 | Interfaz dibujada por CPU | Pintarla con la GPU pide un dispositivo propio y decenas de MB; aquí se pinta pocas veces. El compositor de Windows solo se usa para el vidrio, que no lo necesita |
+| Biblioteca de dibujo propia | Direct2D por CPU gastaba varias veces más por cuadro y 3 MB en cada programa. Lo que hace falta son seis formas y poner letras |
 | Vigilar con el Programador de tareas | Ya está en marcha en todos los equipos. Un guardián propio era un proceso más a la vista para no hacer nada |
 | No inyectar código | Estabilidad con cada actualización de Windows y compatibilidad con los sistemas antitrampas. A cambio, no se puede modificar el Explorador por dentro |
 | Ocultar ventanas de otros escritorios | Desaparecen de la barra de tareas y no consumen dibujo. Exige la recuperación descrita arriba |

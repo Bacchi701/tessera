@@ -316,7 +316,7 @@ impl Tasks {
         }
         let Some(reader) = &self.reader else { return };
         for (path, p) in reader.pictures() {
-            w.renderer().add_image(image(&path), &p);
+            w.renderer().add_image(image(&path), p);
             w.refresh();
         }
         let news = match reader.take() {

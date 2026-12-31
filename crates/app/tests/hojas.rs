@@ -80,7 +80,7 @@ fn seen(what: &str, points: &[((f32, f32), Color)]) {
                 .zip(&now)
                 .map(|((p, c), n)| format!("{p:?} se ve {n:06x} y no {:06x}", screen(*c)))
                 .collect();
-            panic!("{what}: {bad:#?}");
+            panic!("{what}: {bad:#?}\n{}", on_screen());
         }
     }
 }

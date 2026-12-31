@@ -352,7 +352,7 @@ impl App {
                     if !renderer.has_image(image) {
                         let icon = app.map(|a| self.picture(a));
                         let icon = icon.unwrap_or_else(|| icons::or_blank(*h, &win::exe_path(w), side));
-                        renderer.add_image(image, &icon);
+                        renderer.add_image(image, icon);
                     }
                     cards.push(Card { title: win::title(w), image: Some(image), size, live });
                 }
@@ -564,11 +564,11 @@ impl App {
             let picture = s.picture.unwrap_or_else(|| icons::or_blank(owner, &win::exe_path(win::hwnd(owner)), max));
             let mut h = DefaultHasher::new();
             (picture.side, &picture.data).hash(&mut h);
-            let image = h.finish();
+            let (image, side) = (h.finish(), picture.side as f32 / scale);
             if !p.renderer.has_image(image) {
-                p.renderer.add_image(image, &picture);
+                p.renderer.add_image(image, picture);
             }
-            icons.push(Notice { key: s.key, name: s.name, image, side: picture.side as f32 / scale });
+            icons.push(Notice { key: s.key, name: s.name, image, side });
         }
         p.renderer.keep_images(|i| icons.iter().any(|n| n.image == i));
         // La lista puede haber cambiado debajo del puntero.

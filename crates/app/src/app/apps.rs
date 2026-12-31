@@ -203,7 +203,7 @@ impl App {
     fn load_images(&mut self) {
         for a in &self.apps {
             if !self.renderer.has_image(a.image) {
-                self.renderer.add_image(a.image, &self.picture(a));
+                self.renderer.add_image(a.image, self.picture(a));
             }
         }
         // El icono de lo que se cerró hace falta hasta que termina de irse.
