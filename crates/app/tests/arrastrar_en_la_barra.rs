@@ -4,13 +4,14 @@
 mod comun;
 
 use comun::*;
+use serde_json::Value;
 use tessera_app::win::hwnd;
 use tessera_core::config::DEFAULT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// Uno de los de la prueba, por lo que tiene de propio su identificador.
-const NAMES: [&str; 4] = ["explorer", "charmap", "msinfo32", "regedit"];
+/// Los que cuentan, por lo que tiene de propio su identificador. El último es la prueba, que no está anclada.
+const NAMES: [&str; 5] = ["explorer", "charmap", "msinfo32", "regedit", "arrastrar"];
 
 #[test]
 fn cambiar_programas_de_sitio() {
@@ -24,21 +25,21 @@ fn cambiar_programas_de_sitio() {
     until("mosaico", || settled(&t, azul));
     let named = |key: &str| {
         let key = key.to_lowercase();
-        NAMES.into_iter().find(|n| key.contains(n)).unwrap_or("otro").to_string()
+        NAMES.into_iter().find(|n| key.contains(n)).unwrap_or_default().to_string()
     };
-    // Los programas de la barra, y los anclados tal como están guardados.
-    let order = || -> String {
-        let all =
-            state()["apps"].as_array().unwrap().iter().map(|a| named(a["key"].as_str().unwrap())).collect::<Vec<_>>();
-        all.join(" ")
-    };
+    // Puede haber abierto alguno más, de la máquina.
+    let all =
+        |v: Value| v["apps"].as_array().unwrap().iter().map(|a| named(a["key"].as_str().unwrap())).collect::<Vec<_>>();
+    let seen = |v: Value| all(v).into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" ");
+    let order = || seen(state());
+    // Los anclados, tal como están guardados.
     let kept = || -> String {
         let all = std::fs::read_to_string(t.dir.join("anclados.json")).unwrap();
         let all: Vec<String> = serde_json::from_str(&all).unwrap();
         all.iter().map(|k| named(k)).collect::<Vec<_>>().join(" ")
     };
     let spot = |name: &str| {
-        let i = order().split(' ').position(|n| n == name).unwrap();
+        let i = all(state()).iter().position(|n| n == name).unwrap();
         t.button(&format!("App({i})")).unwrap()
     };
     let still = || {
@@ -56,7 +57,7 @@ fn cambiar_programas_de_sitio() {
         wait(60);
     };
     let bar = state()["surfaces"][0]["window"].as_i64().unwrap() as isize;
-    until("todos en la barra", || order() == "explorer charmap msinfo32 regedit otro");
+    until("todos en la barra", || order() == "explorer charmap msinfo32 regedit arrastrar");
     still();
     let before = kept();
     let first = spot("explorer");
@@ -64,7 +65,7 @@ fn cambiar_programas_de_sitio() {
 
     // Por el camino los demás le hacen sitio, y él va con el ratón.
     carry("regedit", "charmap");
-    assert_eq!(order(), "explorer regedit charmap msinfo32 otro");
+    assert_eq!(order(), "explorer regedit charmap msinfo32 arrastrar");
     assert_eq!(kept(), before, "hasta que se suelte no se guarda");
     wait(700);
     capture("a-cogido");
@@ -86,34 +87,38 @@ fn cambiar_programas_de_sitio() {
     let (busy, shown) = (front(), minimized(azul));
     press(MOUSEEVENTF_LEFTUP);
     until("guardado", || kept() == "explorer regedit charmap msinfo32");
-    assert_eq!(order(), "explorer regedit charmap msinfo32 otro");
+    assert_eq!(order(), "explorer regedit charmap msinfo32 arrastrar");
     wait(1000);
     assert_eq!((front(), minimized(azul)), (busy, shown), "soltarlo no es un clic");
-    let program = |i: usize| state()["apps"][i]["windows"].as_array().unwrap().len();
-    assert_eq!(program(1), 0, "no se ha abierto");
+    let program = |name: &str| {
+        let v = state();
+        let i = all(v.clone()).iter().position(|n| n == name).unwrap();
+        v["apps"][i]["windows"].as_array().unwrap().len()
+    };
+    assert_eq!(program("regedit"), 0, "no se ha abierto");
     assert_eq!(spot("regedit").x - first.x, step, "cada uno, en su casilla");
 
     // El del final, delante del todo. Aunque el ratón se pase de largo.
     let (from, y) = (spot("msinfo32").center(), first.center().1);
     drag(from, (first.x - 3 * step, y));
     until("el primero", || kept() == "msinfo32 explorer regedit charmap");
-    assert_eq!(order(), "msinfo32 explorer regedit charmap otro");
+    assert_eq!(order(), "msinfo32 explorer regedit charmap arrastrar");
     still();
     assert_eq!(spot("msinfo32"), first);
 
     // Uno que solo está abierto también se mueve, y se queda ahí aunque cambien las ventanas.
-    drag(spot("otro").center(), spot("explorer").center());
-    until("entre los anclados", || order() == "msinfo32 otro explorer regedit charmap");
+    drag(spot("arrastrar").center(), spot("explorer").center());
+    until("entre los anclados", || order() == "msinfo32 arrastrar explorer regedit charmap");
     assert_eq!(kept(), "msinfo32 explorer regedit charmap");
     let roja = open("roja", Shape { color: 0x4060D0, ..NORMAL });
-    until("otra ventana suya", || program(1) == 2 && settled(&t, roja));
-    assert_eq!(order(), "msinfo32 otro explorer regedit charmap");
+    until("otra ventana suya", || program("arrastrar") == 2 && settled(&t, roja));
+    assert_eq!(order(), "msinfo32 arrastrar explorer regedit charmap");
     close(roja);
-    until("una menos", || program(1) == 1 && front() == azul);
+    until("una menos", || program("arrastrar") == 1 && front() == azul);
 
     // Un clic sigue siendo un clic, con el pulso que sea; soltar fuera, no.
     still();
-    let (x, y) = spot("otro").center();
+    let (x, y) = spot("arrastrar").center();
     drag((x, y), (x + 2, y - 3));
     until("minimizada", || minimized(azul));
     click(x, y);
@@ -124,13 +129,13 @@ fn cambiar_programas_de_sitio() {
 
     // Si Windows le quita el ratón a medias, todo queda como estaba.
     carry("charmap", "msinfo32");
-    assert_eq!(order(), "charmap msinfo32 otro explorer regedit");
+    assert_eq!(order(), "charmap msinfo32 arrastrar explorer regedit");
     let _ = unsafe { PostMessageW(Some(hwnd(bar)), WM_CANCELMODE, Default::default(), Default::default()) };
-    until("como estaba", || order() == "msinfo32 otro explorer regedit charmap");
+    until("como estaba", || order() == "msinfo32 arrastrar explorer regedit charmap");
     press(MOUSEEVENTF_LEFTUP);
     wait(1000);
     assert_eq!(kept(), "msinfo32 explorer regedit charmap");
-    assert_eq!((program(0), front()), (0, azul), "ni cuenta como clic");
+    assert_eq!((program("charmap"), front()), (0, azul), "ni cuenta como clic");
     still();
 
     // Con uno cogido, la barra que se esconde sola no se va.
@@ -141,9 +146,7 @@ fn cambiar_programas_de_sitio() {
     drop(t);
     let t = Tessera::start_after(&config, "anclados.json", &saved);
     let state = || t.ask("query state");
-    let keys =
-        || state()["apps"].as_array().unwrap().iter().map(|a| named(a["key"].as_str().unwrap())).collect::<Vec<_>>();
-    until("el mismo orden que al salir", || keys() == ["msinfo32", "explorer", "regedit", "charmap"]);
+    until("el mismo orden que al salir", || seen(state()) == "msinfo32 explorer regedit charmap");
     let bar = state()["surfaces"][0]["window"].as_i64().unwrap() as isize;
     until("a la vista", || visible(bar) && t.button("App(3)").is_some());
     let (a, b) = (t.button("App(1)").unwrap().center(), t.button("App(0)").unwrap().center());
@@ -156,7 +159,7 @@ fn cambiar_programas_de_sitio() {
     assert!(visible(bar), "se ha ido con uno en la mano");
     press(MOUSEEVENTF_LEFTUP);
     until("se esconde", || !visible(bar));
-    assert_eq!(keys(), ["explorer", "msinfo32", "regedit", "charmap"]);
+    assert_eq!(seen(state()), "explorer msinfo32 regedit charmap");
 }
 
 fn minimized(h: isize) -> bool {
