@@ -3,6 +3,7 @@
 //! sigue a la velocidad de la vista.
 
 use crate::anim::{Track, steps};
+use crate::rank::merge;
 use crate::ui::{AppCell, Data, WsCell};
 
 /// Un programa de la barra según el modelo.
@@ -51,11 +52,17 @@ struct AppTrack {
     calls: u32,
     /// Cuándo empezó a dar botes.
     hop: Option<f64>,
+    /// Lo que le falta para llegar a su casilla, en casillas.
+    slide: Track,
+    /// Se lleva con el ratón, o se acaba de soltar.
+    held: Track,
+    /// Por qué casilla iba la última vez que se dibujó.
+    place: f32,
 }
 
 impl AppTrack {
     fn moves(&self, now: f64) -> bool {
-        [self.shown, self.open, self.active, self.call].iter().any(|t| t.moves(now))
+        [self.shown, self.open, self.active, self.call, self.slide, self.held].iter().any(|t| t.moves(now))
             || self.hop.is_some_and(|since| hop((now - since) as f32).is_some())
     }
 }
@@ -73,6 +80,8 @@ pub struct Live {
     spaces: Vec<WsTrack>,
     at: Option<Track>,
     dot: Track,
+    /// El que se lleva con el ratón y por qué casilla va.
+    carried: Option<(u64, f32)>,
     /// La primera vez se dibuja todo en su sitio, sin animar nada.
     started: bool,
     busy: bool,
@@ -83,16 +92,13 @@ fn on(yes: bool) -> f32 {
     f32::from(u8::from(yes))
 }
 
-/// Une la lista nueva con lo que se está yendo, que sigue al lado de quien tenía
-/// delante.
-fn merge<T: Copy>(old: &[T], mut new: Vec<T>, same: impl Fn(&T, &T) -> bool) -> Vec<T> {
-    for (i, gone) in old.iter().enumerate() {
-        if !new.iter().any(|n| same(n, gone)) {
-            let before = old[..i].iter().rev().find_map(|p| new.iter().position(|n| same(n, p)));
-            new.insert(before.map_or(0, |b| b + 1), *gone);
-        }
-    }
-    new
+/// En qué casilla empieza el hueco de cada uno. Las de los que aparecen o se van no están enteras.
+fn slots(apps: &[AppTrack], now: f64) -> impl Iterator<Item = f32> {
+    apps.iter().scan(0.0, move |next, a| {
+        let at = *next;
+        *next += a.shown.at(now).clamp(0.0, 1.0);
+        Some(at)
+    })
 }
 
 impl Live {
@@ -113,6 +119,9 @@ impl Live {
                 call: Track::new(0.0),
                 calls: 0,
                 hop: None,
+                slide: Track::new(0.0),
+                held: Track::new(0.0),
+                place: 0.0,
             };
             let mut t = known.unwrap_or(new);
             t.index = Some(i);
@@ -132,7 +141,19 @@ impl Live {
             t.shown.go(0.0, now, seconds);
             t.open.go(0.0, now, quick);
         }
+        // Quien ha cambiado de casilla sale de donde estaba.
+        let old: Vec<(u64, f32)> = self.apps.iter().map(|a| a.image).zip(slots(&self.apps, now)).collect();
+        let new: Vec<f32> = slots(&list, now).collect();
+        for (t, new) in list.iter_mut().zip(new) {
+            let before = old.iter().find(|o| o.0 == t.image).map_or(new, |o| o.1);
+            if (before - new).abs() > 1e-3 {
+                t.slide.jump(before - new, now, seconds);
+            }
+        }
         self.apps = list;
+        if self.carried.is_some_and(|(image, _)| !apps.iter().any(|a| a.image == image)) {
+            self.release(now, seconds);
+        }
 
         let fresh = spaces.iter().map(|s| {
             let known = self.spaces.iter().find(|o| o.index == s.index).copied();
@@ -168,6 +189,30 @@ impl Live {
         self.apps.iter().any(|a| a.image == image)
     }
 
+    /// Se lleva un programa con el ratón, y va por esa casilla.
+    pub fn carry(&mut self, image: u64, at: f32, now: f64, seconds: f32) {
+        self.carried = Some((image, at));
+        self.apps.iter_mut().filter(|a| a.image == image).for_each(|a| a.held.go(1.0, now, seconds));
+        self.busy = true;
+    }
+
+    /// Se suelta el que se llevaba, y va a su casilla.
+    pub fn release(&mut self, now: f64, seconds: f32) {
+        let Some((image, at)) = self.carried.take() else { return };
+        let slots: Vec<f32> = slots(&self.apps, now).collect();
+        if let Some((a, slot)) = self.apps.iter_mut().zip(slots).find(|(a, _)| a.image == image) {
+            a.slide = Track::new(0.0);
+            a.slide.jump(at - slot, now, seconds);
+            a.held.go(0.0, now, seconds);
+        }
+        self.busy = true;
+    }
+
+    /// Por qué casilla iba un programa la última vez que se dibujó.
+    pub fn place(&self, image: u64) -> Option<f32> {
+        self.apps.iter().find(|a| a.image == image).map(|a| a.place)
+    }
+
     /// Queda algún cuadro por dibujar.
     pub fn busy(&self) -> bool {
         self.busy
@@ -186,14 +231,22 @@ impl Live {
         self.apps.retain(|a| a.index.is_some() || a.shown.moves(now));
         self.spaces.retain(|s| !s.leaving || s.shown.moves(now));
         d.apps.clear();
-        d.apps.extend(self.apps.iter().map(|a| AppCell {
-            image: a.image,
-            index: a.index,
-            shown: seen(&a.shown),
-            open: steps(a.open.at(now)),
-            active: steps(a.active.at(now)),
-            call: steps(a.call.at(now)),
-            lift: a.hop.and_then(|since| hop((now - since) as f32)).unwrap_or(0.0),
+        let slots: Vec<f32> = slots(&self.apps, now).collect();
+        d.apps.extend(self.apps.iter_mut().zip(slots).map(|(a, slot)| {
+            let carried = self.carried.filter(|c| c.0 == a.image).map(|c| c.1 - slot);
+            let slide = carried.unwrap_or_else(|| a.slide.at(now));
+            a.place = slot + slide;
+            AppCell {
+                image: a.image,
+                index: a.index,
+                shown: seen(&a.shown),
+                open: steps(a.open.at(now)),
+                active: steps(a.active.at(now)),
+                call: steps(a.call.at(now)),
+                lift: a.hop.and_then(|since| hop((now - since) as f32)).unwrap_or(0.0),
+                slide,
+                held: steps(a.held.at(now)),
+            }
         }));
         d.workspaces.clear();
         d.workspaces.extend(self.spaces.iter().map(|s| WsCell {
@@ -287,6 +340,88 @@ mod tests {
         l.follow(&call(1), &[], 6.0, 0.0);
         assert!(!l.moves(6.0));
         assert_eq!(look(&mut l, 6.1).apps[1].call, 1.0);
+    }
+
+    /// Dónde se ve cada uno, en casillas desde la primera.
+    fn places(d: &Data) -> Vec<(u64, f32)> {
+        let mut before = 0.0;
+        let one = |a: &AppCell| {
+            let at = before + a.slide;
+            before += a.shown;
+            (a.image, (at * 1000.0).round() / 1000.0)
+        };
+        d.apps.iter().map(one).collect()
+    }
+
+    #[test]
+    fn al_cambiar_de_orden_cada_uno_se_desliza_a_su_sitio() {
+        let mut l = Live::default();
+        let order = |all: &[u64]| all.iter().map(|i| app(*i, 1)).collect::<Vec<_>>();
+        l.follow(&order(&[1, 2, 3]), &[], 0.0, 0.2);
+        l.follow(&order(&[3, 1, 2]), &[], 1.0, 0.2);
+        assert_eq!(places(&look(&mut l, 1.0)), [(3, 2.0), (1, 0.0), (2, 1.0)], "salen de donde estaban");
+        assert!(l.busy());
+        let half = look(&mut l, 1.05);
+        assert!(half.apps[0].slide > 0.0 && half.apps[0].slide < 2.0 && half.apps[1].slide < 0.0, "{:?}", half.apps);
+        // Si cambian de idea a medio camino, siguen desde donde van.
+        l.follow(&order(&[1, 2, 3]), &[], 1.05, 0.2);
+        let mut again = places(&look(&mut l, 1.05));
+        again.sort_by_key(|a| (a.0 + 1) % 4);
+        assert_eq!(again, places(&half));
+        assert_eq!(places(&look(&mut l, 1.3)), [(1, 0.0), (2, 1.0), (3, 2.0)]);
+        assert!(!l.busy(), "en reposo no pide más cuadros");
+        // Sin animaciones, de golpe.
+        l.follow(&order(&[2, 1, 3]), &[], 2.0, 0.0);
+        assert_eq!(places(&look(&mut l, 2.0)), [(2, 0.0), (1, 1.0), (3, 2.0)]);
+        assert!(!l.busy());
+    }
+
+    #[test]
+    fn que_entre_o_salga_uno_no_desliza_a_nadie() {
+        let mut l = Live::default();
+        l.follow(&[app(1, 1), app(3, 1)], &[], 0.0, 0.2);
+        l.follow(&[app(1, 1), app(2, 1), app(3, 1)], &[], 1.0, 0.2);
+        assert!(look(&mut l, 1.05).apps.iter().all(|a| a.slide == 0.0));
+        l.follow(&[app(3, 1)], &[], 1.05, 0.2);
+        assert!(look(&mut l, 1.1).apps.iter().all(|a| a.slide == 0.0));
+    }
+
+    #[test]
+    fn el_que_se_lleva_sigue_al_raton_y_al_soltarlo_va_a_su_sitio() {
+        let mut l = Live::default();
+        let order = |all: &[u64]| all.iter().map(|i| app(*i, 1)).collect::<Vec<_>>();
+        l.follow(&order(&[1, 2, 3]), &[], 0.0, 0.2);
+        look(&mut l, 0.0);
+        assert_eq!((l.place(3), l.place(9)), (Some(2.0), None));
+        l.carry(3, 1.6, 1.0, 0.2);
+        assert!(l.busy(), "hay que dibujarlo");
+        assert_eq!(l.place(3), Some(2.0), "donde se dibujó la última vez");
+        let d = look(&mut l, 1.0);
+        assert_eq!((places(&d)[2], l.place(3)), ((3, 1.6), Some(1.6)));
+        // Se levanta un poco. Después, con el ratón quieto, no pide más cuadros.
+        assert_eq!(look(&mut l, 1.3).apps.iter().map(|a| a.held).collect::<Vec<_>>(), [0.0, 0.0, 1.0]);
+        assert!(!l.busy());
+        // Los demás le hacen sitio y él sigue donde está el ratón.
+        l.carry(3, 1.2, 2.0, 0.2);
+        l.follow(&order(&[1, 3, 2]), &[], 2.0, 0.2);
+        let d = look(&mut l, 2.05);
+        assert_eq!(places(&d)[1], (3, 1.2));
+        assert!(d.apps[2].slide < 0.0, "{:?}", d.apps);
+        // Al soltarlo sale de ahí y acaba en su casilla.
+        l.release(2.4, 0.2);
+        assert_eq!(places(&look(&mut l, 2.4))[1], (3, 1.2));
+        let d = look(&mut l, 2.45);
+        assert!(d.apps[1].slide > 0.0 && d.apps[1].slide < 0.2 && l.busy(), "{:?}", d.apps);
+        let d = look(&mut l, 2.7);
+        assert_eq!((places(&d)[1], d.apps[1].held), ((3, 1.0), 0.0));
+        assert!(!l.busy());
+        l.release(3.0, 0.2);
+        assert!(!l.busy(), "no llevaba ninguno");
+        // Si se cierra mientras se lleva, se va como cualquier otro.
+        l.carry(3, 0.5, 4.0, 0.2);
+        l.follow(&order(&[1, 2]), &[], 4.0, 0.2);
+        assert_eq!(look(&mut l, 4.3).apps.len(), 2);
+        assert!(!l.busy());
     }
 
     #[test]

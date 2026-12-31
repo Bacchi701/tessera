@@ -1,0 +1,27 @@
+name: Sonda
+on:
+  push:
+    branches: [claude/sonda-a]
+permissions:
+  contents: read
+concurrency:
+  group: sonda-a
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+jobs:
+  sonda:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; cargo build --locked --release
+          set +e; export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; echo '== pruebas'; cargo test --locked --release -p tessera-app --test arrastrar_en_la_barra -- --nocapture; cargo test --locked --release -p tessera-app --test arrastrar_en_la_barra -- --nocapture; for x in barra menus idas paneles previas abrir; do cargo test --locked --release -p tessera-app --test $x -- --nocapture > $x.txt 2>&1; echo "$x $?"; grep -a -E 'panicked|^test result|assert' -A3 $x.txt; done; echo '== fin'

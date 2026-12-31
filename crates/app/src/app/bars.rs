@@ -153,6 +153,7 @@ impl App {
     }
 
     pub(super) fn clear_surfaces(&mut self) {
+        self.cancel_carry();
         for p in self.placed.drain(..) {
             if p.appbar {
                 let mut d = appbar(p.surface.hwnd);
@@ -280,10 +281,11 @@ impl App {
         let (x, y) = win::pointer();
         let (now, seconds) = (self.now(), if self.pace() > 0.0 { TUCK } else { 0.0 });
         let busy = [self.panel_on(), self.menu_on(), self.preview_on()];
+        let carrying = self.carrying();
         let mut used = false;
         for p in &mut self.placed {
             let Some(t) = p.tuck.as_mut().filter(|t| t.out.goal() > 0.0) else { continue };
-            if p.bar.contains(x, y) || busy.contains(&Some(p.surface.monitor)) {
+            if p.bar.contains(x, y) || busy.contains(&Some(p.surface.monitor)) || carrying == Some(id(p.surface.hwnd)) {
                 used = true;
             } else {
                 t.out.go(0.0, now, seconds);

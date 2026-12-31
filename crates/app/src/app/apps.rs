@@ -11,10 +11,11 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tessera_core::live::AppInfo;
+use tessera_core::rank;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const PINS: &str = "anclados.json";
+pub(super) const PINS: &str = "anclados.json";
 /// Lo que tiene que pasar sin avisar para que el siguiente aviso sea otro distinto.
 const QUIET: Duration = Duration::from_secs(3);
 /// Lo que distingue una ruta de un identificador.
@@ -62,7 +63,10 @@ impl App {
         // Lo que se ancló por su ruta pasa a ser el programa de la lista al que pertenece.
         for p in self.pins.iter_mut().flatten().filter(|p| p.contains(PATH)) {
             if let Some(i) = self.index.owner("", p) {
-                *p = self.index.apps[i].id.clone();
+                let (old, id) = (p.to_lowercase(), &self.index.apps[i].id);
+                *p = id.clone();
+                // En la barra no cambia de sitio.
+                self.apps.iter_mut().filter(|a| a.key == old).for_each(|a| a.key = id.to_lowercase());
             }
         }
         if self.index.apps.len() != old.apps.len() {
@@ -152,20 +156,16 @@ impl App {
             };
             Entry { name, launch, image: image_id(&key), windows: vec![], key }
         };
-        let mut list: Vec<Entry> = vec![];
-        for p in self.pins.iter().flatten() {
-            let key = p.to_lowercase();
-            if (self.index.by_id(&key).is_some() || key.contains(PATH)) && !list.iter().any(|e| e.key == key) {
-                list.push(entry(&self.index, key));
+        let mut pinned: Vec<String> = vec![];
+        for key in self.pins.iter().flatten().map(|p| p.to_lowercase()) {
+            if (self.index.by_id(&key).is_some() || key.contains(PATH)) && !pinned.contains(&key) {
+                pinned.push(key);
             }
         }
-        let pinned = list.len();
-        // Las demás conservan el orden en que aparecieron.
-        for old in &self.apps {
-            if !list.iter().any(|e| e.key == old.key) {
-                list.push(entry(&self.index, old.key.clone()));
-            }
-        }
+        // Los demás siguen donde estaban, que puede ser entre los anclados, y los nuevos van al final.
+        let old: Vec<String> = self.apps.iter().map(|a| a.key.clone()).collect();
+        let keys = rank::merge(&old, pinned.clone(), |a, b| a == b);
+        let mut list: Vec<Entry> = keys.into_iter().map(|key| entry(&self.index, key)).collect();
         for h in shown {
             let Some(o) = self.owner(h) else { continue };
             let (key, path) = (o.key.clone(), o.path.clone());
@@ -182,12 +182,9 @@ impl App {
                 e.name = win::title(win::hwnd(h));
             }
         }
-        let mut i = 0;
-        list.retain(|e| {
-            i += 1;
-            i <= pinned || !e.windows.is_empty()
-        });
+        list.retain(|e| !e.windows.is_empty() || pinned.contains(&e.key));
         self.apps = list;
+        self.check_carry();
         self.load_images();
         self.show_preview();
     }
@@ -310,8 +307,9 @@ impl App {
         if pins.len() == before {
             pins.push(key.into());
         }
-        self.report(paths::save(PINS, &pins));
         self.pins = Some(pins);
+        self.order_pins();
+        self.report(paths::save(PINS, self.pins.as_ref().unwrap_or(&vec![])));
         self.refresh_apps();
         self.paint();
     }
