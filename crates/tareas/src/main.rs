@@ -51,13 +51,14 @@ fn main() {
         memory: "tareas.json",
         ask: if args.iter().any(|a| a == "--inicio") { pages::STARTUP } else { 0 },
         board: false,
+        live: false,
         many: false,
     };
     let code = frame::run(options, |waker, kept| Box::new(pages::Tasks::new(waker, kept)));
     if code == frame::STUCK {
         // El que hay abierto no contesta: que al menos salga uno. Quien lo pidió ya no tiene
         // que hacer nada.
-        let done = programs::open_windows(&programs::task_manager());
+        let done = programs::open_windows(&programs::TASKS.original());
         std::process::exit(done.is_err() as i32);
     }
     std::process::exit(code);

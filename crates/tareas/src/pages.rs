@@ -928,7 +928,7 @@ impl Tasks {
     }
 
     fn windows_own(&mut self, w: &mut Window) {
-        if let Err(e) = programs::open_windows(&programs::task_manager()) {
+        if let Err(e) = programs::open_windows(&programs::TASKS.original()) {
             self.say(e);
             w.refresh();
         }

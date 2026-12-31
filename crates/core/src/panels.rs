@@ -3,6 +3,7 @@
 //! inicio está en [`crate::start`].
 
 use crate::command::{Command, Media};
+use crate::dates::days_in;
 use crate::template::Time;
 use crate::ui::{Align, Color, Font, Measure, Op, RectF, Scene};
 
@@ -70,6 +71,7 @@ pub fn symbol(name: &str) -> Option<char> {
         "minus" => '\u{E738}',
         "more" => '\u{E712}',
         "turn" => '\u{E7AD}',
+        "swap" => '\u{E8CB}',
         "full" => '\u{E740}',
         "restore" => '\u{E73F}',
         "print" => '\u{E749}',
@@ -112,6 +114,11 @@ pub fn symbol(name: &str) -> Option<char> {
         "chip" => '\u{E950}',
         "speed" => '\u{EC4A}',
         "tree" => '\u{F003}',
+        "zoomin" => '\u{E8A3}',
+        "zoomout" => '\u{E71F}',
+        "fit" => '\u{E9A6}',
+        "home" => '\u{E80F}',
+        "enter" => '\u{E751}',
         _ => return None,
     })
 }
@@ -285,16 +292,8 @@ fn calendar(s: &mut Scene, r: RectF, v: &Controls, k: &Look) {
 
 /// Columna del día 1 (lunes = 0) y número de días.
 fn month(t: &Time) -> (u32, u32) {
-    let y = t.year as u32;
-    let leap = y.is_multiple_of(4) && !y.is_multiple_of(100) || y.is_multiple_of(400);
-    let days = match t.month {
-        2 if leap => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
     let monday = (t.weekday as i32 + 6) % 7;
-    ((monday - (t.day as i32 - 1)).rem_euclid(7) as u32, days)
+    ((monday - (t.day as i32 - 1)).rem_euclid(7) as u32, days_in(t.year.into(), t.month.into()))
 }
 
 /// Ventana en el cambio con Alt+Tab. `size` es el de la ventana real.

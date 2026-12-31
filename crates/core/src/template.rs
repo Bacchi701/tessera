@@ -267,7 +267,7 @@ const MONTHS: [[&str; 12]; 2] = [
     ],
 ];
 
-fn strftime(f: &str, t: &Time, spanish: bool) -> String {
+pub(crate) fn strftime(f: &str, t: &Time, spanish: bool) -> String {
     let lang = spanish as usize;
     let day = DAYS[lang][t.weekday as usize % 7];
     let month = MONTHS[lang][(t.month.max(1) as usize - 1) % 12];

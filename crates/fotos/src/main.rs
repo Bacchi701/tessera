@@ -54,6 +54,7 @@ fn main() {
         memory: "fotos.json",
         ask: 0,
         board: true,
+        live: true,
         many: true,
     };
     std::process::exit(frame::run(options, |waker, _| Box::new(viewer::Viewer::new(reader, first, waker))));

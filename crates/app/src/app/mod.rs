@@ -14,6 +14,7 @@ use crate::glass::Style;
 use crate::glazier::{Glazier, NoGlass};
 use crate::index::Index;
 use crate::input::{self, Keys, Shortcut, TILED};
+use crate::programs::Own;
 use crate::recovery::{self, Mark};
 use crate::sample::{self, Sampler};
 use crate::stage::Stage;
@@ -26,6 +27,7 @@ use menu::{About, At};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::Weak;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -102,6 +104,9 @@ const T_PREVIEW: usize = 17;
 const T_GLASS: usize = 18;
 const T_FRONT: usize = 19;
 const T_FILES: usize = 20;
+
+/// La calculadora de Tessera. Se usa encima de otra cosa: colocarla con las demás les quitaría sitio.
+const CALCULATOR: &str = "TesseraCalculadora";
 
 /// Lo que se da a un programa ocupado para enseñar u ocultar su ventana.
 const TURN: Duration = Duration::from_secs(5);
@@ -240,7 +245,7 @@ fn take_over(only: HANDLE) -> bool {
 }
 
 fn fatal(text: &str) {
-    unsafe { MessageBoxW(None, PCWSTR(wide(text).as_ptr()), w!("Tessera"), MB_ICONERROR | MB_OK) };
+    win::say(text, MB_ICONERROR | MB_OK);
 }
 
 struct App {
@@ -714,6 +719,7 @@ impl App {
                 self.activity_changed();
             }
             Event::Message(h, msg, wp, lp) if h == self.main => self.on_main(msg, wp, lp),
+            Event::Message(h, WM_CAPTURECHANGED, ..) if win::has_mouse(h) => {}
             Event::Message(h, WM_MOUSEMOVE | WM_LBUTTONDOWN, ..) if self.touch_edge(h) => {}
             Event::Message(h, msg @ (WM_MOUSEMOVE | WM_MOUSELEAVE), wp, lp) => {
                 let at = (msg == WM_MOUSEMOVE).then_some((lp as i16 as i32, (lp >> 16) as i16 as i32));
@@ -1136,11 +1142,12 @@ impl App {
             }
             Kind::Skip => return false,
         };
-        let v = rules::evaluate(&self.settings.rules, &win::exe(w), &win::class(w), &win::title(w));
+        let class = win::class(w);
+        let v = rules::evaluate(&self.settings.rules, &win::exe(w), &class, &win::title(w));
         if v.ignore {
             return false;
         }
-        let float = v.float.unwrap_or(float) || win::is_fullscreen(w);
+        let float = v.float.unwrap_or(float || class == CALCULATOR) || win::is_fullscreen(w);
         self.wm.add(h, Some(win::monitor_of(w)), float, v.workspace);
         if !float {
             let fixed = kind == Kind::Fixed;
@@ -1752,13 +1759,17 @@ impl App {
     /// Abre algo elegido en la barra, el inicio o un menú: con el programa de Tessera que
     /// ocupa su lugar, si lo hay.
     fn open(&self, how: programs::How, target: &str) -> Result<(), String> {
-        let exe = self.index.exe_of(target);
-        let own = programs::stand_in(exe).filter(|_| how == programs::How::Normal && self.settings.tools.task_manager);
-        match own {
-            Some(own) => programs::open_own(own, &[], exe.into()),
+        match self.stand_in(target).filter(|_| how == programs::How::Normal) {
+            Some((own, original)) => programs::open_own(own, &[], original.into()),
             None => programs::open_as(how, target)?,
         }
         Ok(())
+    }
+
+    /// El de Tessera que se abre en vez de ese, y a cuál de Windows reemplaza.
+    fn stand_in<'a>(&'a self, target: &'a str) -> Option<(PathBuf, &'a str)> {
+        let own = |t| Some((Own::instead_of(t).filter(|o| (o.enabled)(&self.settings.tools))?.path()?, t));
+        own(target).or_else(|| own(self.index.exe_of(target)))
     }
 
     fn run_command(&mut self, cmd: &Command) {
@@ -1921,14 +1932,16 @@ impl App {
     /// ninguna, para no añadir ni un microsegundo a sus pulsaciones.
     fn watch_keys(&mut self) {
         let k = &self.settings.keyboard;
-        let tasks = self.settings.tools.task_manager && programs::stand_in(&programs::task_manager()).is_some();
-        let some = k.win || k.alt_tab || k.hold_for_help || tasks || !self.hooked.is_empty();
+        let own = |o: &Own| (o.enabled)(&self.settings.tools) && o.path().is_some();
+        let (tasks, calculator) = (own(&programs::TASKS), own(&programs::CALCULATOR));
+        let some = k.win || k.alt_tab || k.hold_for_help || tasks || calculator || !self.hooked.is_empty();
         if !some || self.fullscreen.is_some() || self.activity.locked {
             self.keys = None;
         } else if self.keys.is_none() {
             let one = |(chord, c): &(Chord, Command)| Shortcut { chord: *chord, tiled: matches!(c, Command::Snap(_)) };
             let shortcuts = self.hooked.iter().map(one).collect();
-            let watch = input::Watch { win: k.win, alt_tab: k.alt_tab, help: k.hold_for_help, tasks, shortcuts };
+            let (win, alt_tab, help) = (k.win, k.alt_tab, k.hold_for_help);
+            let watch = input::Watch { win, alt_tab, help, tasks, calculator, shortcuts };
             self.keys = Keys::new(id(self.main), watch);
             if self.keys.is_none() {
                 log::line("no se pudieron vigilar la tecla Windows y Alt+Tab");

@@ -1,4 +1,6 @@
-//! Búsqueda del panel de inicio: programas por nombre y cuentas sencillas.
+//! Búsqueda del panel de inicio: programas por nombre y cuentas.
+
+use crate::calc::{Calc, Marks};
 
 /// Minúsculas y sin tildes, para que «calculo» encuentre «Cálculo».
 pub fn fold(s: &str) -> String {
@@ -74,83 +76,21 @@ fn encode(text: &str) -> String {
     out
 }
 
-/// Resultado de una cuenta, si el texto lo es. Un número suelto no cuenta.
-pub fn calculate(text: &str) -> Option<String> {
-    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
-    if chars.len() > 100 || !chars.iter().any(|c| "+-*/x×÷^%".contains(*c)) || !chars.iter().any(char::is_ascii_digit)
-    {
+/// Una cuenta escrita en el buscador, si lo es: cómo se enseña lo que vale y cómo se copia. La hace la
+/// misma calculadora, y un número suelto no cuenta.
+pub fn calculate(text: &str, marks: Marks, spanish: bool) -> Option<(String, String)> {
+    let text = text.trim();
+    let sign = |c| "+-−*×/÷x^%!√²³(".contains(c);
+    // Casi todo lo que se busca no lleva cifras y signos a la vez. Lo que empieza por uno que necesita
+    // algo delante es otra cosa: «x64», «+34 600 000».
+    let could = text.contains(sign) && text.contains(|c: char| c.is_ascii_digit());
+    if !could || text.starts_with(|c| "+*×/÷x^%!²³".contains(c)) || text.chars().count() > 100 {
         return None;
     }
-    let mut p = Calc { chars: &chars, at: 0, depth: 0 };
-    let v = p.sum()?;
-    if p.at != chars.len() || !v.is_finite() {
-        return None;
-    }
-    let s = format!("{v:.8}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    Some(if s == "-0" { "0".into() } else { s.replace('.', ",") })
-}
-
-struct Calc<'a> {
-    chars: &'a [char],
-    at: usize,
-    depth: u8,
-}
-
-impl Calc<'_> {
-    fn take(&mut self, any: &str) -> Option<char> {
-        let c = *self.chars.get(self.at)?;
-        any.contains(c).then(|| {
-            self.at += 1;
-            c
-        })
-    }
-    fn sum(&mut self) -> Option<f64> {
-        let mut v = self.product()?;
-        while let Some(op) = self.take("+-") {
-            let r = self.product()?;
-            v = if op == '+' { v + r } else { v - r };
-        }
-        Some(v)
-    }
-    fn product(&mut self) -> Option<f64> {
-        let mut v = self.signed()?;
-        while let Some(op) = self.take("*/x×÷") {
-            let r = self.signed()?;
-            v = if matches!(op, '/' | '÷') { v / r } else { v * r };
-        }
-        Some(v)
-    }
-    fn signed(&mut self) -> Option<f64> {
-        if self.take("-").is_some() {
-            self.depth += 1;
-            let v = if self.depth > 50 { None } else { self.signed() };
-            self.depth -= 1;
-            return v.map(|v| -v);
-        }
-        let base = self.atom()?;
-        if self.take("^").is_some() {
-            return Some(base.powf(self.signed()?));
-        }
-        Some(base)
-    }
-    fn atom(&mut self) -> Option<f64> {
-        let v = if self.take("(").is_some() {
-            self.depth += 1;
-            if self.depth > 50 {
-                return None;
-            }
-            let v = self.sum()?;
-            self.take(")")?;
-            self.depth -= 1;
-            v
-        } else {
-            let start = self.at;
-            while self.take("0123456789.,").is_some() {}
-            self.chars[start..self.at].iter().collect::<String>().replace(',', ".").parse().ok()?
-        };
-        Some(if self.take("%").is_some() { v / 100.0 } else { v })
-    }
+    let mut c = Calc::new(crate::calculator::SHORT);
+    let v = c.paste(text, marks).then(|| c.preview())??;
+    let f = c.format(marks, spanish);
+    Some((f.number(v), f.plain(v)))
 }
 
 #[cfg(test)]
@@ -178,21 +118,35 @@ mod tests {
 
     #[test]
     fn cuentas() {
-        for (q, r) in [
-            ("2+2*3", Some("8")),
-            ("(1,5 + 2.5) / 4", Some("1")),
-            ("10/4", Some("2,5")),
-            ("-2^2", Some("-4")),
-            ("200*15%", Some("30")),
-            ("3x4", Some("12")),
-            ("1/0", None),
-            ("42", None),
-            ("c++", None),
-            ("7-zip", None),
-            ("2+", None),
+        let es = Marks { point: ',', group: Some('.') };
+        for (q, shown, copied) in [
+            ("2+2*3", "8", "8"),
+            ("(1,5 + 2.5) / 4", "1", "1"),
+            ("10/4", "2,5", "2,5"),
+            ("-2^2", "−4", "-4"),
+            ("200*15%", "30", "30"),
+            ("3x4", "12", "12"),
+            // Lo mismo que da la calculadora.
+            ("100+10%", "110", "110"),
+            ("0,1+0,2-0,3", "0", "0"),
+            ("1.234*1000", "1.234.000", "1234000"),
+            ("raíz(16)+5!", "124", "124"),
+            // Mientras se escribe, lo que lleve.
+            ("2+2+", "4", "4"),
+            ("(2+3", "5", "5"),
         ] {
-            assert_eq!(calculate(q).as_deref(), r, "{q}");
+            assert_eq!(calculate(q, es, true), Some((shown.into(), copied.into())), "{q}");
         }
-        assert_eq!(calculate(&format!("{}1+1", "(".repeat(90))), None);
+        let en = Marks { point: '.', group: Some(',') };
+        assert_eq!(calculate("1,234*1000.5", en, false), Some(("1,234,617".into(), "1234617".into())));
+        for q in
+            ["1/0", "42", "-42", "c++", "7-zip", "2+", "x64", "*3+1", "+34 600", "mp3", "2e", "log", "", "()", "(8)"]
+        {
+            assert_eq!(calculate(q, es, true), None, "{q}");
+        }
+        // Ni lo larguísimo ni lo que no cabe en ningún número entretienen al buscador.
+        assert_eq!(calculate(&("(".repeat(90) + "1+1"), es, true), Some(("2".into(), "2".into())));
+        assert_eq!(calculate(&"1+".repeat(80), es, true), None);
+        assert_eq!(calculate(&("9^".repeat(30) + "9"), es, true), None);
     }
 }

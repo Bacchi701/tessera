@@ -26,7 +26,7 @@ Esa opción es la que manda; «Efectos de animación» de Windows no influye en 
 | `[performance]` | `pause_fullscreen`, `sample_ms`: cada cuánto se leen CPU, RAM, etc. |
 | `[taskbar]` | `hide`: oculta la barra de Windows mientras Tessera esté abierto. `icons`: enseña los iconos de notificación en un panel propio; con `false`, la flecha muestra un momento la barra de Windows |
 | `[keyboard]` | `win`: la tecla Windows abre el inicio; `alt_tab`: Alt+Tab de Tessera; `win_shortcuts`: los atajos de abajo con la tecla Windows; `hold_for_help`: mantenerla pulsada enseña todos los atajos |
-| `[tools]` | `task_manager`: Ctrl+Mayús+Esc, los menús y el inicio abren el Administrador de tareas de Tessera; con `false`, el de Windows. Vale también fuera de Tessera si has activado «Ocupar el lugar de las herramientas de Windows» en su menú. `photos`: el visor de fotos de Tessera sale en la lista de Windows de los programas que las abren; con cuál se abren se elige allí |
+| `[tools]` | `task_manager`: Ctrl+Mayús+Esc, los menús y el inicio abren el Administrador de tareas de Tessera; con `false`, el de Windows. `calculator`: lo mismo con la calculadora y su tecla. Valen también fuera de Tessera si has activado «Ocupar el lugar de las herramientas de Windows» en su menú. `photos`: el visor de fotos de Tessera sale en la lista de Windows de los programas que las abren; con cuál se abren se elige allí |
 | `[launcher]` | `web`: dirección del buscador, con `{}` donde va el texto; `files`: buscar también tus archivos por su nombre |
 | `[system]` | `dark_mode`, `transparency`, `taskbar_align`, `show_extensions`, `show_hidden_files`, `clock_seconds`, `wallpaper` |
 
@@ -53,7 +53,10 @@ Se quita en el menú de Tessera. Si no puedes abrirla, en una terminal de admini
 
 ```
 reg delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe" /v Debugger /f
+reg delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\calc.exe" /v UseFilter /f
 ```
+
+Lo que quede debajo de `calc.exe`, `tessera-1` y `tessera-2`, ya no hace nada.
 
 ## Atajos
 

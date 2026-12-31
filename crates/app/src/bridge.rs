@@ -40,7 +40,7 @@ const CLASS: PCWSTR = w!("TesseraPuente");
 /// El programa es el nombre con que lo pidió otro, y no se usa: la ruta sale de la clave.
 pub fn run(key: &str) -> i32 {
     windows_core::link!("kernel32.dll" "system" fn GetCommandLineW() -> PCWSTR);
-    let Some(own) = OWN.iter().find(|o| o.key == key) else { return 1 };
+    let Some(own) = Own::by_key(key) else { return 1 };
     let elevated = win::elevated();
     let line = unsafe { String::from_utf16_lossy(GetCommandLineW().as_wide()) };
     let args = after(&line, 4);
@@ -61,9 +61,7 @@ pub fn run(key: &str) -> i32 {
         Err(e) if e == ERROR_CANCELLED => 0,
         Err(e) => {
             let why = std::io::Error::from_raw_os_error(e.0 as i32);
-            let text = wide(&format!("No se pudo abrir {}.\n\n{why}", own.original()));
-            let how = MB_OK | MB_ICONERROR | MB_SETFOREGROUND;
-            unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Tessera"), how) };
+            win::say(&format!("No se pudo abrir {}.\n\n{why}", own.original()), MB_OK | MB_ICONERROR);
             1
         }
     }
@@ -137,16 +135,9 @@ pub fn open_past(exe: &Path, args: &str) -> Result<HANDLE, WIN32_ERROR> {
 /// Las encendidas, un bit por cada una de [`OWN`].
 static ALLOWED: AtomicU32 = AtomicU32::new(0);
 
-pub fn enabled(own: &Own, tools: &Tools) -> bool {
-    match own.key {
-        "taskmgr" => tools.task_manager,
-        _ => false,
-    }
-}
-
 /// Apunta qué herramientas están encendidas. Al arrancar y al aplicar la configuración.
 pub fn allow(tools: &Tools) {
-    let bits = OWN.iter().enumerate().filter(|(_, o)| enabled(o, tools)).fold(0, |b, (i, _)| b | 1 << i);
+    let bits = OWN.iter().enumerate().filter(|(_, o)| (o.enabled)(tools)).fold(0, |b, (i, _)| b | 1 << i);
     ALLOWED.store(bits, Relaxed);
     static LISTENING: Once = Once::new();
     if bits != 0 {
@@ -192,7 +183,7 @@ fn answer(msg: u32, wp: usize, lp: isize) -> Option<LRESULT> {
     let i = MESSAGES.get_or_init(|| OWN.iter().map(message).collect()).iter().position(|m| *m == msg)?;
     // Si se tardó en llegar a esto, el puente ya abrió el de Windows.
     let late = unsafe { GetTickCount() }.wrapping_sub(lp as u32) >= PATIENCE;
-    let own = (!late && ALLOWED.load(Relaxed) & 1 << i != 0).then(|| programs::stand_in(&OWN[i].original())).flatten();
+    let own = (!late && ALLOWED.load(Relaxed) & 1 << i != 0).then(|| OWN[i].path()).flatten();
     let found = own.is_some();
     if let Some(exe) = own {
         programs::open_own(exe, if wp == 1 { &["--inicio"] } else { &[] }, OWN[i].original());

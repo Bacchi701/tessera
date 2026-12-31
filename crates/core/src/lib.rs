@@ -5,23 +5,33 @@
 //! solo traduce estas decisiones a llamadas de Win32.
 #![forbid(unsafe_code)]
 
+pub mod almanac;
 pub mod anim;
+pub mod bits;
 pub mod bridge;
+pub mod calc;
+pub mod calc_view;
+pub mod calculator;
 pub mod catalog;
 pub mod command;
 pub mod config;
 pub mod cpu;
+pub mod dates;
 pub mod disk;
 pub mod disk_view;
 pub mod edit;
 pub mod files;
+pub mod formula;
 pub mod geom;
+pub mod graph;
 pub mod keys;
 pub mod layout;
 pub mod lens;
 pub mod live;
+pub mod math;
 pub mod menu;
 pub mod notify;
+pub mod number;
 pub mod overview;
 pub mod panels;
 pub mod photo;
@@ -39,5 +49,6 @@ pub mod tasks_view;
 pub mod template;
 pub mod treemap;
 pub mod ui;
+pub mod units;
 pub mod usage;
 pub mod wm;

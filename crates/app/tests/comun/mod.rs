@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 use tessera_app::win::{self, hwnd, id};
+use tessera_core::config::DEFAULT;
 use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -147,7 +148,9 @@ pub fn gone(class: &str) {
         until("cerrado", || find(class).is_none());
         if let Ok(p) = process {
             let start = Instant::now();
-            let end = unsafe { WaitForSingleObject(p, 3000) };
+            // Los de Windows se toman su tiempo.
+            let most = if class.starts_with("Tessera") { 3000 } else { 15000 };
+            let end = unsafe { WaitForSingleObject(p, most) };
             println!("{class}: proceso fuera en {:?}", start.elapsed());
             assert_eq!(end, WAIT_OBJECT_0, "{class}: sigue el proceso");
             let _ = unsafe { CloseHandle(p) };
@@ -158,10 +161,13 @@ pub fn gone(class: &str) {
 
 /// El hilo de la ventana de Tessera, parado o en marcha.
 pub fn main_thread(stop: bool) {
+    thread_of(unsafe { FindWindowW(w!("TesseraMain"), None) }.unwrap(), stop);
+}
+
+/// El hilo de una ventana, parado o en marcha.
+pub fn thread_of(h: HWND, stop: bool) {
     unsafe {
-        let main = FindWindowW(w!("TesseraMain"), None).unwrap();
-        let id = GetWindowThreadProcessId(main, None);
-        let t = OpenThread(THREAD_SUSPEND_RESUME, false, id).unwrap();
+        let t = OpenThread(THREAD_SUSPEND_RESUME, false, GetWindowThreadProcessId(h, None)).unwrap();
         if stop {
             SuspendThread(t)
         } else {
@@ -250,6 +256,7 @@ pub struct Aparte {
 
 pub const FOTOS: &str = "TesseraFotos";
 pub const DISCO: &str = "TesseraDisco";
+pub const CALCULADORA: &str = "TesseraCalculadora";
 
 impl Aparte {
     /// El visor de fotos. Sin ninguna, se abre vacío.
@@ -259,6 +266,9 @@ impl Aparte {
     /// El mapa del disco. Sin ninguna carpeta, el del disco de Windows.
     pub fn disco(config: &str, dir: Option<&Path>) -> Self {
         Self::start("disco", DISCO, config, dir)
+    }
+    pub fn calculadora(config: &str) -> Self {
+        Self::start("calculadora", CALCULADORA, config, None)
     }
     fn start(name: &'static str, class: &str, config: &str, target: Option<&Path>) -> Self {
         let (dir, own) = place(config);
@@ -274,6 +284,28 @@ impl Aparte {
     /// Lo que enseña ahora mismo.
     pub fn view(&self) -> Value {
         view_of(self.hwnd, &self.dir, self.name)
+    }
+    /// Espera a que lo que enseña sea así.
+    pub fn when(&self, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        let mut last = Value::Null;
+        until(what, || {
+            last = self.view();
+            f(&last)
+        });
+        last
+    }
+    /// Dónde está lo que hace eso, si se ve.
+    pub fn place(&self, act: &str) -> Option<Rect> {
+        let v = self.view();
+        let b = v["buttons"].as_array().unwrap().iter().find(|b| b["act"] == act && b["rect"].is_object());
+        b.map(|b| rect(&b["rect"]))
+    }
+    pub fn button(&self, act: &str) -> (i32, i32) {
+        self.place(act).unwrap_or_else(|| panic!("no está {act}")).center()
+    }
+    pub fn press(&self, act: &str) {
+        let (x, y) = self.button(act);
+        click(x, y);
     }
     /// Pulsa un elemento de su menú.
     pub fn choose(&self, text: &str) {
@@ -439,9 +471,8 @@ pub fn open(title: &str, shape: Shape) -> isize {
         .unwrap();
         let data = shape.min.0 as isize | (shape.min.1 as isize) << 16 | (shape.secret as isize) << 32;
         SetWindowLongPtrW(h, GWLP_USERDATA, data);
-        // Quien abre un programa acaba de pulsar algo. Sin eso, Windows puede dejar la ventana
-        // detrás y solo hacerla parpadear, según lo que hiciera la prueba anterior.
-        press(MOUSE_EVENT_FLAGS(0));
+        // Quien abre un programa acaba de pulsar algo.
+        touch();
         let _ = ShowWindow(h, SW_SHOW);
         let _ = SetForegroundWindow(h);
         tx.send(id(h)).unwrap();
@@ -452,6 +483,17 @@ pub fn open(title: &str, shape: Shape) -> isize {
         }
     });
     rx.recv().unwrap()
+}
+
+/// Una ventana lisa y quieta de lado a lado: lo que se abra después tendrá eso detrás, y no la
+/// consola. Con vidrio, cada parpadeo de su cursor cambia lo que se ve y obliga a Windows a
+/// componer otra vez todo lo que tiene delante. La barra queda fuera: con algo a pantalla completa,
+/// los programas de Tessera descansan.
+pub fn backdrop() -> isize {
+    let (h, r) = (open("Fondo", NORMAL), win::screens()[0].work);
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    unsafe { SetWindowPos(hwnd(h), None, r.x, r.y, r.w, r.h, flags) }.unwrap();
+    h
 }
 
 pub fn close(h: isize) {
@@ -508,6 +550,12 @@ pub fn press(flags: MOUSE_EVENT_FLAGS) {
     let mi = MOUSEINPUT { dwFlags: flags, ..Default::default() };
     let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
     unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+}
+
+/// Lo último que se pulsa es para la prueba. Sin eso, Windows no la deja poner una ventana delante:
+/// dependería de lo que hiciera la prueba anterior.
+pub fn touch() {
+    press(MOUSE_EVENT_FLAGS(0));
 }
 
 /// Le da a una ventana un aviso del ratón tal cual, sin mover el puntero. El sitio, en la pantalla.
@@ -571,6 +619,14 @@ pub fn pixel(x: i32, y: i32) -> u32 {
         ReleaseDC(None, dc);
         c
     }
+}
+
+/// La configuración de serie con un tema claro, de fondo `#F4F5F9`.
+pub fn light_theme() -> String {
+    let dark = "fondo = \"#11131AF2\", panel = \"#1A1D27CC\", texto = \"#E6E8EF\"";
+    let light = "fondo = \"#F4F5F9F2\", panel = \"#FFFFFFCC\", texto = \"#1B1D26\"";
+    assert_eq!(DEFAULT.matches(dark).count(), 1);
+    DEFAULT.replace(dark, light)
 }
 
 /// Un punto de la pantalla se ve de un color. Al encoger, el compositor redondea un poco.

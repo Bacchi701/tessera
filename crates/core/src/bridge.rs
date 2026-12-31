@@ -96,10 +96,76 @@ pub fn whose<'a>(value: &'a str, dir: &str, key: &str) -> Whose<'a> {
     file().map_or(Whose::Other(value), Whose::Ours)
 }
 
+/// Una de las partes de una clave que reparte según la ruta del programa.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Part {
+    /// Su subclave.
+    pub name: String,
+    /// De qué programa habla, y lo que se abre en su lugar.
+    pub path: String,
+    pub value: String,
+}
+
+/// Cómo se llaman las partes que pone Tessera.
+const PIECE: &str = "tessera-";
+
+pub fn piece(i: usize) -> String {
+    format!("{PIECE}{}", i + 1)
+}
+
+pub fn is_piece(name: &str) -> bool {
+    name.to_ascii_lowercase().strip_prefix(PIECE).is_some_and(is_number)
+}
+
+/// Lo que hay en la clave de un programa.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// Lo que se abre en su lugar, esté en la carpeta que esté.
+    pub value: String,
+    /// Reparte según la ruta. Si no, Windows no mira las partes.
+    pub filter: bool,
+    pub parts: Vec<Part>,
+}
+
+impl Found {
+    /// De quién es lo que se abre en lugar de cada uno de estos programas. Sin ninguno, la
+    /// herramienta no reparte: el valor es el mismo para todas las carpetas.
+    pub fn whose(&self, paths: &[String], dir: &str, key: &str) -> Vec<Whose<'_>> {
+        let known = |v| if whose(v, dir, key) == Whose::Nobody { Whose::Other("?") } else { Whose::Other(v) };
+        if paths.is_empty() {
+            // La reparte alguien que sabe lo que quiere.
+            return vec![if self.filter { Whose::Other("?") } else { whose(&self.value, dir, key) }];
+        }
+        let one = |path: &String| {
+            if !self.value.trim().is_empty() {
+                return Whose::Other(&self.value);
+            }
+            let here = || self.parts.iter().filter(|p| p.path.eq_ignore_ascii_case(path));
+            if let Some(other) = here().find(|p| !is_piece(&p.name)) {
+                return known(&other.value);
+            }
+            if !self.filter {
+                // Si hay de otro y están apagadas, encender las de Tessera las encendería.
+                return if self.parts.iter().any(|p| !is_piece(&p.name)) { Whose::Other("?") } else { Whose::Nobody };
+            }
+            here().next().map_or(Whose::Nobody, |p| whose(&p.value, dir, key))
+        };
+        paths.iter().map(one).collect()
+    }
+
+    /// Todas las partes son de Tessera: sin ellas nadie necesita que se reparta.
+    pub fn only_ours(&self) -> bool {
+        !self.parts.is_empty() && self.parts.iter().all(|p| is_piece(&p.name))
+    }
+}
+
 /// Un puente de esta o de otra versión.
 pub fn is_bridge(file: &str) -> bool {
-    let number = file.strip_prefix("puente-").and_then(|f| f.strip_suffix(".exe"));
-    number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    file.strip_prefix("puente-").and_then(|f| f.strip_suffix(".exe")).is_some_and(is_number)
+}
+
+fn is_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +244,62 @@ mod tests {
         ] {
             assert_eq!(whose(other, dir, "taskmgr"), Whose::Other(other), "{other}");
         }
+    }
+
+    #[test]
+    fn de_quien_es_cada_ruta() {
+        let dir = r"C:\Program Files\Tessera";
+        let ours = value(r"C:\Program Files\Tessera\puente-2.exe", "calc");
+        let paths = [r"C:\Windows\System32\calc.exe", r"C:\Windows\SysWOW64\calc.exe"].map(String::from);
+        let part =
+            |name: &str, path: &str, value: &str| Part { name: name.into(), path: path.into(), value: value.into() };
+        let mine = |i: usize| part(&piece(i), &paths[i].to_uppercase(), &ours);
+        let found =
+            |value: &str, filter: bool, parts: &[Part]| Found { value: value.into(), filter, parts: parts.into() };
+        let is = |f: Found, want: [Whose; 2]| assert_eq!(f.whose(&paths, dir, "calc"), want, "{f:?}");
+        let (bridge, theirs) = (Whose::Ours("puente-2.exe"), r#""C:\Tools\otra.exe""#);
+
+        is(found("", false, &[]), [Whose::Nobody; 2]);
+        is(found("", true, &[mine(0), mine(1)]), [bridge; 2]);
+        // Falta una, o está a medio escribir: el resto vale.
+        is(found("", true, &[mine(0)]), [bridge, Whose::Nobody]);
+        is(found("", true, &[mine(0), part("tessera-2", &paths[1], "")]), [bridge, Whose::Nobody]);
+        // Sin el valor que las enciende, Windows no las mira.
+        is(found("", false, &[mine(0), mine(1)]), [Whose::Nobody; 2]);
+
+        // De otro programa: para todas las rutas, para una de ellas, o apagado y que encenderíamos.
+        is(found(theirs, false, &[]), [Whose::Other(theirs); 2]);
+        is(found(theirs, true, &[mine(0), mine(1)]), [Whose::Other(theirs); 2]);
+        is(found("", true, &[part("0", &paths[0], theirs)]), [Whose::Other(theirs), Whose::Nobody]);
+        is(found("", true, &[mine(0), part("0", &paths[0], "")]), [Whose::Other("?"), Whose::Nobody]);
+        is(found("", false, &[part("0", r"D:\otra\calc.exe", theirs)]), [Whose::Other("?"); 2]);
+        // Uno de otra carpeta no estorba.
+        let far = part("0", r"D:\otra\calc.exe", theirs);
+        is(found("", true, &[far.clone(), mine(0), mine(1)]), [bridge; 2]);
+        is(found("", true, &[far]), [Whose::Nobody; 2]);
+
+        // La que no reparte: el valor es para todos, y si reparte es que lo escribió otro.
+        let all = value(r"C:\Program Files\Tessera\puente-2.exe", "taskmgr");
+        assert_eq!(found(&all, false, &[]).whose(&[], dir, "taskmgr"), [bridge]);
+        assert_eq!(found("", false, &[]).whose(&[], dir, "taskmgr"), [Whose::Nobody]);
+        assert_eq!(found("", true, &[]).whose(&[], dir, "taskmgr"), [Whose::Other("?")]);
+    }
+
+    #[test]
+    fn que_se_quita_de_la_clave() {
+        let part = |name: &str| Part { name: name.into(), ..Default::default() };
+        let found = |names: &[&str]| Found {
+            filter: true,
+            parts: names.iter().map(|n| part(n)).collect(),
+            ..Default::default()
+        };
+        // Lo que enciende el reparto se quita solo si no queda nadie que lo use.
+        assert!(found(&["tessera-1", "tessera-2"]).only_ours());
+        assert!(!found(&["tessera-1", "0"]).only_ours() && !found(&[]).only_ours());
+        for name in ["tessera-", "tessera-x", "tessera", "0", "otra-1"] {
+            assert!(!is_piece(name), "{name}");
+        }
+        assert!(is_piece("Tessera-1") && piece(0) == "tessera-1");
     }
 
     #[test]

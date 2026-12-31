@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "tessera"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -142,8 +142,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-calculadora"
+version = "0.11.0"
+dependencies = [
+ "serde_json",
+ "tessera",
+ "tessera-core",
+ "windows",
+ "winresource",
+]
+
+[[package]]
 name = "tessera-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde",
  "toml",
@@ -151,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-disco"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde_json",
  "tessera",
@@ -162,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-fotos"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde_json",
  "tessera",
@@ -174,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-tareas"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde_json",
  "tessera",

@@ -40,6 +40,8 @@ type Items = Vec<Item<Act>>;
 pub(super) enum Act {
     Run(Command),
     Open(How, String),
+    /// El programa de Windows que tiene uno de Tessera en su lugar.
+    Original(String),
     /// Combinación de teclas de las que entiende Windows.
     Press(&'static [VIRTUAL_KEY]),
     Front(isize),
@@ -416,9 +418,12 @@ impl App {
             v.push(Item::more("", "Widgets", widgets));
         }
         v.push(flag("", tr("Archivos en el inicio", "Files in Start"), s.launcher.files, one("launcher", "files")));
-        if programs::stand_in(&programs::task_manager()).is_some() {
-            let text = tr("Administrador de tareas de Tessera", "Tessera's Task Manager");
-            v.push(flag("", text, s.tools.task_manager, one("tools", "task_manager")));
+        for own in programs::OWN.iter().filter(|o| o.path().is_some()) {
+            let text = match s.spanish {
+                true => format!("{} de Tessera", own.name.0),
+                false => format!("Tessera's {}", own.name.1),
+            };
+            v.push(flag("", &text, (own.enabled)(&s.tools), one("tools", own.setting)));
         }
         let viewer = photos::viewer().is_some();
         if viewer {
@@ -510,6 +515,7 @@ impl App {
         let first = a.windows.first().copied();
         let new = if first.is_some() { tr("Nueva ventana", "New window") } else { tr("Abrir", "Open") };
         v.push(open(if first.is_some() { "new" } else { "window" }, new, a.launch.clone()));
+        v.extend(self.original_item(&a.launch));
         let path = self.program_path(key);
         if path.to_lowercase().ends_with(".exe") {
             v.push(Item::new(
@@ -541,6 +547,13 @@ impl App {
             v.push(Item::new("stop", tr("Finalizar tarea", "End task"), Act::Kill(all)).danger());
         }
         v
+    }
+
+    /// Para abrir el de Windows de verdad donde hay uno de Tessera en su lugar.
+    fn original_item(&self, target: &str) -> Option<Item<Act>> {
+        let (_, original) = self.stand_in(target)?;
+        let text = self.tr()("Abrir la versión de Windows", "Open the Windows version");
+        Some(Item::new("start", text, Act::Original(original.into())))
     }
 
     /// Dónde puede ir una ventana de las que se colocan.
@@ -724,11 +737,13 @@ impl App {
         let Some((group, pinned)) = self.home_place(id) else { return vec![] };
         let home = |icon, text, what| Item::new(icon, text, Act::Home(app.id.clone(), what));
         let mut v = vec![Item::title(app.name.clone()), home("window", tr("Abrir", "Open"), Tweak::Open)];
+        let address = programs::address(&app.id);
+        v.extend(self.original_item(&address));
         if app.target.to_lowercase().ends_with(".exe") {
             v.push(Item::new(
                 "shield",
                 tr("Abrir como administrador", "Run as administrator"),
-                Act::Open(How::Admin, programs::address(&app.id)),
+                Act::Open(How::Admin, address),
             ));
         }
         let path = self.program_path(id);
@@ -805,12 +820,13 @@ impl App {
     // ------------------------------------------------------------------- hacerlo
 
     fn act(&mut self, a: Act) {
-        if matches!(a, Act::Open(..)) {
+        if matches!(a, Act::Open(..) | Act::Original(_)) {
             self.close_panel(false);
         }
         match a {
             Act::Run(c) => self.run_command(&c),
             Act::Open(how, target) => self.report(self.open(how, &target)),
+            Act::Original(target) => self.report(programs::open_windows(&target)),
             Act::Press(keys) => input::press(keys),
             Act::Front(h) => self.activate(h),
             Act::Minimize(all) => all.into_iter().for_each(|h| self.show_window(h, SW_MINIMIZE)),

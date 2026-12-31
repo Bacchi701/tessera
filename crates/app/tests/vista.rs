@@ -178,6 +178,17 @@ fn todas_las_ventanas_a_la_vista() {
         until("cambiadas de una vez", || t.tile(a) == Some(ta) && t.tile(c) == Some(tc));
         wait(500);
     }
+    // Soltar una y coger otra vez enseguida, con Tessera ocupada: la segunda también se lleva.
+    let (from, to) = (place(a).unwrap().center(), place(c).unwrap().center());
+    main_thread(true);
+    tell(window, WM_LBUTTONDOWN, from);
+    tell(window, WM_LBUTTONUP, empty);
+    tell(window, WM_LBUTTONDOWN, from);
+    main_thread(false);
+    wait(200);
+    tell(window, WM_LBUTTONUP, to);
+    until("cambiadas a la segunda", || t.tile(a) == Some(ra) && t.tile(c) == Some(rc));
+    wait(500);
     let at = place(a).unwrap().center();
     assert!(!shut() && looks(at, BLUE));
 
