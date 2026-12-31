@@ -100,7 +100,7 @@ fn store() -> Vec<Entry> {
         if all.is_empty() {
             continue;
         }
-        // El de la aplicación entre quienes la programan, por si no dice otro.
+        // Cómo se llama por dentro, por si no dice otra cosa.
         let own = || family.split('_').next().unwrap_or(&family).to_string();
         let command = manifests.iter().flatten().find_map(|m| maker(m)).unwrap_or_else(own);
         let index = index.get_or_insert_with(Index::load).as_ref();

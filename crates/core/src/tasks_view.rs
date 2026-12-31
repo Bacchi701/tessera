@@ -480,7 +480,7 @@ pub fn startup(all: &[Entry], note: &str, room: (f32, f32), by: f32, spanish: bo
     }
     let r = RectF::new(area.x, area.y + ENTRY * all.len() as f32, area.w, ENTRY - 6.0);
     pick(&mut s, &mut acts, r, 8.0, Act::Link("ms-settings:startupapps"));
-    let text = tr("Las de todo el equipo, en Configuración", "Computer-wide ones, in Settings");
+    let text = tr("Los de todo el equipo, en Configuración", "Computer-wide ones, in Settings");
     s.text(
         RectF::new(r.x + 14.0, r.y, r.w - 50.0, r.h),
         text,
