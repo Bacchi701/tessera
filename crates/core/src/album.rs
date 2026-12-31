@@ -1182,6 +1182,18 @@ pub(crate) mod tests {
         assert_eq!(d.says().pop().unwrap(), of(2));
     }
 
+    /// La que se ve mientras llega la suya no se suelta, por grande que sea.
+    #[test]
+    fn la_que_hace_de_otra_se_queda() {
+        let mut d = Desk::new(&[photo("a.jpg")], 16.0);
+        d.large(0, (3000, 2000), true);
+        d.answer(Got::Large(3000, 2000));
+        for _ in 0..3 {
+            assert_eq!(d.large(0, (300, 200), false), other(1, 300.0, 200.0));
+            d.a.trim();
+        }
+    }
+
     /// Ocupan mucho: se sueltan en cuanto no se ve ninguna.
     #[test]
     fn las_grandes_se_sueltan() {
