@@ -64,6 +64,9 @@ pub enum Act {
     Fresh(String),
     /// Un acceso directo. A qué, lo pregunta Windows.
     Link,
+    /// Sacar lo que llevan los comprimidos elegidos, y hacer uno con lo elegido.
+    Unpack,
+    Pack,
     Cut,
     Copy,
     Paste,
@@ -713,6 +716,9 @@ impl Browse {
             ]);
         }
         all.extend(self.openers(art));
+        if self.can(&Act::Unpack) {
+            all.push(self.item("zip", self.say("Extraer", "Extract"), Act::Unpack));
+        }
         all.push(self.item("", self.say("Vista rápida", "Quick view"), Act::Peek));
         if let Some((path, _)) = &one {
             // Lo que se ve está en más de una carpeta: en el inicio y al buscar.
@@ -736,6 +742,9 @@ impl Browse {
         all.extend([line(), self.item("", self.say("Copiar la ruta", "Copy path"), Act::CopyPaths)]);
         if !has_folder {
             all.push(self.item("send", self.say("Compartir…", "Share…"), Act::Share));
+        }
+        if !is_home {
+            all.push(self.item("zip", self.say("Comprimir en un zip", "Compress to a zip"), Act::Pack));
         }
         if let Some((path, true)) = &one {
             // Lo demás de una carpeta sola, sin lo que ya está en este menú. Con un nombre que Windows no entiende
@@ -874,7 +883,7 @@ mod tests {
         let mut d = Desk::new(r"C:\uno", "a.txt b.txt");
         d.key("home");
         let own = "Abrir [Intro]; Abrir con…; Vista rápida [Espacio]; -; Cortar [Ctrl+X]; Copiar [Ctrl+C]; -; Copiar la ruta [Ctrl+Mayús+C]; \
-                   Compartir…; -; Cambiar el nombre [F2]; Borrar [Supr]; -; Propiedades [Alt+Intro]; \
+                   Compartir…; Comprimir en un zip; -; Cambiar el nombre [F2]; Borrar [Supr]; -; Propiedades [Alt+Intro]; \
                    Más opciones [Mayús+F10]";
         assert_eq!(menu(&d, Menu::Items), own);
         // De varios, sin lo que es de uno.
@@ -952,7 +961,7 @@ mod tests {
         let open = "Abrir [Intro]; Abrir en otra pestaña [Ctrl+Intro]; Abrir en otra ventana [Mayús+Intro]; Vista rápida [Espacio]; -; \
                     Cortar [Ctrl+X]; Copiar [Ctrl+C]; ";
         let end = "-; Cambiar el nombre [F2]; Borrar [Supr]; -; Propiedades [Alt+Intro]; Más opciones [Mayús+F10]";
-        let paths = "-; Copiar la ruta [Ctrl+Mayús+C]; ";
+        let paths = "-; Copiar la ruta [Ctrl+Mayús+C]; Comprimir en un zip; ";
         let own = "Poner en el panel; Abrir una consola en ella; Ver qué ocupa; ";
         assert_eq!(menu(&d, Menu::Items), format!("{open}(Pegar dentro); {paths}{own}{end}"));
         d.b.set_copied(&[], true);
@@ -985,6 +994,56 @@ mod tests {
         assert_eq!(d.says(), "[rara.*] a");
         let own = menu(&d, Menu::Items);
         assert!(own.contains("(Poner en el panel); (Abrir una consola en ella); (Ver qué ocupa)"), "{own}");
+    }
+
+    /// Se puede sacar lo que llevan si todos son comprimidos.
+    #[test]
+    fn los_de_extraer_y_comprimir() {
+        let own = |d: &Desk| {
+            let all = menu(d, Menu::Items);
+            let own = all.split("; ").filter(|i| i.contains("Extraer") || i.contains("Comprimir"));
+            own.map(String::from).collect::<Vec<_>>().join("; ")
+        };
+        let mut d = Desk::new(r"C:\uno", "dos/ no.zip/ a.txt b.zip c.7z");
+        for (keys, shows) in [
+            ("end", "Extraer; Comprimir en un zip"),
+            ("end shift+up", "Extraer; Comprimir en un zip"),
+            ("end shift+up shift+up", "Comprimir en un zip"),
+            // Una carpeta se puede llamar como sea.
+            ("home down", "Comprimir en un zip"),
+            ("ctrl+a", "Comprimir en un zip"),
+        ] {
+            d.keys(keys);
+            assert_eq!(own(&d), shows, "{keys}");
+        }
+        d.key("end");
+        let whole = menu(&d, Menu::Items);
+        assert!(whole.starts_with("Abrir [Intro]; Abrir con…; Extraer; Vista rápida [Espacio]; -; "), "{whole}");
+        d.key("shift+up");
+        d.frozen = true;
+        choose(&mut d, Menu::Items, "Extraer");
+        choose(&mut d, Menu::Items, "Comprimir en un zip");
+        let (b, c) = (r"C:\uno\b.zip", r"C:\uno\c.7z");
+        assert_eq!(d.asks(), [Ask::Do(0, Job::Unpack(all(&[b, c]))), Ask::Do(0, Job::Pack(all(&[b, c])))]);
+        // En el inicio cada cosa es de un sitio, y al buscar puede serlo: no hay dónde dejar uno con todas.
+        let files = [(r"C:\uno", "dos/ b.zip"), (r"C:\uno\dos", "b.zip")];
+        let mut d = Desk::with(Prefs::default(), &files, &[r"C:\uno"]);
+        d.key("ctrl+f");
+        d.write("b");
+        d.wait(0.5);
+        d.key("enter");
+        for (key, shows) in [
+            ("home", "Extraer; Comprimir en un zip"),
+            ("end", "Extraer; (Comprimir en un zip)"),
+            ("ctrl+a", "Extraer; (Comprimir en un zip)"),
+        ] {
+            d.key(key);
+            assert_eq!((d.says().matches('[').count(), own(&d)), (1 + usize::from(key == "ctrl+a"), shows.into()));
+        }
+        d.recent = vec![b.into()];
+        d.go("");
+        d.key("end");
+        assert_eq!(own(&d), "Extraer");
     }
 
     /// En el menú de Windows hay cosas que también hace el explorador, y las hace él: así se pueden deshacer.

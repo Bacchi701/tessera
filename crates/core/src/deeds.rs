@@ -47,6 +47,11 @@ pub enum Job {
     },
     /// Un acceso directo en esa carpeta. A dónde lleva y cómo se llama se dice en el asistente de Windows.
     Link(String),
+    /// Lo que llevan dentro esos comprimidos, cada uno a su lado: en una carpeta nueva que se llama como él o, si solo
+    /// lleva una cosa, tal cual.
+    Unpack(Vec<String>),
+    /// Esos, que están en la misma carpeta, en un comprimido nuevo que queda con ellos. El nombre lo pone el primero.
+    Pack(Vec<String>),
 }
 
 /// Con qué empieza lo que se crea.
@@ -117,7 +122,9 @@ pub struct Trail {
 impl Trail {
     pub fn new(folder: &str, job: &Job, out: &Outcome) -> Self {
         let is_deep = |path: &str| route::below(path, folder).is_some_and(|rest| rest.contains('\\'));
-        let is_new = |(from, to): &(String, String)| is_deep(to) && !is_deep(from);
+        // De lo que se copia y de los comprimidos, lo de antes sigue donde estaba.
+        let keeps = matches!(job, Job::Copy { .. } | Job::Unpack(_));
+        let is_new = |(from, to): &(String, String)| is_deep(to) && (keeps || !is_deep(from));
         let brings = out.stopped || out.steps.iter().any(is_new) || out.over.iter().any(|to| is_deep(to));
         let stays: HashSet<_> = out.left.iter().chain(&out.odd).collect();
         // Lo que se ha borrado sin pasar por la Papelera no lo dice nadie.
@@ -126,7 +133,7 @@ impl Trail {
             _ => &[],
         };
         let gone = gone.iter().filter(|p| !stays.contains(p)).chain(&out.gone);
-        let steps = if matches!(job, Job::Copy { .. }) { &[] } else { out.steps.as_slice() };
+        let steps = if keeps { &[] } else { out.steps.as_slice() };
         let mut all = ends(steps);
         gone.for_each(|p| _ = all.entry(route::key(p)).or_default());
         let own = |(from, to): (&String, &Option<String>)| {
@@ -191,6 +198,13 @@ fn moved(steps: &[(String, String)]) -> usize {
     steps.iter().filter(|s| is_first(s)).count()
 }
 
+/// La carpeta en la que ha quedado todo, si es la misma.
+fn common(steps: &[(String, String)]) -> Option<&str> {
+    let mut all = steps.iter().filter_map(|(_, to)| route::parent(to));
+    let first = all.next()?;
+    all.all(|f| route::is_same(f, first)).then_some(first)
+}
+
 /// Está en la Papelera de alguna unidad.
 pub fn is_binned(path: &str) -> bool {
     path.split('\\').any(|part| part.eq_ignore_ascii_case("$Recycle.Bin"))
@@ -215,7 +229,7 @@ impl Job {
                 outermost(paths);
             }
             Job::Bin(paths) | Job::Erase(paths) => outermost(paths),
-            Job::Copy { .. } | Job::Put(_) | Job::Make { .. } | Job::Take { .. } | Job::Link(_) => {}
+            _ => {}
         }
         (self.many() > 0).then_some(self)
     }
@@ -223,6 +237,7 @@ impl Job {
     fn many(&self) -> usize {
         match self {
             Job::Copy { paths, .. } | Job::Move { paths, .. } | Job::Bin(paths) | Job::Erase(paths) => paths.len(),
+            Job::Unpack(paths) | Job::Pack(paths) => paths.len(),
             Job::Put(all) => all.len(),
             Job::Make { .. } | Job::Take { .. } | Job::Link(_) => 1,
         }
@@ -234,7 +249,7 @@ impl Job {
         let to_bin = match self {
             Job::Erase(_) | Job::Take { .. } => return None,
             // Aunque se acabe de copiar o de crear, puede que ya lleve algo más.
-            Job::Copy { .. } | Job::Make { .. } | Job::Link(_) => true,
+            Job::Copy { .. } | Job::Make { .. } | Job::Link(_) | Job::Unpack(_) | Job::Pack(_) => true,
             // Lo que había salido de la Papelera vuelve a ella, y no se mete en su carpeta a mano, que no se vería.
             Job::Put(_) | Job::Move { .. } => steps.iter().any(|(from, _)| is_binned(from)),
             Job::Bin(_) => false,
@@ -256,7 +271,7 @@ impl Job {
                 paths.retain(|p| left.contains(p));
             }
             Job::Put(all) => all.retain(|(from, _)| left.contains(from)),
-            Job::Make { .. } | Job::Take { .. } | Job::Link(_) => {}
+            _ => {}
         }
         self
     }
@@ -265,8 +280,9 @@ impl Job {
     pub fn nothing(&self) -> Outcome {
         let left = match self {
             Job::Copy { paths, .. } | Job::Move { paths, .. } | Job::Bin(paths) | Job::Erase(paths) => paths.clone(),
+            Job::Unpack(paths) => paths.clone(),
             Job::Put(all) => all.iter().map(|(from, _)| from.clone()).collect(),
-            Job::Make { .. } | Job::Take { .. } | Job::Link(_) => vec![],
+            Job::Make { .. } | Job::Take { .. } | Job::Link(_) | Job::Pack(_) => vec![],
         };
         Outcome { left, ..Outcome::default() }
     }
@@ -293,9 +309,10 @@ impl Job {
     fn done<'a>(&'a self, out: &'a Outcome, back: bool) -> Option<(usize, &'a String)> {
         let (paths, to) = match self {
             Job::Copy { paths, to } | Job::Move { paths, to } => (paths, to.as_str()),
-            Job::Bin(paths) | Job::Erase(paths) => (paths, ""),
+            Job::Bin(paths) | Job::Erase(paths) | Job::Unpack(paths) => (paths, ""),
             Job::Put(_) => return out.steps.first().map(|(from, _)| (moved(&out.steps), from)),
             Job::Link(_) => return out.steps.first().map(|(_, to)| (1, to)),
+            Job::Pack(paths) => return out.steps.first().and_then(|_| Some((paths.len(), paths.first()?))),
             Job::Make { .. } | Job::Take { .. } => return None,
         };
         let asked: HashSet<_> = paths.iter().map(|p| route::key(p)).collect();
@@ -320,6 +337,7 @@ impl Job {
     pub fn name(&self, spanish: bool) -> String {
         let first = match self {
             Job::Copy { paths, .. } | Job::Move { paths, .. } | Job::Bin(paths) | Job::Erase(paths) => paths.first(),
+            Job::Unpack(paths) | Job::Pack(paths) => paths.first(),
             Job::Put(all) => all.first().map(|(from, _)| from),
             Job::Make { path, .. } => Some(path),
             // Lo pone [`Deeds::meet`], cuando ya se sabe qué es.
@@ -337,6 +355,8 @@ impl Job {
             Job::Put(_) => ("cambiar el nombre de", "rename"),
             Job::Bin(_) | Job::Erase(_) => ("borrar", "delete"),
             Job::Make { .. } | Job::Link(_) => ("crear", "create"),
+            Job::Unpack(_) => ("extraer", "extract"),
+            Job::Pack(_) => ("comprimir", "compress"),
         };
         format!("{} {}", if spanish { es } else { en }, these(first, many, spanish))
     }
@@ -630,6 +650,12 @@ impl Deed {
             let is = say("Windows no admite el nombre de", "Windows does not accept the name of");
             return Some(format!("{is} {what}"));
         }
+        // Un comprimido que no se puede abrir no siempre lo dice Windows. Y no se sabe por qué ha sido.
+        if let Some(first) = out.left.first().filter(|_| matches!(self.job, Job::Unpack(_)) && !out.stopped) {
+            let what = these(Some(first), out.left.len(), spanish);
+            let (es, en) = ("No se ha podido sacar nada de", "Nothing could be extracted from");
+            return Some(format!("{} {what}", say(es, en)));
+        }
         if out.is_nothing() {
             // Quien lo traía no lo ha dado, y nadie más lo va a decir.
             let Job::Take { moves, .. } = self.job else { return None };
@@ -639,7 +665,8 @@ impl Deed {
             let has = if out.left.len() == 1 { "ha" } else { "han" };
             return Some(say(&format!("No se {has} podido {es} {what}"), &format!("{what} could not be {en}")));
         }
-        if out.stopped && (way.is_some() || matches!(self.job, Job::Copy { .. } | Job::Move { .. } | Job::Put(_))) {
+        let has_parts = matches!(self.job, Job::Copy { .. } | Job::Move { .. } | Job::Put(_) | Job::Unpack(_));
+        if out.stopped && (way.is_some() || has_parts) {
             return Some(format!("{}: {}", say("Se ha quedado a medias", "Only partly done"), self.name));
         }
         if let Some(redo) = way {
@@ -669,6 +696,21 @@ impl Deed {
             }
             (Job::Move { to, .. }, false) => {
                 format!("{what} {} moved to {}", if one { "was" } else { "were" }, folder(to))
+            }
+            (Job::Unpack(_), true) => {
+                let to = common(&out.steps).map(|to| format!(" en {}", folder(to)));
+                let to = to.unwrap_or_else(|| ", cada uno en su carpeta".into());
+                format!("{} {what}{to}", if one { "Se ha extraído" } else { "Se han extraído" })
+            }
+            (Job::Unpack(_), false) => {
+                let to = common(&out.steps).map(|to| format!(" to {}", folder(to)));
+                let to = to.unwrap_or_else(|| ", each to its own folder".into());
+                format!("{what} {} extracted{to}", if one { "was" } else { "were" })
+            }
+            (Job::Pack(_), _) => {
+                let zip = &out.steps.first()?.1;
+                let (zip, to) = (quoted(route::name(zip), spanish), folder(route::parent(zip)?));
+                if spanish { format!("Se ha creado {zip} en {to}") } else { format!("{zip} was created in {to}") }
             }
             _ => return None,
         })
@@ -754,6 +796,16 @@ mod tests {
         let copy = Job::Copy { paths: paths(), to: r"D:\".into() };
         let elsewhere = Outcome { steps: pairs(&[(r"C:\uno\b", r"D:\b")]), ..Outcome::default() };
         assert!(Trail::new(r"C:\uno", &copy, &elsewhere).is_empty(), "lo que se copia sigue donde estaba");
+        // Y donde llega hay algo más, aunque venga de otra de las de dentro. Igual con lo que sale de un comprimido.
+        let deep = Outcome { steps: pairs(&[(r"C:\uno\b", r"C:\uno\c\b")]), ..Outcome::default() };
+        let inner = Outcome { steps: pairs(&[(r"C:\uno\a\x.zip", r"C:\uno\a\x")]), ..Outcome::default() };
+        let zips = Job::Unpack(all(&[r"C:\uno\a\x.zip"]));
+        for (job, out) in [(&copy, &deep), (&copy, &inner), (&zips, &inner)] {
+            let trail = Trail::new(r"C:\uno", job, out);
+            assert!(trail.is_empty() && trail.brings, "{job:?}");
+        }
+        let near = Outcome { steps: pairs(&[(r"C:\uno\x.zip", r"C:\uno\x")]), ..Outcome::default() };
+        assert!(!Trail::new(r"C:\uno", &zips, &near).brings);
         let over = Outcome { over: all(&[r"C:\uno\b\x.txt"]), ..Outcome::default() };
         assert!(Trail::new(r"C:\uno", &copy, &over).brings);
         // De una carpeta que se ha quedado a medias no se sabe qué hay dónde.
@@ -976,21 +1028,24 @@ mod tests {
         assert_eq!(d.end(id, &out).unwrap().deed, Deed { name: "x".into(), job: copy });
     }
 
+    /// Lo que se dice de un encargo que acaba así, cómo se llama lo que lo deshace y qué es.
+    fn end(job: &Job, spanish: bool, out: &Outcome) -> (String, String, Option<Job>) {
+        let mut d = Deeds::default();
+        assert_eq!((job.clone().tidy().as_ref(), job.new_name()), (Some(job), None));
+        let id = d.start(job.name(spanish), job.clone(), 0.0);
+        d.meet(id, out, spanish);
+        let deed = d.end(id, out).unwrap().deed;
+        let name = d.name(false).unwrap_or("-").to_string();
+        d.ask(false);
+        (deed.told(None, out, spanish).unwrap_or_default(), name, d.next(0.0).map(|(_, job)| job))
+    }
+
     /// De un acceso directo no se sabe cómo se llama hasta que acaba el asistente. Si se cancela, no ha pasado nada.
     #[test]
     fn un_acceso_directo() {
-        let end = |spanish, out: &Outcome| {
-            let mut d = Deeds::default();
-            let job = Job::Link(r"C:\a".into());
-            assert_eq!((job.clone().tidy(), job.new_name()), (Some(job.clone()), None));
-            assert_eq!(job.nothing(), Outcome::default());
-            let id = d.start(job.name(spanish), job, 0.0);
-            d.meet(id, out, spanish);
-            let deed = d.end(id, out).unwrap().deed;
-            let name = d.name(false).unwrap_or("-").to_string();
-            d.ask(false);
-            (deed.told(None, out, spanish).unwrap_or_default(), name, d.next(0.0).map(|(_, job)| job))
-        };
+        let job = Job::Link(r"C:\a".into());
+        let end = |spanish, out: &Outcome| end(&job, spanish, out);
+        assert_eq!(job.nothing(), Outcome::default());
         let path = r"C:\a\Bloc de notas.lnk";
         let (out, bin) = (Outcome { steps: pairs(&[("", path)]), ..Outcome::default() }, Job::Bin(all(&[path])));
         // Ya se ve.
@@ -999,6 +1054,111 @@ mod tests {
         assert_eq!(end(true, &Outcome::default()), (String::new(), "-".into(), None));
         let gone = Outcome { gone: all(&[r"C:\a"]), ..Outcome::default() };
         assert_eq!(end(true, &gone), ("«a» ya no está donde estaba".into(), "-".into(), None));
+    }
+
+    /// Lo que sale de un comprimido queda a su lado, y él se queda como estaba.
+    #[test]
+    fn extraer() {
+        let (a, b, c) = (r"C:\Mis cosas\a.zip", r"C:\Mis cosas\b.tar.gz", r"D:\c.7z");
+        let is = |text: &str, name: &str, bin: &[&str]| {
+            (text.to_string(), name.to_string(), (!bin.is_empty()).then(|| Job::Bin(all(bin))))
+        };
+        let steps = pairs(&[(a, r"C:\Mis cosas\a"), (b, r"C:\Mis cosas\b (2)"), (c, r"D:\una.txt")]);
+        let out = |which: &[usize]| {
+            let steps = which.iter().map(|i| steps[*i].clone()).collect();
+            Outcome { steps, ..Outcome::default() }
+        };
+        let some = |paths: &[&str]| Job::Unpack(all(paths));
+        assert_eq!(some(&[a, b]).nothing(), Outcome { left: all(&[a, b]), ..Outcome::default() });
+        for (job, spanish, out, want) in [
+            (
+                some(&[a]),
+                true,
+                out(&[0]),
+                is("Se ha extraído «a.zip» en «Mis cosas»", "extraer «a.zip»", &[r"C:\Mis cosas\a"]),
+            ),
+            (
+                some(&[a]),
+                false,
+                out(&[0]),
+                is("“a.zip” was extracted to “Mis cosas”", "extract “a.zip”", &[r"C:\Mis cosas\a"]),
+            ),
+            (
+                some(&[a, b]),
+                true,
+                out(&[0, 1]),
+                is(
+                    "Se han extraído 2 elementos en «Mis cosas»",
+                    "extraer 2 elementos",
+                    &[r"C:\Mis cosas\a", r"C:\Mis cosas\b (2)"],
+                ),
+            ),
+            (
+                some(&[a, b]),
+                false,
+                out(&[0, 1]),
+                is(
+                    "2 items were extracted to “Mis cosas”",
+                    "extract 2 items",
+                    &[r"C:\Mis cosas\a", r"C:\Mis cosas\b (2)"],
+                ),
+            ),
+            // Cada uno, junto a su comprimido.
+            (
+                some(&[a, c]),
+                true,
+                out(&[0, 2]),
+                is(
+                    "Se han extraído 2 elementos, cada uno en su carpeta",
+                    "extraer 2 elementos",
+                    &[r"C:\Mis cosas\a", r"D:\una.txt"],
+                ),
+            ),
+            (
+                some(&[a, c]),
+                false,
+                out(&[0, 2]),
+                is(
+                    "2 items were extracted, each to its own folder",
+                    "extract 2 items",
+                    &[r"C:\Mis cosas\a", r"D:\una.txt"],
+                ),
+            ),
+        ] {
+            assert_eq!(end(&job, spanish, &out), want);
+        }
+        // De los que no ha salido nada lo tiene que decir alguien. Los demás se pueden deshacer.
+        let none = |paths: &[&str], which: &[usize]| Outcome { left: all(paths), ..out(which) };
+        let want = is("No se ha podido sacar nada de «a.zip»", "-", &[]);
+        assert_eq!(end(&some(&[a]), true, &none(&[a], &[])), want);
+        let want = is("Nothing could be extracted from 2 items", "-", &[]);
+        assert_eq!(end(&some(&[a, b]), false, &none(&[a, b], &[])), want);
+        let want = is("No se ha podido sacar nada de «b.tar.gz»", "extraer «c.7z»", &[r"D:\una.txt"]);
+        assert_eq!(end(&some(&[b, c]), true, &none(&[b], &[2])), want);
+        // Si lo ha parado la persona, ya lo sabe. Puede faltar algo de lo que ha salido.
+        let stop = |out: Outcome| Outcome { stopped: true, ..out };
+        assert_eq!(end(&some(&[a]), true, &stop(none(&[a], &[]))), is("", "-", &[]));
+        let want = is("Se ha quedado a medias: extraer 2 elementos", "extraer «a.zip»", &[r"C:\Mis cosas\a"]);
+        assert_eq!(end(&some(&[a, b]), true, &stop(none(&[b], &[0]))), want);
+    }
+
+    /// Un comprimido nuevo. Si ya no se ve dónde ha quedado, se dice.
+    #[test]
+    fn comprimir() {
+        let zip = r"C:\Mis cosas\a.zip";
+        let (made, back) = (Outcome { steps: pairs(&[("", zip)]), ..Outcome::default() }, Some(Job::Bin(all(&[zip]))));
+        let one = Job::Pack(all(&[r"C:\Mis cosas\a.txt"]));
+        let two = Job::Pack(all(&[r"C:\Mis cosas\a.txt", r"C:\Mis cosas\b"]));
+        let is = |text: &str, name: &str| (text.to_string(), name.to_string(), back.clone());
+        assert_eq!(end(&one, true, &made), is("Se ha creado «a.zip» en «Mis cosas»", "comprimir «a.txt»"));
+        assert_eq!(end(&one, false, &made), is("“a.zip” was created in “Mis cosas”", "compress “a.txt”"));
+        assert_eq!(end(&two, true, &made), is("Se ha creado «a.zip» en «Mis cosas»", "comprimir 2 elementos"));
+        assert_eq!(end(&two, false, &made), is("“a.zip” was created in “Mis cosas”", "compress 2 items"));
+        // Si se cancela no queda nada.
+        for job in [one, two] {
+            assert_eq!(job.nothing(), Outcome::default());
+            assert_eq!(end(&job, true, &Outcome::default()), (String::new(), "-".into(), None));
+        }
     }
 
     #[test]
@@ -1533,7 +1693,7 @@ mod tests {
                     self.all.insert(path.clone(), (*seed != Seed::Folder).then_some(7));
                     return Outcome { steps: vec![(String::new(), path.clone())], ..Outcome::default() };
                 }
-                Job::Take { .. } | Job::Link(_) => unreachable!(),
+                Job::Take { .. } | Job::Link(_) | Job::Unpack(_) | Job::Pack(_) => unreachable!(),
             };
             let (mut gone, mut news, mut ends) = (vec![], vec![], vec![]);
             for (_, folder) in asked.extract_if(.., |a| a.0.is_empty()) {

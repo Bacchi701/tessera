@@ -93,12 +93,6 @@ fn is_drawn(v: &Value) -> bool {
     has_all(v) && v["menu"].as_array().unwrap().iter().filter(is_there).all(|i| i["image"] == true)
 }
 
-/// Se está escribiendo el nombre de uno nuevo. Windows puede no enseñar su extensión.
-fn is_named(v: &Value, name: &str, ext: &str) -> bool {
-    let own = v["field"].as_str().map(|f| f.trim_end_matches(&format!(".{ext}")));
-    v["focus"] == "Field(Name)" && own == Some(name)
-}
-
 /// Con el botón derecho, en un hueco. Es lo primero que se hace: aún no se sabe qué hay, ni se tienen los dibujos.
 fn en_la_carpeta(e: &Aparte, own: &Place) {
     let r = e.place(&act(Act::List)).unwrap();
@@ -120,7 +114,7 @@ fn en_la_carpeta(e: &Aparte, own: &Place) {
 
     let (ext, name) = KINDS[1];
     e.choose(name);
-    e.when("con el nombre por escribir", |v| is_named(v, name, ext));
+    e.when("con el nombre por escribir", |v| writing(v, name));
     tap(VK_ESCAPE);
     let file = format!("{name}.{ext}");
     let v = are(e, own, "", &["a.txt", &file]);
@@ -145,7 +139,7 @@ fn con_su_boton(e: &Aparte, own: &Place) {
 
     let (ext, name) = KINDS[0];
     e.choose(name);
-    e.when("con el nombre por escribir", |v| is_named(v, name, ext));
+    e.when("con el nombre por escribir", |v| writing(v, name));
     write("uno");
     tap(VK_RETURN);
     let file = format!("uno.{ext}");

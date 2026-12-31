@@ -1,4 +1,4 @@
-//! Documentos y sonidos de muestra para las pruebas, escritos a mano.
+//! Documentos, sonidos y comprimidos de muestra para las pruebas, escritos a mano.
 #![allow(dead_code)]
 
 /// Una página, y algo pintado en ella: una franja azul arriba, de lado a lado, y un trozo rojo abajo a la izquierda.
@@ -23,6 +23,43 @@ pub fn sound(seconds: u32) -> Vec<u8> {
     out.extend(long.to_le_bytes());
     out.resize(out.len() + long as usize, 0x80);
     out
+}
+
+/// Un zip con esos archivos, sin encoger ninguno, y con esos nombres tal cual. Los de las carpetas acaban en «/».
+pub fn zip(all: &[(&str, &str)]) -> Vec<u8> {
+    let (mut out, mut table) = (vec![], vec![]);
+    for (name, what) in all {
+        let (start, long) = (out.len() as u32, (what.len() as u32).to_le_bytes());
+        let mut one = vec![];
+        // Con los nombres en UTF-8, y del primer día que se puede poner.
+        one.extend(b"\x14\0\0\x08\0\0\0\0\x21\0");
+        one.extend(check(what.as_bytes()).to_le_bytes());
+        one.extend([long, long].concat());
+        one.extend((name.len() as u16).to_le_bytes());
+        one.extend([0; 2]);
+        for (to, first) in [(&mut out, &b"PK\x03\x04"[..]), (&mut table, b"PK\x01\x02\x14\0")] {
+            to.extend(first);
+            to.extend(&one);
+        }
+        out.extend([*name, *what].concat().bytes());
+        table.extend([0; 6]);
+        table.extend(if name.ends_with('/') { 0x10u32 } else { 0 }.to_le_bytes());
+        table.extend(start.to_le_bytes());
+        table.extend(name.bytes());
+    }
+    let (many, long, start) = ((all.len() as u16).to_le_bytes(), table.len() as u32, out.len() as u32);
+    out.extend(table);
+    out.extend(b"PK\x05\x06\0\0\0\0");
+    out.extend([many, many].concat());
+    out.extend([long, start].iter().flat_map(|n| n.to_le_bytes()));
+    out.extend([0; 2]);
+    out
+}
+
+/// El número con el que se comprueba que algo ha llegado bien.
+fn check(all: &[u8]) -> u32 {
+    let bit = |n: u32, _| if n & 1 == 1 { n >> 1 ^ 0xedb8_8320 } else { n >> 1 };
+    !all.iter().fold(!0, |n, b| (0..8).fold(n ^ u32::from(*b), bit))
 }
 
 /// Uno de una página que no se abre sin su contraseña.

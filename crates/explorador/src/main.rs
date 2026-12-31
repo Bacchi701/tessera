@@ -53,6 +53,8 @@ mod shell;
 mod watch;
 #[cfg(windows)]
 mod window;
+#[cfg(windows)]
+mod zips;
 
 #[cfg(windows)]
 fn main() {

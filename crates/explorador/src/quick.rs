@@ -38,7 +38,8 @@ pub fn run(job: Job, cloud: Option<&str>) -> Quick {
             Job::Put(all).tidy()
         }
         Job::Make { path, seed } => (!hand.make(&path, &seed)).then_some(Job::Make { path, seed }),
-        Job::Copy { .. } | Job::Bin(_) | Job::Erase(_) | Job::Take { .. } | Job::Link(_) => Some(job),
+        Job::Copy { .. } | Job::Bin(_) | Job::Erase(_) | Job::Take { .. } => Some(job),
+        Job::Link(_) | Job::Unpack(_) | Job::Pack(_) => Some(job),
     };
     leave_bin(&hand.out.steps);
     Quick { out: hand.out, rest, why: hand.why }
@@ -83,7 +84,7 @@ fn no(why: WIN32_ERROR) -> Option<No> {
 }
 
 /// Le cambia el nombre a algo, o lo lleva a otra carpeta de la misma unidad. No lo pone encima de otro.
-fn shift(from: &str, to: &str) -> Result<()> {
+pub fn shift(from: &str, to: &str) -> Result<()> {
     let go = |from: &str, to: &str| unsafe { MoveFileExW(&own(from), &own(to), MOVE_FILE_FLAGS(0)) };
     go(from, to)?;
     let (was, name) = (route::name(from), route::name(to));

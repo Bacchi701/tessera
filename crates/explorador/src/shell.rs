@@ -213,13 +213,13 @@ impl Shows {
 }
 
 /// Lo que tienen en la mano, mientras trabajan, los hilos que empieza Windows en este proceso.
-struct Held {
+pub struct Held {
     count: *const i32,
     own: Option<IUnknown>,
 }
 
 impl Held {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         // Alguno podría soltarlo después de que se haya ido este.
         let count: *mut i32 = Box::leak(Box::new(0));
         let mut own = None;
@@ -230,7 +230,7 @@ impl Held {
         Ok(Self { count, own })
     }
 
-    fn is_busy(&self) -> bool {
+    pub fn is_busy(&self) -> bool {
         let own = i32::from(self.own.is_some());
         unsafe { self.count.read_volatile() > own }
     }
@@ -465,10 +465,10 @@ fn share(s: &Stage, paths: &[String], title: HSTRING) -> Result<()> {
 
 // ------------------------------------------------------------------ lo que hay en el disco, como lo llama Windows
 
-struct Ids(Vec<*const ITEMIDLIST>);
+pub struct Ids(pub Vec<*const ITEMIDLIST>);
 
 impl Ids {
-    fn new(paths: &[String]) -> Result<Self> {
+    pub fn new(paths: &[String]) -> Result<Self> {
         let (mut all, mut items) = (Self(vec![]), items::Items::new()?);
         for p in paths {
             let (item, _) = items.of(p)?;
@@ -478,7 +478,7 @@ impl Ids {
     }
 
     /// Todo ello junto, para dárselo a otro.
-    fn together(&self) -> Result<IDataObject> {
+    pub fn together(&self) -> Result<IDataObject> {
         unsafe { SHCreateShellItemArrayFromIDLists(&self.0)?.BindToHandler(None, &BHID_DataObject) }
     }
 }

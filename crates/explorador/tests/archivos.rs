@@ -50,10 +50,6 @@ fn se_hacen_cosas_con_los_archivos() {
     std::fs::remove_dir_all(&dir.0).unwrap();
 }
 
-fn writing(v: &Value, name: &str) -> bool {
-    v["focus"] == "Field(Name)" && v["field"].as_str().is_some_and(|f| f.trim_end_matches(".txt") == name)
-}
-
 fn crear(e: &Aparte, own: &Place) {
     let start = Instant::now();
     chord(&[VK_CONTROL, VK_SHIFT, VK_N]);

@@ -394,8 +394,9 @@ impl Browse {
             Act::Item(i) => {
                 let p = self.fit(kit);
                 let drags = self.is_held_by_name(*i, at, &p, kit);
-                if !self.tab().pick.has(*i) {
-                    self.choose().go(*i, false, false);
+                match self.tab().pick.has(*i) {
+                    true => self.choose().look(*i),
+                    false => self.choose().go(*i, false, false),
                 }
                 if drags {
                     self.grip = Grip::Right(at);
@@ -692,7 +693,7 @@ mod tests {
         let on = rest(&mut d, 0);
         aim(&mut d, 0, on);
         d.to((on.0 - 5.0, on.1));
-        assert_eq!((d.asks(), d.says()), (vec![drag(&[r"C:\uno\a", r"C:\uno\b"])], "[a] [b*] c".into()));
+        assert_eq!((d.asks(), d.says()), (vec![drag(&[r"C:\uno\a", r"C:\uno\b"])], "[a*] [b] c".into()));
         // De lo que sobra de la fila de otro no se lleva nada, y tampoco sale un recuadro.
         let on = rest(&mut d, 2);
         assert_eq!(aim(&mut d, 2, on), Some(Menu::Items));
@@ -1348,11 +1349,11 @@ mod tests {
             let at = d.place(&on);
             d.b.aim(&on, at, &d.kit())
         };
-        // Lo que hay debajo queda elegido, si no lo estaba.
+        // Lo que hay debajo queda elegido, si no lo estaba. Siempre se lleva el borde: el nombre es el suyo.
         assert_eq!((aim(&mut d, Act::Item(1)), d.says()), (Some(Menu::Items), "a [b*] c".into()));
         d.key("ctrl+a");
-        assert_eq!((aim(&mut d, Act::Item(2)), d.says()), (Some(Menu::Items), "[a] [b*] [c]".into()));
-        assert_eq!((aim(&mut d, Act::List), d.says()), (Some(Menu::Folder), "a b* c".into()));
+        assert_eq!((aim(&mut d, Act::Item(2)), d.says()), (Some(Menu::Items), "[a] [b] [c*]".into()));
+        assert_eq!((aim(&mut d, Act::List), d.says()), (Some(Menu::Folder), "a b c*".into()));
         assert_eq!(aim(&mut d, Act::Tab(id)), Some(Menu::Tab(id)));
         assert_eq!(aim(&mut d, Act::Close(Some(id))), Some(Menu::Tab(id)));
         assert_eq!(aim(&mut d, Act::To(at(r"D:\"))), Some(Menu::Place(at(r"D:\"))));

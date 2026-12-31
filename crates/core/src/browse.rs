@@ -964,6 +964,9 @@ impl Browse {
             Copy => many > 0 && (is_folder || !self.these().any(|i| route::is_root(t.name(i)))),
             Cut | Rename | Bin | Erase => inside && many > 0,
             Folder | Text | Fresh(_) | Link => inside,
+            Unpack => many > 0 && self.these().all(|i| !is_folder_at(i) && route::is_packed(t.name(i))),
+            // Uno nuevo queda al lado de lo que lleva.
+            Pack => inside && many > 0 && !self.these().any(|i| t.list.is_deep(t.shown.all[i])),
             // Mientras no se sabe lo que hay, sí: ya lo dirá Windows.
             Empty => self.bin.is_none_or(|(many, _)| many > 0),
             Paste => inside && self.pastes,
@@ -1136,6 +1139,20 @@ impl Browse {
             }
             Act::Weigh(path) => self.asks.extend(path.or_else(folder).map(Ask::Weigh)),
             Act::Link => _ = folder().and_then(|to| self.receive(Job::Link(to), true, kit)),
+            Act::Unpack => {
+                if let Some(paths) = self.usable(kit.now) {
+                    let is_here = paths.iter().all(|p| self.is_seen_in(p));
+                    self.receive(Job::Unpack(paths), is_here, kit);
+                }
+            }
+            Act::Pack => {
+                if let Some(mut paths) = self.usable(kit.now) {
+                    // El nombre lo pone el que tiene el borde: es en el que se ha abierto el menú.
+                    let edge = self.these().position(|i| self.tab().pick.focus() == Some(i));
+                    paths[..=edge.unwrap_or(0)].rotate_right(1);
+                    self.receive(Job::Pack(paths), true, kit);
+                }
+            }
             Act::Empty => self.asks.push(Ask::Empty),
             Act::Eject(path) => self.asks.push(Ask::Eject(path)),
             Act::Forget => {
@@ -2143,7 +2160,7 @@ pub(crate) mod tests {
                 Ask::Files { paths, .. } | Ask::Drag { paths, .. } => paths.clone(),
                 // Lo que se pega o se deshace puede ser de hace mucho.
                 Ask::Do(id, _) if self.b.deeds.goes_back(*id) => vec![],
-                Ask::Do(_, Job::Bin(all) | Job::Erase(all)) => all.clone(),
+                Ask::Do(_, Job::Bin(all) | Job::Erase(all) | Job::Unpack(all) | Job::Pack(all)) => all.clone(),
                 Ask::Do(_, Job::Put(all)) => {
                     // Dos que se cambian el nombre pasan por otro, que no está hasta que se hace el paso de antes.
                     let is_made = |i: usize| all[..i].iter().any(|(_, to)| *to == all[i].0);
@@ -2300,10 +2317,33 @@ pub(crate) mod tests {
             let mut out = Outcome::default();
             let into = |p: &String, to: &str| (p.clone(), route::join(to, route::name(p)));
             let all: Vec<(String, String)> = match job {
-                Job::Make { .. } | Job::Link(_) => {
+                Job::Unpack(paths) => {
+                    for zip in paths {
+                        if self.get(zip).is_none() {
+                            out.gone.push(zip.clone());
+                        } else if self.broken.keys().any(|p| route::is_same(p, zip)) {
+                            out.left.push(zip.clone());
+                        } else {
+                            let is_taken = |n: &str| self.get(&route::beside(zip, n)).is_some();
+                            let name = route::free(route::unpacked(route::name(zip)), true, is_taken);
+                            let new = route::beside(zip, &name);
+                            self.put(&new, Thing { is_folder: true, ..Thing::default() });
+                            out.steps.push((zip.clone(), new));
+                        }
+                    }
+                    return out;
+                }
+                Job::Make { .. } | Job::Link(_) | Job::Pack(_) => {
                     let (path, is_folder) = match job {
                         Job::Make { path, seed } => (path.clone(), *seed == Seed::Folder),
                         Job::Link(to) => (route::join(to, "Acceso.lnk"), false),
+                        Job::Pack(paths) => {
+                            let (there, gone): (Vec<_>, Vec<_>) =
+                                paths.iter().cloned().partition(|p| self.get(p).is_some());
+                            out.gone = gone;
+                            let Some(first) = there.first() else { return out };
+                            (route::beside(first, &route::packed(route::name(first), self.is_folder(first))), false)
+                        }
                         _ => unreachable!(),
                     };
                     let folder = route::parent(&path).unwrap().to_string();
@@ -4778,10 +4818,10 @@ pub(crate) mod tests {
 
     const WORLD: [(&str, &str); 7] = [
         (r"C:\a", "b/ c/ 1.txt 2.txt 10.txt Ñu.pdf x ab.txt ba.txt oculto.txt"),
-        (r"C:\a\b", "d/ 1.txt 3.jpg"),
+        (r"C:\a\b", "d/ 1.txt 3.jpg 1.zip"),
         (r"C:\a\b\d", ""),
         (r"C:\a\c", "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30/ 31/ 32/"),
-        (r"D:\e", "f/ g/ h.txt"),
+        (r"D:\e", "f/ g/ h.txt h.tar.gz .zip"),
         (r"\\nas\fotos", "1.jpg 2.jpg viaje/"),
         (r"C:\Users\yo\Pictures", "1.jpg 2.jpg 3.png 4.png 5.png 6.png 7.png"),
     ];
@@ -5175,7 +5215,7 @@ pub(crate) mod tests {
             let folder = self.a_folder();
             match self.dice.below(14) {
                 0..4 => {
-                    let own = self.of(&["1.txt", "nuevo.txt", "a/", "zeta/", "B", "Nueva", "7.png"]);
+                    let own = self.of(&["1.txt", "nuevo.txt", "a/", "zeta/", "B", "Nueva", "7.png", "1.zip", "1.7z"]);
                     self.log.push(format!("aparece {own} en {folder}"));
                     self.d.add(&folder, own);
                 }
@@ -5188,8 +5228,9 @@ pub(crate) mod tests {
                 }
                 7 => {
                     let why = self.of(&[Trouble::Denied, Trouble::Away, Trouble::Other("x".into())]);
-                    self.log.push(format!("{folder} da {why:?}"));
-                    self.d.broken.insert(folder, why);
+                    let own = self.of(&[folder.clone(), folder, r"C:\a\b\1.zip".into()]);
+                    self.log.push(format!("{own} da {why:?}"));
+                    self.d.broken.insert(own, why);
                 }
                 8 => self.d.broken.clear(),
                 9 => {

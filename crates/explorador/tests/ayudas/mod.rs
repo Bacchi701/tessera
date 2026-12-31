@@ -91,6 +91,12 @@ pub fn are(e: &Aparte, own: &Place, folder: &str, want: &[&str]) -> Value {
     v
 }
 
+/// Se está escribiendo ese nombre. Se puede ver con su extensión o sin ella.
+pub fn writing(v: &Value, name: &str) -> bool {
+    let rest = v["field"].as_str().and_then(|f| f.strip_prefix(name));
+    v["focus"] == "Field(Name)" && rest.is_some_and(|t| t.is_empty() || t.starts_with('.'))
+}
+
 pub fn says(e: &Aparte, text: &str) {
     e.when(text, |v| v["note"] == text);
 }
