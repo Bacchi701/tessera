@@ -151,6 +151,13 @@ impl Track {
         Self { motion: Motion { from, to, speed, seconds, easing: Easing::Spring }, began: now }
     }
 
+    /// Aparece `by` más allá y va a su destino con la velocidad que llevaba. Con cero segundos llega de golpe.
+    pub fn jump(&mut self, by: f32, now: f64, seconds: f32) {
+        let (from, speed) = self.motion.at((now - self.began) as f32);
+        let to = self.motion.to;
+        *self = if seconds <= 0.0 { Self::new(to) } else { Self::tossed(from + by, speed, to, now, seconds) };
+    }
+
     /// Cambia el destino. Con cero segundos llega de golpe.
     pub fn go(&mut self, to: f32, now: f64, seconds: f32) {
         if seconds <= 0.0 {

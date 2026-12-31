@@ -628,6 +628,15 @@ pub struct AppCell {
     pub call: f32,
     /// Lo que se levanta de su sitio mientras da un bote.
     pub lift: f32,
+    /// Lo que le falta para llegar a su sitio, en casillas.
+    pub slide: f32,
+    /// Cuánto se le nota que se lleva con el ratón, de 0 a 1.
+    pub held: f32,
+}
+
+/// La casilla entera de un programa, a partir de su botón.
+pub fn cell_of(hit: &RectF) -> RectF {
+    hit.inset(-APP_AIR)
 }
 
 pub const HISTORY: usize = 60;
@@ -661,6 +670,10 @@ const DEFAULT_GRAPH: (f32, f32) = (120.0, 40.0);
 const WS_PAD: f32 = 9.0;
 /// Aire a cada lado de un icono de programa.
 const APP_PAD: f32 = 8.0;
+/// Lo que separa el botón de un programa de la orilla de su casilla.
+const APP_AIR: f32 = 2.0;
+/// Lo que se levanta el que se lleva con el ratón.
+const HOIST: f32 = 2.0;
 /// La marca de un programa que pide atención.
 const CALL: Color = Color { r: 0xFF, g: 0xB4, b: 0x54, a: 0xFF };
 /// Lo que mide el punto del botón de los avisos.
@@ -833,27 +846,22 @@ impl Node {
                 let side = size + 2.0 * APP_PAD;
                 let y = inner.y + (inner.h - side) / 2.0;
                 let mut x = inner.x;
+                let mut carried = vec![];
                 for app in &d.apps {
                     let w = side * app.shown;
                     if x + w > inner.x + inner.w + 0.5 {
                         break;
                     }
-                    let cell = RectF::new(x + (w - side) / 2.0, y, side, side);
+                    let cell = RectF::new(x + (w - side) / 2.0 + app.slide * side, y, side, side);
                     x += w;
-                    if let Some(i) = app.index {
-                        out.click(cell.inset(2.0), 8.0, Command::App(i));
-                    }
-                    // Al aparecer crece desde el centro de su hueco.
-                    let mut rect = cell.inset(APP_PAD + size * 0.25 * (1.0 - app.shown));
-                    rect.y -= app.lift;
-                    out.ops.push(Op::Image { rect, image: app.image, alpha: app.shown });
-                    let w = (5.0 + 9.0 * app.active.max(app.call)) * app.open;
-                    if w > 0.5 {
-                        let mark = RectF::new(cell.x + (side - w) / 2.0, cell.y + side - 4.5, w, 3.0);
-                        let color = out.ink(self.color).mix(*accent, app.active).mix(CALL, app.call);
-                        out.rect(mark, 1.5, color.faded(app.shown * app.open));
+                    if app.held > 0.0 {
+                        carried.push((app, cell));
+                    } else {
+                        self.app(app, cell, *size, *accent, out);
                     }
                 }
+                // El que se lleva con el ratón va por encima de los demás.
+                carried.into_iter().for_each(|(app, cell)| self.app(app, cell, *size, *accent, out));
             }
             Kind::Row(c) => place(
                 c,
@@ -872,6 +880,23 @@ impl Node {
                 RectF::new(inner.x, inner.y + at, inner.w, size)
             }),
             Kind::Spacer => {}
+        }
+    }
+
+    /// Un programa de la barra, con su botón y la marca de que está abierto.
+    fn app(&self, app: &AppCell, cell: RectF, size: f32, accent: Color, out: &mut Scene) {
+        if let Some(i) = app.index {
+            out.click(cell.inset(APP_AIR), 8.0, Command::App(i));
+        }
+        // Al aparecer crece desde el centro de su hueco.
+        let mut rect = cell.inset(APP_PAD + size * 0.25 * (1.0 - app.shown));
+        rect.y -= app.lift + HOIST * app.held;
+        out.ops.push(Op::Image { rect, image: app.image, alpha: app.shown });
+        let w = (5.0 + 9.0 * app.active.max(app.call)) * app.open;
+        if w > 0.5 {
+            let mark = RectF::new(cell.x + (cell.w - w) / 2.0, cell.bottom() - 4.5, w, 3.0);
+            let color = out.ink(self.color).mix(accent, app.active).mix(CALL, app.call);
+            out.rect(mark, 1.5, color.faded(app.shown * app.open));
         }
     }
 }
@@ -1043,7 +1068,17 @@ mod tests {
         node(Kind::Text { text: Template::parse(t).unwrap(), font, align: Align::Left })
     }
     fn app(i: usize) -> AppCell {
-        AppCell { image: i as u64, index: Some(i), shown: 1.0, open: 1.0, active: 0.0, call: 0.0, lift: 0.0 }
+        AppCell {
+            image: i as u64,
+            index: Some(i),
+            shown: 1.0,
+            open: 1.0,
+            active: 0.0,
+            call: 0.0,
+            lift: 0.0,
+            slide: 0.0,
+            held: 0.0,
+        }
     }
     fn rects(s: &Scene) -> Vec<RectF> {
         s.ops
@@ -1228,6 +1263,28 @@ mod tests {
         n.draw(RectF::new(0.0, 0.0, 100.0, 40.0), &d, &Mono, &mut s);
         let hits: Vec<_> = s.hits.iter().map(|h| h.command.clone()).collect();
         assert_eq!(hits, [Command::App(0), Command::App(2)], "el que se va no se puede pulsar");
+    }
+
+    #[test]
+    fn el_que_se_lleva_va_por_encima_de_los_demas() {
+        let n = node(Kind::Apps { size: 24.0, accent: Color::default() });
+        let look = |apps: Vec<AppCell>| {
+            let mut s = Scene::default();
+            n.draw(RectF::new(0.0, 0.0, 120.0, 40.0), &Data { apps, ..Default::default() }, &Mono, &mut s);
+            let image =
+                |o: &Op| if let Op::Image { rect, image, .. } = o { Some((*image, rect.x, rect.y)) } else { None };
+            (s.ops.iter().filter_map(image).collect::<Vec<_>>(), s)
+        };
+        let still = look((0..3).map(app).collect()).0;
+        assert_eq!(still, [(0, 8.0, 8.0), (1, 48.0, 8.0), (2, 88.0, 8.0)]);
+        // El primero va por la mitad del segundo, que le está dejando sitio.
+        let (moved, s) =
+            look(vec![AppCell { slide: -0.25, ..app(1) }, AppCell { slide: -0.5, held: 1.0, ..app(0) }, app(2)]);
+        assert_eq!(moved, [(1, -2.0, 8.0), (2, 88.0, 8.0), (0, 28.0, 8.0 - HOIST)]);
+        let top = s.at(30.0, 20.0).unwrap();
+        assert_eq!(s.hits[top].command, Command::App(0), "donde se pisan, manda el que se lleva");
+        // Y su botón ocupa la casilla en la que se ve.
+        assert_eq!(cell_of(&s.hits[top].rect), RectF::new(20.0, 0.0, 40.0, 40.0));
     }
 
     #[test]

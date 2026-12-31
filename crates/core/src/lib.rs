@@ -80,6 +80,7 @@ pub mod photo;
 pub mod photo_view;
 pub mod pick;
 pub mod policy;
+pub mod rank;
 pub mod reach;
 pub mod renames;
 pub mod roll;
