@@ -216,7 +216,7 @@ impl Piece {
 }
 
 /// Lo que cabe.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shape {
     /// Lo que hay a lo ancho y lo que ocupa una letra corriente, en puntos.
     pub wide: f32,
@@ -230,6 +230,13 @@ pub struct Shape {
     pub wrap: bool,
     /// Un número distinto para cada letra: con otra, los renglones no son los mismos aunque midan igual.
     pub font: u64,
+}
+
+impl Default for Shape {
+    /// Sin medidas todavía. Con cero píxeles en un punto no se sabría ni dónde se está.
+    fn default() -> Self {
+        Self { wide: 0.0, letter: 0.0, high: 0, row: 0, scale: 1.0, wrap: false, font: 0 }
+    }
 }
 
 /// Dónde está el cursor.

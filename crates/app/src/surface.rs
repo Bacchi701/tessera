@@ -15,6 +15,7 @@ use tessera_core::anim::{Track, steps};
 use tessera_core::command::Command;
 use tessera_core::geom::Rect;
 use tessera_core::paint::{Inks, Paper, Source, Stain, Written, paint};
+use tessera_core::slide::Slide;
 use tessera_core::ui::{self, Color, Font, Glow, Measure, Op, RectF, Scene};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -578,47 +579,20 @@ impl Surface {
     /// Si una lista se ha desplazado, mueve lo que ya estaba pintado en vez de volver
     /// a pintarlo. Devuelve su hueco y las franjas que asoman y faltan por pintar.
     fn shift(&mut self, ops: &[Op]) -> (Option<RectF>, Vec<RectF>) {
-        let list = |l: &[Op]| l.iter().find_map(|o| if let Op::Scroll(s) = o { *s } else { None });
-        let (Some(old), Some(new), Some(canvas)) = (list(&self.drawn), list(ops), &self.canvas) else {
+        let (Some(s), Some(canvas)) = (Slide::between(&self.drawn, ops, self.scale), &self.canvas) else {
             return (None, vec![]);
         };
-        let (clip, by) = (new.clip, (new.by - old.by) * self.scale);
-        // Solo píxeles que están enteros dentro del hueco.
-        let (x, right) = ((clip.x * self.scale).ceil() as i32, (clip.right() * self.scale).floor() as i32);
-        let (y, bottom) = ((clip.y * self.scale).ceil() as i32, (clip.bottom() * self.scale).floor() as i32);
-        let (w, h, dy) = (right - x, bottom - y, by.round() as i32);
-        if old.clip != clip || dy == 0 || (by - dy as f32).abs() > 0.02 || dy.abs() >= h || w <= 0 {
+        let (Rect { x, y, w, h }, up) = (s.area, s.up);
+        let (from, to) = (y + up.max(0), y + (-up).max(0));
+        if unsafe { BitBlt(canvas.dc, x, to, w, h - up.abs(), Some(canvas.dc), x, from, SRCCOPY) }.is_err() {
             return (None, vec![]);
         }
-        let (from, to) = (y + dy.max(0), y + (-dy).max(0));
-        if unsafe { BitBlt(canvas.dc, x, to, w, h - dy.abs(), Some(canvas.dc), x, from, SRCCOPY) }.is_err() {
-            return (None, vec![]);
-        }
-        for op in &mut self.drawn {
-            if let Op::Scroll(Some(s)) = op {
-                s.by = new.by;
-            }
-        }
-        // Los bordes pueden caer en medio de un píxel: se repasan con la franja.
-        let one = 1.0 / self.scale;
-        let row = |y: f32, h: f32| RectF::new(clip.x - one, y - one, clip.w + 2.0 * one, h + 2.0 * one);
-        let long = dy.abs() as f32 / self.scale;
-        let fresh = if dy > 0 { row(clip.bottom() - long, long) } else { row(clip.y, long) };
-        let other = if dy > 0 { clip.y } else { clip.bottom() };
-        let whole = |v: f32| (v * self.scale).fract() == 0.0;
-        let exact = [clip.x, clip.y, clip.right(), clip.bottom()].into_iter().all(whole);
-        let mut parts = vec![fresh];
-        if !exact {
-            parts.push(row(other, 0.0));
-        }
-        (Some(clip), parts)
+        (Some(s.list.clip), s.settle(&mut self.drawn, self.scale))
     }
 
     /// Pasa una zona de puntos a píxeles enteros, sin salirse de `all`.
     fn pixels(&self, z: RectF, all: Rect) -> Option<Rect> {
-        let (x, y) = ((z.x * self.scale).floor() as i32, (z.y * self.scale).floor() as i32);
-        let (right, bottom) = ((z.right() * self.scale).ceil() as i32, (z.bottom() * self.scale).ceil() as i32);
-        Rect::new(x, y, right - x, bottom - y).overlap(&all)
+        z.pixels(self.scale).overlap(&all)
     }
 
     /// Aplica la opacidad y el sitio actuales sin volver a copiar el dibujo.

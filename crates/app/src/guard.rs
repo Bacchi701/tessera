@@ -7,7 +7,7 @@
 //! marcha. La tarea es del usuario, sin permisos de administrador y sin horario.
 //! Donde no se pueda usar vigila un proceso dormido.
 
-use crate::{log, paths, recovery, win};
+use crate::{folders, log, paths, recovery, win};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -151,6 +151,9 @@ pub fn tidy() {
         if recovery::get(|s| s.pending()) {
             log::line("Tessera terminó sin despedirse; se devuelve todo a su sitio");
             recovery::rescue_from_disk();
+        }
+        if let Err(e) = folders::leave() {
+            log::line(&format!("carpetas: {e}"));
         }
         let _ = ReleaseMutex(m);
         let _ = CloseHandle(m);

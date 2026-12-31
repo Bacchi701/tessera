@@ -126,6 +126,13 @@ pub fn symbol(name: &str) -> Option<char> {
         "zoomout" => '\u{E71F}',
         "fit" => '\u{E9A6}',
         "home" => '\u{E80F}',
+        "left" => '\u{E72B}',
+        "right" => '\u{E72A}',
+        "above" => '\u{E74A}',
+        "cloud" => '\u{E753}',
+        "download" => '\u{E896}',
+        "rename" => '\u{E8AC}',
+        "newfolder" => '\u{E8F4}',
         "bluetooth" => '\u{E702}',
         "airplane" => '\u{E709}',
         "energy" => '\u{E945}',
@@ -138,6 +145,7 @@ pub fn symbol(name: &str) -> Option<char> {
         "narrator" => '\u{ED4D}',
         "hotspot" => '\u{E88A}',
         "share" => '\u{F3E2}',
+        "send" => '\u{E72D}',
         "vpn" => '\u{E705}',
         "mobile" => '\u{E870}',
         "offline" => '\u{F384}',
@@ -170,6 +178,11 @@ impl Look {
     pub fn over_glass(&self, cover: f32) -> Look {
         let background = Color { a: 255, ..self.background }.faded(cover);
         Look { background, dim: self.dim.on_glass(self.text), glass: true, ..self.clone() }
+    }
+    /// El fondo, sin dejar ver nada de lo que tape: para lo que va por encima de otra cosa. Con vidrio, el
+    /// de la ventana apenas cubre.
+    pub(crate) fn solid(&self) -> Color {
+        Color { a: 255, ..self.background }
     }
     /// El acento, para escribir con él.
     pub(crate) fn ink(&self) -> Color {

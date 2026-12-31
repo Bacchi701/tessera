@@ -23,6 +23,38 @@ pub struct Pixels {
     pub data: Vec<u8>,
 }
 
+impl Pixels {
+    /// Una imagen de cualquier forma en medio de un cuadro de ese lado. Si no cabe se encoge, y cada punto es la media de
+    /// lo que tapa.
+    pub fn framed(from: &[u8], (w, h): (u32, u32), side: u32) -> Self {
+        if (w, h) == (side, side) {
+            return Self { side, data: from.to_vec() };
+        }
+        let big = w.max(h).max(side);
+        let [tw, th] = [w, h].map(|long| (long * side / big).max(1));
+        // Los de la imagen que tapa uno, y cuánto de cada uno.
+        let under = |n: u32, long: u32, to: u32| {
+            let (from, end) = (n * long, (n + 1) * long);
+            (from / to..end.div_ceil(to)).map(move |s| (s, end.min((s + 1) * to) - from.max(s * to)))
+        };
+        let mut data = vec![0; (side * side * 4) as usize];
+        for y in 0..th {
+            for x in 0..tw {
+                let mut sum = [w * h / 2; 4];
+                for (sy, high) in under(y, h, th) {
+                    for (sx, wide) in under(x, w, tw) {
+                        let dot = &from[((sy * w + sx) * 4) as usize..][..4];
+                        sum.iter_mut().zip(dot).for_each(|(sum, v)| *sum += u32::from(*v) * wide * high);
+                    }
+                }
+                let at = (y + (side - th) / 2) * side + x + (side - tw) / 2;
+                data[(at * 4) as usize..][..4].copy_from_slice(&sum.map(|v| (v / (w * h)) as u8));
+            }
+        }
+        Self { side, data }
+    }
+}
+
 /// Una mancha ya hecha: una letra, o un texto con dibujos a color.
 pub struct Stain {
     /// Dónde empieza, contando desde su origen.
@@ -116,7 +148,7 @@ pub fn paint(on: &mut Paper, ops: &[Op], scale: f32, zone: Rect, from: &dyn Sour
         if let Op::Scroll(list) = op {
             b.by = 0.0;
             b.clip = list.map_or(zone, |s| b.cut(&s.clip, zone));
-            b.by = list.map_or(0.0, |s| s.by * scale);
+            b.by = list.map_or(0.0, |s| s.pixels(scale));
         } else if b.clip.w > 0 {
             b.op(op, from);
         }
@@ -694,7 +726,7 @@ fn spread(row: &mut [Dot], ink: Dot) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ui::{Align, Scroll};
 
@@ -702,7 +734,7 @@ mod tests {
     const HALF: Color = Color { r: 200, g: 100, b: 50, a: 128 };
 
     /// Letras de mentira: cada una es una caja de 6 x 8, y la primera imagen, un tablero.
-    struct Toys;
+    pub struct Toys;
 
     impl Source for Toys {
         fn image(&self, id: u64) -> Option<Rc<Pixels>> {
@@ -983,6 +1015,67 @@ mod tests {
         }
         assert_eq!(draw(2.0, 1.0, 4.0, 0.5)[8 + 2..8 + 4], [[5, 10, 15, 128], [50, 25, 0, 50]]);
         assert_eq!(ink(&one(Op::Image { rect: RectF::new(0.0, 0.0, 8.0, 8.0), image: 2, alpha: 1.0 }, (8, 8))), 0.0);
+    }
+
+    /// Con el texto a 125 %, un píxel entero contado en puntos no siempre vuelve a salir entero.
+    #[test]
+    fn una_imagen_casi_en_su_sitio_tambien_se_copia() {
+        let whole = painted(&[Op::Image { rect: RectF::new(0.0, 1.0, 4.0, 4.0), image: 1, alpha: 1.0 }], (4, 6), 1.0);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.25, 3.0] {
+            for x in 0..300 {
+                let rect = RectF::new(x as f32 / scale, 700.0 / scale, 4.0 / scale, 4.0 / scale);
+                let by = 699.0 / scale;
+                let clip = RectF::new(0.0, 0.0, 900.0, 900.0);
+                let list = Op::Scroll(Some(Scroll { clip, by, long: 0.0 }));
+                let got = painted(&[list, Op::Image { rect, image: 1, alpha: 1.0 }], (304, 6), scale);
+                let row = |y: usize| &got[y * 304 + x as usize..][..4];
+                assert!((0..6).all(|y| row(y) == &whole[y * 4..][..4]), "{x} a {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn lo_que_no_cabe_se_encoge_sin_perder_nada() {
+        // Tres en dos: cada uno es uno entero y medio del de en medio.
+        let row: Vec<u8> = [0, 90, 180].into_iter().flat_map(|v| [v, v, v, 255]).collect();
+        let two = Pixels::framed(&row.repeat(3), (3, 3), 2);
+        assert_eq!(two.data[..8], [30, 30, 30, 255, 150, 150, 150, 255]);
+        // Una raya de un punto no desaparece, esté donde esté.
+        for at in 0..48 {
+            let dots: Vec<u8> = (0..48 * 48).flat_map(|i| if i % 48 == at { [255; 4] } else { [0; 4] }).collect();
+            let all: u32 =
+                Pixels::framed(&dots, (48, 48), 40).data[..160].iter().step_by(4).map(|v| u32::from(*v)).sum();
+            assert!(all.abs_diff(255 * 40 / 48) <= 1, "{at}: {all}");
+        }
+        // Lo de un solo color sigue igual, y lo que cabe se queda como está, en medio.
+        let flat = Pixels::framed(&[10, 20, 30, 40].repeat(31 * 31), (31, 31), 20);
+        assert_eq!(flat.data, [10, 20, 30, 40].repeat(20 * 20));
+        let small = Pixels::framed(&[1, 2, 3, 4, 5, 6, 7, 8], (2, 1), 4);
+        assert_eq!(small.data[16..32], [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0]);
+        assert_eq!(small.data.iter().filter(|v| **v > 0).count(), 8);
+    }
+
+    /// Lo mismo, partiendo cada punto en tantos como mide lo que sale.
+    #[test]
+    fn encogido_al_azar_es_la_media_exacta() {
+        let mut d = crate::text::tests::Dice::new(7);
+        for _ in 0..300 {
+            let (w, h, side) = (1 + d.below(40) as u32, 1 + d.below(40) as u32, 1 + d.below(30) as u32);
+            let from: Vec<u8> = (0..w * h * 4).map(|_| d.below(256) as u8).collect();
+            let big = w.max(h).max(side);
+            let [tw, th] = [w, h].map(|long| (long * side / big).max(1));
+            let mut want = vec![0; (side * side * 4) as usize];
+            for i in 0..tw * th * 4 {
+                let (x, y, c) = (i / 4 % tw, i / 4 / tw, i % 4);
+                let part = |n: u32| {
+                    let (sx, sy) = ((x * w + n % w) / tw, (y * h + n / w) / th);
+                    u32::from(from[((sy * w + sx) * 4 + c) as usize])
+                };
+                let mean = f64::from((0..w * h).map(part).sum::<u32>()) / f64::from(w * h);
+                want[((((side - th) / 2 + y) * side + (side - tw) / 2 + x) * 4 + c) as usize] = mean.round() as u8;
+            }
+            assert_eq!(Pixels::framed(&from, (w, h), side).data, want, "{w}×{h} en {side}");
+        }
     }
 
     #[test]

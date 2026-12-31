@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -126,6 +126,50 @@ pub fn exe(name: &str) -> PathBuf {
     let own = std::env::current_exe().unwrap();
     let found = own.ancestors().skip(1).map(|d| d.join(name)).find(|p| p.is_file());
     found.unwrap_or_else(|| panic!("falta {name}: antes hay que compilar todo con `cargo build --release`"))
+}
+
+/// Sin estas no arranca ningún programa hecho con Rust.
+const LEAST: [&str; 4] = ["api-ms-win-core-synch-l1-2-0.dll", "bcryptprimitives.dll", "kernel32.dll", "ntdll.dll"];
+
+/// Las bibliotecas que pide un ejecutable antes de empezar, y las que pide al usarlas.
+fn libraries(exe: &Path) -> [BTreeSet<String>; 2] {
+    let all = std::fs::read(exe).unwrap();
+    let number = |at: usize, size: usize| all[at..at + size].iter().rev().fold(0, |n, b| n << 8 | *b as usize);
+    let head = number(0x3c, 4);
+    let options = head + 24;
+    let sections = options + number(head + 20, 2);
+    // De dónde estará en memoria a dónde está en el archivo.
+    let place = |at: usize| {
+        let of = |i| [12, 16, 20].map(|n| number(sections + 40 * i + n, 4));
+        let own = (0..number(head + 6, 2)).map(of).find(|[from, size, _]| (*from..from + size).contains(&at));
+        own.map(|[from, _, file]| at - from + file).unwrap()
+    };
+    let text = |at: usize| {
+        let name = all[place(at)..].split(|b| *b == 0).next().unwrap();
+        String::from_utf8_lossy(name).to_ascii_lowercase()
+    };
+    // Una tabla con un renglón por biblioteca, que acaba en uno vacío.
+    let table = |n: usize, line: usize, name: usize| match number(options + 112 + 8 * n, 4) {
+        0 => BTreeSet::new(),
+        at => (0..).map(|i| number(place(at) + line * i + name, 4)).take_while(|n| *n != 0).map(text).collect(),
+    };
+    [table(1, 20, 12), table(13, 32, 4)]
+}
+
+/// Copia un ejecutable a una carpeta donde hay archivos que se llaman como las bibliotecas que usa y no lo son: tiene
+/// que cogerlas de Windows. Antes de empezar no puede pedir ninguna de más, porque la cargarían todos sus procesos,
+/// también los que duran un momento.
+pub fn among_fakes(exe: &Path, dir: &Path) -> PathBuf {
+    let [first, later] = libraries(exe);
+    println!("antes de empezar: {first:?}\nal usarlas: {later:?}");
+    assert!(first.iter().all(|l| LEAST.contains(&l.as_str())), "{first:?}");
+    std::fs::create_dir_all(dir).unwrap();
+    for name in later.iter().map(String::as_str).chain(["dxva2.dll", "uxtheme.dll", "version.dll"]) {
+        std::fs::write(dir.join(name), "no es una biblioteca").unwrap();
+    }
+    let copy = dir.join(exe.file_name().unwrap());
+    std::fs::copy(exe, &copy).unwrap();
+    copy
 }
 
 /// El Administrador de tareas de Tessera. Si hay una Tessera en marcha, usa su carpeta.
@@ -262,6 +306,7 @@ pub const FOTOS: &str = "TesseraFotos";
 pub const DISCO: &str = "TesseraDisco";
 pub const CALCULADORA: &str = "TesseraCalculadora";
 pub const NOTAS: &str = "TesseraNotas";
+pub const EXPLORADOR: &str = "TesseraExplorador";
 
 impl Aparte {
     /// El visor de fotos. Sin ninguna, se abre vacío.
@@ -283,9 +328,20 @@ impl Aparte {
     pub fn notas(config: &str, file: Option<&Path>) -> Self {
         Self::start("notas", NOTAS, config, file)
     }
+    /// El explorador de archivos. Sin ninguna carpeta, en el inicio.
+    pub fn explorador(config: &str, folder: Option<&Path>) -> Self {
+        Self::start("explorador", EXPLORADOR, config, folder)
+    }
+    /// Una copia del explorador que está en otra carpeta.
+    pub fn explorador_from(exe: &Path, folder: &Path) -> Self {
+        Self::launch(exe, "explorador", EXPLORADOR, "", Some(folder))
+    }
     fn start(name: &'static str, class: &str, config: &str, target: Option<&Path>) -> Self {
+        Self::launch(&exe(&format!("tessera-{name}.exe")), name, class, config, target)
+    }
+    fn launch(exe: &Path, name: &'static str, class: &str, config: &str, target: Option<&Path>) -> Self {
         let (dir, own) = place(config);
-        let mut child = Command::new(exe(&format!("tessera-{name}.exe"))).args(target).spawn().unwrap();
+        let mut child = Command::new(exe).args(target).spawn().unwrap();
         let ours = |pid: u32| win::top_level().into_iter().find(|h| win::class(*h) == class && win::pid(*h) == pid);
         until("la ventana", || {
             assert!(child.try_wait().unwrap().is_none(), "se cerró solo");
@@ -335,11 +391,20 @@ impl Drop for Aparte {
         wait(500);
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // Si la prueba ha fallado con un menú o una ventana de Windows delante, quien los enseña no acabaría nunca.
+        if std::thread::panicking() {
+            win::top_level().into_iter().filter(|h| win::class(*h) == "TesseraAbrir").map(win::pid).for_each(finish);
+        }
         if self.own {
             eprintln!("--- registro\n{}", std::fs::read_to_string(self.dir.join("tessera.log")).unwrap_or_default());
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
+}
+
+/// Acaba con un proceso de Tessera que se ha quedado a medias.
+fn finish(pid: u32) {
+    let _ = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid).and_then(|p| TerminateProcess(p, 1)) };
 }
 
 /// Lo que enseña uno de los programas que van aparte, con esa carpeta.
@@ -1080,12 +1145,22 @@ fn shot() -> (BITMAPINFOHEADER, Vec<u8>) {
 /// Windows que ponga los efectos de todas formas, para poder ver el vidrio.
 /// Solo al mirar las capturas: con `--nocapture`.
 pub fn force_effects() {
-    if std::env::var_os("CI").is_none() || !std::env::args().any(|a| a == "--nocapture") {
+    if std::env::args().any(|a| a == "--nocapture") {
+        effects("New-Item $k -Force -ErrorAction SilentlyContinue | Out-Null; Set-ItemProperty $k ForceEffectMode 2");
+    }
+}
+
+/// Como viene Windows en un equipo sin tarjeta gráfica, sin efectos: los de otra prueba siguen puestos al acabar.
+pub fn usual_effects() {
+    effects("Remove-ItemProperty $k ForceEffectMode -ErrorAction SilentlyContinue");
+}
+
+fn effects(change: &str) {
+    if std::env::var_os("CI").is_none() {
         return;
     }
-    let s = "New-Item 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm' -Force -ErrorAction SilentlyContinue | Out-Null; \
-        Set-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm' ForceEffectMode 2 -Type DWord; \
-        Stop-Process -Name dwm -Force; Start-Sleep 4";
-    let _ = Command::new("powershell").args(["-NoProfile", "-Command", s]).status();
+    let key = r"$k = 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm'";
+    let script = format!("{key}; {change}; Stop-Process -Name dwm -Force; Start-Sleep 4");
+    let _ = Command::new("powershell").args(["-NoProfile", "-Command", &script]).status();
     wait(1000);
 }

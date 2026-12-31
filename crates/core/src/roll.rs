@@ -41,6 +41,11 @@ impl Roll {
         (self.by.at(now).clamp(0.0, self.most()) * scale).round() / scale
     }
 
+    /// Hasta dónde va a subir.
+    pub fn goal(&self) -> f32 {
+        self.by.goal()
+    }
+
     pub fn moves(&self, now: f64) -> bool {
         self.by.moves(now)
     }
@@ -226,5 +231,18 @@ mod tests {
                 assert!((px - exact).abs() <= 0.51, "{px} {exact}");
             }
         }
+    }
+
+    #[test]
+    fn a_donde_va() {
+        let mut r = roll(1000.0, 300.0);
+        assert_eq!(r.goal(), 0.0);
+        r.go(500.0, 0.0, 0.2);
+        assert_eq!((r.goal(), r.at(0.0, 1.0)), (500.0, 0.0));
+        r.go(5000.0, 0.0, 0.2);
+        assert_eq!(r.goal(), 700.0);
+        // Lo que ya no está no cuenta.
+        r.fit(800.0, 300.0);
+        assert_eq!(r.goal(), 500.0);
     }
 }

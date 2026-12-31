@@ -10,6 +10,8 @@ crates/disco  El mapa del disco. Produce tessera-disco.exe, igual.
 crates/calculadora
               La calculadora. Produce tessera-calculadora.exe, igual.
 crates/notas  El bloc de notas. Produce tessera-notas.exe, igual.
+crates/explorador
+              El explorador de archivos. Produce tessera-explorador.exe, igual.
 ```
 
 `core` decide y `app` ejecuta. Los eventos de Windows solo se encolan; el hilo
@@ -43,7 +45,11 @@ termina:
 | Calculadora | Mientras su ventana esté abierta, uno por ventana. Es otro ejecutable, `tessera-calculadora.exe` |
 | Bloc de notas | Mientras su ventana esté abierta, uno por ventana. Es otro ejecutable, `tessera-notas.exe` |
 | Preguntas del bloc de notas | Lo que dure la ventana de Windows que las hace: abrir, guardar, elegir la letra, configurar la página o imprimir |
-| Puente a las herramientas de Windows | Opcional. Un instante, al abrir una |
+| Explorador de archivos | Mientras su ventana esté abierta, uno por ventana. Es otro ejecutable, `tessera-explorador.exe` |
+| Iconos y miniaturas del explorador | Mientras falten y unos segundos más |
+| Encargos del explorador | Lo que dure copiar, mandar a la Papelera o abrir un archivo. Acaba aunque se cierre la ventana |
+| Menús de Windows en el explorador | Mientras estén a la vista ellos, las propiedades o «Compartir», y tres segundos más |
+| Puente a las herramientas de Windows | Opcional. Un instante, al abrir una. Con una carpeta, dos segundos, por si quien la abre quiere enseñar algo de ella |
 | Ayudante de administrador | Opcional. Lo que tarda en colocar una ventana de administrador, o mientras tenga alguna oculta |
 
 Del repaso se encarga el Programador de tareas de Windows (`guard.rs`). Al abrir
@@ -118,7 +124,8 @@ uno dormido, de menos de 1 MB.
   pasa por ella, hasta mil veces por segundo. Al primer aviso que no interesa se deja de
   escuchar un cuarto de segundo y después se mira si la ventana se movió.
 - **Barra y paneles.** Solo se repinta y se entrega a Windows la zona que cambia. Una
-  lista que se desplaza mueve lo que ya estaba pintado y pinta la franja que asoma.
+  lista que se desplaza mueve lo que ya estaba pintado y pinta la franja que asoma
+  (`core/slide.rs`), y las pruebas miran punto por punto que quede como pintada entera.
   Cuando no se mueve nada no hay ningún temporizador de animación.
 - **Dibujo.** Todas las ventanas se pintan con el procesador, con código propio y solo cuando
   cambia el resultado. Un dispositivo de GPU costaría decenas de MB para pintar unas pocas
@@ -135,9 +142,10 @@ uno dormido, de menos de 1 MB.
   - A cambio, los lectores de pantalla no leen lo que se dibuja así. Es algo pendiente.
 - **Memoria.** Cada panel carga lo suyo al abrirse y lo suelta entero al cerrarse.
 - **Arrancar.** `tessera.exe` se arranca muchas veces, con cada programa que se abre y con el
-  centro de control. Por eso las bibliotecas de Windows se cargan la primera vez que se usan y no
-  todas al empezar, que costaba doce milésimas de segundo de procesador cada vez. La lista está en
-  `build.rs`, y `tests/bibliotecas.rs` falla si se queda alguna fuera.
+  centro de control, y `tessera-explorador.exe`, con cada carpeta. Por eso las bibliotecas de Windows se
+  cargan la primera vez que se usan y no todas al empezar, que costaba unas doce milésimas de segundo de
+  procesador cada vez. La lista está en el `build.rs` de cada uno, y `tests/bibliotecas.rs` falla si se
+  queda alguna fuera.
 - **Juegos.** Con una ventana a pantalla completa se detienen temporizadores,
   dibujo y animaciones, y se oculta la barra de ese monitor con su vidrio. También con la
   sesión bloqueada o la pantalla apagada. El ahorro de batería quita las animaciones.
@@ -272,7 +280,8 @@ Es un programa aparte, con la misma ventana (`frame.rs`) que el Administrador de
   bibliotecas. Lo pide el mismo ejecutable con otra orden, que termina con ello.
 - **Con cuál se abren tus fotos** (`openers.rs`) lo eliges tú en la Configuración de Windows, que no
   deja que un programa lo cambie. Tessera solo se apunta en esa lista, en tu cuenta y sin permisos
-  de administrador, y se borra de ella con `photos = false` o al dejar Windows como estaba.
+  de administrador, y se borra de ella con `photos = false` o al dejar Windows como estaba. Mientras
+  no elijas, cada tipo se abre con lo de siempre, y con el de Tessera los que no abría nadie.
 - **Límites comprobados** (`crates/fotos/tests/consumo.rs`): 8 MB y 0,03 % de un núcleo con una foto
   de 24 megapíxeles a la vista, y lo mismo minimizado.
 
@@ -360,6 +369,48 @@ guardar como estaba; con uno de 40 MB tardaba casi tres segundos y ocupaba 97.
 - **Límites comprobados** (`crates/notas/tests/consumo.rs`): 6 MB y 0,03 % de un núcleo con un texto a
   la vista, y lo mismo minimizada. Con un archivo de 36 MB, 50.
 
+## Explorador de archivos
+
+Otro programa aparte con la misma ventana. Qué se ve y qué hace cada clic y cada tecla está en `core`
+(`browse.rs` y los que empiezan igual), sin nada de Windows. La ventana no espera a nadie: ni a un disco
+dormido, ni a la red, ni a un icono. Y en ella no entra código de otros programas: va en procesos que acaban
+con lo suyo.
+
+- **Leer una carpeta** (`reader.rs`). Lo hace un hilo por carpeta, que la entrega entera y ya ordenada
+  como la ordena Windows. De los archivos solo se lee lo que dice la carpeta: no se abre ninguno ni se
+  baja nada de la nube. Mientras llega se ve un instante la anterior, y a las cuatro décimas se dice que se
+  está abriendo.
+- **Lo que cambia** (`watch.rs`) lo cuenta Windows, y quieta no gasta nada. Una carpeta que cambia sin
+  parar se relee como mucho el 2 % del tiempo. Tenerla abierta no impide que otro programa le cambie el
+  nombre o la borre: se suelta en cuanto alguien lo intenta.
+- **Los iconos y las miniaturas** (`portraits.rs`) los hace otro proceso, porque los de algunos archivos
+  los dibujan otros programas. Solo se piden los que se ven. Los que valen para muchos se guardan para la
+  próxima vez. El de un programa se lee de su propio archivo: sale el que enseña Windows, y preguntárselo
+  a él cuesta unas diez veces más.
+- **Copiar, mover y borrar** (`quick.rs`, `doer.rs`). Lo que cabe hacer al momento se hace al momento:
+  crear, cambiar un nombre y mover dentro de la misma unidad. Lo demás lo hace Windows, con sus preguntas,
+  en un proceso que lo termina aunque se cierre la ventana. Borrar es mandar a la Papelera, y lo que no
+  puede ir se pregunta antes. `Ctrl`+`Z` deshace lo que de verdad pasó, y lo que sobra al deshacer va
+  también a la Papelera: nunca se borra nada. Lo que se copia encima de otro archivo no se puede deshacer.
+- **Arrastrar** (`crates/app/src/drag.rs`). Es el de Windows y vale con cualquier programa. Diga lo que
+  diga quien reciba algo, aquí no se borra nada por habérselo llevado. Lo que otro programa trae y aún no
+  es un archivo, como la imagen de una página o algo de un zip, se guarda antes en una carpeta aparte
+  (`loose.rs`), con un nombre que no pueda hacer daño.
+- **Los menús de Windows** (`shell.rs`), las propiedades y «Compartir» van en otro proceso. Ahí entra el
+  código de todos los programas que se han apuntado a ellos.
+- **Buscar** (`search.rs`). Primero se filtra lo que ya se ve. A la vez un hilo con poca prioridad mira los
+  nombres de las carpetas de dentro, de fuera hacia dentro, y se para al llegar a 10.000. No entra en las
+  escondidas, en las que llevan a otro sitio ni en las que solo están en la nube.
+- **El inicio** (`recents.rs`, `core/jumps.rs`). Los archivos recientes, los favoritos y las carpetas ancladas
+  son los de Windows y se leen de las listas que guarda. Cómo son no está documentado: solo vale la que
+  cuadra hasta el último byte, y si no, los accesos directos de siempre.
+- **Probado a golpes**, como el bloc de notas: miles de partidas de teclas, clics, archivos que cambian y
+  carpetas que desaparecen, comparadas con un modelo sencillo.
+- **Límites comprobados** (`crates/explorador/tests/consumo.rs`): con carpetas de 100, 1.000 y 10.000
+  archivos, al lado del Explorador de Windows y en ventanas iguales, tiene que tardar y trabajar menos al
+  abrirse y al ir de una a otra, y trabajar menos al recorrerlas. Quieto, 0,03 % de un núcleo y 15 MB, y al
+  cerrarlo no queda nada.
+
 ## En el lugar de las herramientas de Windows
 
 Con «Ocupar el lugar de las herramientas de Windows» en el menú de Tessera, su Administrador
@@ -382,8 +433,26 @@ el menú Inicio de Windows. Es un cambio para todo el equipo y lo confirma un ad
   tiene permisos que el de Tessera nunca tiene. Lo mismo «Ejecutar como administrador» y F12.
 - **Al ponerlo** se comprueba que se abren los dos. Si algo falla se deshace, y si ya lo
   reemplazaba otro programa no se toca. Si un antivirus lo quita, no se vuelve a poner solo.
-- **El único caso malo** es que alguien borre `puente-2.exe` y deje el valor: el de Windows no
+- **El único caso malo** es que alguien borre `puente-3.exe` y deje el valor: el de Windows no
   se abre. Tessera lo nota al abrirla y ofrece dejarlo como estaba.
+
+Las **carpetas** también pasan por el puente, pero no de esa manera: `explorer.exe` es además el escritorio y
+la barra de Windows, y en su lugar no se pone nada. Lo que cambia es con qué se abren (`folders.rs`).
+
+- **Cómo.** Los verbos `open` y `explore` de `Directory` y de `Drive`, en `HKCU\Software\Classes`. Así llegan
+  los dobles clics del escritorio, los accesos directos y lo que abra cualquier programa. La clave `Folder`,
+  que vale para todas, no se toca: por ella pasan cosas que no están en ningún disco, y los antivirus la
+  vigilan porque hay virus que la cambian. La Papelera, «Este equipo», los comprimidos y los móviles siguen
+  en el de Windows.
+- **Solo mientras Tessera está en marcha.** Se pone después de probar que el puente se abre, y se quita al
+  cerrarla, en el repaso si se cierra a la fuerza y en cuanto falte el puente. Si otro programa ya abre las
+  carpetas, no se le quitan. Como administrador se abren siempre con el de Windows.
+- **Dentro de una ventana del Explorador de Windows** un doble clic sigue entrando en esa misma ventana: el
+  puente se lo pide (`reveal.rs`). Con `Ctrl`, o con varias elegidas, se abren en la de Tessera.
+- **«Mostrar en la carpeta»**, en un navegador o en cualquier otro programa. Quien lo pide abre la carpeta y
+  espera, veinte segundos como mucho, a que una ventana diga que la está enseñando para decirle qué
+  elegir. El puente dice que es él, con una que no se ve, y se lo cuenta a Tessera. Windows llama a la misma
+  carpeta de dos maneras según quién la pida, y hay que contestar por las dos.
 
 ## Iconos de notificación
 
@@ -402,10 +471,10 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
 - **Sin inyección.** Los eventos de ventanas se reciben fuera de proceso.
 - **Teclado.** Los atajos usan `RegisterHotKey`, que solo entrega las combinaciones
   configuradas. La tecla Windows y Alt+Tab no se pueden registrar así y necesitan un
-  gancho (`input.rs`), igual que Ctrl+Mayús+Esc y la tecla de la calculadora: reconoce esas teclas,
-  deja pasar las demás sin guardarlas ni registrarlas y se quita en los juegos. Con las cuatro
-  opciones de `[keyboard]` y las dos primeras de `[tools]` en `false`, y sin atajos tuyos en teclas
-  que Windows se reserva, no se instala.
+  gancho (`input.rs`), igual que Windows+E, Ctrl+Mayús+Esc y la tecla de la calculadora: reconoce esas
+  teclas, deja pasar las demás sin guardarlas ni registrarlas y se quita en los juegos. No se instala con las
+  cuatro opciones de `[keyboard]` y `task_manager`, `calculator` y `explorer` de `[tools]` en `false`, si no
+  hay atajos tuyos en teclas que Windows se reserva.
 - **Sin privilegios.** Tessera no se ejecuta como administrador ni instala servicios o
   controladores. Lo que pide esos permisos es opcional y Windows lo confirma cada vez: el
   ayudante y el puente. El ayudante opcional (`helper.rs`) sí es de administrador, pero solo
@@ -445,13 +514,21 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
   nada de un texto, ni su nombre ni su carpeta, y al proceso que pregunta o imprime le llega por su
   entrada, que no ve nadie más. El corrector trabaja en el equipo. «Añadir al diccionario» apunta la
   palabra en el de Windows, que vale para todos los programas.
+- **Tus archivos y tus carpetas.** El explorador no manda nada fuera del equipo, y en el registro no queda
+  ningún nombre ni ninguna ruta, tampoco cuando algo falla. Mirar una carpeta no hace nada con lo que hay en
+  ella: no baja archivos de la nube, no hace caso a lo que diga un `desktop.ini` de fuera de Windows ni sale
+  a la red a por un icono. Un programa que se hace pasar por otra cosa, como `foto.jpg.exe`, enseña siempre
+  el nombre entero. En tu equipo se guardan cómo quieres ver cada carpeta (`explorador-ajustes.json`) y los
+  iconos de cada tipo de archivo. Al proceso que copia o borra le llegan las rutas por su entrada y no por la
+  línea de órdenes, que puede leer cualquier programa.
 - **Lo que dicen las notificaciones y lo que suena.** No se escribe en ningún archivo ni en el registro, y
   `tesserac` no lo cuenta. Las que quedaban al cerrar el panel se recuerdan en la memoria de Tessera, para
   enseñarlas al abrirlo otra vez. Tessera no se da permiso para leerlas: se da y se quita en la
   Configuración de Windows, en «Privacidad y seguridad».
 - **Registro de Windows.** Solo escribe en una lista cerrada de valores del usuario
   actual y guarda antes el original. La luz nocturna se cambia solo cuando la pulsas. El visor de
-  fotos y el bloc de notas se apuntan aparte, en valores que son solo suyos (`openers.rs`). La excepción
+  fotos y el bloc de notas se apuntan aparte, en valores que son solo suyos (`openers.rs`), y con qué se abren
+  las carpetas se cambia solo si no lo había cambiado nadie (`folders.rs`). La excepción
   es el reemplazo de las herramientas de Windows, que es del equipo entero: lo justo para desviar cada
   una, y solo si no había nada de otro programa.
 - **Programas externos.** Solo se lanzan los de tu configuración, sin intérprete de
@@ -478,6 +555,7 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
 | Interfaz dibujada por CPU | Pintarla con la GPU pide un dispositivo propio y decenas de MB; aquí se pinta pocas veces. El compositor de Windows solo se usa para el vidrio, que no lo necesita |
 | Biblioteca de dibujo propia | Direct2D por CPU gastaba varias veces más por cuadro y 3 MB en cada programa. Lo que hace falta son seis formas y poner letras |
 | Vigilar con el Programador de tareas | Ya está en marcha en todos los equipos. Un guardián propio era un proceso más a la vista para no hacer nada |
+| Leer las carpetas sin el Explorador de Windows | Preguntarle a él mete en la ventana el código de otros programas. Lo que solo sabe hacer él va en procesos aparte |
 | No inyectar código | Estabilidad con cada actualización de Windows y compatibilidad con los sistemas antitrampas. A cambio, no se puede modificar el Explorador por dentro |
 | Ocultar ventanas de otros escritorios | Desaparecen de la barra de tareas y no consumen dibujo. Exige la recuperación descrita arriba |
 | Comodines en vez de expresiones regulares | Un título malicioso no puede bloquear el programa |

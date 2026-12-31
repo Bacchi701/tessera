@@ -40,6 +40,12 @@ pub fn plain(args: &str) -> &str {
     if [ORIGINAL, DIRECT, PROBE].contains(&first(args)) { after(args, 1) } else { args }
 }
 
+/// La carpeta que pide abrir Windows, como la escribe él: `"C:\una carpeta"`. Puede no ser una ruta.
+pub fn folder(args: &str) -> Option<&str> {
+    let path = args.trim().strip_prefix('"')?.strip_suffix('"')?;
+    (!path.is_empty() && !path.contains('"')).then_some(path)
+}
+
 fn first(args: &str) -> &str {
     args.split_ascii_whitespace().next().unwrap_or("")
 }
@@ -206,6 +212,24 @@ mod tests {
         assert_eq!(after(r#"p --puente taskmgr "C:\a b\taskmgr.exe" "uno dos"  tres"#, 4), r#""uno dos"  tres"#);
         assert_eq!([after("", 4), after(r#""sin cerrar"#, 1)], ["", ""]);
         assert_eq!([plain("--original /2"), plain("--directo"), plain("/2")], ["/2", "", "/2"]);
+    }
+
+    #[test]
+    fn la_carpeta_que_pide_windows() {
+        for (args, want) in [
+            (r#""C:\una carpeta""#, r"C:\una carpeta"),
+            // Como en las demás órdenes, esa barra se comería la comilla.
+            (r#""D:\""#, r"D:\"),
+            (r#" "c:\ñandú\日本 100%" "#, r"c:\ñandú\日本 100%"),
+            (r#""\\equipo\carpeta\uno""#, r"\\equipo\carpeta\uno"),
+            // No es una ruta: que diga el de Windows qué es.
+            (r#""::{645FF040-5081-101B-9F08-00AA002F954E}""#, "::{645FF040-5081-101B-9F08-00AA002F954E}"),
+        ] {
+            assert_eq!(folder(args), Some(want), "{args}");
+        }
+        for args in ["", r#"""#, r#""""#, r"C:\uno", r#""C:\uno" "C:\dos""#, r#""C:\uno" --hacer"#] {
+            assert_eq!(folder(args), None, "{args}");
+        }
     }
 
     #[test]

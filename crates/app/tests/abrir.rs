@@ -23,8 +23,8 @@ fn children(pid: u32) -> String {
 
 #[test]
 fn lo_que_se_abre_queda_delante_y_aparte() {
-    // Con el Bloc de notas de Windows, que también se puede elegir.
-    let t = Tessera::start(&format!("{DEFAULT}\n[tools]\nnotepad = false\n"));
+    // Con el Bloc de notas y el Explorador de Windows, que también se pueden elegir.
+    let t = Tessera::start(&format!("{DEFAULT}\n[tools]\nnotepad = false\nexplorer = false\n"));
     let state = || t.ask("query state");
     until("lista de programas", || state()["installed"].as_u64().unwrap() > 5);
     let a = window("una ventana", false);

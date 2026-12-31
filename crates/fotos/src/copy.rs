@@ -4,19 +4,17 @@
 
 use crate::decode::{Codecs, sheer};
 use std::cell::RefCell;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tessera_app::board::Picture;
+use tessera_app::clipboard::{self, Block};
 use tessera_app::{log, win};
 use tessera_core::photo::{Pose, Want};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::DataExchange::*;
-use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP};
-use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, Result, w};
 
@@ -69,7 +67,8 @@ fn offer(path: &Path, pose: Option<Pose>) -> Result<()> {
         }
         // Cerrarlo es también lo que hace que se vea lo copiado.
         let filled = EmptyClipboard().and_then(|_| {
-            give(CF_HDROP.0, &files(path))?;
+            let list = clipboard::files_as(&[path]);
+            give(CF_HDROP.0, &list)?;
             if let Some(pose) = pose {
                 WHAT.set(Some((path.into(), pose)));
                 // Se promete y se hace cuando la pidan. Aquí Windows no devuelve nada, y no es
@@ -104,31 +103,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 
 /// Se la da al portapapeles, que ya está abierto.
 fn give(kind: u16, data: &[u8]) -> Result<()> {
-    unsafe {
-        let block = GlobalAlloc(GMEM_MOVEABLE, data.len())?;
-        let to = GlobalLock(block);
-        if to.is_null() {
-            return Err(Error::from_thread());
-        }
-        std::ptr::copy_nonoverlapping(data.as_ptr(), to.cast(), data.len());
-        let _ = GlobalUnlock(block);
-        if let Err(e) = SetClipboardData(kind as u32, Some(HANDLE(block.0))) {
-            let _ = GlobalFree(Some(block));
-            return Err(e);
-        }
-    }
-    Ok(())
-}
-
-/// Una lista de archivos con uno solo, como la que deja el Explorador.
-fn files(path: &Path) -> Vec<u8> {
-    let head = size_of::<DROPFILES>();
-    let mut out = vec![0; head];
-    out[..4].copy_from_slice(&(head as u32).to_le_bytes());
-    // `fWide`: los nombres van en UTF-16.
-    out[head - 4..].copy_from_slice(&1u32.to_le_bytes());
-    out.extend(path.as_os_str().encode_wide().chain([0, 0]).flat_map(u16::to_le_bytes));
-    out
+    let done = Block::new(data.len(), data.iter().copied()).is_some_and(|b| b.give(kind.into()));
+    if done { Ok(()) } else { Err(Error::from_thread()) }
 }
 
 fn image(path: &Path, pose: Pose) -> std::result::Result<Vec<u8>, String> {
@@ -183,6 +159,7 @@ mod tests {
     use super::*;
     use crate::muestras::*;
     use std::sync::mpsc::channel;
+    use windows::Win32::System::Memory::*;
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
     /// Lo que pegaría otro programa.

@@ -3,7 +3,7 @@
 
 use crate::clerk::{Clerk, Done, Task};
 use crate::files;
-use crate::nest::{Door, Nest};
+use crate::nest::{self, Nest};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tessera_core::docs::Ask;
@@ -40,7 +40,7 @@ impl Disk {
             Task::Keep(k) => Done::Kept(own.lock().unwrap().keep(k)),
             Task::Adopt => {
                 let mut nest = own.lock().unwrap();
-                let door = Door::take(&nest.dir);
+                let door = nest::door(&nest.dir);
                 Done::Adopted(door.map_or(vec![], |d| nest.adopt(&d)))
             }
         };
@@ -219,7 +219,7 @@ mod tests {
             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
             let mut n = Notes::new(Prefs::default(), here, seed);
             if !fresh {
-                own.adopt(&Door::take(&dir).unwrap()).into_iter().for_each(|s| n.docs.adopt(s));
+                own.adopt(&nest::door(&dir).unwrap()).into_iter().for_each(|s| n.docs.adopt(s));
             }
             let mut l = Self { n, d: Disk::new(own) };
             l.until(|l| l.is_quiet());

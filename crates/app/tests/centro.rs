@@ -19,6 +19,9 @@ use tessera_core::command::Media;
 use tessera_core::notices::Notice;
 use toasts::*;
 use windows::Foundation::TypedEventHandler;
+use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
+};
 use windows::Media::*;
 use windows::Storage::StorageFile;
 use windows::Storage::Streams::RandomAccessStreamReference;
@@ -68,6 +71,16 @@ impl Knows {
 
     fn all(&self) -> &[Notice] {
         self.notices.as_ref().and_then(Option::as_deref).unwrap_or_default()
+    }
+}
+
+/// Si falla la prueba, lo que se sabía de lo que suena: es lo que más tarda en llegar.
+impl Drop for Knows {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let side = self.cover.as_ref().map(|c| c.as_ref().map(|c| c.side));
+            println!("suena {:?}, con una carátula de {side:?}, y no se pudo {:?}", self.playing, self.failed);
+        }
     }
 }
 
@@ -183,6 +196,7 @@ struct Player {
 }
 
 const SONG: u32 = WM_APP + 1;
+const COVER: u32 = WM_APP + 2;
 
 impl Player {
     fn start(cover: PathBuf) -> Self {
@@ -200,6 +214,7 @@ impl Player {
             while GetMessageW(&mut m, None, 0, 0).as_bool() {
                 match m.message {
                     SONG => Self::song(&shows, "Otra", None).unwrap(),
+                    COVER => Self::cover(&shows, &cover).unwrap(),
                     WM_CLOSE => break,
                     _ => _ = DispatchMessageW(&m),
                 }
@@ -243,10 +258,14 @@ impl Player {
         d.SetType(MediaPlaybackType::Music)?;
         d.MusicProperties()?.SetTitle(&HSTRING::from(title))?;
         d.MusicProperties()?.SetArtist(&HSTRING::from("Alguien"))?;
-        if let Some(cover) = cover {
-            let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(cover))?.join()?;
-            d.SetThumbnail(&RandomAccessStreamReference::CreateFromFile(&file)?)?;
-        }
+        cover.map_or_else(|| d.Update(), |cover| Self::cover(c, cover))
+    }
+
+    /// Solo la carátula: lo demás ya lo ha dicho.
+    fn cover(c: &SystemMediaTransportControls, cover: &Path) -> Result<()> {
+        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(cover))?.join()?;
+        let d = c.DisplayUpdater()?;
+        d.SetThumbnail(&RandomAccessStreamReference::CreateFromFile(&file)?)?;
         d.Update()
     }
 
@@ -266,8 +285,22 @@ fn recount() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// Lo que Windows dice que suena, preguntándoselo desde aquí.
+fn sessions() -> Result<Vec<String>> {
+    let all = Manager::RequestAsync()?.join()?.GetSessions()?;
+    let says = |s: Session| {
+        let (song, on) = (s.TryGetMediaPropertiesAsync()?.join()?, s.GetPlaybackInfo()?.PlaybackStatus()?);
+        let (id, title) = (s.SourceAppUserModelId()?, song.Title()?);
+        Ok(format!("{id:?} {title:?} {on:?}, con carátula: {}", song.Thumbnail().is_ok()))
+    };
+    all.into_iter().map(says).collect()
+}
+
 impl Drop for Player {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            println!("lo que Windows dice que suena: {:?}", sessions());
+        }
         self.post(WM_CLOSE);
         self.thread.take().unwrap().join().unwrap();
     }
@@ -360,6 +393,9 @@ fn centro() {
     player.hears(SystemMediaTransportControlsButton::Next);
     player.post(SONG);
     c.until("la siguiente, sin carátula", |k| song(k, "Otra", true) && k.cover == Some(None));
+    // Los navegadores la ponen un poco después que el título.
+    player.post(COVER);
+    c.until("su carátula", |k| song(k, "Otra", true) && matches!(k.cover, Some(Some(_))));
     c.rest("el centro de control con algo que suena");
     drop(player);
     c.until("se calla", |k| k.playing == Some(None));

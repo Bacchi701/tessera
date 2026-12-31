@@ -4,9 +4,10 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Result, Write};
+
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use windows::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess, TerminateProcess};
 
@@ -35,10 +36,22 @@ impl<A: DeserializeOwned + Send + 'static> Side<A> {
     /// Lo arranca sin esperar a que esté listo. `wake` se llama desde otro hilo cada vez que dice algo, y
     /// una vez más si termina sin que se le pida.
     pub fn open(exe: PathBuf, order: &'static str, wake: impl Fn() + Send + 'static) -> Self {
+        Self::open_with(exe, order, wake, next_line)
+    }
+}
+
+impl<A: Send + 'static> Side<A> {
+    /// Lo mismo con uno que no contesta por líneas. `next` lee lo siguiente que diga o, si ya no dice más, nada.
+    pub fn open_with(
+        exe: PathBuf,
+        order: &'static str,
+        wake: impl Fn() + Send + 'static,
+        next: impl FnMut(&mut BufReader<ChildStdout>) -> Result<Option<A>> + Send + 'static,
+    ) -> Self {
         let talk = Arc::new(Mutex::new(Talk { child: None, early: vec![], heard: vec![], over: false }));
         let mine = talk.clone();
         let run = move || {
-            follow(&mine, exe, order, &wake);
+            follow(&mine, exe, order, &wake, next);
             if !std::mem::replace(&mut lock(&mine).over, true) {
                 wake();
             }
@@ -103,7 +116,13 @@ impl<A> Drop for Side<A> {
 }
 
 /// Arranca el proceso y recoge lo que diga hasta que termine.
-fn follow<A: DeserializeOwned>(talk: &Mutex<Talk<A>>, exe: PathBuf, order: &str, wake: &impl Fn()) {
+fn follow<A>(
+    talk: &Mutex<Talk<A>>,
+    exe: PathBuf,
+    order: &str,
+    wake: &impl Fn(),
+    mut next: impl FnMut(&mut BufReader<ChildStdout>) -> Result<Option<A>>,
+) {
     let mut c = Command::new(exe);
     c.arg(order).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     let Ok(mut child) = c.creation_flags(CREATE_NO_WINDOW.0).spawn() else { return };
@@ -121,8 +140,8 @@ fn follow<A: DeserializeOwned>(talk: &Mutex<Talk<A>>, exe: PathBuf, order: &str,
         t.child = (!t.over).then_some(child);
     }
     // Aunque ya no se le escuche se lee hasta el final, para que no se quede esperando a que se haga.
-    for line in BufReader::new(output).lines().map_while(Result::ok) {
-        let Ok(a) = serde_json::from_str(&line) else { continue };
+    let mut output = BufReader::new(output);
+    while let Ok(Some(a)) = next(&mut output) {
         let mut t = lock(talk);
         if !t.over {
             t.heard.push(a);
@@ -130,6 +149,18 @@ fn follow<A: DeserializeOwned>(talk: &Mutex<Talk<A>>, exe: PathBuf, order: &str,
             wake();
         }
     }
+}
+
+/// Lo siguiente que diga uno que contesta por líneas. Las que no se entiendan se saltan.
+fn next_line<A: DeserializeOwned>(from: &mut BufReader<ChildStdout>) -> Result<Option<A>> {
+    let mut line = vec![];
+    while from.read_until(b'\n', &mut line)? > 0 {
+        if let Ok(a) = serde_json::from_slice(&line) {
+            return Ok(Some(a));
+        }
+        line.clear();
+    }
+    Ok(None)
 }
 
 // ------------------------------------------------------------- del otro lado
@@ -155,6 +186,7 @@ pub fn leave() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
@@ -169,6 +201,11 @@ mod tests {
         listen(|(what, n): (String, u32)| match what.as_str() {
             "die" => leave(),
             "wait" => std::thread::sleep(Duration::from_millis(n.into())),
+            "raw" => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(&[&[1][..], &n.to_le_bytes(), &vec![7; n as usize]].concat()).unwrap();
+                out.flush().unwrap();
+            }
             "many" => (0..n).for_each(|i| _ = tell(&("x".repeat(1000), i))),
             "write" => std::fs::write(std::env::temp_dir().join(format!("tessera-side-{n}")), "listo").unwrap(),
             _ => tell(&(what, n + 1)).unwrap(),
@@ -217,6 +254,32 @@ mod tests {
         drop(s);
         until("al soltarlo termina", || !alive(pid));
         assert_eq!(woken.load(Ordering::SeqCst), 6, "no avisa de lo que se le ha pedido");
+    }
+
+    #[test]
+    fn puede_no_contestar_por_lineas() {
+        // Este mismo programa escribe también lo suyo: lo que se le pide va detrás de un uno.
+        let next = |from: &mut BufReader<ChildStdout>| {
+            let mut long = [0; 4];
+            if from.skip_until(1)? == 0 {
+                return Ok(None);
+            }
+            from.read_exact(&mut long)?;
+            let mut all = vec![0; u32::from_le_bytes(long) as usize];
+            from.read_exact(&mut all)?;
+            Ok(Some(all))
+        };
+        let s = Side::<Vec<u8>>::open_with(std::env::current_exe().unwrap(), OTHER, || {}, next);
+        let all = [0, 5, 300_000, 1];
+        all.iter().for_each(|n| s.say(&("raw", n)).unwrap());
+        let mut got = vec![];
+        until("contesta a todo", || {
+            got.extend(s.heard());
+            got.len() == all.len()
+        });
+        assert!(got.iter().zip(all).all(|(a, n)| a.len() == n && a.iter().all(|b| *b == 7)));
+        s.say(&("die", 0)).unwrap();
+        until("se sabe que ha terminado", || s.over());
     }
 
     #[test]

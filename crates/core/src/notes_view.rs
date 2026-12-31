@@ -1,12 +1,11 @@
 //! Cómo se ve el bloc de notas y qué se puede pulsar en él, en puntos. Lo que hace cada cosa está en
 //! [`crate::notes`].
 
-use crate::command::Command;
+use crate::brush::{Brush, Face, ROUND, SHORT};
 use crate::docs::{Answer, Doubt, Notice, Question, Trouble};
 use crate::notes::{Kit, Notes, name_of};
 use crate::notes_menu::{self, Act, Menu};
 use crate::pad::Ink;
-use crate::panels::glyph;
 use crate::seek::{Found, MOST, Tool, WHAT, WITH};
 use crate::ui::{Align, Color, Font, RectF, Scene, Scroll, rows};
 
@@ -28,7 +27,6 @@ const NOTE: f32 = 36.0;
 const SIDE: f32 = 12.0;
 const TOP: f32 = 6.0;
 const BAR: f32 = 12.0;
-const SHORT: f32 = 30.0;
 /// La barra de buscar: una fila, la que lleva debajo la de cambiar, y lo que mide un campo.
 const TOOL: f32 = 44.0;
 const SECOND: f32 = 40.0;
@@ -36,7 +34,6 @@ const FIELD: (f32, f32) = (100.0, 480.0);
 const COUNT: f32 = 96.0;
 const STATUS: f32 = 28.0;
 const GAP: f32 = 8.0;
-const ROUND: f32 = 6.0;
 /// Con este ancho caben los nombres enteros de cómo se busca.
 const WIDE: f32 = 700.0;
 /// Una pregunta: lo que mide de ancho y lo que deja alrededor de lo que dice.
@@ -291,7 +288,7 @@ fn short(name: &str) -> String {
 }
 
 /// Un número con sus miles separados.
-fn grouped(n: usize, group: Option<char>) -> String {
+pub(crate) fn grouped(n: usize, group: Option<char>) -> String {
     let all = n.to_string();
     let mut out = String::new();
     for (i, c) in all.chars().enumerate() {
@@ -312,24 +309,10 @@ struct Card {
     caps: Vec<(&'static str, RectF)>,
 }
 
-/// Lo que dice un botón: un texto o el nombre de un símbolo.
-#[derive(Clone, Copy)]
-enum Face<'a> {
-    Text(&'a str),
-    Symbol(&'a str),
-}
-
-struct View<'a> {
-    kit: &'a Kit<'a>,
-    s: Scene,
-    acts: Vec<Act>,
-}
-
 pub fn draw(n: &mut Notes, kit: &Kit) -> (Scene, Vec<Act>) {
     let (p, k) = (n.fit(kit), kit.look);
     let [page, field] = n.fonts(k);
-    let mut v = View { kit, s: Scene::default(), acts: vec![] };
-    v.s.rect(RectF::new(0.0, 0.0, kit.room.0, kit.room.1), 0.0, k.background);
+    let mut v = Brush::new(k, kit.measure, kit.room);
     v.area(p.page, Act::Sheet);
     let lit = n.is_lit(kit.now).then_some(k.text);
     let picked = k.accent.faded(0.38);
@@ -347,12 +330,12 @@ pub fn draw(n: &mut Notes, kit: &Kit) -> (Scene, Vec<Act>) {
     let (down, across) = n.marks(&p, kit);
     v.bar(p.down, down, RectF::new(down.x + 3.0, down.y + 2.0, down.w - 6.0, down.h - 4.0), Act::Down);
     v.bar(p.across, across, RectF::new(across.x + 2.0, across.y + 3.0, across.w - 4.0, across.h - 6.0), Act::Across);
-    v.head(n, &p);
+    head(&mut v, n, &p, kit);
     if let Some(what) = n.doc().notice {
-        v.note(n, p.note, what);
+        note(&mut v, n, p.note, what, kit);
     }
     if let Some(tool) = n.seek.tool {
-        v.tool(n, &p, tool);
+        tool_bar(&mut v, n, &p, tool, kit);
         for i in tool.fields() {
             let caret = lit.filter(|_| n.seek.focus == Some(*i));
             // Lo elegido solo se enseña en el campo en el que se escribe.
@@ -362,309 +345,259 @@ pub fn draw(n: &mut Notes, kit: &Kit) -> (Scene, Vec<Act>) {
         }
     }
     if n.prefs.status {
-        v.status(n, p.status);
+        status(&mut v, n, p.status);
     }
     if let Some((q, mark)) = n.asked() {
         let name = n.docs.place(q.id).map(|i| n.name(&n.docs.all()[i].name())).unwrap_or_default();
-        v.question(q, mark, &name, n.here.spanish);
+        question(&mut v, q, mark, &name, n.here.spanish, kit);
     }
     (v.s, v.acts)
 }
 
-impl View<'_> {
-    fn command(&mut self, act: Act) -> Command {
-        self.acts.push(act);
-        Command::Pick(self.acts.len() - 1)
+fn head(v: &mut Brush<Act>, n: &Notes, p: &Parts, kit: &Kit) {
+    let (k, now) = (v.look, kit.now);
+    for (r, (menu, es, en)) in p.menus.iter().zip(MENUS) {
+        v.click(*r, Act::Menu(menu));
+        v.text(*r, n.say(es, en), 13.0, k.text, Align::Center);
     }
-
-    fn click(&mut self, r: RectF, act: Act) {
-        let c = self.command(act);
-        self.s.click(r, ROUND, c);
-    }
-
-    fn area(&mut self, r: RectF, act: Act) {
-        let c = self.command(act);
-        self.s.area(r, c);
-    }
-
-    fn text(&mut self, r: RectF, text: &str, size: f32, color: Color, align: Align) {
-        self.s.text(r, text, &self.kit.look.font(size, 400), color, align);
-    }
-
-    /// Un botón. Con `on`, está puesto.
-    fn cap(&mut self, r: RectF, face: Face, act: Act, on: bool) {
-        let k = self.kit.look;
-        if on {
-            self.s.rect(r, ROUND, k.accent.faded(0.28));
-        } else if matches!(face, Face::Text(_)) {
-            self.s.rect(r, ROUND, k.text.faded(0.055));
-        }
-        self.click(r, act);
-        let color = if on { k.ink() } else { k.text };
-        match face {
-            Face::Text(t) => self.text(r, t, 13.0, color, Align::Center),
-            Face::Symbol(name) => self.s.text(r, glyph(name), &k.symbols(12.0), color, Align::Center),
+    v.s.list(Scroll { clip: p.strip, by: 0.0, long: 0.0 });
+    v.area(p.strip, Act::Strip);
+    let labels = n.docs.labels();
+    let mut places = n.strip.places(now);
+    // La que se lleva se pinta la última, encima de las demás.
+    places.sort_by_key(|t| Some(t.0) == n.strip.carried());
+    for (id, x, w) in places {
+        if let Some(i) = n.docs.place(id) {
+            tab(v, n, RectF::new(p.strip.x + x, p.strip.y, w, p.strip.h), i, &labels[i]);
         }
     }
-
-    /// Una barra para desplazarse. Se puede pulsar en toda ella.
-    fn bar(&mut self, all: RectF, mark: RectF, seen: RectF, act: Act) {
-        if mark.area() > 0.0 {
-            self.area(all, act);
-            self.s.rect(seen, seen.w.min(seen.h) / 2.0, self.kit.look.text.faded(0.25));
-        }
+    v.s.end_list(k.dim);
+    let x = p.strip.x + n.strip.end(now).clamp(0.0, p.strip.w) + 4.0;
+    v.cap(RectF::new(x, p.strip.y, CAP, CAP), Face::Symbol("add"), Act::New, false);
+    if n.strip.is_over() {
+        let r = RectF::new(kit.room.0 - CAP - 4.0, p.strip.y, CAP, CAP);
+        v.cap(r, Face::Symbol("down"), Act::Menu(Menu::Tabs), false);
     }
+    v.line(RectF::new(0.0, HEAD - 1.0, kit.room.0, 1.0));
+}
 
-    fn head(&mut self, n: &Notes, p: &Parts) {
-        let (k, now) = (self.kit.look, self.kit.now);
-        for (r, (menu, es, en)) in p.menus.iter().zip(MENUS) {
-            self.click(*r, Act::Menu(menu));
-            self.text(*r, n.say(es, en), 13.0, k.text, Align::Center);
-        }
-        self.s.list(Scroll { clip: p.strip, by: 0.0, long: 0.0 });
-        self.area(p.strip, Act::Strip);
-        let labels = n.docs.labels();
-        let mut places = n.strip.places(now);
-        // La que se lleva se pinta la última, encima de las demás.
-        places.sort_by_key(|t| Some(t.0) == n.strip.carried());
-        for (id, x, w) in places {
-            if let Some(i) = n.docs.place(id) {
-                self.tab(n, RectF::new(p.strip.x + x, p.strip.y, w, p.strip.h), i, &labels[i]);
-            }
-        }
-        self.s.end_list(k.dim);
-        let x = p.strip.x + n.strip.end(now).clamp(0.0, p.strip.w) + 4.0;
-        self.cap(RectF::new(x, p.strip.y, CAP, CAP), Face::Symbol("add"), Act::New, false);
-        if n.strip.is_over() {
-            let r = RectF::new(self.kit.room.0 - CAP - 4.0, p.strip.y, CAP, CAP);
-            self.cap(r, Face::Symbol("down"), Act::Menu(Menu::Tabs), false);
-        }
-        self.s.rect(RectF::new(0.0, HEAD - 1.0, self.kit.room.0, 1.0), 0.0, k.text.faded(0.08));
+fn tab(v: &mut Brush<Act>, n: &Notes, r: RectF, i: usize, (name, folder): &(String, Option<String>)) {
+    let (k, d) = (v.look, &n.docs.all()[i]);
+    if n.strip.carried() == Some(d.id) {
+        v.s.rect(r, ROUND, k.solid());
     }
-
-    fn tab(&mut self, n: &Notes, r: RectF, i: usize, (name, folder): &(String, Option<String>)) {
-        let (k, d) = (self.kit.look, &n.docs.all()[i]);
-        if n.strip.carried() == Some(d.id) {
-            self.s.rect(r, ROUND, k.background);
-        }
-        let is_shown = i == n.docs.at();
-        if is_shown {
-            self.s.rect(r, ROUND, k.text.faded(0.1));
-        }
-        self.click(r, Act::Tab(d.id));
-        let room = r.w - TAB;
-        // Mientras se abre o se cierra no cabe nada.
-        if room <= 0.0 {
-            return;
-        }
-        if !d.is_clean() {
-            self.s.rect(RectF::new(r.x + 6.0, r.y + (r.h - 6.0) / 2.0, 6.0, 6.0), 3.0, k.ink());
-        }
-        let name = n.name(name);
-        let wide = self.kit.measure.text(&name, &k.font(13.0, 400)).0.ceil().min(room);
-        let line = |x: f32, w: f32| RectF::new(r.x + DOT + x, r.y, w, r.h);
-        self.text(line(0.0, wide), &name, 13.0, if is_shown { k.text } else { k.dim }, Align::Left);
-        if let Some(folder) = folder.as_ref().filter(|_| room - wide > 3.0 * GAP) {
-            self.text(line(wide + GAP, room - wide - GAP), folder, 13.0, k.dim.faded(0.7), Align::Left);
-        }
-        let close = RectF::new(r.right() - CROSS - 4.0, r.y + (r.h - CROSS) / 2.0, CROSS, CROSS);
-        self.click(close, Act::Close(Some(d.id)));
-        self.s.text(close, glyph("close"), &k.symbols(8.0), k.dim, Align::Center);
+    let is_shown = i == n.docs.at();
+    if is_shown {
+        v.s.rect(r, ROUND, k.text.faded(0.1));
     }
-
-    fn note(&mut self, n: &Notes, r: RectF, what: Notice) {
-        let k = self.kit.look;
-        let (text, caps) = notice(n, what);
-        self.s.rect(r, 0.0, k.accent.faded(0.14));
-        let last = RectF::new(r.x, r.bottom() - NOTE, r.w, NOTE);
-        let mut right = r.right() - GAP;
-        for (name, act) in caps.into_iter().rev() {
-            let w = if name.is_empty() { CAP } else { cap_wide(name, self.kit) };
-            right -= w;
-            let at = RectF::new(right, last.y + (NOTE - 28.0) / 2.0, w, 28.0);
-            self.cap(at, if name.is_empty() { Face::Symbol("close") } else { Face::Text(name) }, act, false);
-            right -= GAP;
-        }
-        // Con poco sitio, el texto va en su propia fila.
-        let own = if r.h > NOTE { RectF::new(r.x, r.y, r.w, NOTE) } else { RectF { w: right - r.x, ..last } };
-        self.text(RectF::new(own.x + SIDE, own.y, own.w - SIDE, own.h), text, 13.0, k.text, Align::Left);
+    v.click(r, Act::Tab(d.id));
+    let room = r.w - TAB;
+    // Mientras se abre o se cierra no cabe nada.
+    if room <= 0.0 {
+        return;
     }
+    if !d.is_clean() {
+        v.s.rect(RectF::new(r.x + 6.0, r.y + (r.h - 6.0) / 2.0, 6.0, 6.0), 3.0, k.ink());
+    }
+    let name = n.name(name);
+    let wide = v.wide(&name, 13.0).min(room);
+    let line = |x: f32, w: f32| RectF::new(r.x + DOT + x, r.y, w, r.h);
+    v.text(line(0.0, wide), &name, 13.0, if is_shown { k.text } else { k.dim }, Align::Left);
+    if let Some(folder) = folder.as_ref().filter(|_| room - wide > 3.0 * GAP) {
+        v.text(line(wide + GAP, room - wide - GAP), folder, 13.0, k.dim.faded(0.7), Align::Left);
+    }
+    let close = RectF::new(r.right() - CROSS - 4.0, r.y + (r.h - CROSS) / 2.0, CROSS, CROSS);
+    v.click(close, Act::Close(Some(d.id)));
+    v.symbol(close, "close", 8.0, k.dim);
+}
 
-    fn tool(&mut self, n: &Notes, p: &Parts, tool: Tool) {
-        let (k, w) = (self.kit.look, self.kit.room.0);
-        self.s.rect(RectF { h: 1.0, ..p.tool }, 0.0, k.text.faded(0.08));
-        for i in tool.fields() {
-            let (r, is_on) = (p.boxes[*i], n.seek.focus == Some(*i));
-            self.s.rect(r, ROUND, if is_on { k.accent.faded(0.9) } else { k.text.faded(0.12) });
-            self.s.rect(r.inset(1.0), ROUND - 1.0, k.background);
-            self.s.rect(r.inset(1.0), ROUND - 1.0, k.card);
-            self.area(r, Act::Field(*i));
-            let hint = match *i {
-                WHAT => n.say("Buscar", "Find"),
-                WITH => n.say("Cambiar por", "Replace with"),
-                _ => "",
-            };
-            if n.seek.fields[*i].writer.text().is_empty() && !hint.is_empty() {
-                self.text(RectF { h: r.h, y: r.y, ..p.fields[*i] }, hint, 13.0, k.dim.faded(0.8), Align::Left);
-            }
-        }
-        let first = p.boxes[tool.fields()[0]];
-        let close = RectF::new(w - 32.0 - GAP, first.y, 32.0, CAP);
-        self.cap(close, Face::Symbol("close"), Act::CloseTool, false);
-        let group = |n: usize, by: Option<char>| grouped(n, by);
-        let mut x = first.right() + GAP;
-        if tool == Tool::Line {
-            let label = RectF::new(SIDE, first.y, first.x - SIDE, first.h);
-            self.text(label, n.say("Ir a la línea", "Go to line"), 13.0, k.dim, Align::Left);
-            let all = group(n.doc().pad.writer.text().lines(), n.here.group);
-            let all = if n.here.spanish { format!("de {all}") } else { format!("of {all}") };
-            let wide = self.kit.measure.text(&all, &k.font(12.0, 400)).0.ceil();
-            self.text(RectF::new(x, first.y, wide, first.h), &all, 12.0, k.dim, Align::Left);
-            let go = n.say("Ir", "Go");
-            let own = cap_wide(go, self.kit).max(44.0);
-            return self.cap(RectF::new(x + wide + GAP, first.y, own, CAP), Face::Text(go), Act::Go, false);
-        }
-        let text = match n.seek.found(&n.doc().pad) {
-            Found::Idle => String::new(),
-            Found::None => n.say("No está", "Not found").into(),
-            Found::Some { at: Some(at), all } => {
-                let (at, all) = (group(at, n.here.group), group(all, n.here.group));
-                if n.here.spanish { format!("{at} de {all}") } else { format!("{at} of {all}") }
-            }
-            Found::Some { at: None, all } => format!("{} {}", group(all, n.here.group), n.say("en total", "in all")),
-            Found::Many => format!("{} {}", n.say("Más de", "Over"), group(MOST, n.here.group)),
-            Found::Swapped(1) => n.say("1 cambiada", "1 replaced").into(),
-            Found::Swapped(all) => format!("{} {}", group(all, n.here.group), n.say("cambiadas", "replaced")),
+fn note(v: &mut Brush<Act>, n: &Notes, r: RectF, what: Notice, kit: &Kit) {
+    let k = v.look;
+    let (text, caps) = notice(n, what);
+    v.s.rect(r, 0.0, k.accent.faded(0.14));
+    let last = RectF::new(r.x, r.bottom() - NOTE, r.w, NOTE);
+    let mut right = r.right() - GAP;
+    for (name, act) in caps.into_iter().rev() {
+        let w = if name.is_empty() { CAP } else { cap_wide(name, kit) };
+        right -= w;
+        let at = RectF::new(right, last.y + (NOTE - 28.0) / 2.0, w, 28.0);
+        v.cap(at, if name.is_empty() { Face::Symbol("close") } else { Face::Text(name) }, act, false);
+        right -= GAP;
+    }
+    // Con poco sitio, el texto va en su propia fila.
+    let own = if r.h > NOTE { RectF::new(r.x, r.y, r.w, NOTE) } else { RectF { w: right - r.x, ..last } };
+    v.text(RectF::new(own.x + SIDE, own.y, own.w - SIDE, own.h), text, 13.0, k.text, Align::Left);
+}
+
+fn tool_bar(v: &mut Brush<Act>, n: &Notes, p: &Parts, tool: Tool, kit: &Kit) {
+    let (k, w) = (v.look, kit.room.0);
+    v.line(RectF { h: 1.0, ..p.tool });
+    for i in tool.fields() {
+        let r = p.boxes[*i];
+        v.field(r, n.seek.focus == Some(*i));
+        v.area(r, Act::Field(*i));
+        let hint = match *i {
+            WHAT => n.say("Buscar", "Find"),
+            WITH => n.say("Cambiar por", "Replace with"),
+            _ => "",
         };
-        self.text(RectF::new(x, first.y, COUNT, first.h), &text, 12.0, k.dim, Align::Left);
-        let start = x;
-        x += COUNT + 4.0;
-        for (name, act) in [("up", Act::Seek(false)), ("down", Act::Seek(true))] {
-            self.cap(RectF::new(x, first.y, 32.0, CAP), Face::Symbol(name), act, false);
-            x += 34.0;
-        }
-        for ((name, wide), (act, on)) in
-            how(n, self.kit).into_iter().zip([(Act::Case, n.seek.case), (Act::Whole, n.seek.whole)])
-        {
-            self.cap(RectF::new(x, first.y, wide, CAP), Face::Text(name), act, on);
-            x += wide + 2.0;
-        }
-        if tool == Tool::Replace {
-            let mut x = start;
-            let caps =
-                [(n.say("Cambiar", "Replace"), Act::Swap), (n.say("Cambiar todas", "Replace all"), Act::SwapAll)];
-            for (name, act) in caps {
-                let wide = cap_wide(name, self.kit);
-                self.cap(RectF::new(x, p.boxes[WITH].y, wide, CAP), Face::Text(name), act, false);
-                x += wide + 4.0;
-            }
+        if n.seek.fields[*i].writer.text().is_empty() && !hint.is_empty() {
+            v.text(RectF { h: r.h, y: r.y, ..p.fields[*i] }, hint, 13.0, k.dim.faded(0.8), Align::Left);
         }
     }
-
-    fn status(&mut self, n: &Notes, r: RectF) {
-        let k = self.kit.look;
-        let (w, group) = (&n.doc().pad.writer, |all: usize| grouped(all, n.here.group));
-        let (t, head) = (w.text(), w.head());
-        let (line, column) = (group(t.line_at(head) + 1), group(t.signs_in(t.start(head)..head) + 1));
-        let place = match n.here.spanish {
-            true => format!("Línea {line}, columna {column}"),
-            false => format!("Line {line}, column {column}"),
-        };
-        let all = group(t.signs());
-        let all = if t.signs() == 1 {
-            n.say("1 carácter", "1 character").into()
-        } else {
-            format!("{all} {}", n.say("caracteres", "characters"))
-        };
-        let signs = match t.signs_in(w.picked()) {
-            0 => all,
-            some => format!("{} {} {all}", group(some), n.say("de", "of")),
-        };
-        let code = notes_menu::code_name(n.doc().code, n.here.spanish);
-        // De izquierda a derecha, con el puesto en el que dejan de salir si no caben todas.
-        let cells = [
-            (place, Some(Act::Tool(Tool::Line)), 0),
-            (signs, None, 4),
-            (format!("{} %", n.prefs.zoom), Some(Act::Menu(Menu::Zoom)), 3),
-            (notes_menu::eol_name(w.eol()).into(), Some(Act::Menu(Menu::Eol)), 2),
-            (code, Some(Act::Menu(Menu::Code)), 1),
-        ];
-        let font = k.font(12.0, 400);
-        let wide = |t: &str| (self.kit.measure.text(t, &font).0 + 20.0).ceil();
-        let mut widths = cells.each_ref().map(|c| wide(&c.0));
-        for last in (1..=4).rev() {
-            if widths.iter().sum::<f32>() <= r.w {
-                break;
-            }
-            let i = cells.iter().position(|c| c.2 == last).unwrap_or(0);
-            widths[i] = 0.0;
+    let first = p.boxes[tool.fields()[0]];
+    let close = RectF::new(w - 32.0 - GAP, first.y, 32.0, CAP);
+    v.cap(close, Face::Symbol("close"), Act::CloseTool, false);
+    let group = |n: usize, by: Option<char>| grouped(n, by);
+    let mut x = first.right() + GAP;
+    if tool == Tool::Line {
+        let label = RectF::new(SIDE, first.y, first.x - SIDE, first.h);
+        v.text(label, n.say("Ir a la línea", "Go to line"), 13.0, k.dim, Align::Left);
+        let all = group(n.doc().pad.writer.text().lines(), n.here.group);
+        let all = if n.here.spanish { format!("de {all}") } else { format!("of {all}") };
+        let wide = v.wide(&all, 12.0);
+        v.text(RectF::new(x, first.y, wide, first.h), &all, 12.0, k.dim, Align::Left);
+        let go = n.say("Ir", "Go");
+        let own = cap_wide(go, kit).max(44.0);
+        return v.cap(RectF::new(x + wide + GAP, first.y, own, CAP), Face::Text(go), Act::Go, false);
+    }
+    let text = match n.seek.found(&n.doc().pad) {
+        Found::Idle => String::new(),
+        Found::None => n.say("No está", "Not found").into(),
+        Found::Some { at: Some(at), all } => {
+            let (at, all) = (group(at, n.here.group), group(all, n.here.group));
+            if n.here.spanish { format!("{at} de {all}") } else { format!("{at} of {all}") }
         }
-        self.s.rect(RectF { h: 1.0, ..r }, 0.0, k.text.faded(0.08));
-        let mut right = r.right() - widths[2..].iter().sum::<f32>();
-        let mut left = r.x;
-        for (i, ((text, act, _), w)) in cells.into_iter().zip(widths).enumerate() {
-            let x = if i < 2 { &mut left } else { &mut right };
-            let own = RectF::new(*x, r.y + 2.0, w, r.h - 3.0);
-            *x += w;
-            if w == 0.0 {
-                continue;
-            }
-            if let Some(act) = act {
-                self.click(own, act);
-            }
-            self.text(own, &text, 12.0, k.dim, Align::Center);
+        Found::Some { at: None, all } => format!("{} {}", group(all, n.here.group), n.say("en total", "in all")),
+        Found::Many => format!("{} {}", n.say("Más de", "Over"), group(MOST, n.here.group)),
+        Found::Swapped(1) => n.say("1 cambiada", "1 replaced").into(),
+        Found::Swapped(all) => format!("{} {}", group(all, n.here.group), n.say("cambiadas", "replaced")),
+    };
+    v.text(RectF::new(x, first.y, COUNT, first.h), &text, 12.0, k.dim, Align::Left);
+    let start = x;
+    x += COUNT + 4.0;
+    for (name, act) in [("up", Act::Seek(false)), ("down", Act::Seek(true))] {
+        v.cap(RectF::new(x, first.y, 32.0, CAP), Face::Symbol(name), act, false);
+        x += 34.0;
+    }
+    for ((name, wide), (act, on)) in how(n, kit).into_iter().zip([(Act::Case, n.seek.case), (Act::Whole, n.seek.whole)])
+    {
+        v.cap(RectF::new(x, first.y, wide, CAP), Face::Text(name), act, on);
+        x += wide + 2.0;
+    }
+    if tool == Tool::Replace {
+        let mut x = start;
+        let caps = [(n.say("Cambiar", "Replace"), Act::Swap), (n.say("Cambiar todas", "Replace all"), Act::SwapAll)];
+        for (name, act) in caps {
+            let wide = cap_wide(name, kit);
+            v.cap(RectF::new(x, p.boxes[WITH].y, wide, CAP), Face::Text(name), act, false);
+            x += wide + 4.0;
         }
     }
+}
 
-    /// Coloca una pregunta en medio de la ventana.
-    fn card(&self, q: &Question, name: &str, spanish: bool) -> Card {
-        let (Kit { room, measure, look, .. }, n) = (self.kit, q.answers().len() as f32);
-        let wide = (room.0 - 2.0 * SIDE).min(CARD);
-        let inner = wide - 2.0 * EDGE;
-        let (title, more) = asked(&q.doubt, name, spanish);
-        let title = rows(&title, inner, &look.font(15.0, 600), *measure, 3);
-        let more = rows(&more, inner, &look.font(13.0, 400), *measure, 4);
-        let text = title.len() as f32 * 20.0 + if more.is_empty() { 0.0 } else { 6.0 + more.len() as f32 * 18.0 };
-        let high = EDGE - 2.0 + text + 16.0 + CAP + EDGE - 4.0;
-        let rect = RectF::new(((room.0 - wide) / 2.0).round(), ((room.1 - high) / 2.0).round(), wide, high);
-        let names: Vec<_> = q.answers().iter().map(|a| answer(*a, &q.doubt, spanish)).collect();
-        let widths: Vec<f32> = names.iter().map(|t| (cap_wide(t, self.kit) + 8.0).max(84.0)).collect();
-        let mut x = rect.right() - EDGE - widths.iter().sum::<f32>() - GAP * (n - 1.0);
-        let caps = names.into_iter().zip(widths).map(|(name, w)| {
-            let r = RectF::new(x, rect.bottom() - EDGE + 4.0 - CAP, w, CAP);
-            x += w + GAP;
-            (name, r)
-        });
-        Card { rect, title, more, caps: caps.collect() }
+fn status(v: &mut Brush<Act>, n: &Notes, r: RectF) {
+    let k = v.look;
+    let (w, group) = (&n.doc().pad.writer, |all: usize| grouped(all, n.here.group));
+    let (t, head) = (w.text(), w.head());
+    let (line, column) = (group(t.line_at(head) + 1), group(t.signs_in(t.start(head)..head) + 1));
+    let place = match n.here.spanish {
+        true => format!("Línea {line}, columna {column}"),
+        false => format!("Line {line}, column {column}"),
+    };
+    let all = group(t.signs());
+    let all = if t.signs() == 1 {
+        n.say("1 carácter", "1 character").into()
+    } else {
+        format!("{all} {}", n.say("caracteres", "characters"))
+    };
+    let signs = match t.signs_in(w.picked()) {
+        0 => all,
+        some => format!("{} {} {all}", group(some), n.say("de", "of")),
+    };
+    let code = notes_menu::code_name(n.doc().code, n.here.spanish);
+    // De izquierda a derecha, con el puesto en el que dejan de salir si no caben todas.
+    let cells = [
+        (place, Some(Act::Tool(Tool::Line)), 0),
+        (signs, None, 4),
+        (format!("{} %", n.prefs.zoom), Some(Act::Menu(Menu::Zoom)), 3),
+        (notes_menu::eol_name(w.eol()).into(), Some(Act::Menu(Menu::Eol)), 2),
+        (code, Some(Act::Menu(Menu::Code)), 1),
+    ];
+    let font = k.font(12.0, 400);
+    let wide = |t: &str| (v.measure.text(t, &font).0 + 20.0).ceil();
+    let mut widths = cells.each_ref().map(|c| wide(&c.0));
+    for last in (1..=4).rev() {
+        if widths.iter().sum::<f32>() <= r.w {
+            break;
+        }
+        let i = cells.iter().position(|c| c.2 == last).unwrap_or(0);
+        widths[i] = 0.0;
     }
+    v.line(RectF { h: 1.0, ..r });
+    let mut right = r.right() - widths[2..].iter().sum::<f32>();
+    let mut left = r.x;
+    for (i, ((text, act, _), w)) in cells.into_iter().zip(widths).enumerate() {
+        let x = if i < 2 { &mut left } else { &mut right };
+        let own = RectF::new(*x, r.y + 2.0, w, r.h - 3.0);
+        *x += w;
+        if w == 0.0 {
+            continue;
+        }
+        if let Some(act) = act {
+            v.click(own, act);
+        }
+        v.text(own, &text, 12.0, k.dim, Align::Center);
+    }
+}
 
-    /// Una pregunta tapa todo lo demás hasta que se contesta.
-    fn question(&mut self, q: &Question, mark: usize, name: &str, spanish: bool) {
-        let (k, room) = (self.kit.look, self.kit.room);
-        let all = RectF::new(0.0, 0.0, room.0, room.1);
-        self.s.rect(all, 0.0, k.background.faded(0.65));
-        self.area(all, Act::Veil);
-        let Card { rect, title, more, caps } = self.card(q, name, spanish);
-        self.s.rect(rect, 12.0, k.text.faded(0.2));
-        self.s.rect(rect.inset(1.0), 11.0, k.background);
-        self.s.rect(rect.inset(1.0), 11.0, k.card);
-        let mut y = rect.y + EDGE - 2.0;
-        let mut line = |v: &mut Self, text: &str, h: f32, font: Font, color| {
-            v.s.text(RectF::new(rect.x + EDGE, y, rect.w - 2.0 * EDGE, h), text, &font, color, Align::Left);
-            y += h;
-        };
-        title.iter().for_each(|t| line(self, t, 20.0, k.font(15.0, 600), k.text));
-        if !more.is_empty() {
-            line(self, "", 6.0, k.font(13.0, 400), k.dim);
-        }
-        more.iter().for_each(|t| line(self, t, 18.0, k.font(13.0, 400), k.dim));
-        for (i, ((name, r), a)) in caps.into_iter().zip(q.answers()).enumerate() {
-            let is_first = i == mark;
-            self.s.rect(r, ROUND, if is_first { Color { a: 255, ..k.accent } } else { k.text.faded(0.09) });
-            self.click(r, Act::Answer(*a));
-            let color = if is_first { Color { a: 255, ..k.background } } else { k.text };
-            self.text(r, name, 13.0, color, Align::Center);
-        }
+/// Coloca una pregunta en medio de la ventana.
+fn card(q: &Question, name: &str, spanish: bool, kit: &Kit) -> Card {
+    let (Kit { room, measure, look, .. }, n) = (kit, q.answers().len() as f32);
+    let wide = (room.0 - 2.0 * SIDE).min(CARD);
+    let inner = wide - 2.0 * EDGE;
+    let (title, more) = asked(&q.doubt, name, spanish);
+    let title = rows(&title, inner, &look.font(15.0, 600), *measure, 3);
+    let more = rows(&more, inner, &look.font(13.0, 400), *measure, 4);
+    let text = title.len() as f32 * 20.0 + if more.is_empty() { 0.0 } else { 6.0 + more.len() as f32 * 18.0 };
+    let high = EDGE - 2.0 + text + 16.0 + CAP + EDGE - 4.0;
+    let rect = RectF::new(((room.0 - wide) / 2.0).round(), ((room.1 - high) / 2.0).round(), wide, high);
+    let names: Vec<_> = q.answers().iter().map(|a| answer(*a, &q.doubt, spanish)).collect();
+    let widths: Vec<f32> = names.iter().map(|t| (cap_wide(t, kit) + 8.0).max(84.0)).collect();
+    let mut x = rect.right() - EDGE - widths.iter().sum::<f32>() - GAP * (n - 1.0);
+    let caps = names.into_iter().zip(widths).map(|(name, w)| {
+        let r = RectF::new(x, rect.bottom() - EDGE + 4.0 - CAP, w, CAP);
+        x += w + GAP;
+        (name, r)
+    });
+    Card { rect, title, more, caps: caps.collect() }
+}
+
+/// Una pregunta tapa todo lo demás hasta que se contesta.
+fn question(v: &mut Brush<Act>, q: &Question, mark: usize, name: &str, spanish: bool, kit: &Kit) {
+    let (k, room) = (v.look, kit.room);
+    let all = RectF::new(0.0, 0.0, room.0, room.1);
+    v.s.rect(all, 0.0, k.solid().faded(0.65));
+    v.area(all, Act::Veil);
+    let Card { rect, title, more, caps } = card(q, name, spanish, kit);
+    v.s.rect(rect, 12.0, k.text.faded(0.2));
+    v.s.rect(rect.inset(1.0), 11.0, k.solid());
+    v.s.rect(rect.inset(1.0), 11.0, k.card);
+    let mut y = rect.y + EDGE - 2.0;
+    let mut line = |v: &mut Brush<Act>, text: &str, h: f32, font: Font, color| {
+        v.s.text(RectF::new(rect.x + EDGE, y, rect.w - 2.0 * EDGE, h), text, &font, color, Align::Left);
+        y += h;
+    };
+    title.iter().for_each(|t| line(v, t, 20.0, k.font(15.0, 600), k.text));
+    if !more.is_empty() {
+        line(v, "", 6.0, k.font(13.0, 400), k.dim);
+    }
+    more.iter().for_each(|t| line(v, t, 18.0, k.font(13.0, 400), k.dim));
+    for (i, ((name, r), a)) in caps.into_iter().zip(q.answers()).enumerate() {
+        let is_first = i == mark;
+        v.s.rect(r, ROUND, if is_first { Color { a: 255, ..k.accent } } else { k.text.faded(0.09) });
+        v.click(r, Act::Answer(*a));
+        v.text(r, name, 13.0, if is_first { k.solid() } else { k.text }, Align::Center);
     }
 }
 
@@ -672,9 +605,11 @@ impl View<'_> {
 pub(crate) mod tests {
     use super::*;
     use crate::codec::{Code, Kind};
+    use crate::command::Command;
     use crate::docs::{self, Mark};
     use crate::notes::Prefs;
     use crate::notes::tests::Desk;
+    use crate::panels::glyph;
     use crate::panels::tests::Mono;
     use crate::seek::LINE;
     use crate::text::Eol;
@@ -692,9 +627,11 @@ pub(crate) mod tests {
                     assert!(l.is_none_or(|l| ok(&l.clip)), "{l:?} en {room:?}");
                     within = *l;
                 }
-                Op::Rect { rect, .. } | Op::Edge { rect, .. } | Op::Text { rect, .. } | Op::Wave { rect, .. } => {
-                    assert!(within.is_some() || ok(rect), "{o:?} en {room:?}")
-                }
+                Op::Rect { rect, .. }
+                | Op::Edge { rect, .. }
+                | Op::Text { rect, .. }
+                | Op::Image { rect, .. }
+                | Op::Wave { rect, .. } => assert!(within.is_some() || ok(rect), "{o:?} en {room:?}"),
                 _ => panic!("{o:?}"),
             }
         }
@@ -1072,8 +1009,10 @@ pub(crate) mod tests {
             _ => None,
         });
         assert_eq!(over, Some(Act::Tab(ids[0])));
-        // Y no se ve la de debajo.
+        // Y no se ve la de debajo, tampoco sobre vidrio.
         let ground = d.look.background;
+        assert!(boxes(&mut d, ground).contains(&RectF::new(r.x + 40.0, r.y, r.w, r.h)));
+        d.look(|k| *k = k.over_glass(0.2));
         assert!(boxes(&mut d, ground).contains(&RectF::new(r.x + 40.0, r.y, r.w, r.h)));
     }
 
@@ -1150,11 +1089,11 @@ pub(crate) mod tests {
                     let q = Question { id, doubt: doubt.clone() };
                     let answers = q.answers();
                     let kit = d.kit();
-                    let mut v = View { kit: &kit, s: Scene::default(), acts: vec![] };
-                    v.question(&q, 0, name, spanish);
+                    let mut v = Brush::new(kit.look, kit.measure, room);
+                    question(&mut v, &q, 0, name, spanish, &kit);
                     inside(room, &v.s);
                     fits(&v.s);
-                    let card = v.card(&q, name, spanish).rect;
+                    let card = card(&q, name, spanish, &kit).rect;
                     assert!(card.x >= SIDE && card.y >= SIDE, "{card:?} en {room:?}");
                     for (text, r) in texts(&v.s) {
                         assert!(
@@ -1204,6 +1143,13 @@ pub(crate) mod tests {
         let first = filled(&mut d);
         d.key("right");
         assert!(first.is_some() && first != filled(&mut d));
+        // Con vidrio también apaga lo de detrás, y su caja no deja verlo.
+        paint(&mut d);
+        let (ground, room) = (d.look.background, d.room);
+        d.look(|k| *k = k.over_glass(0.2));
+        let rect = card(d.n.asked().unwrap().0, "algo", true, &d.kit()).rect;
+        assert_eq!(boxes(&mut d, ground.faded(0.65)), [RectF::new(0.0, 0.0, room.0, room.1)]);
+        assert_eq!(boxes(&mut d, ground), [rect.inset(1.0)]);
     }
 
     #[test]

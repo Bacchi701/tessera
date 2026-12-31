@@ -6,6 +6,7 @@ use crate::command::Command;
 use crate::disk::{Id, Kind, No};
 use crate::menu::Item;
 use crate::panels::{Look, glyph};
+use crate::route;
 use crate::treemap::{Cell, Item as Piece, TITLE, What};
 use crate::ui::{Align, Color, Font, Measure, Op, RectF, Scene, Scroll};
 use std::collections::HashMap;
@@ -449,7 +450,8 @@ fn rows(s: &mut Scene, acts: &mut Vec<Act>, v: &Shown, list: RectF, by: f32, k: 
         } else {
             let font = k.font(11.5, 400);
             let at = RectF::new(x, r.y + 25.0, right - x, 17.0);
-            s.text(at, shorten(&row.note, at.w, &font, m), &font, k.dim, Align::Left);
+            let note = route::shorten(&row.note, |own| m.text(own, &font).0 <= at.w);
+            s.text(at, note, &font, k.dim, Align::Left);
         }
     }
     s.end_list(k.text.faded(0.25));
@@ -479,22 +481,6 @@ fn mark(s: &mut Scene, what: What, r: RectF, k: &Look) -> Color {
     };
     s.text(r, glyph(icon), &k.symbols(14.0), k.dim, Align::Center);
     k.text.faded(0.5)
-}
-
-/// Una ruta que no cabe pierde lo de en medio: lo que importa es el disco y la última carpeta.
-fn shorten(path: &str, w: f32, font: &Font, m: &dyn Measure) -> String {
-    if m.text(path, font).0 <= w {
-        return path.into();
-    }
-    let Some((disk, mut rest)) = path.split_once('\\') else { return path.into() };
-    while let Some((_, next)) = rest.split_once('\\') {
-        rest = next;
-        let short = format!(r"{disk}\…\{rest}");
-        if m.text(&short, font).0 <= w {
-            return short;
-        }
-    }
-    format!(r"…\{rest}")
 }
 
 /// Abajo: por dónde va la lectura, o lo que hay bajo el puntero, y qué es cada color.

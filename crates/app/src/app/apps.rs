@@ -271,7 +271,11 @@ impl App {
     pub(super) fn new_window(&mut self, i: usize) {
         if let Some(a) = self.apps.get(i) {
             let target = a.launch.clone();
-            self.report(self.open(How::Normal, &target));
+            self.report(if a.windows.is_empty() {
+                self.open(How::Normal, &target)
+            } else {
+                self.open_another(&target)
+            });
         }
     }
 

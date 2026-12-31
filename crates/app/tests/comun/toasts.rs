@@ -50,10 +50,22 @@ pub const ALLOWED: &str =
 
 /// Un aviso de ese programa, con eso dentro.
 pub fn notify(app: &str, inside: &str) {
+    send(app, inside, true);
+}
+
+/// Lo mismo, pero va a la lista sin que salga su cartel. Windows los enseña de uno en uno, unos ocho segundos cada uno:
+/// los últimos saldrían en medio de las pruebas siguientes, encima de lo que se mire o se pulse. En una máquina recién
+/// puesta en marcha no se nota, porque Windows empieza con «No molestar».
+pub fn notify_quietly(app: &str, inside: &str) {
+    send(app, inside, false);
+}
+
+fn send(app: &str, inside: &str, pops: bool) {
     let xml = XmlDocument::new().unwrap();
     let whole = format!("<toast><visual><binding template='ToastGeneric'>{inside}</binding></visual></toast>");
     xml.LoadXml(&HSTRING::from(whole)).unwrap();
     let toast = ToastNotification::CreateToastNotification(&xml).unwrap();
+    toast.SetSuppressPopup(!pops).unwrap();
     let to = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app)).unwrap();
     to.Show(&toast).unwrap();
 }

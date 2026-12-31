@@ -2,24 +2,27 @@
 //! La usan los programas que van aparte; cada uno pone solo su contenido.
 //!
 //! Como en [`crate::app`], el procedimiento de ventana solo encola. La excepción es mover
-//! o cambiar de tamaño: Windows entra entonces en su propio bucle y se atiende desde él.
+//! o cambiar de tamaño, y llevar archivos con el ratón: Windows entra entonces en su propio
+//! bucle y se atiende desde él.
 
 use crate::board::{self, Board};
 use crate::glass::Style;
 use crate::glazier::{Glance, Glazier, NoGlass};
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, wheel_lines, wide};
-use crate::{animator, log, paths, sample};
+use crate::{animator, clipboard, drag, hand, log, paths, sample};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 use tessera_core::anim::Track;
 use tessera_core::command::Command;
 use tessera_core::config::{DEFAULT, Settings};
+use tessera_core::drag::{Fate, Held, Load};
 use tessera_core::geom::Rect;
 use tessera_core::menu::{self, Does, Item};
 use tessera_core::panels::Look;
@@ -27,7 +30,6 @@ use tessera_core::ui::{Color, Op, RectF, Scene, Scroll};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::System::Threading::{
@@ -38,7 +40,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -49,6 +51,8 @@ const WM_WAKE: u32 = WM_APP + 2;
 const WM_OTHER: u32 = WM_APP + 3;
 /// Otra copia ha pasado unos archivos, que están en [`HANDED`].
 const WM_HANDED: u32 = WM_APP + 4;
+/// Toca otro cuadro de lo que se mueve: [`Beats`].
+const WM_BEAT: u32 = WM_APP + 5;
 
 /// `DWMWA_REDIRECTIONBITMAP_ALPHA`, desde Windows 11 24H2.
 const SEE_THROUGH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(39);
@@ -81,6 +85,8 @@ const LINE: f32 = 32.0;
 const GLIDE: f32 = 0.24;
 /// El orden de una lista se respeta mientras el puntero se haya movido hace poco.
 const BUSY: Duration = Duration::from_secs(2);
+/// Cada cuánto se mira si ya se puede acabar, en milisegundos, si no llega ningún aviso: [`stay_while`].
+const CHECK: u32 = 250;
 
 /// La otra copia abierta no contesta.
 pub const STUCK: i32 = 2;
@@ -102,9 +108,9 @@ pub struct Options {
     /// Sigue el puntero y tiene algo que se mueve por su cuenta: le llegan [`Input::Pointer`],
     /// [`Input::Release`] y [`Input::Wheel`], y se llama a [`Program::step`].
     pub live: bool,
-    /// Puede haber varias abiertas.
+    /// Puede haber varias abiertas, y unas pueden pasarles archivos a otras: [`Input::Dropped`].
     pub many: bool,
-    /// Se le pueden soltar archivos encima, y pasárselos otra copia: [`Input::Dropped`].
+    /// Se le pueden soltar archivos encima: también [`Input::Dropped`].
     pub drops: bool,
 }
 
@@ -115,6 +121,8 @@ pub enum Pointer {
     Arrow,
     /// El de escribir.
     Text,
+    /// El de ensanchar algo hacia los lados.
+    Sides,
     Hidden,
 }
 
@@ -124,6 +132,7 @@ impl Pointer {
         let shape = match self {
             Pointer::Arrow => load(IDC_ARROW),
             Pointer::Text => load(IDC_IBEAM),
+            Pointer::Sides => load(IDC_SIZEWE),
             Pointer::Hidden => None,
         };
         unsafe { SetCursor(shape) };
@@ -195,8 +204,10 @@ pub enum Input {
     },
     /// El botón del medio, pulsado y soltado sobre lo mismo.
     Middle(Command),
-    /// Con [`Options::drops`], unos archivos para abrir.
+    /// Con [`Options::drops`] o [`Options::many`], unos archivos para abrir.
     Dropped(Vec<PathBuf>),
+    /// Se ha puesto o se ha quitado un disco.
+    Drives,
 }
 
 pub trait Program {
@@ -209,6 +220,11 @@ pub trait Program {
     fn step(&mut self, _w: &mut Window, _now: f64) -> bool {
         false
     }
+    /// Con Mayús+F10 sale el menú, como con la tecla que hay para eso, salvo que el programa la use para otra
+    /// cosa.
+    fn has_own_f10(&self) -> bool {
+        false
+    }
     /// Se pide cerrarla: con la «x», con el teclado o desde la barra de tareas.
     fn close(&mut self, w: &mut Window) {
         w.close();
@@ -218,6 +234,30 @@ pub trait Program {
     /// lo use.
     fn ending(&mut self, _w: &mut Window) -> Option<String> {
         None
+    }
+    /// Con [`drag::receive`], el ratón trae unos archivos por encima de la ventana, sin soltarlos aún.
+    fn enter(&mut self, _load: Load, _w: &mut Window) {}
+    /// Pasan por un sitio de ella, en píxeles. Devuelve qué pasaría si se soltaran ahí, si se puede.
+    fn over(&mut self, _at: (i32, i32), _held: Held, _w: &mut Window) -> Option<Fate> {
+        None
+    }
+    /// Se van sin que se hayan soltado.
+    fn off(&mut self, _w: &mut Window) {}
+    /// Se sueltan. Las rutas pueden no ser las del principio, y no hay ninguna si aún no son archivos. Si hay algo que
+    /// hacer con ellos devuelve un número para [`Program::is_landing`].
+    fn land(
+        &mut self,
+        _paths: Vec<String>,
+        _loose: Option<drag::Loose>,
+        _at: (i32, i32),
+        _held: Held,
+        _w: &mut Window,
+    ) -> Option<u64> {
+        None
+    }
+    /// Lo que se soltó sigue sin estar en su sitio, y quien lo trajo no puede borrarlo todavía.
+    fn is_landing(&self, _n: u64) -> bool {
+        false
     }
     /// Lo que quiere recordar para la próxima vez.
     fn keep(&self) -> Value;
@@ -292,14 +332,17 @@ pub struct Window {
     scroll: Track,
     /// Lo subida que estaba la lista cuando se dibujó.
     drawn_at: f32,
+    /// Corre alguna de las que mueve el programa.
+    slides: bool,
     /// Dónde está lo último que se quiso enseñar, para el menú del teclado.
     focus: Option<RectF>,
     /// Falta mover la lista hasta ello: se hace con el dibujo que ya lo tiene.
     unseen: bool,
     /// El menú abierto y sus submenús.
     menu: Vec<Level>,
-    /// Sobre cuál de ellos está el ratón.
+    /// Sobre cuál de ellos está el ratón, y en qué sitio de la pantalla.
     over: usize,
+    pointer: (i32, i32),
     /// El menú del que se acaba de elegir algo, mientras se atiende.
     chosen: Vec<Level>,
     /// Botón pulsado: lo que había debajo. Hasta soltarlo no se cambia el dibujo, para que
@@ -319,6 +362,8 @@ pub struct Window {
     locked: bool,
     stale: bool,
     quit: bool,
+    /// Lo que se ha dejado para después: [`Window::outside`].
+    outside: Option<Box<dyn FnOnce()>>,
     started: Instant,
     /// Último sitio sin maximizar.
     normal: Rect,
@@ -331,6 +376,21 @@ impl Window {
     /// Hay que volver a dibujar.
     pub fn refresh(&mut self) {
         self.stale = true;
+    }
+
+    /// Si corre alguna de las listas que mueve el programa. Mientras, lo que pasa por debajo del puntero no se
+    /// enciende.
+    pub fn slides(&mut self, on: bool) {
+        if std::mem::replace(&mut self.slides, on) != on {
+            self.run(self.now());
+        }
+    }
+
+    /// Pone la lista por donde va, y dice por dónde.
+    fn run(&mut self, now: f64) -> f32 {
+        let by = self.scroll.at(now);
+        self.surface.scroll(by, self.slides || self.scroll.moves(now), now);
+        by
     }
 
     /// Mueve la lista lo justo para que se vea una zona de ella.
@@ -383,6 +443,7 @@ impl Window {
         self.close_menu();
         let screens = win::screens();
         let Some(screen) = screens.iter().find(|s| s.full.contains(at.0, at.1)).or(screens.first()) else { return };
+        self.pointer = win::pointer();
         self.open_level(items, 0, screen, place);
     }
 
@@ -463,6 +524,12 @@ impl Window {
 
     pub fn close(&mut self) {
         self.quit = true;
+    }
+
+    /// Hace algo en cuanto se acabe de atender esto. Es para lo que tiene un bucle propio, como llevar archivos con
+    /// el ratón: la ventana sigue a lo suyo mientras dura.
+    pub fn outside(&mut self, f: impl FnOnce() + 'static) {
+        self.outside = Some(Box::new(f));
     }
 
     /// Al atender [`Input::Press`]: lo que se ha pulsado se arrastra hasta que se suelte.
@@ -713,8 +780,7 @@ impl Window {
     /// justo después.
     fn step(&mut self) {
         let now = self.now();
-        let by = self.scroll.at(now);
-        self.surface.scroll(by, self.scroll.moves(now), now);
+        let by = self.run(now);
         // Lo que asoma necesita sus iconos.
         let half = self.list().map_or(f32::MAX, |s| s.clip.h / 3.0);
         if (by - self.drawn_at).abs() > half || (by != self.drawn_at && !self.scroll.moves(now)) {
@@ -943,7 +1009,7 @@ impl Window {
             return self.on_other(wp as u32, win::hwnd(lp));
         }
         if let Some(level) = self.menu.iter().position(|l| l.surface.hwnd.0 as isize == h) {
-            return self.on_menu(level, msg, lp, p);
+            return self.on_menu(level, msg, wp, lp, p);
         }
         if self.surface.hwnd.0 as isize != h {
             return;
@@ -997,6 +1063,9 @@ impl Window {
             WM_TIMER if wp == T_BOARD => self.raise_board(),
             WM_TIMER if wp == T_MENU => self.menu_waited(),
             WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE => self.glaze(),
+            WM_DEVICECHANGE if matches!(wp as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {
+                p.on(Input::Drives, self)
+            }
             WM_DWMCOMPOSITIONCHANGED => {
                 self.glazier.fell();
                 self.glaze();
@@ -1093,7 +1162,9 @@ impl Window {
                 p.on(Input::Key(key, Mods::default()), self);
             }
             WM_DROPFILES => {
-                let files = dropped(HDROP(wp as _));
+                let all = HDROP(wp as _);
+                let files = clipboard::files_of(all);
+                unsafe { DragFinish(all) };
                 if self.options.drops && !files.is_empty() {
                     win::to_front(self.surface.hwnd);
                     p.on(Input::Dropped(files), self);
@@ -1115,7 +1186,7 @@ impl Window {
                 if !self.menu.is_empty() {
                     return self.menu_key(key, p);
                 }
-                if key == VK_APPS || (key == VK_F10 && mods.shift) {
+                if key == VK_APPS || (key == VK_F10 && mods.shift && !p.has_own_f10()) {
                     let by = self.list().map_or(0.0, |s| s.by);
                     let at = self.focus.unwrap_or_default();
                     let r = self.surface.on_screen(RectF { y: at.y - by, ..at });
@@ -1147,6 +1218,12 @@ impl Window {
                 }
             }
             WM_WAKE => p.on(Input::Woken, self),
+            WM_BEAT => {
+                BEATS.with_borrow_mut(|b| b.iter_mut().for_each(|b| b.waits = false));
+                if self.moving() {
+                    self.step();
+                }
+            }
             WM_DESCRIBE if std::env::var_os("TESSERA_STATE_DIR").is_some() => {
                 let name = self.options.memory.replace(".json", "-vista.json");
                 let mut v = p.describe(self);
@@ -1163,6 +1240,7 @@ impl Window {
                         let on = if let Does::Switch(on, _) = i.does { Some(on) } else { None };
                         items.push(serde_json::json!({
                             "text": i.text, "level": level, "active": i.active(), "on": on,
+                            "picked": l.selected == Some(n),
                             "rect": l.surface.place_of(&Command::Pick(n)),
                         }));
                     }
@@ -1207,7 +1285,10 @@ impl Window {
         (self.dragging, self.grabbed) = (false, false);
         let now = self.now();
         self.surface.press(false, now);
-        let _ = unsafe { ReleaseCapture() };
+        // Puede que ya lo tenga otra ventana de este hilo: al llevar archivos lo coge una de Windows.
+        if win::has_mouse(self.surface.hwnd) {
+            let _ = unsafe { ReleaseCapture() };
+        }
     }
 
     fn drag(&mut self, y: i32) {
@@ -1219,7 +1300,13 @@ impl Window {
         }
     }
 
-    fn on_menu(&mut self, level: usize, msg: u32, lp: isize, p: &mut dyn Program) {
+    fn on_menu(&mut self, level: usize, msg: u32, wp: usize, lp: isize, p: &mut dyn Program) {
+        // Windows también dice que el puntero se mueve cuando está quieto y es el menú el que le sale debajo.
+        // Así no elige nada.
+        let to = (wp as i16 as i32, (wp >> 16) as i16 as i32);
+        if msg == WM_MOUSEMOVE && std::mem::replace(&mut self.pointer, to) == to {
+            return;
+        }
         let l = &self.menu[level];
         let on = match l.surface.hit(lp as i16 as i32, (lp >> 16) as i16 as i32).map(|h| &h.command) {
             Some(Command::Pick(n)) => Some(*n),
@@ -1348,13 +1435,15 @@ struct Frame {
 thread_local! {
     static QUEUE: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
-    /// Windows está moviendo la ventana y nuestro bucle no corre.
+    /// Windows está moviendo la ventana, o llevando algo que ha salido de ella, y nuestro bucle no corre.
     static MODAL: Cell<bool> = const { Cell::new(false) };
+    /// Mientras se lleva algo, quien marca los cuadros.
+    static BEATS: RefCell<Option<Beats>> = const { RefCell::new(None) };
     /// Tamaño mínimo, con el marco, y color del fondo.
     static MIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static BACK: Cell<u32> = const { Cell::new(0) };
     static POINTER: Cell<Pointer> = const { Cell::new(Pointer::Arrow) };
-    /// Lo de [`Options::drops`], y los archivos que ha pasado otra copia, hasta que les toque.
+    /// Si se le pueden pasar archivos, y los que ha pasado otra copia, hasta que les toque.
     static DROPS: Cell<bool> = const { Cell::new(false) };
     static HANDED: RefCell<Vec<PathBuf>> = const { RefCell::new(vec![]) };
 }
@@ -1373,29 +1462,65 @@ fn set_min(o: &Options, scale: f32) {
     MIN.set((r.right - r.left, r.bottom - r.top));
 }
 
-/// Atiende lo encolado y dibuja. Si ya se está en ello, lo nuevo espera su turno.
-fn attend() {
-    FRAME.with(|f| {
-        let Ok(mut f) = f.try_borrow_mut() else { return };
-        let Some(Frame { window, program }) = f.as_mut() else { return };
+/// Algo con la ventana, si no se está ya con ella.
+fn with<T>(f: impl FnOnce(&mut Frame) -> T) -> Option<T> {
+    FRAME.with(|own| own.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// Atiende lo encolado, le pide algo al programa y dibuja. Si ya se está en ello, nada: lo encolado espera su turno.
+pub(crate) fn with_program<T>(f: impl FnOnce(&mut dyn Program, &mut Window) -> T) -> Option<T> {
+    with(|Frame { window, program }| {
         while let Some(e) = QUEUE.with(|q| q.borrow_mut().pop_front()) {
             window.handle(e, program.as_mut());
         }
+        let out = f(program.as_mut(), window);
         window.show(program.as_mut());
-    });
+        if window.moving() {
+            BEATS.with_borrow_mut(|b| b.iter_mut().for_each(Beats::ask));
+        }
+        out
+    })
 }
 
-/// Los archivos que se han soltado encima.
-fn dropped(all: HDROP) -> Vec<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    let file = |i: u32| unsafe {
-        let mut name = vec![0; DragQueryFileW(all, i, None) as usize + 1];
-        let n = DragQueryFileW(all, i, Some(&mut name)) as usize;
-        PathBuf::from(std::ffi::OsString::from_wide(&name[..n]))
-    };
-    let files = (0..unsafe { DragQueryFileW(all, u32::MAX, None) }).map(file).collect();
-    unsafe { DragFinish(all) };
-    files
+fn attend() {
+    // Mientras se le dice algo a otro programa puede llegar más que atender.
+    while with_program(|_, _| ()).is_some() && drag::settle() {}
+}
+
+/// Lo que se soltó sigue sin estar en su sitio. Si se está atendiendo algo no se sabe, y se da por que sí.
+pub(crate) fn is_landing(n: u64) -> bool {
+    with(|f| f.program.is_landing(n)).unwrap_or(true)
+}
+
+/// Un hilo que avisa del siguiente cuadro, una vez por cada una que se le pide. Hace falta mientras el bucle es de
+/// otro: el nuestro espera los cuadros él mismo.
+struct Beats {
+    tx: Sender<()>,
+    waits: bool,
+}
+
+impl Beats {
+    fn new(h: HWND) -> Self {
+        let ((tx, rx), own) = (channel(), win::id(h));
+        let body = move || {
+            let clock = animator::Clock::new();
+            clock.boost(true);
+            while rx.recv().is_ok() {
+                clock.tick();
+                let _ = unsafe { PostMessageW(Some(win::hwnd(own)), WM_BEAT, WPARAM(0), LPARAM(0)) };
+            }
+            clock.boost(false);
+        };
+        let made = std::thread::Builder::new().name("cuadros".into()).stack_size(256 * 1024).spawn(body);
+        if let Err(e) = made {
+            log::line(&format!("sin cuadros mientras se arrastra: {e}"));
+        }
+        Self { tx, waits: false }
+    }
+
+    fn ask(&mut self) {
+        self.waits = self.waits || self.tx.send(()).is_ok();
+    }
 }
 
 /// Un aviso sobre las ventanas de otros programas. Al soltarlo deja de llegar.
@@ -1539,7 +1664,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_DROPFILES => {}
             WM_ENTERSIZEMOVE => MODAL.set(true),
             WM_EXITSIZEMOVE => MODAL.set(false),
-            WM_CLOSE | WM_DESCRIBE | WM_WAKE => {}
+            WM_CLOSE | WM_DESCRIBE | WM_WAKE | WM_BEAT => {}
             _ if msg == come() => out = LRESULT(1),
             _ => out = DefWindowProcW(h, msg, wp, lp),
         }
@@ -1548,10 +1673,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         let msg = plain(msg);
         QUEUE.with(|q| {
             let mut q = q.borrow_mut();
+            // Un movimiento lleva dónde estaba el puntero en la pantalla: al atenderlo puede estar ya en otro
+            // sitio.
+            let at = GetMessagePos() as usize;
             if win::presses(msg) {
-                q.push_back((h.0 as isize, WM_MOUSEMOVE, wp.0, lp.0));
+                q.push_back((h.0 as isize, WM_MOUSEMOVE, at, lp.0));
             }
-            q.push_back((h.0 as isize, msg, wp.0, extra));
+            q.push_back((h.0 as isize, msg, if msg == WM_MOUSEMOVE { at } else { wp.0 }, extra));
         });
         if MODAL.get() {
             attend();
@@ -1607,36 +1735,18 @@ pub fn summon(h: HWND, ask: usize) -> bool {
 
 /// Distingue lo que pasa [`hand`] de lo que pueda mandar cualquier otro programa.
 const FILES: usize = 0x5445_5353;
-/// Lo que pueden medir entre todos los nombres que se pasan, en letras.
-const MOST: usize = 1 << 20;
 
 /// Le pasa unos archivos a una ventana abierta que los admita, que se pone delante. Devuelve si los ha
 /// cogido.
 pub fn hand(h: HWND, files: &[PathBuf]) -> bool {
-    let all: Vec<u16> = files.iter().flat_map(|f| wide(&f.to_string_lossy())).collect();
-    let data = COPYDATASTRUCT { dwData: FILES, cbData: (all.len() * 2) as u32, lpData: all.as_ptr() as _ };
-    let mut answer = 0;
-    unsafe {
-        let _ = AllowSetForegroundWindow(win::pid(h));
-        let (flags, data) = (SMTO_ABORTIFHUNG, LPARAM(&raw const data as isize));
-        SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), data, flags, 2000, Some(&mut answer));
-    }
-    all.len() <= MOST && answer == 1
+    let files: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+    hand::over(h, FILES, &files, 2000)
 }
 
-/// Lo que manda [`hand`]. Windows ya lo ha copiado en la memoria de este proceso.
+/// Lo que manda [`hand`].
 fn handed(lp: LPARAM) -> Option<Vec<PathBuf>> {
-    use std::os::windows::ffi::OsStringExt;
-    let data = unsafe { (lp.0 as *const COPYDATASTRUCT).as_ref() }.filter(|d| d.dwData == FILES && DROPS.get())?;
-    let long = data.cbData as usize / 2;
-    let mut all = vec![0u16; long];
-    if long > MOST || data.lpData.is_null() && long > 0 {
-        return None;
-    }
-    // Puede no estar alineado.
-    unsafe { std::ptr::copy_nonoverlapping(data.lpData as *const u8, all.as_mut_ptr() as *mut u8, long * 2) };
-    let names = all.split(|c| *c == 0).filter(|n| !n.is_empty());
-    Some(names.map(|n| std::ffi::OsString::from_wide(n).into()).collect())
+    let (mark, files) = hand::taken(lp).filter(|_| DROPS.get())?;
+    (mark == FILES).then(|| files.into_iter().map(PathBuf::from).collect())
 }
 
 /// Dónde abrirla: donde estaba, si sigue siendo una pantalla, o en el centro de la que
@@ -1730,7 +1840,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         if let Some(d) = &desk {
             surface.host(d.board.clone(), FRONT_LAYER);
         }
-        DROPS.set(o.drops);
+        DROPS.set(o.drops || o.many);
         DragAcceptFiles(hwnd, o.drops);
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let mut window = Window {
@@ -1750,10 +1860,12 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             stamp,
             scroll: Track::new(0.0),
             drawn_at: 0.0,
+            slides: false,
             focus: None,
             unseen: false,
             menu: vec![],
             over: 0,
+            pointer: (0, 0),
             chosen: vec![],
             held: None,
             dragging: false,
@@ -1767,6 +1879,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             locked: false,
             stale: true,
             quit: false,
+            outside: None,
             started: Instant::now(),
             normal: at,
             paints: 0,
@@ -1785,6 +1898,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         // Si la abrió un atajo, nadie le ha cedido el primer plano.
         win::to_front(hwnd);
         pump();
+        drag::finish();
         let _ = WTSUnRegisterSessionNotification(hwnd);
         let last = FRAME.with(|f| f.borrow_mut().take());
         if let Some(mut f) = last {
@@ -1808,32 +1922,77 @@ fn desk(hwnd: HWND) -> windows::core::Result<Desk> {
     Ok(Desk { board: Rc::new(RefCell::new(b)), back, painted: None })
 }
 
-unsafe fn pump() {
-    let ask = |f: &dyn Fn(&mut Frame) -> bool| FRAME.with(|w| w.borrow_mut().as_mut().is_some_and(f));
-    let mut clock: Option<animator::Clock> = None;
-    let mut boosted = false;
-    while !ask(&|f| f.window.quit) {
-        let moving = ask(&|f| f.window.moving());
-        if moving || boosted {
-            let clock = clock.get_or_insert_with(animator::Clock::new);
-            if moving != boosted {
+/// El bucle de la ventana, vuelta a vuelta.
+#[derive(Default)]
+struct Turns {
+    clock: Option<animator::Clock>,
+    boosted: bool,
+}
+
+impl Turns {
+    /// Atiende lo que haya llegado. Si algo se mueve, un cuadro; si no, espera a que llegue algo, como mucho `most`
+    /// milisegundos.
+    fn turn(&mut self, most: u32) {
+        let moving = with(|f| f.window.moving()).unwrap_or_default();
+        if moving || self.boosted {
+            let clock = self.clock.get_or_insert_with(animator::Clock::new);
+            if moving != self.boosted {
                 clock.boost(moving);
-                boosted = moving;
+                self.boosted = moving;
             }
             if moving {
                 clock.tick();
-                ask(&|f| {
-                    f.window.step();
-                    true
-                });
+                with(|f| f.window.step());
             }
         }
-        MsgWaitForMultipleObjectsEx(None, if moving { 0 } else { INFINITE }, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         let mut m = MSG::default();
-        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&m);
-            DispatchMessageW(&m);
+        unsafe {
+            MsgWaitForMultipleObjectsEx(None, if moving { 0 } else { most }, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
         }
         attend();
     }
+}
+
+impl Drop for Turns {
+    fn drop(&mut self) {
+        if let Some(clock) = self.clock.as_ref().filter(|_| self.boosted) {
+            clock.boost(false);
+        }
+    }
+}
+
+fn pump() {
+    let mut turns = Turns::default();
+    while with(|f| f.window.quit) != Some(true) {
+        turns.turn(INFINITE);
+        let Some((f, h)) = with(|f| f.window.outside.take().map(|o| (o, f.window.surface.hwnd))).flatten() else {
+            continue;
+        };
+        BEATS.set(Some(Beats::new(h)));
+        MODAL.set(true);
+        f();
+        MODAL.set(false);
+        BEATS.set(None);
+        attend();
+    }
+}
+
+/// Sigue con la ventana mientras se cumpla algo, sin volver a quien haya llamado. Si entretanto se cierra, se
+/// esconde y se acaba con lo que haya.
+pub(crate) fn stay_while(goes_on: impl Fn() -> bool) {
+    let (mut turns, mut is_hidden) = (Turns::default(), false);
+    while goes_on() {
+        if let Some(h) = with(|f| f.window.quit.then_some(f.window.surface.hwnd)).flatten()
+            && !std::mem::replace(&mut is_hidden, true)
+        {
+            let _ = unsafe { ShowWindow(h, SW_HIDE) };
+        }
+        turns.turn(CHECK);
+    }
+    // Lo que se haya querido sacar mientras tanto ya no lo lleva nadie.
+    with(|f| f.window.outside = None);
 }

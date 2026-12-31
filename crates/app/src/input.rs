@@ -4,7 +4,7 @@
 //! nadie. Se puede desactivar en `[keyboard]` y se retira durante los juegos.
 
 use crate::app::WM_KEYS;
-use crate::programs::{self, CALCULATOR, TASKS};
+use crate::programs::{self, CALCULATOR, EXPLORER, Own, TASKS};
 use crate::win;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
@@ -53,6 +53,8 @@ pub struct Watch {
     pub tasks: bool,
     /// La tecla de la calculadora abre la de Tessera.
     pub calculator: bool,
+    /// Windows+E abre el explorador de Tessera, si no es un atajo de los suyos.
+    pub explorer: bool,
     pub shortcuts: Vec<Shortcut>,
 }
 
@@ -63,6 +65,7 @@ static WATCH: RwLock<Watch> = RwLock::new(Watch {
     help: false,
     tasks: false,
     calculator: false,
+    explorer: false,
     shortcuts: Vec::new(),
 });
 /// La ventana activa está en el mosaico.
@@ -162,6 +165,13 @@ fn shortcut(key: VIRTUAL_KEY) -> Option<usize> {
     watch.shortcuts.iter().position(useful)
 }
 
+/// Abre uno de los de Tessera desde aquí mismo: así responde aunque el resto de Tessera estuviera parado.
+fn open(own: Own) -> bool {
+    let Some(exe) = own.path() else { return false };
+    programs::open_own(exe, vec![], move || programs::open_windows(&own.original()));
+    true
+}
+
 unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let next = || unsafe { CallNextHookEx(None, code, wp, lp) };
     if code != HC_ACTION as i32 {
@@ -214,10 +224,17 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             if HELPING.swap(false, Relaxed) {
                 tell(HELPED);
             }
-            let Some(i) = shortcut(key) else { return next() };
+            let alone = || ![VK_SHIFT, VK_CONTROL, VK_MENU].into_iter().any(is_down);
+            let known = shortcut(key);
+            if known.is_none() && !(key == VK_E && alone() && wanted(|w| w.explorer)) {
+                return next();
+            }
             HELD.store(k.vkCode, Relaxed);
             hush();
-            tell(SHORTCUT + i);
+            match known {
+                Some(i) => tell(SHORTCUT + i),
+                None => drop(open(EXPLORER)),
+            }
             return LRESULT(1);
         }
         // Se soltó sin que llegara el aviso, por ejemplo al bloquear el equipo.
@@ -230,12 +247,8 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         true if key == VK_LAUNCH_APP2 && wanted(|w| w.calculator) => Some(CALCULATOR),
         _ => None,
     };
-    // Desde aquí mismo: así responde aunque el resto de Tessera estuviera parado.
-    if let Some(own) = own
-        && let Some(exe) = own.path()
-    {
+    if own.is_some_and(open) {
         HELD.store(k.vkCode, Relaxed);
-        programs::open_own(exe, &[], own.original());
         return LRESULT(1);
     }
     if SWITCHING.load(Relaxed) && down && !alt {

@@ -167,13 +167,8 @@ fn print(owner: HWND, file: &HSTRING) -> Result<()> {
         // Cuándo tenía abierto algo que atender, la última vez.
         let mut last = None;
         while held.read_volatile() > 0 {
-            MsgWaitForMultipleObjectsEx(None, 200, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            let mut m = MSG::default();
-            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&m);
-                DispatchMessageW(&m);
-            }
-            if is_open() {
+            programs::attend(200);
+            if programs::is_open() {
                 last = Some(Instant::now());
             } else if last.is_some_and(|t| t.elapsed() > CLOSED) {
                 // Mientras imprime enseña su ventana. Sin ella solo espera a una impresora que no
@@ -184,13 +179,6 @@ fn print(owner: HWND, file: &HSTRING) -> Result<()> {
         }
         Ok(())
     }
-}
-
-/// Este proceso enseña una ventana con su barra de título: el asistente, o algo que pregunta.
-fn is_open() -> bool {
-    let me = std::process::id();
-    let shown = |h| unsafe { IsWindowVisible(h) }.as_bool() && win::style(h).0.contains(WS_CAPTION);
-    win::top_level().into_iter().any(|h| win::pid(h) == me && shown(h))
 }
 
 fn wallpaper(file: &HSTRING) -> Result<()> {

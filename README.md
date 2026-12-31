@@ -15,6 +15,7 @@ derecho; todo lo demás, en un archivo de texto que se aplica al guardar.
 | Calculadora de Windows | La suya, con las mismas páginas menos la de moneda, porque Tessera no usa la red. Si quieres, ocupa su lugar |
 | Bloc de notas de Windows | El suyo, con pestañas y corrector. Recuerda lo que no guardes y abre sin esperas archivos enormes. Con cuál se abren tus textos lo eliges en Windows |
 | Fotos de Windows | Su visor, que se abre en un instante y no gasta nada mientras miras. Con cuál se abren tus fotos lo eliges en Windows |
+| Explorador de archivos de Windows | El suyo, con pestañas, para lo de todos los días. Abre una carpeta en un instante y al cerrarlo no deja nada en la memoria. Si quieres, tus carpetas se abren con él; el de Windows sigue ahí |
 | WinDirStat, WizTree | Su mapa del disco, que enseña qué ocupa cada carpeta y cada archivo |
 
 ## Qué no hace
@@ -92,6 +93,18 @@ escribir filtra y el botón derecho da lo que se puede hacer con cada fila: fina
 prioridad, procesadores, arrancar o parar un servicio, cerrar una sesión… `Ctrl` + `1`…`7` y
 `Ctrl` + `Tab` cambian de página, `Supr` finaliza lo elegido y `F12` abre el de Windows.
 
+El **explorador de archivos** (`Windows` + `E`) tiene pestañas, una lista o iconos con miniaturas, grupos y
+columnas, y se maneja con las teclas del de Windows. En la barra de direcciones se escribe (`Ctrl` + `L`) y
+completa los nombres. El inicio enseña tus carpetas ancladas, los archivos favoritos y los recientes, que
+son los mismos que en el de Windows. Se copia, se pega y se arrastra con cualquier programa, `Ctrl` + `Z`
+deshace, y lo que borras va a la Papelera. Con el botón derecho sale lo corriente; en «Más opciones», o con
+`Mayús` y el botón derecho, el menú de Windows entero, con lo que añaden otros programas.
+
+Al escribir en «Buscar aquí» (`Ctrl` + `F`) se filtra lo que se ve, y debajo va saliendo lo que hay con ese
+nombre en las carpetas de dentro. Cada carpeta recuerda cómo la dejaste. La Papelera, «Este equipo», los
+zip y los móviles se abren con el de Windows. Le faltan, de momento, la vista previa y cambiar el nombre a
+varios a la vez.
+
 El **visor de fotos** abre lo que Windows sepa leer: JPEG, PNG, GIF, WebP, HEIC, AVIF, TIFF y las
 de muchas cámaras. La rueda amplía hacia el puntero, arrastrar la mueve, dos clics la ponen a su
 tamaño y las flechas pasan a la siguiente de la carpeta, en el orden del Explorador. `R` la gira,
@@ -133,7 +146,7 @@ artificial.
 
 1. Descarga el zip de [Releases](https://github.com/Bacchi701/tessera/releases), extráelo
    en una carpeta fija y abre `tessera.exe`. Aparece un icono junto al reloj. Los
-   siete ejecutables tienen que quedar en la misma carpeta. No están firmados, así que
+   ocho ejecutables tienen que quedar en la misma carpeta. No están firmados, así que
    Windows puede pedir confirmación la primera vez.
 2. Para que arranque con Windows, marca «Iniciar con Windows» en el menú de ese icono.
 3. Lo que no está en los menús se cambia con «Editar la configuración», en el mismo sitio.
@@ -141,10 +154,12 @@ artificial.
 4. Para actualizar, abre la versión nueva: cierra la que estaba y ocupa su lugar,
    también al arrancar con Windows. Si colocas programas de administrador y hay un ayudante
    nuevo, te ofrece cambiarlo; Windows pedirá confirmación.
-5. Tessera te pregunta una vez si su Administrador de tareas y su calculadora deben salir los
-   abras desde donde los abras. Se cambia en su menú, con «Ocupar el lugar de las herramientas de
-   Windows». En el menú Inicio de Windows sigue saliendo su calculadora; en el de Tessera, con el
-   botón derecho sobre la suya se abre la de Windows.
+5. Tessera te pregunta una vez si su Administrador de tareas, su calculadora y su explorador deben
+   salir los abras desde donde los abras. Con el explorador, eso son las carpetas del escritorio, los
+   accesos directos y el «Mostrar en la carpeta» de otros programas. Se cambia en su menú, con «Ocupar
+   el lugar de las herramientas de Windows». En el menú Inicio de Windows siguen saliendo su
+   calculadora y su explorador; en el de Tessera, con el botón derecho sobre los suyos se abren los de
+   Windows.
 6. Para abrir tus fotos o tus textos con Tessera, botón derecho en la barra, **Personalizar**, «Con
    qué se abren las fotos» o «Con qué se abren los textos». Se abre la pantalla de Windows, que es
    donde se elige, tipo por tipo. En el inicio de Tessera, «Bloc de notas» es el suyo; el de Windows
@@ -157,6 +172,7 @@ artificial.
 | `Alt` + `Tab` | Cambiar de ventana, con vistas en vivo |
 | `Windows` + `A` | Centro de control |
 | `Windows` + `N` | Notificaciones y calendario |
+| `Windows` + `E` | Explorador de archivos de Tessera |
 | `Windows` + `X` | Herramientas de Windows |
 | `Ctrl` + `Mayús` + `Esc` | Administrador de tareas de Tessera |
 | Tecla de la calculadora | Calculadora de Tessera |
@@ -185,13 +201,13 @@ dos, que piden permiso de administrador.
 Lo que no hayas guardado en el bloc de notas está en `%LOCALAPPDATA%\Tessera\notas` y ahí se queda:
 guárdalo antes de borrar esa carpeta.
 
-Tessera es un único proceso. El Administrador de tareas, la calculadora, el bloc de notas, el visor de
-fotos y el mapa del disco son otros, solo mientras estén abiertos. El que busca tus archivos está solo
-mientras buscas en el inicio, y el que le pregunta a Windows por el equipo y las notificaciones, solo con
-uno de sus dos paneles abierto o, un instante, para saber si queda alguna sin ver. Si Tessera se cierra de
-forma inesperada, Windows lo nota y devuelve las ventanas y la barra por sí solo: de eso se ocupa una tarea
-del Programador de tareas, sin horario ni permisos de administrador, que Tessera crea la primera vez que se
-abre.
+Tessera es un único proceso. El Administrador de tareas, el explorador de archivos, la calculadora, el bloc
+de notas, el visor de fotos y el mapa del disco son otros, solo mientras estén abiertos. El que busca tus
+archivos está solo mientras buscas en el inicio, y el que le pregunta a Windows por el equipo y las
+notificaciones, solo con uno de sus dos paneles abierto o, un instante, para saber si queda alguna sin ver.
+Si Tessera se cierra de forma inesperada, Windows lo nota y devuelve las ventanas y la barra por sí solo: de
+eso se ocupa una tarea del Programador de tareas, sin horario ni permisos de administrador, que Tessera crea
+la primera vez que se abre.
 
 ## Documentación
 
@@ -205,8 +221,8 @@ abre.
   licencia MIT/Apache-2.0.
 - Recibir los iconos de notificación y separar las herramientas de Windows se aprendió de
   [WinRust](https://github.com/HuhDept/WinRust) (MIT, © 2026 Lemxy). El Administrador de
-  tareas, el visor de fotos, el mapa del disco, el bloc de notas y el centro de control toman los
-  suyos como referencia, sin copiar su código.
+  tareas, el visor de fotos, el mapa del disco, el bloc de notas, el centro de control y el explorador
+  de archivos toman los suyos como referencia, sin copiar su código.
 - La calculadora sigue las páginas, las medidas y el sitio de las teclas de la
   [de Windows](https://github.com/microsoft/calculator) (MIT, © Microsoft), también sin copiar su
   código.

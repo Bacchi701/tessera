@@ -43,6 +43,11 @@ trait Part {
     /// Cómo está ahora. Solo se cuenta lo que haya cambiado.
     fn look(&mut self, say: &mut dyn FnMut(Tell));
 
+    /// Dentro de cuánto hay que volver a mirar aunque nadie avise, si algo ha fallado.
+    fn again(&self) -> Option<Duration> {
+        None
+    }
+
     fn does(&mut self, a: &Ask) -> Result<()>;
 }
 
@@ -89,12 +94,13 @@ fn work<P: Part>(mut part: P, words: &Receiver<Word>, mut say: impl FnMut(&Tell)
         if !called {
             took = [took[1], start.elapsed()];
         }
-        P::EVERY.map(|e| Instant::now() + e.max(REST.1.min(took[0].min(took[1]) * REST.0)))
+        let rest = P::EVERY.map(|e| e.max(REST.1.min(took[0].min(took[1]) * REST.0)));
+        let again = part.again();
+        (again.into_iter().chain(rest).min().map(|t| Instant::now() + t), again.is_some())
     };
-    // Antes de hacer nada hay que saber cómo está todo.
-    let mut due = look(&mut part, &mut say, true);
-    // Si lo siguiente que se mire es porque algo ha cambiado.
-    let mut called = false;
+    // Antes de hacer nada hay que saber cómo está todo. Lo otro es si lo siguiente que se mire va a ser porque algo ha
+    // cambiado o ha fallado.
+    let (mut due, mut called) = look(&mut part, &mut say, true);
     loop {
         let word = match due {
             Some(at) => words.recv_timeout(at.saturating_duration_since(Instant::now())),
@@ -104,7 +110,7 @@ fn work<P: Part>(mut part: P, words: &Receiver<Word>, mut say: impl FnMut(&Tell)
             Ok(word) => word,
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {
-                due = look(&mut part, &mut say, std::mem::take(&mut called));
+                (due, called) = look(&mut part, &mut say, called);
                 continue;
             }
         };
@@ -266,6 +272,8 @@ mod tests {
         light: f32,
         /// Cuántas de las próximas veces se tarda en mirar, y cuánto.
         slow: (usize, Duration),
+        /// Cuántas de las próximas veces falla algo, y si ha fallado en la última.
+        fails: (usize, bool),
         looks: usize,
         did: Vec<Ask>,
     }
@@ -283,8 +291,13 @@ mod tests {
                 s.slow.0 -= 1;
                 std::thread::sleep(s.slow.1);
             }
+            s.fails = (s.fails.0.saturating_sub(1), s.fails.0 > 0);
             say(Tell::Night(Some(true)));
             say(Tell::Light(Some(s.light)));
+        }
+
+        fn again(&self) -> Option<Duration> {
+            self.0.lock().unwrap().fails.1.then_some(Duration::from_millis(40))
         }
 
         fn does(&mut self, a: &Ask) -> Result<()> {
@@ -389,6 +402,20 @@ mod tests {
         let b = Bench::new::<100>(vec![]).ready();
         std::thread::sleep(Duration::from_millis(1000));
         assert!((6..=11).contains(&b.looks()), "{}", b.looks());
+    }
+
+    #[test]
+    fn lo_que_falla_se_vuelve_a_mirar_enseguida() {
+        let b = Bench::new::<0>(vec![]).ready();
+        b.shelf.lock().unwrap().fails.0 = 3;
+        b.post.stir();
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(b.looks(), 5, "la primera, las tres que fallan y la buena");
+        // Lo que tarde eso no cuenta para lo que se descansa.
+        let b = Bench::new::<100>(vec![]).ready();
+        (b.shelf.lock().unwrap().fails.0, b.shelf.lock().unwrap().slow) = (3, (4, Duration::from_millis(20)));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(b.looks() > 6, "{}", b.looks());
     }
 
     #[test]

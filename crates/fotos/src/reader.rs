@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tessera_app::board::Picture;
+use tessera_app::win::Signal;
 use tessera_core::geom::Rect;
 use tessera_core::photo::{Film, Pose, Want, base};
 use tessera_core::photo_view::Trouble;
-use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
@@ -123,28 +123,6 @@ struct Orders {
     /// La carpeta que hay que mirar, y cuántos hilos están en ello.
     look: Option<(u32, Known)>,
     lookers: u32,
-}
-
-/// Una señal de Windows: a diferencia de las de Rust, se puede esperar junto con un reloj.
-struct Signal(HANDLE);
-
-// SAFETY: los manejadores de Windows son del proceso, no de un hilo.
-unsafe impl Send for Signal {}
-unsafe impl Sync for Signal {}
-
-impl Signal {
-    fn new() -> Self {
-        Self(unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default())
-    }
-    fn raise(&self) {
-        let _ = unsafe { SetEvent(self.0) };
-    }
-}
-
-impl Drop for Signal {
-    fn drop(&mut self) {
-        let _ = unsafe { CloseHandle(self.0) };
-    }
 }
 
 struct Shared {

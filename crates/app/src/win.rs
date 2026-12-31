@@ -45,11 +45,57 @@ pub fn to_rect(r: Rect) -> RECT {
     RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }
 }
 
+/// Una señal de Windows, que se apaga sola al verla: a diferencia de las de Rust, se puede esperar junto con
+/// un reloj o con lo que avise Windows.
+pub struct Signal(pub HANDLE);
+
+// SAFETY: los manejadores de Windows son del proceso, no de un hilo.
+unsafe impl Send for Signal {}
+unsafe impl Sync for Signal {}
+
+impl Default for Signal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Signal {
+    pub fn new() -> Self {
+        Self(unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default())
+    }
+
+    pub fn raise(&self) {
+        let _ = unsafe { SetEvent(self.0) };
+    }
+}
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
 /// Carpeta de Windows, preguntada al sistema y no a las variables de entorno.
 pub fn windows_dir() -> std::path::PathBuf {
     let mut buf = [0u16; 260];
     let n = unsafe { windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
     String::from_utf16_lossy(&buf[..n.min(buf.len())]).into()
+}
+
+/// Un texto del registro; vacío si no está. Lo que no se sabe leer sale como «?».
+pub fn registry_text(root: HKEY, key: &str, name: PCWSTR) -> String {
+    let key = wide(key);
+    let mut buf = vec![0u16; 1024];
+    let mut n = size_of_val(&buf[..]) as u32;
+    let r = unsafe {
+        let to = Some(buf.as_mut_ptr() as _);
+        RegGetValueW(root, PCWSTR(key.as_ptr()), name, RRF_RT_REG_SZ, None, to, Some(&mut n))
+    };
+    match r {
+        ERROR_SUCCESS => String::from_utf16_lossy(&buf[..n as usize / 2]).trim_end_matches('\0').into(),
+        ERROR_FILE_NOT_FOUND => String::new(),
+        _ => "?".into(),
+    }
 }
 
 /// La clave existe y no tiene nada dentro.

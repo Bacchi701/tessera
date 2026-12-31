@@ -42,6 +42,8 @@ type Items = Vec<Item<Act>>;
 pub(super) enum Act {
     Run(Command),
     Open(How, String),
+    /// Otra ventana de un programa que ya tiene alguna.
+    Another(String),
     /// El programa de Windows que tiene uno de Tessera en su lugar.
     Original(String),
     /// Combinación de teclas de las que entiende Windows.
@@ -431,27 +433,12 @@ impl App {
             v.push(Item::more("", "Widgets", widgets));
         }
         v.push(flag("", tr("Archivos en el inicio", "Files in Start"), s.launcher.files, one("launcher", "files")));
-        for own in programs::HERE.iter().filter(|o| o.path().is_some()) {
-            let text = match s.spanish {
-                true => format!("{} de Tessera", own.name.0),
-                false => format!("Tessera's {}", own.name.1),
-            };
-            v.push(flag("", &text, (own.enabled)(&s.tools), one("tools", own.setting)));
-        }
-        if openers::PHOTOS.path().is_some() {
-            let text = tr("Visor de fotos de Tessera", "Tessera's photo viewer");
-            v.push(flag("", text, s.tools.photos, one("tools", "photos")));
-        }
-        v.push(Item::line());
-        for (o, es, en) in [
-            (openers::PHOTOS, "Con qué se abren las fotos", "What opens your photos"),
-            (openers::NOTES, "Con qué se abren los textos", "What opens your text files"),
-        ] {
-            if o.path().is_some() && (o.enabled)(&s.tools) {
-                v.push(open("", tr(es, en), o.screen()));
-            }
+        let tools = self.own_tools();
+        if !tools.is_empty() {
+            v.push(Item::more("", tr("Herramientas de Tessera", "Tessera's own tools"), tools));
         }
         v.extend([
+            Item::line(),
             open("", tr("Fondo de pantalla", "Wallpaper"), "ms-settings:personalization-background"),
             open("", tr("Editar la configuración", "Edit the configuration"), paths::config().display().to_string()),
         ]);
@@ -519,6 +506,31 @@ impl App {
         v
     }
 
+    /// Cuáles se usan en lugar de las de Windows, y con cuáles se abren los archivos.
+    fn own_tools(&self) -> Items {
+        let (tr, tools) = (self.tr(), &self.settings.tools);
+        let there = programs::HERE.iter().filter(|o| o.path().is_some());
+        let mut v: Items =
+            there.map(|o| flag("", tr(o.name.0, o.name.1), (o.enabled)(tools), one("tools", o.setting))).collect();
+        if openers::PHOTOS.path().is_some() {
+            v.push(flag("", tr("Visor de fotos", "Photo viewer"), tools.photos, one("tools", "photos")));
+        }
+        let with = [
+            (openers::PHOTOS, "Con qué se abren las fotos", "What opens your photos"),
+            (openers::NOTES, "Con qué se abren los textos", "What opens your text files"),
+        ];
+        let mut with: Items = with
+            .into_iter()
+            .filter(|(o, ..)| o.path().is_some() && (o.enabled)(tools))
+            .map(|(o, es, en)| open("", tr(es, en), o.screen()))
+            .collect();
+        if !with.is_empty() {
+            v.push(Item::line());
+            v.append(&mut with);
+        }
+        v
+    }
+
     fn about_app(&self, key: &str) -> Items {
         let tr = self.tr();
         let Some(a) = self.apps.iter().find(|a| a.key == key) else { return vec![] };
@@ -530,8 +542,10 @@ impl App {
             v.push(Item::line());
         }
         let first = a.windows.first().copied();
-        let new = if first.is_some() { tr("Nueva ventana", "New window") } else { tr("Abrir", "Open") };
-        v.push(open(if first.is_some() { "new" } else { "window" }, new, a.launch.clone()));
+        v.push(match first {
+            Some(_) => Item::new("new", tr("Nueva ventana", "New window"), Act::Another(a.launch.clone())),
+            None => open("window", tr("Abrir", "Open"), a.launch.clone()),
+        });
         v.extend(self.original_item(&a.launch));
         let path = self.program_path(key);
         if path.to_lowercase().ends_with(".exe") {
@@ -828,12 +842,13 @@ impl App {
     // ------------------------------------------------------------------- hacerlo
 
     fn act(&mut self, a: Act) {
-        if matches!(a, Act::Open(..) | Act::Original(_)) {
+        if matches!(a, Act::Open(..) | Act::Another(_) | Act::Original(_)) {
             self.close_panel(false);
         }
         match a {
             Act::Run(c) => self.run_command(&c),
             Act::Open(how, target) => self.report(self.open(how, &target)),
+            Act::Another(target) => self.report(self.open_another(&target)),
             Act::Original(target) => self.report(programs::open_windows(&target)),
             Act::Press(keys) => input::press(keys),
             Act::Front(h) => self.activate(h),

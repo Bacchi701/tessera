@@ -2,16 +2,14 @@
 
 use super::{Part, Post, every};
 use crate::arrivals::Arrivals;
-use crate::index;
+use crate::{index, region};
 use std::collections::HashMap;
 use std::time::Duration;
 use tessera_core::center::{Ask, Tell};
 use tessera_core::notices::{Notice, stamp};
-use tessera_core::template::Time;
 use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
-use windows::Win32::Foundation::{E_ACCESSDENIED, FILETIME, SYSTEMTIME};
-use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::core::Result;
 
 /// Lo que se enseña de lo que dice uno.
@@ -89,7 +87,8 @@ fn read(n: &UserNotification, opens: &mut HashMap<String, bool>) -> Result<Notic
 
 /// Cuándo llegó.
 fn came(n: &UserNotification) -> i64 {
-    n.CreationTime().and_then(|t| local(t.universal_time)).unwrap_or_default()
+    let at = n.CreationTime().ok().and_then(|t| region::local(t.universal_time));
+    at.map(|t| stamp(&t)).unwrap_or_default()
 }
 
 /// Lo que dice uno: lo primero, su título. Quién lo manda no viene aquí.
@@ -99,25 +98,6 @@ fn texts(n: &UserNotification) -> Result<Vec<String>> {
     let all = usual.or_else(|_| look.Bindings()?.GetAt(0))?.GetTextElements()?;
     let all = all.into_iter().filter_map(|t| t.Text().ok()).map(|t| t.to_string_lossy());
     Ok(all.filter(|t| !t.trim().is_empty()).collect())
-}
-
-/// Un momento contado como lo cuenta Windows, en la hora del equipo.
-fn local(universal: i64) -> Result<i64> {
-    let of = FILETIME { dwLowDateTime: universal as u32, dwHighDateTime: (universal >> 32) as u32 };
-    let (mut there, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
-    unsafe {
-        FileTimeToSystemTime(&of, &mut there)?;
-        SystemTimeToTzSpecificLocalTime(None, &there, &mut here)?;
-    }
-    Ok(stamp(&Time {
-        year: here.wYear,
-        month: here.wMonth,
-        day: here.wDay,
-        weekday: here.wDayOfWeek,
-        hour: here.wHour,
-        minute: here.wMinute,
-        second: here.wSecond,
-    }))
 }
 
 /// Avisa al momento cuando llega uno.

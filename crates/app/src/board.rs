@@ -69,6 +69,13 @@ impl Picture {
         Ok(p)
     }
 
+    /// El mapa de bits de Windows, que desde ahora es de quien lo reciba.
+    pub fn into_bitmap(self) -> HBITMAP {
+        let own = self.bitmap;
+        std::mem::forget(self);
+        own
+    }
+
     /// Lo que ocupa una fila.
     pub fn stride(&self) -> usize {
         self.size.0 as usize * 4

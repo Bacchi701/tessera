@@ -78,7 +78,12 @@ pub fn natural(icon: HICON, max: u32) -> Option<Pixels> {
         b.bmWidth.clamp(1, 256) as u32
     };
     let p = from_icon(icon, side)?;
-    Some(if side > max { Pixels { side: max, data: fit(&p.data, side, side, max) } } else { p })
+    Some(if side > max { framed(p, max) } else { p })
+}
+
+/// En medio de un cuadro de ese lado, si mide menos. Si mide más, encogido.
+pub fn framed(p: Pixels, side: u32) -> Pixels {
+    if p.side == side { p } else { Pixels::framed(&p.data, (p.side, p.side), side) }
 }
 
 fn from_icon(icon: HICON, side: u32) -> Option<Pixels> {
@@ -139,7 +144,7 @@ pub fn from_bitmap(bmp: HBITMAP, side: u32) -> Option<Pixels> {
             p[..3].iter_mut().for_each(|c| *c = (*c as u32 * a / 255) as u8);
         }
     }
-    Some(Pixels { side, data: fit(&px, w, h, side) })
+    Some(Pixels::framed(&px, (w, h), side))
 }
 
 /// Una imagen guardada en un archivo, estirada o encogida hasta llenar el cuadro. Hace
@@ -179,34 +184,6 @@ fn squared(side: u32, open: impl Fn(&IWICImagingFactory) -> Result<IWICBitmapDec
         Result::Ok(data)
     };
     read().ok().map(|data| Pixels { side, data })
-}
-
-/// Reduce promediando y centra lo que sea menor que el hueco.
-fn fit(px: &[u8], w: u32, h: u32, side: u32) -> Vec<u8> {
-    if (w, h) == (side, side) {
-        return px.to_vec();
-    }
-    let mut out = vec![0u8; (side * side * 4) as usize];
-    let big = w.max(h);
-    let (tw, th) = if big > side { (w * side / big, h * side / big) } else { (w, h) };
-    let (ox, oy) = ((side - tw) / 2, (side - th) / 2);
-    for y in 0..th {
-        for x in 0..tw {
-            let (x0, x1) = (x * w / tw, ((x + 1) * w / tw).max(x * w / tw + 1));
-            let (y0, y1) = (y * h / th, ((y + 1) * h / th).max(y * h / th + 1));
-            let mut sum = [0u32; 4];
-            for sy in y0..y1 {
-                for sx in x0..x1 {
-                    let i = ((sy * w + sx) * 4) as usize;
-                    (0..4).for_each(|c| sum[c] += px[i + c] as u32);
-                }
-            }
-            let n = (x1 - x0) * (y1 - y0);
-            let i = (((y + oy) * side + x + ox) * 4) as usize;
-            (0..4).for_each(|c| out[i + c] = (sum[c] / n) as u8);
-        }
-    }
-    out
 }
 
 /// Icono de una ventana para el almacén de imágenes; nunca falla por completo.

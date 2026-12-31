@@ -41,7 +41,7 @@ jobs:
           ETIQUETA: ${{ steps.version.outputs.etiqueta }}
         run: |
           $zip = "tessera-$env:ETIQUETA-x64.zip"
-          Compress-Archive target/release/tessera.exe, target/release/tesserac.exe, target/release/tessera-tareas.exe, target/release/tessera-fotos.exe, target/release/tessera-disco.exe, target/release/tessera-calculadora.exe, target/release/tessera-notas.exe, README.md, LICENCIAS.txt $zip
+          Compress-Archive target/release/tessera.exe, target/release/tesserac.exe, target/release/tessera-tareas.exe, target/release/tessera-fotos.exe, target/release/tessera-disco.exe, target/release/tessera-calculadora.exe, target/release/tessera-notas.exe, target/release/tessera-explorador.exe, README.md, LICENCIAS.txt $zip
           (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  $zip" | Set-Content SHA256SUMS.txt
           $prueba = if ($env:ETIQUETA -match '-') { @('--prerelease') } else { @() }
           gh release create $env:ETIQUETA $zip SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --generate-notes @prueba
