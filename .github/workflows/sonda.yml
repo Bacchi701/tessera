@@ -24,4 +24,4 @@ jobs:
           persist-credentials: false
       - run: |
           export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; cargo build --locked --release
-          set +e; export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; echo '== pruebas'; cargo test --locked --release -p tessera-app --test arrastrar_en_la_barra -- --nocapture; echo '== fin'
+          set +e; export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; echo '== pruebas'; cargo test --locked --release -p tessera --test arrastrar_en_la_barra -- --nocapture; echo '== fin'
