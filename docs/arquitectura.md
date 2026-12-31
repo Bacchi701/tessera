@@ -257,6 +257,11 @@ de Tessera solo con el reemplazo puesto.
   algo ha cambiado. No se para el que otros en marcha necesitan. Se arrancan y se paran con
   los permisos que haya; si no bastan, lo hace una herramienta de Windows (`sc.exe`,
   `net.exe`), que pide confirmación.
+- **Inicio** (`startup.rs`). Lo del registro, lo de la carpeta de inicio y las aplicaciones de
+  la Tienda. Lo de estas Windows lo guarda en otro sitio, que Microsoft no documenta: se lee ahí
+  y, al cambiarlo, queda lo mismo que deja Configuración, comprobado valor por valor. Solo salen
+  las que siguen instaladas y conservan esa tarea en su manifiesto: lo de las que ya no puede
+  quedarse ahí.
 - **Lo que no ofrece.** Terminar lo que tumbaría Windows ni la prioridad de tiempo real, que
   puede dejar el equipo sin responder. Finalizar un árbol de procesos enseña antes cuáles son.
 - **Ventana.** `frame.rs` es una ventana corriente con el marco de Windows, el dibujo de los
@@ -562,8 +567,8 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
   cada vez. Los procesos sin los que Windows no funciona no se ofrecen. Antes de terminar uno se
   comprueba que sigue siendo el que elegiste.
 - **Programas de inicio.** El Administrador de tareas usa el mismo interruptor que
-  Configuración, y solo para los del usuario actual. Es un cambio tuyo en Windows: no se deshace
-  al salir de Tessera.
+  Configuración, y solo para los del usuario actual. Lo que decide una directiva se enseña y no
+  se toca. Es un cambio tuyo en Windows: no se deshace al salir de Tessera.
 
 ## Decisiones
 

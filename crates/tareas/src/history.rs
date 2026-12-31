@@ -143,7 +143,7 @@ fn program(u: Used, index: Option<&Index>, clock: u64) -> Program {
 }
 
 /// Cómo se llama un paquete de la Tienda y cómo está en la lista de instalados. Nada si ya no está.
-fn package(family: &str, index: Option<&Index>) -> (String, String) {
+pub fn package(family: &str, index: Option<&Index>) -> (String, String) {
     let start = format!("{}!", family.to_lowercase());
     let known = index.and_then(|i| i.apps.iter().find(|a| a.id.to_lowercase().starts_with(&start)));
     if let Some(a) = known {

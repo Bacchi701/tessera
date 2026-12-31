@@ -88,7 +88,8 @@ Windows». Si Windows no permite que los programas las lean, el panel lo dice y 
 permite.
 
 El **Administrador de tareas** tiene procesos, rendimiento, historial de aplicaciones,
-programas de inicio, usuarios, detalles y servicios. Un clic en una columna ordena por ella,
+programas de inicio, usuarios, detalles y servicios. En «Inicio» se apagan los programas que se abren
+con Windows, también los de la Tienda. En las listas, un clic en una columna ordena por ella,
 escribir filtra y el botón derecho da lo que se puede hacer con cada fila: finalizar,
 prioridad, procesadores, arrancar o parar un servicio, cerrar una sesión… En «Procesos», el botón
 derecho en los títulos elige qué columnas se ven: también la red y la tarjeta gráfica que usa cada
