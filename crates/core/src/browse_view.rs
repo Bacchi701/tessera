@@ -25,7 +25,7 @@ pub const MIN: (f32, f32) = (420.0, 300.0);
 pub const SIZE: (f32, f32) = (1000.0, 640.0);
 
 /// Las filas de arriba: las pestañas, a dónde se va y lo que se puede hacer. Y lo que miden sus botones.
-const HEAD: f32 = 40.0;
+pub(crate) const HEAD: f32 = 40.0;
 const WAY: f32 = 40.0;
 const TOOLS: f32 = 40.0;
 pub(crate) const CAP: f32 = 30.0;
@@ -749,6 +749,22 @@ pub fn parcel(b: &Browse, many: usize, kit: &Kit) -> (Scene, (f32, f32)) {
     (v.s, (whole.w, whole.h))
 }
 
+/// Lo que va junto al puntero mientras se lleva una pestaña a otra ventana: ella misma, sin su «x».
+pub fn ticket(b: &Browse, kit: &Kit) -> (Scene, (f32, f32)) {
+    let k = kit.look;
+    let mut v = Brush { look: k, measure: kit.measure, s: Scene::default(), acts: vec![] };
+    let is_it = |id: u64| Some(id) == b.leaving;
+    let place = b.strip.places(kit.now).into_iter().find(|t| is_it(t.0));
+    let (Some(t), Some((_, _, wide))) = (b.tabs().iter().find(|t| is_it(t.id)), place) else {
+        return (v.s, (0.0, 0.0));
+    };
+    let whole = RectF::new(0.0, 0.0, wide, CAP);
+    v.s.rect(whole, ROUND, k.solid());
+    v.s.edge(whole, ROUND, 1.0, [k.text.faded(0.16); 4]);
+    called(&mut v, b, &t.place, whole, k.ink(), k.text);
+    (v.s, (wide, CAP))
+}
+
 /// Los títulos de las columnas.
 fn heads(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
     if p.heads.h == 0.0 {
@@ -807,6 +823,12 @@ fn side(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
     v.area(RectF::new(p.side.right() - 4.0, p.side.y, 8.0, p.side.h), Act::SideEdge);
 }
 
+/// El dibujo y el nombre de una pestaña.
+fn called(v: &mut Brush<Act>, b: &Browse, place: &Place, r: RectF, sign: Color, text: Color) {
+    v.symbol(RectF::new(r.x + 8.0, r.y, 16.0, r.h), icon(b, place), 13.0, sign);
+    v.text(RectF::new(r.x + 31.0, r.y, r.w - TAB, r.h), &b.called(place), 13.0, text, Align::Left);
+}
+
 /// Las pestañas.
 fn head(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
     let (k, now) = (kit.look, kit.now);
@@ -815,9 +837,14 @@ fn head(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
     let mut places = b.strip.places(now);
     // La que se lleva se pinta la última, encima de las demás.
     places.sort_by_key(|t| Some(t.0) == b.strip.carried());
+    let passer = b.passer().map(|t| t.0);
     for (id, x, w) in places {
-        let Some(t) = b.tabs().iter().find(|t| t.id == id) else { continue };
         let r = RectF::new(p.strip.x + x, p.strip.y, w, p.strip.h);
+        if passer == Some(id) {
+            // El sitio que se le hace.
+            v.s.rect(r, ROUND, k.accent.faded(0.28));
+        }
+        let Some(t) = b.tabs().iter().find(|t| t.id == id) else { continue };
         if b.strip.carried() == Some(id) {
             v.s.rect(r, ROUND, k.solid());
         }
@@ -827,22 +854,20 @@ fn head(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
         }
         aim(v, b, &Act::Tab(id), r);
         v.click(r, Act::Tab(id));
-        let room = r.w - TAB;
         // Mientras se abre o se cierra no cabe nada.
-        if room <= 0.0 {
+        if r.w <= TAB {
             continue;
         }
-        v.symbol(
-            RectF::new(r.x + 8.0, r.y, 16.0, r.h),
-            icon(b, &t.place),
-            13.0,
-            if is_shown { k.ink() } else { k.dim },
-        );
-        let name = RectF::new(r.x + 31.0, r.y, room, r.h);
-        v.text(name, &b.called(&t.place), 13.0, if is_shown { k.text } else { k.dim }, Align::Left);
+        let off = k.dim.faded(0.4);
+        let (sign, text, cross) = match b.leaving == Some(id) {
+            true => (off, off, off),
+            false if is_shown => (k.ink(), k.text, k.dim),
+            false => (k.dim, k.dim, k.dim),
+        };
+        called(v, b, &t.place, r, sign, text);
         let close = RectF::new(r.right() - CROSS - 4.0, r.y + (r.h - CROSS) / 2.0, CROSS, CROSS);
         v.click(close, Act::Close(Some(id)));
-        v.symbol(close, "close", 8.0, k.dim);
+        v.symbol(close, "close", 8.0, cross);
     }
     v.s.end_list(k.dim);
     let x = p.strip.x + b.strip.end(now).clamp(0.0, p.strip.w) + 4.0;
@@ -2217,6 +2242,63 @@ pub(crate) mod tests {
         d.up();
         assert!(!is_solid(&mut d, r));
         assert_eq!(last(&mut d), "c");
+    }
+
+    /// La que se lleva a otra ventana se queda apagada en su sitio, y con el puntero va otra igual.
+    #[test]
+    fn la_pestana_que_se_va() {
+        let mut d = full();
+        d.act(Act::New);
+        d.wait(1.0);
+        let (strip, k, id) = (whole(&d).strip, d.look, d.id(0));
+        let own = d.find(&Act::Tab(id)).unwrap();
+        let colors = |d: &mut Desk, r: RectF| {
+            let (words, signs) = read(&d.draw().0);
+            let is_in = |w: &Word| r.contains(w.at.x, w.at.y + 1.0);
+            let color = |all: Vec<Word>| all.into_iter().filter(is_in).map(|w| w.color).collect::<Vec<_>>();
+            (color(words), color(signs))
+        };
+        d.down((own.x + 50.0, own.y + 7.0), false, false);
+        assert_eq!(colors(&mut d, own), (vec![k.text], vec![k.ink(), k.dim]));
+        d.to((500.0, 400.0));
+        assert!(matches!(d.asks()[..], [Ask::Tear { .. }]));
+        let off = k.dim.faded(0.4);
+        assert_eq!(colors(&mut d, own), (vec![off], vec![off, off]));
+        // Las demás, como estaban.
+        let next = RectF { x: own.right(), ..strip };
+        assert_eq!(colors(&mut d, next), (vec![k.dim], vec![k.dim, k.dim, k.text]));
+
+        for is_glass in [false, true] {
+            if is_glass {
+                over_glass(&mut d);
+            }
+            let (s, size) = ticket(&d.b, &d.kit());
+            let r = RectF::new(0.0, 0.0, own.w, own.h);
+            assert_eq!(size, (own.w, own.h));
+            // Encima de cualquier cosa se tiene que leer, y no se puede pulsar.
+            let ground =
+                |o: &Op| matches!(o, Op::Rect { rect, color, .. } if *rect == r && *color == paints().background);
+            assert!(ground(&s.ops[0]) && s.hits.is_empty());
+            assert!(s.ops.iter().any(|o| matches!(o, Op::Edge { rect, .. } if *rect == r)));
+            let (words, signs) = read(&s);
+            assert_eq!((texts(&words), texts(&signs)), (vec!["Trabajo"], vec!["folder"]));
+            assert_eq!((words[0].color, signs[0].color), (d.look.text, d.look.ink()));
+            // En el mismo sitio que en la pestaña.
+            let at = |d: &mut Desk| {
+                let (words, signs) = read(&d.draw().0);
+                let find = |all: Vec<Word>, text| {
+                    all.into_iter().find(|w| w.text == text && strip.contains(w.at.x, w.at.y + 1.0))
+                };
+                (find(words, "Trabajo").unwrap().at, find(signs, "folder").unwrap().at)
+            };
+            let moved = |r: RectF| RectF { x: r.x + own.x, y: r.y + own.y, ..r };
+            assert_eq!((moved(words[0].at), moved(signs[0].at)), at(&mut d));
+        }
+        // Ya no se va ninguna.
+        d.b.torn(false, &d.kit());
+        assert_eq!(ticket(&d.b, &d.kit()).0.ops.len(), 0);
+        d.look = k;
+        assert_eq!(colors(&mut d, own), (vec![k.text], vec![k.ink(), k.dim]));
     }
 
     #[test]

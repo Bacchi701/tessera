@@ -7,18 +7,20 @@
 //!
 //! Puede que aún no sean archivos: la imagen de una página, algo de un comprimido, algo de la Papelera. Entonces no
 //! hay rutas, y al soltarlo llega un [`Loose`].
+//!
+//! Lo que solo entienden las ventanas de un mismo programa, como una pestaña, va aparte: [`tug`].
 
-use crate::board::Picture;
+use crate::board::{self, Picture};
 use crate::clipboard::{self, Block};
 use crate::{copies, frame, log, win};
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tessera_core::deeds::is_binned;
 use tessera_core::drag::{Fate, Held, Load};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, DeleteObject, SelectObject};
 use windows::Win32::System::Com::Marshal::CoMarshalInterface;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
@@ -26,8 +28,8 @@ use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW, WM_LBUTTONUP, WM_RBUTTONUP};
-use windows::core::{BOOL, HRESULT, Interface, PCWSTR, Ref, Result, implement, w};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, HRESULT, HSTRING, Interface, PCWSTR, Ref, Result, implement, w};
 
 /// Lo que espera la ventana, al cerrarse, a quien esté leyendo aún algo que salió de ella.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -41,6 +43,14 @@ thread_local! {
     static DEBTS: RefCell<Vec<Debt>> = const { RefCell::new(vec![]) };
     /// Lo que se está llevando desde esta misma ventana.
     static OWN: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    /// Lo que pasa ahora por encima no son archivos, sino algo de una ventana como esta.
+    static KIN: Cell<bool> = const { Cell::new(false) };
+    /// Dónde está el puntero contando desde la esquina de la [`Card`], en píxeles.
+    static HOLD: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    /// Por dónde iba el puntero la última vez que se le dijo a la ventana de debajo que pasa por ella lo que se lleva
+    /// con [`tug`], y dónde se ha soltado, si ya se ha soltado.
+    static TOLD: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    static LEFT: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
 }
 /// Cuántos están leyendo algo que salió de aquí.
 static READERS: AtomicUsize = AtomicUsize::new(0);
@@ -220,6 +230,11 @@ fn held(keys: MODIFIERKEYS_FLAGS) -> Held {
     Held { ctrl: has(MK_CONTROL), shift: has(MK_SHIFT), alt: has(MODIFIERKEYS_FLAGS(MK_ALT)) }
 }
 
+/// La clase de lo que se pasan las ventanas de un mismo programa, que se llama como ellas.
+fn kin(h: isize) -> u16 {
+    kind(PCWSTR(HSTRING::from(win::class(win::hwnd(h))).as_ptr()))
+}
+
 /// Un sitio de la pantalla, en la ventana.
 fn inside(at: &POINTL, w: &frame::Window) -> (i32, i32) {
     (at.x - w.origin().0, at.y - w.origin().1)
@@ -252,6 +267,12 @@ impl Target {
         GUEST.set(Some(g));
         effect
     }
+
+    /// Lo mismo, con lo que es de una ventana como esta. Sin sitio, se va.
+    fn pass(at: Option<&POINTL>) -> DROPEFFECT {
+        let stays = frame::with_program(|p, w| p.pass(at.map(|at| inside(at, w)), w));
+        if stays == Some(true) { DROPEFFECT_MOVE } else { DROPEFFECT_NONE }
+    }
 }
 
 impl IDropTarget_Impl for Target_Impl {
@@ -263,6 +284,11 @@ impl IDropTarget_Impl for Target_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         let (data, may) = (data.ok()?.clone(), unsafe { *effect });
+        KIN.set(has(&data, kin(self.0)));
+        if KIN.get() {
+            unsafe { *effect = Target::pass(Some(at)) };
+            return Ok(());
+        }
         let (paths, is_loose) = OWN.with_borrow(Clone::clone).map_or_else(|| gist(&data), |own| (own, false));
         let (copies, moves) = (may.contains(DROPEFFECT_COPY), may.contains(DROPEFFECT_MOVE));
         let load = Some(Load { paths, is_loose, copies, moves, asks: keys.contains(MK_RBUTTON) });
@@ -278,6 +304,10 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        if KIN.get() {
+            unsafe { *effect = Target::pass(Some(at)) };
+            return Ok(());
+        }
         let does = Target::look(keys, at);
         helper(|h| unsafe { h.DragOver(&POINT { x: at.x, y: at.y }, does) });
         unsafe { *effect = does };
@@ -285,6 +315,10 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
+        if KIN.take() {
+            Target::pass(None);
+            return Ok(());
+        }
         if let Some(g) = GUEST.take() {
             tell(&g.data, None);
             if g.is_mute {
@@ -304,6 +338,22 @@ impl IDropTarget_Impl for Target_Impl {
         at: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
+        if KIN.take() {
+            let data = data.ok()?;
+            // Se lo da la otra ventana, y mientras contesta esta tiene que poder atender a quien la llame.
+            let all = block(data, kin(self.0)).unwrap_or_default();
+            let stays = frame::with_program(|p, w| {
+                let stays = p.adopt(&all, inside(at, w), w);
+                if stays {
+                    w.to_front();
+                }
+                stays
+            });
+            let does = if stays == Some(true) { DROPEFFECT_MOVE } else { DROPEFFECT_NONE };
+            put(data, kind(CFSTR_PERFORMEDDROPEFFECT), &does.0.to_le_bytes());
+            unsafe { *effect = does };
+            return Ok(());
+        }
         let does = Target::look(keys, at);
         let (data, own) = (data.ok()?.clone(), OWN.with_borrow(Clone::clone));
         let is_loose = GUEST.take().is_some_and(|g| g.is_loose);
@@ -449,6 +499,133 @@ pub fn carry(h: isize, paths: Vec<String>, moves: bool, sign: Option<Sign>) {
     });
     if let Err(e) = done {
         log::line(&format!("no se pudo arrastrar: {}", e.message()));
+    }
+}
+
+/// En qué queda lo que se lleva con [`tug`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// Se lo ha quedado una ventana.
+    Taken,
+    /// Se ha soltado en ese sitio de la pantalla, y ahí no se lo queda ninguna.
+    Dropped((i32, i32)),
+    /// Se ha dejado.
+    Cancelled,
+}
+
+/// Lleva con el ratón algo que solo entienden las ventanas como `h`, que lo reciben por
+/// [`pass`](crate::frame::Program::pass) y [`adopt`](crate::frame::Program::adopt), y no vuelve hasta que se suelta: se
+/// llama desde [`outside`](crate::frame::Window::outside). Si no `goes_anywhere`, donde no se lo quede ninguna lo dice
+/// el puntero.
+pub fn tug(h: isize, all: &[u8], sign: Option<Sign>, goes_anywhere: bool) -> End {
+    if !is_held() {
+        // De un tirón, y ya se ha soltado.
+        return End::Dropped(win::pointer());
+    }
+    let done = unsafe { SHCreateDataObject::<_, IDataObject>(None, None, None) }.and_then(|data| {
+        if !put(&data, kin(h), all) {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        let card = Card::new(sign.as_ref())?;
+        let hand = IDropSource::from(Hand { card: win::id(card.0), goes_anywhere });
+        let mut effect = DROPEFFECT_NONE;
+        let how = unsafe { DoDragDrop(&data, &hand, DROPEFFECT_MOVE, &mut effect) };
+        how.ok()?;
+        // Otro programa puede decir que lo mueve sin saber qué es.
+        let is_taken = number(&data, kind(CFSTR_PERFORMEDDROPEFFECT)) == Some(DROPEFFECT_MOVE.0);
+        Ok(match how {
+            DRAGDROP_S_DROP if is_taken => End::Taken,
+            DRAGDROP_S_DROP => End::Dropped(LEFT.get().unwrap_or_else(win::pointer)),
+            _ => End::Cancelled,
+        })
+    });
+    done.unwrap_or_else(|e| {
+        log::line(&format!("no se pudo llevar a otra ventana: {}", e.message()));
+        End::Cancelled
+    })
+}
+
+/// La tarjeta que va con el puntero. La que pone Windows solo se ve encima de las ventanas que la pintan, y esta en
+/// todas partes. El ratón pasa a través de ella.
+struct Card(HWND);
+
+impl Card {
+    /// Sin dibujo no se ve.
+    fn new(sign: Option<&Sign>) -> Result<Self> {
+        let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let own = Some(win::instance());
+        let h = unsafe { CreateWindowExW(ex, w!("Static"), None, WS_POPUP, 0, 0, 0, 0, None, None, own, None)? };
+        HOLD.set(sign.map_or((0, 0), |s| s.at));
+        TOLD.set(None);
+        LEFT.set(None);
+        unsafe {
+            if let Some(s) = sign {
+                let dc = CreateCompatibleDC(None);
+                let before = SelectObject(dc, s.picture.bitmap.into());
+                let _ = board::give(h, dc, s.picture.size, None);
+                SelectObject(dc, before);
+                let _ = DeleteDC(dc);
+            }
+            SetTimer(Some(h), 1, USER_TIMER_MINIMUM, Some(Self::tick));
+        }
+        Ok(Self(h))
+    }
+
+    /// La pone donde esté el puntero.
+    fn follow(h: HWND) {
+        let ((x, y), hold) = (win::pointer(), HOLD.get());
+        let how = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        let _ = unsafe { SetWindowPos(h, None, x - hold.0, y - hold.1, 0, 0, how) };
+    }
+
+    /// Encima de las ventanas que no reciben nada, Windows no avisa de cada movimiento.
+    unsafe extern "system" fn tick(h: HWND, _: u32, _: usize, _: u32) {
+        Self::follow(h);
+    }
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+/// Quien lleva algo con [`tug`]: decide cuándo se acaba y mueve la tarjeta.
+#[implement(IDropSource)]
+struct Hand {
+    card: isize,
+    goes_anywhere: bool,
+}
+
+impl IDropSource_Impl for Hand_Impl {
+    /// Llega con cada aviso del ratón o del teclado, y de vez en cuando. Si sigue, se le dice a la ventana de debajo.
+    fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+        if escape.as_bool() || keys.contains(MK_RBUTTON) {
+            return DRAGDROP_S_CANCEL;
+        }
+        if LEFT.get().is_some() {
+            return DRAGDROP_S_DROP;
+        }
+        let at = unsafe { GetMessagePos() };
+        let at = Some((i32::from(at as i16), i32::from((at >> 16) as i16)));
+        let was = TOLD.replace(at);
+        if keys.contains(MK_LBUTTON) {
+            return S_OK;
+        }
+        // Windows avisa a menudo de que se ha soltado antes que del movimiento que llevó hasta ahí, y para saber si la
+        // ventana de debajo se lo queda vale lo que contestó la última vez. Si aún no sabe dónde está, se le dice antes.
+        LEFT.set(at);
+        if was == at { DRAGDROP_S_DROP } else { S_OK }
+    }
+
+    /// Llega cuando contesta la ventana de debajo.
+    fn GiveFeedback(&self, effect: DROPEFFECT) -> HRESULT {
+        Card::follow(win::hwnd(self.card));
+        if effect == DROPEFFECT_NONE && !self.goes_anywhere {
+            return DRAGDROP_S_USEDEFAULTCURSORS;
+        }
+        frame::Pointer::Arrow.show();
+        S_OK
     }
 }
 

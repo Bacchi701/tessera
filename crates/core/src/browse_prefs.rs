@@ -275,7 +275,8 @@ impl Prefs {
     }
 }
 
-fn tidy(form: Form) -> Form {
+/// Una forma de las que hay.
+pub(crate) fn tidy(form: Form) -> Form {
     let view = match form.view {
         View::Rows => View::Rows,
         View::Icons(side) => View::Icons(SIZES.into_iter().min_by_key(|s| s.abs_diff(side)).unwrap_or(side)),

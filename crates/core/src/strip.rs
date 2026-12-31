@@ -59,7 +59,7 @@ impl Strip {
     /// en llegar.
     pub fn set(&mut self, all: &[(u64, f32)], shown: u64, room: f32, now: f64, seconds: f32) {
         let own: Vec<f32> = all.iter().map(|t| t.1).collect();
-        let was = (self.room, self.shown());
+        let was = (self.room, self.shown, self.shown());
         let mut old = std::mem::take(&mut self.tabs);
         let is_first = old.is_empty();
         let mut long = 0.0;
@@ -79,7 +79,7 @@ impl Strip {
         }
         let mut left = self.left.goal();
         // Solo si ha cambiado: si se ha pasado de largo a mano, ahí se queda.
-        if (room, self.shown()) != was
+        if (room, shown, self.shown()) != was
             && let Some((x, w)) = self.shown()
         {
             left = left.max(x + w - room).min(x);
@@ -111,6 +111,20 @@ impl Strip {
         self.tabs.iter().map(place).collect()
     }
 
+    /// En qué puesto quedaría esa si se soltara ahí, sin contarla a ella si ya está.
+    pub fn gap(&self, x: f32, id: u64) -> usize {
+        let left = self.left.goal();
+        let others = self.tabs.iter().filter(|t| t.id != id);
+        others.take_while(|t| x > t.x.goal() + t.w.goal() / 2.0 - left).count()
+    }
+
+    /// Le cambia el número a una, que sigue donde estaba.
+    pub fn name(&mut self, from: u64, to: u64) {
+        if let Some(i) = self.find(from) {
+            self.tabs[i].id = to;
+        }
+    }
+
     /// Dónde acaba la última.
     pub fn end(&self, now: f64) -> f32 {
         self.tabs.last().map_or(0.0, |t| t.x.at(now) + t.w.at(now) - self.left.at(now))
@@ -135,6 +149,11 @@ impl Strip {
     pub fn grab(&mut self, id: u64, x: f32, now: f64) {
         let place = self.places(now).into_iter().find(|t| t.0 == id);
         self.held = place.map(|(id, own, _)| Held { id, from: x, hold: x - own, x: None });
+    }
+
+    /// La que se tiene cogida, y a cuánto de su principio.
+    pub fn grabbed(&self) -> Option<(u64, f32)> {
+        self.held.as_ref().map(|h| (h.id, h.hold))
     }
 
     /// Se lleva hasta ahí. Devuelve de qué puesto a cuál tiene que pasar, si toca. Contra una orilla se
@@ -344,5 +363,74 @@ mod tests {
         s.drag(200.0, 9.0);
         s.set(&all[..2], 2, 500.0, 9.0, 0.0);
         assert_eq!((s.drag(100.0, 9.0), s.carried()), (None, None));
+    }
+
+    #[test]
+    fn donde_caeria_una_que_llega() {
+        let mut s = Strip::default();
+        assert_eq!(s.gap(50.0, 9), 0);
+        s.set(&[(1, 100.0), (2, 200.0), (3, 100.0)], 1, 500.0, 0.0, 0.0);
+        // Delante o detrás de la que tiene debajo, según de qué lado esté.
+        for (x, at) in [(-5.0, 0), (49.0, 0), (51.0, 1), (199.0, 1), (201.0, 2), (349.0, 2), (351.0, 3), (900.0, 3)] {
+            assert_eq!(s.gap(x, 9), at, "{x}");
+        }
+        // Si es de la tira, no se cuenta a ella misma.
+        for (x, at) in [(49.0, 0), (51.0, 1), (201.0, 1), (349.0, 1), (351.0, 2)] {
+            assert_eq!(s.gap(x, 2), at, "{x}");
+        }
+        // Si no caben, entre las que se ven. Mientras corre, cuenta a dónde va.
+        let all: Vec<_> = (1..=10).map(|i| (i, 100.0)).collect();
+        s.set(&all, 5, 300.0, 0.0, 0.0);
+        assert_eq!((still(&s)[1].1, still(&s)[4].1), (-84.0, 204.0));
+        for (x, at) in [(0.0, 2), (59.0, 2), (61.0, 3), (300.0, 5)] {
+            assert_eq!(s.gap(x, 99), at, "{x}");
+        }
+        s.roll(-50.0, 0.0, 0.2);
+        assert_eq!((s.gap(5.0, 99), s.gap(300.0, 99)), (1, 4));
+    }
+
+    /// Al hacerle sitio se mueven las demás. Mientras no se mueva el ratón, el puesto sigue siendo el mismo.
+    #[test]
+    fn el_sitio_que_se_le_hace_no_va_y_viene() {
+        for seed in 1..3000 {
+            let mut d = Dice::new(seed);
+            let all: Vec<_> = (1..=1 + d.below(12) as u64).map(|id| (id, d.below(300) as f32)).collect();
+            let (room, shown) = ((200 + d.below(1200)) as f32, all[d.below(all.len())].0);
+            let mut s = Strip::default();
+            s.set(&all, shown, room, 0.0, 0.0);
+            s.roll(d.below(2000) as f32 - 1000.0, 0.0, 0.0);
+            // Una de otra ventana, o una de ellas.
+            let id = if d.below(2) == 0 { 99 } else { all[d.below(all.len())].0 };
+            let mut pass = |x: f32| {
+                let at = s.gap(x, id);
+                let mut with: Vec<_> = all.iter().copied().filter(|t| t.0 != id).collect();
+                with.insert(at, (id, NARROW));
+                s.set(&with, id, room, 0.0, 0.0);
+                (at, still(&s)[at].1)
+            };
+            for _ in 0..8 {
+                let x = d.below(room as usize) as f32;
+                // Al llegar pueden encoger las demás.
+                pass(x);
+                let own = pass(x);
+                assert_eq!((pass(x), pass(x)), (own, own), "{seed}: {all:?} en {room}, por {x}");
+                // Entero, salvo si es la que ya se veía y se ha pasado de largo a mano.
+                assert!(id == shown || own.1 >= 0.0 && own.1 + NARROW <= room, "{seed}: {} no cabe", own.1);
+            }
+        }
+    }
+
+    #[test]
+    fn la_que_llega_ocupa_su_sitio() {
+        let mut s = Strip::default();
+        s.set(&[(1, 100.0), (0, 96.0)], 0, 500.0, 0.0, 0.0);
+        s.name(0, 7);
+        assert_eq!(still(&s)[1], (7, 100.0, 96.0));
+        // Crece desde lo que medía, y no desde nada.
+        s.set(&[(1, 100.0), (7, 150.0)], 7, 500.0, 0.0, 0.2);
+        assert_eq!((s.places(0.0)[1], still(&s)[1]), ((7, 100.0, 96.0), (7, 100.0, 150.0)));
+        // La que no está no cambia de nombre.
+        s.name(0, 8);
+        assert_eq!(still(&s).iter().map(|t| t.0).collect::<Vec<_>>(), [1, 7]);
     }
 }

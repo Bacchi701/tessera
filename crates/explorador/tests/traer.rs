@@ -189,11 +189,6 @@ fn is_as_it_was(e: &Aparte, own: &Place) {
     no_nests();
 }
 
-fn set(h: isize, r: Rect) {
-    unsafe { SetWindowPos(hwnd(h), Some(HWND_TOP), r.x, r.y, r.w, r.h, SWP_SHOWWINDOW) }.unwrap();
-    wait(500);
-}
-
 /// El Explorador de Windows, al lado de la nuestra y con algo dentro.
 fn explorer(what: &str, title: &str, name: &str) -> isize {
     Command::new("explorer.exe").arg(what).status().unwrap();

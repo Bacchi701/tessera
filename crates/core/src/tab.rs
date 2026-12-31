@@ -3,11 +3,12 @@
 //! Las carpetas las lee otro hilo. Aquí se recoge lo que haya leído, y lo que se estaba mirando no se mueve
 //! de su sitio.
 
+use crate::browse_prefs;
 use crate::deeds::Trail;
 use crate::folder::{self, Clock, Group, Listing, Order, Show, Shown, Wanted};
 use crate::pick::Pick;
 use crate::roll::Roll;
-use crate::route;
+use crate::route::{self, Typed};
 use crate::spread::Spread;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -28,7 +29,7 @@ const PAST: usize = 100;
 const PICKED: usize = 1000;
 
 /// Lo que enseña.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Place {
     /// Las carpetas ancladas, las unidades y lo último que se ha usado.
     #[default]
@@ -49,6 +50,15 @@ impl Place {
         match (self, other) {
             (Place::Folder(a), Place::Folder(b)) => route::is_same(a, b),
             _ => self == other,
+        }
+    }
+
+    /// El mismo, escrito como toca, si dice entero dónde está.
+    fn whole(self) -> Option<Place> {
+        let Place::Folder(path) = &self else { return Some(self) };
+        match route::typed(path, None, |_| None)? {
+            Typed::Path(path) => Some(Place::Folder(path)),
+            _ => None,
         }
     }
 
@@ -179,7 +189,7 @@ struct Kept {
 }
 
 /// Cómo estaba un sitio al irse de él, que es como hay que dejarlo al volver.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Stay {
     place: Place,
     /// Lo que había subido la lista. Si no se sabe, lo justo para que se vea lo elegido.
@@ -187,6 +197,15 @@ struct Stay {
     focus: Option<String>,
     picked: Vec<String>,
     filter: String,
+}
+
+/// Lo que se lleva una pestaña a otra ventana, que es otro programa: cómo está, cómo se ve y su historia.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Luggage {
+    form: Form,
+    stay: Stay,
+    back: Vec<Stay>,
+    on: Vec<Stay>,
 }
 
 /// Un nombre que se ha cambiado, mientras no se vuelva a leer la carpeta.
@@ -280,6 +299,25 @@ impl Tab {
         };
         t.arrive(Stay { place, by: Some(0.0), ..Stay::default() }, form, now, false);
         t
+    }
+
+    /// Una que llega de otra ventana, y que se va a ver como en ella. Lo que no valga de lo que dice se lo deja.
+    pub fn unload(id: u64, all: Luggage, now: f64) -> Option<Self> {
+        let whole = |s: Stay| Some(Stay { place: s.place.whole()?, ..s });
+        let past = |all: Vec<Stay>| {
+            let mut all: Vec<_> = all.into_iter().filter_map(whole).collect();
+            all.split_off(all.len().saturating_sub(PAST))
+        };
+        let form = browse_prefs::tidy(all.form);
+        let mut t = Self::new(id, Place::Home, form, now);
+        t.arrive(whole(all.stay)?, form, now, false);
+        (t.back, t.on) = (past(all.back), past(all.on));
+        Some(t)
+    }
+
+    /// Lo que se lleva a otra ventana.
+    pub fn luggage(&self) -> Luggage {
+        Luggage { form: self.form, stay: self.stay(), back: self.back.clone(), on: self.on.clone() }
     }
 
     // ------------------------------------------------------------------- ir y venir
@@ -1672,6 +1710,72 @@ pub(crate) mod tests {
         assert_eq!((t.list.len(), t.shown.all.len(), t.is_stale()), (0, 0, true));
         read(&mut t, TEN);
         assert_eq!((says(&t).as_str(), top(&t)), ("a0 a1 a2 a3 a4 a5 [a6*] a7 a8 a9", 100.0));
+    }
+
+    /// Lo que se lleva, escrito y vuelto a leer, como llega a la otra ventana.
+    fn travels(t: &Tab) -> Luggage {
+        toml::from_str(&toml::to_string(&t.luggage()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn se_va_a_otra_ventana_como_estaba() {
+        let mut t = open(r"C:\uno", TEN);
+        t.choose().go(5, false, false);
+        t.choose().turn(7);
+        t.roll.go(100.0, 0.0, 0.0);
+        go(&mut t, r"C:\dos", "pan queso vino");
+        go(&mut t, r"C:\tres", "x");
+        assert!(t.back(false, |_| Form::default(), 0.0));
+        read(&mut t, "pan queso vino");
+        t.sift("n", &sight(), 0.0);
+        t.choose().go(1, false, false);
+        t.form.view = View::Icons(96);
+
+        let mut u = Tab::unload(7, travels(&t), 5.0).unwrap();
+        assert_eq!((u.id, &u.place, u.form, u.is_stale()), (7, &at(r"C:\dos"), t.form, true));
+        // Se empieza a leer entonces, y no cuando se leyó la otra.
+        assert!(!u.is_slow(5.1) && u.is_slow(5.5));
+        u.fit(ROOM, 5.0);
+        read(&mut u, "pan queso vino");
+        assert_eq!((says(&u).as_str(), u.filter.as_str()), ("pan [vino*]", "n"));
+        let past = |t: &Tab, on| t.past(on).cloned().collect::<Vec<_>>();
+        assert_eq!((past(&u, false), past(&u, true)), (vec![at(r"C:\uno")], vec![at(r"C:\tres")]));
+        assert!(u.back(false, |_| Form::default(), 5.0));
+        read(&mut u, TEN);
+        assert_eq!((says(&u).as_str(), top(&u)), ("a0 a1 a2 a3 a4 [a5] a6 [a7*] a8 a9", 100.0));
+        // La otra sigue como estaba.
+        assert_eq!((says(&t).as_str(), past(&t, false).len()), ("pan [vino*]", 1));
+
+        // Si aún se estaba leyendo, como iba a quedar.
+        let mut t = Tab::new(1, at(r"C:\uno"), Form::default(), 0.0);
+        t.want(vec!["a3".into()], 0.0);
+        let mut u = Tab::unload(2, travels(&t), 0.0).unwrap();
+        read(&mut u, TEN);
+        assert_eq!((&u.place, u.can(false)), (&at(r"C:\uno"), false));
+        // Y el inicio también se puede llevar.
+        let t = Tab::new(1, Place::Home, Form::default(), 0.0);
+        assert_eq!(Tab::unload(2, travels(&t), 0.0).unwrap().place, Place::Home);
+    }
+
+    /// Llega de otro programa: no hay que fiarse.
+    #[test]
+    fn no_vale_cualquier_cosa_que_llegue() {
+        let stay = |path: &str| Stay { place: at(path), ..Stay::default() };
+        let one = |path: &str| Luggage { stay: stay(path), ..Luggage::default() };
+        for path in ["", "uno", r"\uno", r"..\uno", "%TEMP%", "~", "cmd", r"\\red", "shell:Desktop", "http://a"] {
+            assert!(Tab::unload(1, one(path), 0.0).is_none(), "{path}");
+        }
+        let same = [r"C:\", r"C:\uno", r"\\red\cosas\uno"].map(|path| (path, path));
+        for (path, own) in same.into_iter().chain([("c:uno", r"C:\uno"), (r"C:\uno\..\dos/..\", r"C:\")]) {
+            assert_eq!(Tab::unload(1, one(path), 0.0).map(|t| t.place), Some(at(own)));
+        }
+        // De la historia se quita lo que no valga, y lo que sobre.
+        let past = |n: usize| (0..n).map(|i| stay(&format!(r"C:\{i}"))).collect::<Vec<_>>();
+        let mut l = Luggage { back: past(250), on: vec![stay("uno"), stay(r"C:\dos")], ..one(r"C:\uno") };
+        l.form.view = View::Icons(9);
+        let t = Tab::unload(1, l, 0.0).unwrap();
+        assert_eq!((t.past(false).count(), t.past(false).next()), (100, Some(&at(r"C:\249"))));
+        assert_eq!((t.past(true).collect::<Vec<_>>(), t.form.view), (vec![&at(r"C:\dos")], View::Icons(48)));
     }
 
     /// Al azar, al lado de una lista de nombres. Aquí todos llevan lo que se busca, salvo los que empiezan por «x».

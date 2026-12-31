@@ -10,11 +10,13 @@ use tessera_app::copies;
 use tessera_app::win::{self, hwnd, id};
 use tessera_core::browse_menu::Act;
 use tessera_core::config::DEFAULT;
+use tessera_core::geom::Rect;
 use tessera_core::tab;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, SWP_SHOWWINDOW, SetWindowPos};
 
 pub fn list<'a>(v: &'a Value, what: &str) -> Vec<&'a str> {
     v[what].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect()
@@ -132,6 +134,40 @@ pub fn paints(what: &str, (x, y): (i32, i32), all: &[((i32, i32), [u8; 3])], f: 
     f();
     until(what, || pixels(&at).iter().zip(all).all(|(seen, (_, want))| is_near(seen, want)));
     println!("{what}: a los {:?}", start.elapsed());
+}
+
+/// Pone una ventana en un sitio, delante de las demás.
+pub fn set(h: isize, r: Rect) {
+    unsafe { SetWindowPos(hwnd(h), Some(HWND_TOP), r.x, r.y, r.w, r.h, SWP_SHOWWINDOW) }.unwrap();
+    wait(500);
+}
+
+pub const LEFT: [MOUSE_EVENT_FLAGS; 2] = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP];
+pub const RIGHT: [MOUSE_EVENT_FLAGS; 2] = [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP];
+
+/// Lo que se está llevando con un botón apretado. Se suelta al acabar, también si la prueba falla.
+pub struct Drag([MOUSE_EVENT_FLAGS; 2]);
+
+impl Drag {
+    pub fn new(button: [MOUSE_EVENT_FLAGS; 2], from: (i32, i32)) -> Self {
+        glide(from);
+        wait(60);
+        press(button[0]);
+        wait(40);
+        Self(button)
+    }
+    pub fn to(self, at: (i32, i32)) -> Self {
+        glide(at);
+        self
+    }
+    pub fn let_go(self) {}
+}
+
+impl Drop for Drag {
+    fn drop(&mut self) {
+        press(self.0[1]);
+        wait(40);
+    }
 }
 
 /// Lo que se lee en la ventana de otro programa, dónde está y qué es.

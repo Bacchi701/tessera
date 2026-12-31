@@ -12,6 +12,7 @@ pub mod bits;
 pub(crate) mod book;
 pub mod bridge;
 pub mod browse;
+pub mod browse_apart;
 pub mod browse_drag;
 pub mod browse_facts;
 pub mod browse_hand;

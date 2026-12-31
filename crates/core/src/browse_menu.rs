@@ -25,6 +25,8 @@ pub enum Act {
     CloseAfter(u64),
     /// Otra igual al lado.
     Twin(u64),
+    /// Llevársela a una ventana nueva.
+    Pull(u64),
     Reopen,
     Quit,
     /// Ir a una, a la de al lado o a la que ocupa ese puesto.
@@ -462,6 +464,7 @@ impl Browse {
             Menu::Tab(id) => vec![
                 self.item("add", self.say("Nueva pestaña", "New tab"), Act::New),
                 Item::new("copy", self.say("Duplicar", "Duplicate"), Act::Twin(*id)),
+                self.item("window", self.say("Mover a una ventana nueva", "Move to a new window"), Act::Pull(*id)),
                 line(),
                 Item::new("close", self.say("Cerrar", "Close"), Act::Close(Some(*id))),
                 self.item("", self.say("Cerrar las demás", "Close the others"), Act::CloseOthers(*id)),
@@ -1488,13 +1491,13 @@ mod tests {
     fn los_de_las_pestanas() {
         let mut d = Desk::new(r"C:\uno", "");
         let id = d.id(0);
-        let own = "Nueva pestaña [Ctrl+T]; Duplicar; -; Cerrar; (Cerrar las demás); (Cerrar las de la derecha); -; \
-                   (Recuperar la última cerrada) [Ctrl+Mayús+T]";
+        let own = "Nueva pestaña [Ctrl+T]; Duplicar; (Mover a una ventana nueva); -; Cerrar; (Cerrar las demás); \
+                   (Cerrar las de la derecha); -; (Recuperar la última cerrada) [Ctrl+Mayús+T]";
         assert_eq!(menu(&d, Menu::Tab(id)), own);
         choose(&mut d, Menu::Tab(id), "Duplicar");
         d.keys("ctrl+t ctrl+w");
-        let own = "Nueva pestaña [Ctrl+T]; Duplicar; -; Cerrar; Cerrar las demás; Cerrar las de la derecha; -; \
-                   Recuperar la última cerrada [Ctrl+Mayús+T]";
+        let own = "Nueva pestaña [Ctrl+T]; Duplicar; Mover a una ventana nueva; -; Cerrar; Cerrar las demás; \
+                   Cerrar las de la derecha; -; Recuperar la última cerrada [Ctrl+Mayús+T]";
         assert_eq!(menu(&d, Menu::Tab(id)), own);
         assert!(menu(&d, Menu::Tab(d.id(1))).contains("(Cerrar las de la derecha)"));
         assert_eq!(menu(&d, Menu::Tabs), "· uno; ✓ uno; -; Nueva pestaña [Ctrl+T]");

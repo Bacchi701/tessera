@@ -222,7 +222,7 @@ mod tests {
     use crate::browse_menu::{Act, Field, Menu};
     use crate::browse_prefs::Prefs;
     use crate::folder::HIDDEN;
-    use crate::tab::Trouble;
+    use crate::tab::{Luggage, Trouble};
 
     /// Lo que se ve y lo que se dice.
     fn now(d: &Desk) -> (String, String) {
@@ -797,6 +797,37 @@ mod tests {
         assert_eq!(d.field(Field::Name), "-", "se espera a la última");
         d.finish();
         assert_eq!(d.field(Field::Name), "[Nueva carpeta (2)]");
+    }
+
+    /// Llega mientras se elige con el ratón, y antes de soltarlo se pide otra cosa.
+    #[test]
+    fn el_nombre_de_lo_nuevo_no_se_mete_en_medio() {
+        let tree = [(r"C:\uno", "a"), (r"C:\dos", "b")];
+        let start = || {
+            let mut d = Desk::with(Prefs::default(), &tree, &[r"C:\uno"]);
+            d.frozen = true;
+            d.key("ctrl+shift+n");
+            let r = d.find(&Act::Item(0)).unwrap();
+            d.down((r.x + 200.0, r.bottom() + 100.0), false, true);
+            d.finish();
+            assert_eq!((d.says().as_str(), d.b.naming.is_some()), ("a", false));
+            d
+        };
+        let sees = |d: &Desk| (d.b.naming.is_some(), d.b.focus, d.names());
+        let mut d = start();
+        d.up();
+        assert_eq!(sees(&d), (true, Focus::Field(Field::Name), "[uno]".into()));
+        for (act, field) in [(Act::Address, Field::Address), (Act::Seek, Field::Seek)] {
+            let mut d = start();
+            d.act(act);
+            assert_eq!(sees(&d), (false, Focus::Field(field), "[uno]".into()));
+        }
+        let mut d = start();
+        d.b.open(at(r"C:\dos"), vec![], &d.kit());
+        assert_eq!(sees(&d), (false, Focus::List, "uno [dos]".into()));
+        let mut d = start();
+        d.b.adopt(Luggage::default(), (0.0, 20.0), &d.kit());
+        assert_eq!(sees(&d), (false, Focus::List, "[Inicio] uno".into()));
     }
 
     /// Ya había una que no se había visto, y Windows le pone otro nombre.

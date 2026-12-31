@@ -25,8 +25,8 @@ use crate::roll::Roll;
 use crate::route::{self, Typed};
 use crate::seek::only;
 use crate::spread::Step;
-use crate::strip::Strip;
-use crate::tab::{Contents, Next, Place, Sight, Tab, Trouble};
+use crate::strip::{NARROW, Strip};
+use crate::tab::{Contents, Luggage, Next, Place, Sight, Tab, Trouble};
 use crate::text::{Eol, Text};
 use crate::ui::{Measure, RectF};
 use std::collections::{HashMap, HashSet};
@@ -274,6 +274,15 @@ pub enum Ask {
         paths: Vec<String>,
         moves: bool,
     },
+    /// El ratón se lleva una pestaña a otra ventana. Se cogió a eso de su esquina. La única no puede ir a una nueva.
+    /// Después hay que decir qué ha sido de ella, con [`Browse::torn`].
+    Tear {
+        all: Box<Luggage>,
+        hold: (f32, f32),
+        alone: bool,
+    },
+    /// Una ventana nueva para una pestaña. Lo mismo: después, [`Browse::torn`].
+    Pull(Box<Luggage>),
     /// Ocupar toda la pantalla, o dejar de hacerlo.
     Full,
     Close,
@@ -323,6 +332,11 @@ pub struct Browse {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) at: usize,
     pub strip: Strip,
+    /// La que se va a otra ventana, y por dónde de la tira pasa una que se podría soltar en esta.
+    pub(crate) leaving: Option<u64>,
+    pub(crate) passing: Option<f32>,
+    /// De cuál salió la última que se ha abierto a su lado, y cuál es.
+    nest: Option<(u64, u64)>,
     /// Las que se han cerrado, con el puesto que tenían.
     closed: Vec<(usize, Tab)>,
     pub prefs: Prefs,
@@ -469,12 +483,15 @@ fn is_of_files(a: &Act) -> bool {
 }
 
 impl Browse {
-    /// Con una pestaña en cada sitio, o en el inicio.
-    pub fn new(prefs: Prefs, here: Here, places: Vec<Place>, now: f64) -> Self {
-        let mut b = Self {
+    /// Sin ninguna pestaña. Antes de usarlo hay que ponerle una, y pedir que se lea.
+    pub(crate) fn empty(prefs: Prefs, here: Here, now: f64) -> Self {
+        Self {
             tabs: vec![],
             at: 0,
             strip: Strip::default(),
+            leaving: None,
+            passing: None,
+            nest: None,
             closed: vec![],
             prefs: prefs.tidy(),
             here,
@@ -510,7 +527,12 @@ impl Browse {
             held: None,
             late: vec![],
             awake: now,
-        };
+        }
+    }
+
+    /// Con una pestaña en cada sitio, o en el inicio.
+    pub fn new(prefs: Prefs, here: Here, places: Vec<Place>, now: f64) -> Self {
+        let mut b = Self::empty(prefs, here, now);
         let places = if places.is_empty() { vec![Place::Home] } else { places };
         for (i, place) in places.into_iter().enumerate() {
             b.add(i, place, now);
@@ -540,7 +562,7 @@ impl Browse {
         self.at
     }
 
-    fn place_of(&self, id: u64) -> Option<usize> {
+    pub(crate) fn place_of(&self, id: u64) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == id)
     }
 
@@ -756,8 +778,8 @@ impl Browse {
 
     /// Abre un sitio que piden desde fuera, con esos elegidos. Si ya hay una pestaña en él, la enseña.
     pub fn open(&mut self, place: Place, names: Vec<String>, kit: &Kit) {
-        self.leave(kit);
         self.let_go(kit);
+        self.leave(kit);
         self.shut_peek();
         match self.tabs.iter().position(|t| t.place.is(&place)) {
             Some(i) => self.turn_to(i, kit),
@@ -780,33 +802,54 @@ impl Browse {
         self.tab_mut().want(names, kit.now);
     }
 
-    /// En otra pestaña al lado de la que se ve, que sigue siendo esta.
+    /// En otra pestaña al lado de la que se ve, que sigue siendo esta. La siguiente irá detrás de ella.
     fn beside(&mut self, places: impl Iterator<Item = Place>, now: f64) {
-        for (n, place) in places.enumerate() {
-            self.add(self.at + 1 + n, place, now);
+        let own = self.tab().id;
+        for place in places {
+            let last = self.nest.filter(|n| n.0 == own).and_then(|n| self.place_of(n.1));
+            let i = last.unwrap_or(0).max(self.at) + 1;
+            self.add(i, place, now);
+            self.nest = Some((own, self.tabs[i].id));
         }
     }
 
-    /// Cierra las que diga. Si no queda ninguna, la ventana.
-    fn close(&mut self, which: impl Fn(usize, &Tab) -> bool, kit: &Kit) {
+    /// Pone una en ese puesto y la enseña.
+    pub(crate) fn insert(&mut self, i: usize, t: Tab, kit: &Kit) {
+        self.tabs.insert(i, t);
+        self.at += usize::from(self.at >= i);
+        self.turn_to(i, kit);
+    }
+
+    /// Quita las que diga, y las devuelve con el puesto que tenían, empezando por la última. Si no iba a quedar
+    /// ninguna, se cierra la ventana.
+    pub(crate) fn remove(&mut self, which: impl Fn(usize, &Tab) -> bool, kit: &Kit) -> Vec<(usize, Tab)> {
         let shown = self.tab().id;
         let gone: Vec<usize> = (0..self.tabs.len()).filter(|i| which(*i, &self.tabs[*i])).collect();
         if gone.len() == self.tabs.len() {
-            return self.asks.push(Ask::Close);
+            self.asks.push(Ask::Close);
+            return vec![];
         }
+        let mut out = vec![];
         for i in gone.into_iter().rev() {
-            let mut t = self.tabs.remove(i);
-            t.sleep(kit.now);
-            self.closed.push((i, t));
+            out.push((i, self.tabs.remove(i)));
             // Se queda en la de su derecha.
             self.at = if i < self.at { self.at - 1 } else { self.at.min(self.tabs.len() - 1) };
         }
-        let more = self.closed.len().saturating_sub(CLOSED);
-        self.closed.drain(..more);
         match self.place_of(shown) {
             Some(i) => self.at = i,
             None => self.begin(kit),
         }
+        out
+    }
+
+    /// Cierra las que diga.
+    fn close(&mut self, which: impl Fn(usize, &Tab) -> bool, kit: &Kit) {
+        for (i, mut t) in self.remove(which, kit) {
+            t.sleep(kit.now);
+            self.closed.push((i, t));
+        }
+        let more = self.closed.len().saturating_sub(CLOSED);
+        self.closed.drain(..more);
     }
 
     /// Lleva una pestaña a otro puesto. Se sigue viendo la misma.
@@ -957,7 +1000,7 @@ impl Browse {
             Forth => t.can(true),
             Up => t.place.path().is_some(),
             Reopen => !self.closed.is_empty(),
-            CloseOthers(_) => self.tabs.len() > 1,
+            CloseOthers(_) | Pull(_) => self.tabs.len() > 1,
             CloseAfter(id) => self.tabs.last().is_some_and(|t| t.id != *id),
             Open | OpenBeside | OpenApart | CopyPaths => many > 0,
             // Una unidad entera no se copia de aquí a otro sitio. Solo las hay en el inicio, con toda su ruta.
@@ -998,12 +1041,15 @@ impl Browse {
             (Focus::Field(_), a) if is_of_text(a) => return self.act_on_text(a, kit),
             // Lo que se acaba de pedir se puede deshacer aunque no haya acabado.
             _ if !self.can(&a) && !(a == Act::Undo && self.deeds.is_soon(kit.now)) => return,
+            // Con lo que llegue ahora se puede empezar a escribir un nombre.
+            _ => self.let_go(kit),
+        }
+        match (self.focus, &a) {
             (_, Act::Hint(_)) | (Focus::Field(Field::Address), Act::Address) => {}
             // En el de buscar se sigue escribiendo, salvo que se abra un menú.
             (Focus::Field(Field::Name | Field::Address), _) | (_, Act::Menu(_)) => self.leave(kit),
             _ => {}
         }
-        self.let_go(kit);
         if self.note.as_ref().is_some_and(|n| n.act.as_ref().is_some_and(|own| own.1 == a)) {
             self.note = None;
         }
@@ -1032,12 +1078,10 @@ impl Browse {
                     self.begin(kit);
                 }
             }
+            Act::Pull(id) => self.pull(id),
             Act::Reopen => {
                 if let Some((i, t)) = self.closed.pop() {
-                    let i = i.min(self.tabs.len());
-                    self.tabs.insert(i, t);
-                    self.at += usize::from(self.at >= i);
-                    self.turn_to(i, kit);
+                    self.insert(i.min(self.tabs.len()), t, kit);
                 }
             }
             Act::Quit => self.asks.push(Ask::Close),
@@ -1399,10 +1443,15 @@ impl Browse {
         p
     }
 
-    /// Cambia el orden y las medidas de las pestañas.
+    /// Cambia el orden y las medidas de las pestañas, y le hace sitio a la que pase por encima.
     pub(crate) fn lay_tabs(&mut self, p: &Parts, kit: &Kit) {
-        let all = browse_view::tabs(self, kit);
-        self.strip.set(&all, self.tab().id, p.strip.w, kit.now, kit.seconds(SLIDE));
+        let (mut all, mut shown) = (browse_view::tabs(self, kit), self.tab().id);
+        if let Some((id, to)) = self.passer() {
+            let own = all.iter().position(|t| t.0 == id).map(|i| all.remove(i));
+            all.insert(to, own.unwrap_or((id, NARROW)));
+            shown = id;
+        }
+        self.strip.set(&all, shown, p.strip.w, kit.now, kit.seconds(SLIDE));
     }
 
     /// Corre la lista o uno de los paneles.
@@ -1905,6 +1954,7 @@ impl Browse {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::browse_apart::GUEST;
     use crate::browse_peek::Inside;
     use crate::browse_prefs::tests::known;
     use crate::browse_work::No;
@@ -3024,6 +3074,41 @@ pub(crate) mod tests {
         assert_eq!((d.names(), d.asks()), ("[a] d a b b c c d".into(), vec![Ask::Window(at(r"C:\d"))]));
     }
 
+    /// Las que se abren al lado, de una en una, quedan en el orden en que se piden.
+    #[test]
+    fn las_de_al_lado_van_en_orden() {
+        let open = |d: &mut Desk, name: &str| d.act(Act::Beside(at(&format!(r"C:\{name}"))));
+        let mut d = four();
+        open(&mut d, "b");
+        open(&mut d, "c");
+        open(&mut d, "d");
+        assert_eq!(d.names(), "[a] b c d b c d");
+        // Desde otra, a su lado.
+        d.act(Act::Tab(d.id(2)));
+        open(&mut d, "a");
+        open(&mut d, "b");
+        assert_eq!(d.names(), "a b [c] a b d b c d");
+        // De vuelta en la primera, detrás de la última que salió de ella.
+        d.act(Act::Tab(d.id(0)));
+        open(&mut d, "b");
+        assert_eq!(d.names(), "[a] b b c a b d b c d");
+    }
+
+    #[test]
+    fn las_de_al_lado_si_ya_no_esta_la_ultima() {
+        let open = |d: &mut Desk, name: &str| d.act(Act::Beside(at(&format!(r"C:\{name}"))));
+        let mut d = four();
+        open(&mut d, "c");
+        d.act(Act::Close(Some(d.id(1))));
+        open(&mut d, "d");
+        assert_eq!(d.names(), "[a] d b c d");
+        // Se ha llevado delante de la que se ve.
+        d.b.bring_tab(1, 0);
+        assert_eq!(d.names(), "d [a] b c d");
+        open(&mut d, "c");
+        assert_eq!(d.names(), "d [a] c b c d");
+    }
+
     #[test]
     fn duplicar_una_que_no_se_ve() {
         let mut d = four();
@@ -3206,9 +3291,9 @@ pub(crate) mod tests {
         d.keys("ctrl+a enter");
         assert_eq!((d.names(), d.reads()), ("[dos] tres".into(), all(&[r"C:\uno\dos"])));
         assert_eq!(d.asks(), [Ask::Open(all(&[r"C:\uno\a.txt", r"C:\uno\b.txt"]))]);
-        // Todas al lado, y en otra ventana.
+        // Todas al lado, detrás de la de antes, y en otra ventana.
         d.keys("alt+left ctrl+enter");
-        assert_eq!((d.names(), d.path(), d.asks().len()), ("[uno] dos tres tres".into(), r"C:\uno".into(), 1));
+        assert_eq!((d.names(), d.path(), d.asks().len()), ("[uno] tres dos tres".into(), r"C:\uno".into(), 1));
         assert_eq!(d.says(), "[dos] [tres] [a.txt] [b.txt*]");
         d.keys("home shift+down shift+enter");
         assert_eq!(d.asks(), [Ask::Window(at(r"C:\uno\dos")), Ask::Window(at(r"C:\uno\tres"))]);
@@ -4772,6 +4857,8 @@ pub(crate) mod tests {
         old: Vec<String>,
         /// Los números de lo que se ha soltado.
         landed: Vec<u64>,
+        /// La pestaña que va de una ventana a otra, de esta o de las demás.
+        bag: Option<Luggage>,
         /// Lo que ya se ha contado de una búsqueda.
         told: (u64, BTreeSet<String>),
         /// Lo que se ha ido haciendo, para contarlo si algo falla.
@@ -4839,7 +4926,7 @@ pub(crate) mod tests {
             d.arrive();
             let log = vec![format!("vuelta {seed}")];
             let told = (0, BTreeSet::new());
-            Self { d, dice: Dice::new(seed), held: false, old: vec![], landed: vec![], told, log }
+            Self { d, dice: Dice::new(seed), held: false, old: vec![], landed: vec![], bag: None, told, log }
         }
 
         fn of<T: Clone>(&mut self, all: &[T]) -> T {
@@ -4985,7 +5072,7 @@ pub(crate) mod tests {
                 "ctrl+shift+c",
                 "alt+p",
             ];
-            match self.dice.below(110) {
+            match self.dice.below(115) {
                 0..28 => {
                     let key = self.of(&KEYS);
                     self.log.push(format!("tecla {key}"));
@@ -5065,7 +5152,8 @@ pub(crate) mod tests {
                     self.d.b.set_drives(all);
                     self.d.serve();
                 }
-                100.. => self.carry(),
+                100..110 => self.carry(),
+                110.. => self.tab(),
                 _ => match self.dice.below(3) {
                     0 => {
                         self.log.push("lo próximo no se podrá".into());
@@ -5170,6 +5258,47 @@ pub(crate) mod tests {
             self.d.serve();
         }
 
+        /// Llega una pestaña de otra ventana o, si ya hay una de camino, pasa por la tira, se suelta en ella o se va.
+        fn tab(&mut self) {
+            let Some(all) = self.bag.clone() else {
+                let i = self.dice.below(self.d.b.tabs().len());
+                self.log.push(format!("llega una como la {i}"));
+                self.bag = Some(self.d.b.tabs()[i].luggage());
+                return;
+            };
+            let at = (self.point().0, self.of(&[0.0, 20.0, 39.0, 40.0, 300.0]));
+            match self.dice.below(6) {
+                0..3 => {
+                    let is_near = self.d.b.pass(Some(at), &self.d.kit());
+                    self.log.push(format!("la pestaña pasa por {at:?}: {is_near}"));
+                }
+                3..5 => {
+                    let is_own = self.d.b.leaving.is_some_and(|id| self.d.b.place_of(id).is_some());
+                    let many = self.d.b.tabs().len() + usize::from(!is_own);
+                    let is_kept = self.d.b.adopt(all, at, &self.d.kit());
+                    self.log.push(format!("la suelta en {at:?}, suya {is_own}: {is_kept}"));
+                    assert!(!is_kept || self.d.b.tabs().len() == many);
+                    if is_kept || self.is(2) {
+                        self.away(is_kept);
+                    }
+                }
+                _ => {
+                    let is_gone = self.is(2);
+                    self.away(is_gone);
+                }
+            }
+            self.d.serve();
+        }
+
+        /// La pestaña que iba de camino está ya en otra ventana, o no ha salido de la suya.
+        fn away(&mut self, is_gone: bool) {
+            self.log.push(format!("la pestaña se ha ido: {is_gone}"));
+            self.bag = None;
+            self.d.b.pass(None, &self.d.kit());
+            self.d.b.torn(is_gone, &self.d.kit());
+            assert_eq!((self.d.b.leaving, self.d.b.passing), (None, None));
+        }
+
         /// Lo que da otro programa sin que sean archivos.
         fn names(&mut self) -> Vec<String> {
             ["1.txt", "foto.png", "a"].iter().filter(|_| self.is(2)).map(|n| n.to_string()).collect()
@@ -5266,6 +5395,7 @@ pub(crate) mod tests {
             crate::browse_peek::tests::check(&self.d);
             assert_eq!(b.naming.is_some(), focus == Focus::Field(Field::Name), "{focus:?}");
             assert_eq!(b.going.is_some(), focus == Focus::Field(Field::Address), "{focus:?}");
+            assert!(self.bag.is_some() || (b.leaving, b.passing) == (None, None));
             let len = t.shown.all.len();
             assert!(t.pick.all().chain(t.pick.focus()).all(|i| i < len), "{} de {len}", self.d.says());
             assert_eq!(t.pick.all().count(), t.pick.many());
@@ -5287,11 +5417,10 @@ pub(crate) mod tests {
                 let what = self.seeks(path).what;
                 assert!(what.text.is_nothing() && !t.list.has_deep() || t.covers(&what), "{}", t.sought());
             }
-            let ids: Vec<_> = b.tabs().iter().map(|t| t.id).collect();
-            assert_eq!(
-                b.strip.places(self.d.now).iter().map(|p| p.0).collect::<BTreeSet<_>>(),
-                ids.into_iter().collect()
-            );
+            // En la tira está además el sitio que se le hace a la que pasa por encima.
+            let places = b.strip.places(self.d.now);
+            let own = places.iter().map(|p| p.0).filter(|id| *id != GUEST).collect::<BTreeSet<_>>();
+            assert_eq!(own, b.tabs().iter().map(|t| t.id).collect());
             b.title();
         }
 
@@ -5299,6 +5428,7 @@ pub(crate) mod tests {
         fn calm(&mut self) {
             self.log.push("calma".into());
             self.d.up();
+            self.away(false);
             self.d.b.off(&self.d.kit());
             self.d.b.forget();
             (self.held, self.d.slow, self.d.frozen) = (false, false, false);
@@ -5374,6 +5504,15 @@ pub(crate) mod tests {
                         }
                         Ask::CutText(_) => {
                             m.d.b.cut(&m.d.kit());
+                            m.d.serve();
+                        }
+                        Ask::Tear { all, .. } => {
+                            m.held = false;
+                            m.bag = Some(*all);
+                        }
+                        Ask::Pull(_) => {
+                            let is_gone = m.is(2);
+                            m.away(is_gone);
                             m.d.serve();
                         }
                         // Lo que se lleva con el ratón puede no salir de la ventana.

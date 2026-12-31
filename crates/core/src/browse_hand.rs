@@ -1,6 +1,7 @@
 //! Lo que hace el ratón en el explorador de archivos.
 
 use crate::browse::{Ask, BIN, Browse, Focus, Kit, SLIDE};
+use crate::browse_apart;
 use crate::browse_menu::{Act, Field, Menu};
 use crate::browse_peek_view;
 use crate::browse_prefs::WIDE;
@@ -50,7 +51,8 @@ pub(crate) enum Grip {
     /// La marca de una barra, y a cuánto de su principio.
     Down(Act, f32),
     PeekDown(f32),
-    Tab,
+    /// Una pestaña: a cuánto de su borde de arriba, y en qué puesto estaba.
+    Tab(f32, usize),
     /// La raya que hay a la izquierda de una columna: dónde estaba, y lo que medían ella y la de ese lado.
     Edge {
         by: By,
@@ -164,7 +166,7 @@ impl Browse {
             Act::Tab(id) => {
                 self.act(Act::Tab(id), kit);
                 self.strip.grab(id, at.0 - p.strip.x, kit.now);
-                self.grip = Grip::Tab;
+                self.grip = Grip::Tab(at.1 - p.strip.y, self.at);
             }
             Act::Strip => {
                 if many == 2 {
@@ -261,7 +263,8 @@ impl Browse {
                 let part = along(&browse_peek_view::sheet(kit).1, &browse_peek_view::mark(self, kit), at.1 - hold);
                 self.jump_peek(part, kit);
             }
-            Grip::Tab => {
+            Grip::Tab(high, was) if browse_apart::is_far(at, &p, kit) => self.tear(high, was, kit),
+            Grip::Tab(..) => {
                 if let Some((from, to)) = self.strip.drag(at.0 - p.strip.x, kit.now) {
                     self.bring_tab(from, to);
                     self.lay_tabs(&p, kit);
@@ -331,7 +334,7 @@ impl Browse {
     /// Suelta lo que se tuviera cogido, sin hacer nada con ello.
     pub(crate) fn let_go(&mut self, kit: &Kit) {
         match std::mem::take(&mut self.grip) {
-            Grip::Tab => self.strip.release(kit.now, kit.seconds(SLIDE)),
+            Grip::Tab(..) => self.strip.release(kit.now, kit.seconds(SLIDE)),
             Grip::Field(field) => {
                 if let Some(pad) = self.pad_mut(field) {
                     pad.let_go();
@@ -1105,7 +1108,7 @@ mod tests {
         assert_eq!(d.names(), "Inicio [uno] Datos (D:)");
         d.to((on.0 + 300.0, on.1));
         assert_eq!(d.names(), "Inicio Datos (D:) [uno]");
-        d.to((0.0, 300.0));
+        d.to((0.0, 20.0));
         assert_eq!(d.names(), "[uno] Inicio Datos (D:)");
         // Pueden llegar varios movimientos antes de volver a colocar nada.
         for x in [300.0, 300.0, 0.0, 0.0] {
@@ -1140,7 +1143,7 @@ mod tests {
             d.b.middle(&on, &d.kit());
             d.serve();
         }
-        assert_eq!((d.names(), d.asks(), d.says()), ("[uno] Datos (D:) dos".into(), vec![], "dos rara. a.txt".into()));
+        assert_eq!((d.names(), d.asks(), d.says()), ("[uno] dos Datos (D:)".into(), vec![], "dos rara. a.txt".into()));
         // En la que Windows no entiende, nada: abriría otra.
         d.b.middle(&Act::Item(1), &d.kit());
         assert_eq!((d.b.tabs().len(), d.note().is_empty()), (3, false));

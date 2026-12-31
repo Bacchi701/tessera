@@ -1,6 +1,7 @@
 //! La ventana del explorador: le pasa a [`Browse`] lo que se teclea y lo que hace el ratón, dibuja lo que haya
 //! cambiado y les pide a Windows y a otros programas lo que haga falta.
 
+use crate::apart;
 use crate::doer::Order;
 use crate::errands::{Done, Errands};
 use crate::here;
@@ -9,15 +10,18 @@ use crate::reader::{News, Reader};
 use crate::recents::{self, Files};
 use crate::shell::Task;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 use tessera_app::copies::{self, Door, NEW};
-use tessera_app::drag::{self, Loose, Sign};
+use tessera_app::drag::{self, End, Loose, Sign};
 use tessera_app::frame::{self, Input, Mods, Pointer, Program, Waker, Window};
 use tessera_app::surface::Renderer;
 use tessera_app::{clipboard, log, paths, region, win};
 use tessera_core::browse::{Art, Ask, Browse, Focus, Here, Kit, Picture, Piece};
+use tessera_core::browse_apart;
 use tessera_core::browse_hand::Hover;
 use tessera_core::browse_menu::{Act, Menu};
 use tessera_core::browse_peek_view;
@@ -27,10 +31,10 @@ use tessera_core::command::Command;
 use tessera_core::deeds::Job;
 use tessera_core::drag::{Fate, Held, Load};
 use tessera_core::folder::Clock;
-use tessera_core::geom::Rect;
+use tessera_core::geom::{Rect, Spot};
 use tessera_core::menu::{self, Item};
 use tessera_core::panels::Look;
-use tessera_core::tab::{Place, Tab};
+use tessera_core::tab::{Luggage, Place, Tab};
 use tessera_core::text::Text;
 use tessera_core::ui::{RectF, Scene};
 use tessera_core::visit::{self, Visit};
@@ -145,14 +149,69 @@ pub struct Desk {
     /// sepa qué hacer con ello.
     landed: Option<(i32, i32)>,
     gift: Option<Loose>,
+    /// La pestaña que se ha sacado con el ratón y, cuando se suelta, en qué ha quedado.
+    torn: Option<Torn>,
+    end: Rc<Cell<Option<End>>>,
     /// Cuándo hay que guardar los ajustes, y cuándo se guardaron los que se están usando.
     save_at: Option<f64>,
     saved: Option<SystemTime>,
 }
 
+/// Una pestaña que se lleva con el ratón fuera de su ventana.
+struct Torn {
+    all: Box<Luggage>,
+    /// A cuánto de su esquina se ha cogido.
+    hold: (f32, f32),
+    /// No hay más en su ventana.
+    alone: bool,
+}
+
+/// Quien la lleva. Cuando acaba, y también si no llega a empezar, lo cuenta y despierta a la ventana.
+struct Porter {
+    end: End,
+    tells: Rc<Cell<Option<End>>>,
+    waker: Waker,
+}
+
+impl Porter {
+    fn go(mut self, h: isize, all: &[u8], sign: Option<Sign>, goes_anywhere: bool) {
+        self.end = drag::tug(h, all, sign, goes_anywhere);
+    }
+}
+
+impl Drop for Porter {
+    fn drop(&mut self) {
+        self.tells.set(Some(self.end));
+        self.waker.wake();
+    }
+}
+
 /// Cuándo se guardaron los ajustes.
 fn saved() -> Option<SystemTime> {
     std::fs::metadata(paths::state_dir().join(PREFS)).and_then(|m| m.modified()).ok()
+}
+
+/// Los guardados, o los de siempre.
+fn prefs() -> Prefs {
+    paths::load(PREFS).unwrap_or_default()
+}
+
+/// Cómo está todo en este equipo.
+fn around() -> Here {
+    let spanish = frame::settings().spanish;
+    let (usual, blink) = (here::usual(spanish), unsafe { GetCaretBlinkTime() });
+    Here {
+        spanish,
+        group: region::marks().group,
+        double: f64::from(unsafe { GetDoubleClickTime() }) / 1000.0,
+        blink: (blink != 0 && blink != INFINITE).then_some(f64::from(blink) / 1000.0),
+        show: here::show(),
+        pins: recents::pins().unwrap_or_else(|| usual.iter().map(|u| u.path.clone()).collect()),
+        recent: here::recent(),
+        usual,
+        cloud: here::cloud(),
+        var: here::var,
+    }
 }
 
 /// Hace algo sabiendo con qué se mide, cómo se escriben las fechas y qué hora es.
@@ -223,23 +282,20 @@ impl Desk {
             return None;
         }
         let first = visit::visits(&paths);
-        let spanish = frame::settings().spanish;
-        let (usual, blink) = (here::usual(spanish), unsafe { GetCaretBlinkTime() });
-        let here = Here {
-            spanish,
-            group: region::marks().group,
-            double: f64::from(unsafe { GetDoubleClickTime() }) / 1000.0,
-            blink: (blink != 0 && blink != INFINITE).then_some(f64::from(blink) / 1000.0),
-            show: here::show(),
-            pins: recents::pins().unwrap_or_else(|| usual.iter().map(|u| u.path.clone()).collect()),
-            recent: here::recent(),
-            usual,
-            cloud: here::cloud(),
-            var: here::var,
-        };
         let places = first.iter().map(|v| v.place.clone()).collect();
+        Some(Self::reading(Browse::new(prefs(), around(), places, 0.0), door, first))
+    }
+
+    /// Una ventana para una pestaña que llega de otra. Si no se entiende, sale en el inicio.
+    pub fn carried(all: Luggage) -> Self {
+        let b = Browse::carried(prefs(), around(), all, 0.0);
+        Self::reading(b.unwrap_or_else(|| Browse::new(prefs(), around(), vec![], 0.0)), None, vec![])
+    }
+
+    fn reading(b: Browse, door: Option<Door>, first: Vec<Visit>) -> Self {
+        let spanish = b.here.spanish;
         let mut d = Self {
-            b: Browse::new(paths::load::<Prefs>(PREFS).unwrap_or_default(), here, places, 0.0),
+            b,
             reader: Reader::new(),
             errands: Errands::new(),
             pictures: Pictures::new(here::photos()),
@@ -277,6 +333,8 @@ impl Desk {
             under_at: 0.0,
             landed: None,
             gift: None,
+            torn: None,
+            end: Rc::default(),
             save_at: None,
             saved: saved(),
         };
@@ -287,7 +345,7 @@ impl Desk {
                 d.look(turn, &place, fresh);
             }
         }
-        Some(d)
+        d
     }
 
     /// Desde ahora hay ventana, y quien acabe algo la despierta.
@@ -599,6 +657,8 @@ impl Desk {
                 self.errands.shell(Task::Menu { folder, paths, at, more, renames }, w.hwnd());
             }
             Ask::Drag { paths, moves } => self.carry(paths, moves, w),
+            Ask::Tear { all, hold, alone } => self.tear(Torn { all, hold, alone }, w),
+            Ask::Pull(all) => self.part(*all, None, w),
             Ask::Prefs => self.save_at = self.save_at.or(Some(w.now() + PAUSE)),
             Ask::Full => w.set_full(!w.is_full()),
             Ask::Close => self.quit(w),
@@ -705,24 +765,74 @@ impl Desk {
 
     // ---------------------------------------------------------------- lo que se lleva con el ratón
 
-    /// Saca de la ventana lo elegido, con una tarjeta junto al puntero que dice qué es.
-    fn carry(&mut self, paths: Vec<String>, moves: bool, w: &mut Window) {
-        let (b, m, r, many) = (&mut self.b, self.m, w.renderer(), paths.len());
+    /// La tarjeta que va con el puntero. `at` dice dónde queda él, contando desde su esquina, según lo alta que sea.
+    fn sign(
+        &mut self,
+        w: &Window,
+        draw: impl FnOnce(&Browse, &Kit) -> (Scene, (f32, f32)),
+        at: impl FnOnce(f32) -> (f32, f32),
+    ) -> Option<Sign> {
+        let (b, m, r) = (&mut self.b, self.m, w.renderer());
         // Fuera de la ventana no hay vidrio.
         let look = &w.settings().look;
-        let draw = |art: &dyn Art| with(b, m, w.room(), look, r, art, |b, kit| browse_view::parcel(b, many, kit));
+        let draw = |art: &dyn Art| with(b, m, w.room(), look, r, art, |b, kit| draw(b, kit));
         let (scene, (wide, high)) = self.pictures.sketch(m.scale, r, draw);
         let px = |v: f32| (v * m.scale).ceil() as i32;
-        let picture = if wide > 0.0 { r.picture(&scene.ops, (px(wide), px(high)), m.scale).ok() } else { None };
-        let sign = picture.map(|picture| Sign { picture, at: (px(HAND.0), px(high + HAND.1)) });
-        let own = win::id(w.hwnd());
+        let picture =
+            if wide > 0.0 { r.picture(&scene.ops, (px(wide), px(high)), m.scale).ok()? } else { return None };
+        let (x, y) = at(high);
+        Some(Sign { picture, at: (px(x), px(y)) })
+    }
+
+    /// Saca de la ventana lo elegido, con una tarjeta junto al puntero que dice qué es.
+    fn carry(&mut self, paths: Vec<String>, moves: bool, w: &mut Window) {
+        let (own, many) = (win::id(w.hwnd()), paths.len());
+        let sign = self.sign(w, |b, kit| browse_view::parcel(b, many, kit), |high| (HAND.0, high + HAND.1));
         w.outside(move || drag::carry(own, paths, moves, sign));
     }
 
     fn leave(&mut self, w: &Window) {
         self.under = None;
         self.is_new = true;
-        self.with(w, Browse::off);
+        self.with(w, |b, kit| {
+            b.off(kit);
+            b.pass(None, kit);
+        });
+    }
+
+    // ---------------------------------------------------------------- las pestañas que cambian de ventana
+
+    /// Saca una de la ventana, con el puntero por donde se la ha cogido.
+    fn tear(&mut self, t: Torn, w: &mut Window) {
+        let (own, goes_anywhere) = (win::id(w.hwnd()), !t.alone);
+        let sign = self.sign(w, browse_view::ticket, |_| t.hold);
+        let all = serde_json::to_vec(&t.all).unwrap_or_default();
+        let porter = Porter { end: End::Cancelled, tells: self.end.clone(), waker: w.waker() };
+        self.torn = Some(t);
+        w.outside(move || porter.go(own, &all, sign, goes_anywhere));
+    }
+
+    /// Ya no la lleva nadie.
+    fn set_down(&mut self, end: End, w: &Window) {
+        let Some(t) = self.torn.take() else { return };
+        self.is_new = true;
+        match end {
+            End::Dropped(at) if !t.alone => {
+                self.part(*t.all, Some(browse_apart::spot(at, t.hold, w.usual())), w);
+            }
+            _ => self.with(w, |b, kit| b.torn(end == End::Taken, kit)),
+        }
+    }
+
+    /// Le abre una ventana. Si no se puede, se queda en esta.
+    fn part(&mut self, all: Luggage, spot: Option<Spot>, w: &Window) {
+        let got = apart::open(&apart::Order { all, spot });
+        if let Err(e) = &got {
+            log::line(&format!("explorador: no se pudo abrir otra ventana: {e}"));
+            let text = self.b.say("No se ha podido abrir otra ventana", "Another window could not be opened");
+            self.b.tell(text.into(), None, w.now());
+        }
+        self.with(w, |b, kit| b.torn(got.is_ok(), kit));
     }
 }
 
@@ -878,6 +988,9 @@ impl Program for Desk {
             self.b.forget();
         }
         self.gift = self.gift.take().filter(|_| self.open == Some(Menu::Land));
+        if let Some(end) = self.end.take() {
+            self.set_down(end, w);
+        }
         // El botón derecho se ha soltado en otro sitio, y no ha salido ningún menú.
         self.aimed = self.aimed.take().filter(|_| self.pressed);
         self.hear(w, Duration::ZERO);
@@ -966,6 +1079,22 @@ impl Program for Desk {
 
     fn is_landing(&self, n: u64) -> bool {
         self.b.is_landing(n)
+    }
+
+    fn pass(&mut self, at: Option<(i32, i32)>, w: &mut Window) -> bool {
+        (self.under, self.under_at, self.is_new) = (at.map(|_| (None, None)), w.now(), true);
+        self.with(w, |b, kit| b.pass(at.map(|at| points(at, w)), kit))
+    }
+
+    fn adopt(&mut self, all: &[u8], at: (i32, i32), w: &mut Window) -> bool {
+        (self.under, self.is_new) = (None, true);
+        let all = serde_json::from_slice(all).ok();
+        let stays = self.with(w, |b, kit| match all {
+            Some(all) => b.adopt(all, points(at, w), kit),
+            None => b.pass(None, kit),
+        });
+        self.serve(w);
+        stays
     }
 
     fn keep(&self) -> Value {

@@ -283,7 +283,7 @@ impl Tareas {
     }
 }
 
-fn choose_in(view: impl Fn() -> Value, text: &str) {
+pub fn choose_in(view: impl Fn() -> Value, text: &str) {
     let find = || {
         let v = view();
         v["menu"].as_array()?.iter().find(|i| i["text"].as_str().is_some_and(|t| t.starts_with(text))).cloned()
