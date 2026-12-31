@@ -437,6 +437,15 @@ mod tests {
         d.act(Act::Pack);
         assert_eq!(now(&d), is("[dos*] a.txt a.zip b.txt dos.zip", ""));
         assert_eq!(d.b.focus, Focus::List);
+        // El borde puede estar en uno que ya no está elegido.
+        let mut d = Desk::new(r"C:\uno", "a b.zip c");
+        d.keys("home shift+end ctrl+space");
+        assert_eq!(d.says(), "[a] [b.zip] c*");
+        d.act(Act::Pack);
+        assert_eq!(d.asks(), [Ask::Do(0, Job::Pack(all(&[r"C:\uno\a", r"C:\uno\b.zip"])))]);
+        // Sin nada elegido no hay nada que comprimir ni que extraer.
+        let d = Desk::new(r"C:\uno", "a.zip");
+        assert!(![Act::Pack, Act::Unpack].iter().any(|a| d.b.can(a)));
     }
 
     /// Uno grande tarda, y mientras se hace otra cosa.

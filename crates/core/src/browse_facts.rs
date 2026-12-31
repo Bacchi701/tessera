@@ -355,10 +355,11 @@ pub(crate) fn draw(v: &mut Brush<Act>, b: &mut Browse, p: &Parts, kit: &Kit) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browse::Large;
+    use crate::album::Disk;
     use crate::browse::tests::{Desk, Thing};
+    use crate::browse::{Drive, Large};
     use crate::browse_peek_view::tests::{DISK, FILE, FOLDER, KIND, KNOWN, LARGE, Wall, asked, photos};
-    use crate::browse_view::tests::{ROOMS, TREE, acts, full, lines, pictures, read};
+    use crate::browse_view::tests::{ROOMS, TREE, acts, boxes, full, lines, pictures, read};
     use crate::folder::HIDDEN;
 
     /// Con el panel, tan ancho que nada necesita dos renglones, y eso elegido.
@@ -418,8 +419,8 @@ mod tests {
         d.write("acta");
         d.wait(1.0);
         pick(&mut d, r"Proyecto\acta 3.docx");
-        let place = format!(r"Ubicación | {TREE}\Proyecto");
-        assert_eq!(says(&mut d), ["acta 3.docx", "Tipo | Archivo DOCX", "Tamaño | 2 KB", &place]);
+        let own = format!(r"Ubicación | {TREE}\Proyecto");
+        assert_eq!(says(&mut d), ["acta 3.docx", "Tipo | Archivo DOCX", "Tamaño | 2 KB", &own]);
         // En el inicio, siempre.
         d.recent = vec![r"C:\uno\a.txt".into()];
         d.go("");
@@ -430,6 +431,20 @@ mod tests {
         // De una unidad, lo que le queda.
         pick(&mut d, r"D:\");
         assert_eq!(says(&mut d), ["Datos (D:)", "Espacio | 5,00 GB libres de 100 GB"]);
+        let r = place(&mut d);
+        let bar = |d: &mut Desk| {
+            let danger = d.look.danger;
+            let all = boxes(d, danger).into_iter().filter(|own| own.x > r.x);
+            all.map(|own| ((own.w / (r.w - 28.0) * 100.0).round(), own.h)).collect::<Vec<_>>()
+        };
+        assert_eq!(bar(&mut d), [(95.0, 4.0)]);
+        // De un lector sin nada dentro no se sabe.
+        let (path, name) = (r"E:\".to_string(), "Lector (E:)".to_string());
+        d.b.set_drives(vec![Drive { path, name, disk: Disk::Removable, used: 0, total: 0, ejects: true }]);
+        d.go(r"C:\uno");
+        d.go("");
+        pick(&mut d, r"E:\");
+        assert_eq!((says(&mut d), bar(&mut d)), (vec!["Lector (E:)".to_string()], vec![]));
     }
 
     /// De varios, cuántos son de cada cosa y lo que ocupan, si se sabe.
@@ -555,6 +570,7 @@ mod tests {
                 for (w, h) in [(w, h), (w, 3), (5, h), (1, 1)] {
                     wall.has("a.jpg", w as f32, h as f32);
                     let [(at, LARGE)] = all(&mut d)[..] else { panic!("{scale}: {w}×{h}") };
+                    assert!(boxes(&mut d, SHEER).contains(&at), "{scale}: lo transparente no se ve");
                     let [x, y, wide, high] = [at.x, at.y, at.w, at.h].map(|v| v * scale);
                     assert!([x, y].iter().all(|v| (v - v.round()).abs() < 0.01), "{scale}: {at:?}");
                     assert_eq!((wide.round(), high.round()), (w as f32, h as f32));
@@ -869,6 +885,24 @@ mod tests {
         // Otro.
         pick(&mut d, "b.jpg");
         assert_eq!((title(&mut d), all(&mut d)), (name, vec![(photo, LARGE)]));
+        // También de una carpeta a otra, y al cerrarlo y volver a abrirlo.
+        d.put(r"C:\dos\f.txt", own);
+        d.room.1 = 270.0;
+        pick(&mut d, "");
+        d.wait(1.0);
+        let name = title(&mut d);
+        for turn in ["go", "facts"] {
+            wheel(&mut d, -9.0);
+            assert!(title(&mut d).y < name.y, "{turn}");
+            if turn == "go" {
+                d.go(r"C:\dos");
+            } else {
+                d.act(Act::Facts);
+                d.act(Act::Facts);
+            }
+            d.wait(1.0);
+            assert_eq!(title(&mut d).y, name.y, "{turn}");
+        }
         // Si cabe todo, no hay barra ni se mueve.
         d.room = (1000.0, 640.0);
         d.wait(1.0);

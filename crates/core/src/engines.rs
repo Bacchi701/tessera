@@ -242,6 +242,9 @@ pub(crate) mod tests {
         assert_eq!(says(&after(&[], &now[..1], &[0xE4F8]), &[1]), "60.0 3D");
         assert_eq!(says(&after(&[], &now[..1], &[]), &[1]), "60.0 3D");
         assert_eq!(after(&[], &now, &[0xE4F8]).whole(), 20.0);
+        // El número de una tarjeta son dos mitades.
+        let high = ("pid_1_luid_0x00000002_0x0000E4F8_phys_0_eng_0_engtype_3D".into(), 1_000_000);
+        assert_eq!(says(&after(&[], &[high, used(1, made_up, 3_000_000)], &[0x2_0000_E4F8]), &[1]), "20.0 3D");
     }
 
     #[test]

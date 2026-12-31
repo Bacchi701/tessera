@@ -923,14 +923,16 @@ mod tests {
     fn el_estado() {
         let asleep = |pid| Process { asleep: true, ..named_file(pid, 1, 0, if pid < 3 { "a.exe" } else { "b.exe" }) };
         let now = reading(0, [asleep(1), named_file(2, 1, 0, "a.exe"), asleep(3), asleep(4), p(5, 1)]);
-        let hung = Win { hung: true, ..win(5) };
-        let (wins, none) = ([hung], HashMap::new());
         let own = Columns::named(["state"].into_iter());
         let v = View { sort: Sort::Name, up: true, ..View::default() };
-        let l = processes(&seen(&now, &none, &wins), &own, &v);
-        let states: Vec<_> = l.rows.iter().map(|r| (r.name.as_str(), read(r)[0])).collect();
-        // Un programa está suspendido si lo están todos los suyos.
-        assert_eq!(states, [("p5", "Not responding"), ("a", ""), ("b", "Suspended")]);
+        let states = |hung| {
+            let (wins, none) = ([Win { hung: true, ..win(hung) }], HashMap::new());
+            let l = processes(&seen(&now, &none, &wins), &own, &v);
+            l.rows.iter().map(|r| format!("{}: {}", r.name, read(r)[0])).collect::<Vec<_>>().join(", ")
+        };
+        // Un programa está suspendido si lo están todos los suyos, y no responde en cuanto uno no responde.
+        assert_eq!(states(5), "p5: Not responding, a: , b: Suspended");
+        assert_eq!(states(2), "a: Not responding, b: Suspended, p5: ");
     }
 
     #[test]

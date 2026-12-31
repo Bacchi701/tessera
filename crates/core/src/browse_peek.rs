@@ -577,6 +577,22 @@ pub(crate) mod tests {
         }
     }
 
+    /// Al cerrarla, lo último que se ha visto está a la vista en la lista.
+    #[test]
+    fn la_lista_va_detras_de_lo_que_se_ve() {
+        let mut d = Desk::new(r"C:\uno", "");
+        (0..200).for_each(|i| d.put(&format!(r"C:\uno\a{i}"), Thing::default()));
+        d.arrive();
+        d.key("home");
+        d.b.wheel(-20.0, 3.0, false, (500.0, 300.0), &d.kit());
+        assert!(d.b.tab().roll.goal() > 1000.0);
+        d.key("space");
+        assert_eq!((seen(&d), d.b.tab().roll.goal()), ("a0", 0.0));
+        (0..60).for_each(|_| d.key("right"));
+        assert_eq!(seen(&d), "a60");
+        assert!(d.b.tab().roll.goal() > 1000.0);
+    }
+
     /// Lo que se haga es de lo que se ve, aunque haya más elegidos.
     #[test]
     fn todo_es_del_que_se_ve() {
