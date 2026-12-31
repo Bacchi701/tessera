@@ -66,7 +66,7 @@ pub fn tidy(all: Vec<Fact>) -> Vec<Fact> {
     };
     let mut out: Vec<Fact> = vec![];
     for own in all {
-        let own = Fact { name: plain(&own.name), text: plain(&own.text), ..own };
+        let own = Fact { key: plain(&own.key), name: plain(&own.name), text: plain(&own.text) };
         let is_known = OURS.contains(&own.key.as_str()) || out.iter().any(|o| o.key == own.key);
         if !is_known && !own.name.is_empty() && !own.text.is_empty() {
             out.push(own);
@@ -793,6 +793,10 @@ mod tests {
             fact("SharedWith", "Compartido con", "ñ".repeat(300).as_str()),
         ];
         assert_eq!(tidy(all.to_vec()), own);
+        // Aunque venga de otro programa, cada cosa tiene su largo.
+        let long = "a".repeat(1000);
+        let cut = |own: &Fact| [&own.key, &own.name, &own.text].map(String::len);
+        assert_eq!(tidy(vec![fact(&long, &long, &long)]).iter().map(cut).collect::<Vec<_>>(), [[300; 3]]);
         // Como mucho, cuarenta.
         let many: Vec<_> = (0..100).map(|n| fact(&n.to_string(), "a", "b")).collect();
         assert_eq!(tidy(many.clone()), many[..40]);

@@ -4,8 +4,9 @@
 //! su tipo. Solo se pide lo que se está viendo.
 
 use crate::browse::{Large, Pages, Picture, Piece};
+use crate::browse_facts::Fact;
 use crate::browse_prefs::Known;
-use crate::folder::AWAY;
+use crate::folder::{AWAY, Item};
 use crate::paint::Pixels;
 use crate::route;
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,8 @@ pub enum What {
     Pages,
     /// Una de ellas, contando desde cero, de tantos píxeles.
     Page(u32, u32, u32),
+    /// Lo que sabe Windows de un archivo.
+    Facts,
 }
 
 impl What {
@@ -81,9 +84,9 @@ impl What {
         !matches!(self, What::Own | What::Inside) && !self.is_large()
     }
 
-    /// Es para ver un archivo en grande.
+    /// Es de un archivo que se está mirando: cómo es en grande, o lo que se sabe de él.
     pub fn is_large(self) -> bool {
-        matches!(self, What::Look(..) | What::Pages | What::Page(..))
+        matches!(self, What::Look(..) | What::Pages | What::Page(..) | What::Facts)
     }
 }
 
@@ -109,6 +112,8 @@ pub enum Got {
     Pages(Vec<(f32, f32)>),
     /// Está protegido, y Windows no lo puede abrir.
     Locked,
+    /// Lo que sabe Windows de un archivo.
+    Facts(Vec<Fact>),
     /// No tiene, o no se puede.
     Nothing,
 }
@@ -137,6 +142,8 @@ struct One {
     photo: Option<(f32, f32)>,
     /// Lo que se sabe de las de un documento, si se ha preguntado eso.
     pages: Pages,
+    /// Y lo que sabe Windows de él, si es eso lo que se ha preguntado.
+    facts: Rc<[Fact]>,
     stamp: Stamp,
     /// Cuándo se hizo, en segundos desde 1970.
     made: u64,
@@ -175,8 +182,10 @@ pub struct Album {
     heard: f64,
     /// El último número que se ha dado a una.
     last: u64,
-    /// Se está viendo algo en grande.
-    is_large: bool,
+    /// Está abierta la vista rápida: lo que se ha visto en ella se guarda, por si se vuelve atrás.
+    pub is_open: bool,
+    /// Lo que se ha buscado en este dibujo de un archivo que se está mirando.
+    seen: Vec<What>,
     /// Sobra alguna, porque ha llegado otra más nueva.
     is_spare: bool,
     /// Hay alguna que se puede guardar para otra vez.
@@ -212,8 +221,14 @@ impl Key<'_> {
 
 impl One {
     fn bytes(&self) -> usize {
-        if self.is_here { self.size.0 as usize * self.size.1 as usize * 4 } else { 0 }
+        let dots = if self.is_here { self.size.0 as usize * self.size.1 as usize * 4 } else { 0 };
+        self.facts.iter().fold(dots, |all, own| all + own.key.len() + own.name.len() + own.text.len())
     }
+}
+
+/// De lo que se ve, el archivo, si se puede abrir. Lo que está solo en la nube no: habría que bajarlo.
+fn opens<'a>(p: &Piece<'a>) -> Option<&'a Item> {
+    p.item.filter(|i| p.what == What::Kind && !i.odd && i.bits & AWAY == 0)
 }
 
 /// Lo que mide algo en un hueco, con su forma: solo se encoge lo que haga falta o, si crece, llega a sus orillas.
@@ -239,7 +254,8 @@ impl Album {
             clock: 0,
             heard: 0.0,
             last: 0,
-            is_large: false,
+            is_open: false,
+            seen: vec![],
             is_spare: false,
             is_unsaved: false,
         }
@@ -247,16 +263,19 @@ impl Album {
 
     /// Se va a volver a dibujar todo lo que se ve. `clock`, los segundos desde 1970.
     pub fn begin(&mut self, clock: u64) {
-        (self.turn, self.clock, self.is_large) = (self.turn.wrapping_add(1), clock, false);
+        (self.turn, self.clock) = (self.turn.wrapping_add(1), clock);
         self.wanted.clear();
         self.marked.clear();
+        self.seen.clear();
     }
 
-    /// Busca algo de un archivo para verlo en grande. Si falta o es de antes y se dice que se pida, lo apunta. Nada, si
+    /// Busca algo de un archivo que se está mirando. Si falta o es de antes y se dice que se pida, lo apunta. Nada, si
     /// ese no se puede ver.
     fn seek(&mut self, what: What, p: &Piece, side: u32, asks: bool) -> Option<Sought> {
-        self.is_large = true;
-        let item = p.item.filter(|i| p.what == What::Kind && !i.odd && i.bits & AWAY == 0)?;
+        let item = opens(p)?;
+        if !self.seen.contains(&what) {
+            self.seen.push(what);
+        }
         let (key, stamp) = (Key(what, p.folder.unwrap_or_default(), p.name), (item.changed, item.size));
         let (id, turn) = (key.id(side), self.turn);
         let is_right = self.all.get_mut(&id).is_some_and(|o| {
@@ -329,6 +348,17 @@ impl Album {
         self.image(own.id).or_else(|| self.like(&own, is_this).map(|o| o.image))
     }
 
+    /// Lo que sabe Windows de un archivo. Nada, si aún no se sabe.
+    pub fn facts(&mut self, p: &Piece, asks: bool) -> Option<Rc<[Fact]>> {
+        let own = p.item.filter(|i| i.size > 0).and_then(|_| self.seek(What::Facts, p, 0, asks));
+        own.map_or_else(|| Some(Rc::default()), |own| self.all.get(&own.id).map(|o| o.facts.clone()))
+    }
+
+    /// Windows hace una miniatura de lo que hay en ese archivo, y se enseña.
+    pub fn shows(&mut self, p: &Piece, shelf: &mut dyn Shelf) -> bool {
+        self.photos && opens(p).is_some_and(|i| i.size > 0) && self.has_inside(&p.kind.ext, shelf)
+    }
+
     /// La que le toca ahora mismo a algo. Si falta la suya, apunta que hay que pedirla.
     pub fn of(&mut self, p: &Piece, scale: f32, shelf: &mut dyn Shelf) -> Option<Picture> {
         let side = ((p.side * scale).round() as u32).max(1);
@@ -336,15 +366,11 @@ impl Album {
             self.sides.push(side);
         }
         let ext = p.kind.ext.as_str();
-        // Lo que está solo en la nube no se abre: habría que bajarlo.
-        let item = p.item.filter(|i| p.what == What::Kind && !i.odd && i.bits & AWAY == 0);
-        let own = item.and_then(|i| {
-            if OWN.contains(&ext) {
-                return Some(What::Own);
-            }
-            let is_seen = self.photos && p.side >= INSIDE && i.size > 0 && self.has_inside(ext, shelf);
-            is_seen.then_some(What::Inside)
-        });
+        let own = if OWN.contains(&ext) {
+            opens(p).map(|_| What::Own)
+        } else {
+            (p.side >= INSIDE && self.shows(p, shelf)).then_some(What::Inside)
+        };
         let stamp = p.item.map_or(Stamp::default(), |i| (i.changed, i.size));
         let own = own.map(|what| Key(what, p.folder.unwrap_or_default(), p.name));
         let mut found = own.and_then(|key| self.one(&key, side, stamp, shelf));
@@ -380,8 +406,8 @@ impl Album {
             self.last += 1;
             let (image, is_old) = (self.last, made > self.clock || self.clock - made > DAY);
             let (what, size) = (key.0, (side, side));
-            let (file, is_here, photo, pages) = (0, true, None, Pages::Never);
-            let one = One { image, what, file, size, is_here, photo, pages, stamp, made, is_old, used };
+            let (file, is_here, photo, pages, facts) = (0, true, None, Pages::Never, Rc::default());
+            let one = One { image, what, file, size, is_here, photo, pages, facts, stamp, made, is_old, used };
             self.all.insert(id, one);
         }
         let known = self.all.get_mut(&id);
@@ -447,26 +473,28 @@ impl Album {
         let Some((w, stamp)) = self.asked.remove(&id) else { return false };
         self.heard = now;
         self.doubts.remove(&id);
-        let own = (w.side, w.side);
         let is_here = matches!(got, Got::Picture(_) | Got::Large(..));
-        let (photo, size, pages) = match got {
-            Got::Picture(photo) => (photo, own, Pages::Never),
-            Got::Large(wide, high) => (None, (wide, high), Pages::Never),
+        let (mut photo, mut size, mut pages, mut facts) = (None, (w.side, w.side), Pages::Never, Rc::default());
+        match got {
+            Got::Picture(part) => photo = part,
+            Got::Large(wide, high) => size = (wide, high),
             Got::Pages(all) if !all.is_empty() => {
                 // También si no es ni un número.
                 let real = |v: f32| if v >= 1.0 { v.min(PAGE) } else { 1.0 };
-                (None, own, Pages::Here(all.into_iter().map(|(w, h)| (real(w), real(h))).collect()))
+                pages = Pages::Here(all.into_iter().map(|(w, h)| (real(w), real(h))).collect());
             }
-            Got::Locked => (None, own, Pages::Locked),
-            Got::Pages(_) | Got::Nothing => (None, own, Pages::Never),
-        };
+            Got::Locked => pages = Pages::Locked,
+            Got::Facts(all) => facts = all.into(),
+            Got::Pages(_) | Got::Nothing => {}
+        }
         let was = self.image(id).is_some();
         self.is_unsaved |= w.what.is_general() && is_here;
         self.is_spare |= was;
         self.last += 1;
         let (image, what, made, used) = (self.last, w.what, self.clock, self.turn);
         let file = if what.is_large() { hash(w.of) } else { 0 };
-        self.all.insert(id, One { image, what, file, size, is_here, photo, pages, stamp, made, is_old: false, used });
+        let one = One { image, what, file, size, is_here, photo, pages, facts, stamp, made, is_old: false, used };
+        self.all.insert(id, one);
         is_here || was || what.is_large()
     }
 
@@ -480,11 +508,12 @@ impl Album {
         self.all.values().filter(|o| o.is_here).map(|o| o.image).collect()
     }
 
-    /// Olvida las que hace más que no se ven, si son muchas, y las grandes si ya no se ve ninguna. Dice si ha olvidado
-    /// alguna.
+    /// Olvida las que hace más que no se ven, si son muchas. Con la vista rápida cerrada, de las grandes solo se quedan
+    /// las que se ven y las que son como ellas. Dice si ha olvidado alguna.
     pub fn trim(&mut self) -> bool {
         let was = self.all.len();
-        self.all.retain(|_, o| self.is_large || !o.what.is_large());
+        self.all
+            .retain(|_, o| self.is_open || !o.what.is_large() || o.used == self.turn || self.seen.contains(&o.what));
         let old = self.all.iter().filter(|(_, o)| o.used != self.turn);
         let mut old: Vec<_> = old.map(|(id, o)| (self.turn.wrapping_sub(o.used), *id, o.bytes())).collect();
         old.sort_unstable();
@@ -516,7 +545,7 @@ impl Album {
 
     /// Hay que volver a mirarlo todo. Lo que se tiene se sigue enseñando mientras tanto.
     pub fn renew(&mut self) {
-        self.all.retain(|_, o| o.is_here || matches!(o.pages, Pages::Here(_)));
+        self.all.retain(|_, o| o.is_here || o.what == What::Facts || matches!(o.pages, Pages::Here(_)));
         self.all.values_mut().for_each(|o| o.is_old = true);
         self.kinds.clear();
         self.doubts.clear();
@@ -718,6 +747,7 @@ pub(crate) mod tests {
 
         /// Lo mismo, con los números.
         fn paint(&mut self, some: std::ops::Range<u32>) -> Vec<Option<Picture>> {
+            self.a.is_open = false;
             self.a.begin(NOW);
             let of = |i| {
                 let p = piece(&self.list, self.folder, i, self.side);
@@ -728,28 +758,33 @@ pub(crate) mod tests {
             all
         }
 
-        /// Uno en grande, en un hueco de esos píxeles.
-        fn large(&mut self, i: u32, room: (u32, u32), asks: bool) -> Large {
+        /// Un dibujo en el que se ve uno, con la vista rápida abierta o cerrada.
+        fn turn<T>(&mut self, is_open: bool, i: u32, see: impl FnOnce(&mut Album, &Piece) -> T) -> T {
+            self.a.is_open = is_open;
             self.a.begin(NOW);
-            let got = self.a.large(&piece(&self.list, self.folder, i, self.side), room, asks);
+            let got = see(&mut self.a, &piece(&self.list, self.folder, i, self.side));
             self.ask();
             got
+        }
+
+        /// Uno en grande, en un hueco de esos píxeles.
+        fn large(&mut self, i: u32, room: (u32, u32), asks: bool) -> Large {
+            self.turn(true, i, |a, p| a.large(p, room, asks))
         }
 
         /// Lo que miden las páginas de uno.
         fn pages(&mut self, i: u32) -> Pages {
-            self.a.begin(NOW);
-            let got = self.a.pages(&piece(&self.list, self.folder, i, self.side));
-            self.ask();
-            got
+            self.turn(true, i, |a, p| a.pages(p))
         }
 
         /// Una de sus páginas, de esos píxeles.
         fn page(&mut self, i: u32, n: u32, size: (u32, u32), asks: bool) -> Option<u64> {
-            self.a.begin(NOW);
-            let got = self.a.page(&piece(&self.list, self.folder, i, self.side), n, size, asks);
-            self.ask();
-            got
+            self.turn(true, i, |a, p| a.page(p, n, size, asks))
+        }
+
+        /// Lo que sabe Windows de uno.
+        fn facts(&mut self, i: u32, asks: bool) -> Option<Rc<[Fact]>> {
+            self.turn(false, i, |a, p| a.facts(p, asks))
         }
 
         fn ask(&mut self) {
@@ -765,6 +800,7 @@ pub(crate) mod tests {
                 What::Own | What::Inside => format!("{:?} {} {}", w.what, route::name(&w.of), w.side),
                 What::Look(wide, high) => format!("{} {wide}×{high} {}", route::name(&w.of), w.side),
                 What::Pages => format!("{} páginas", route::name(&w.of)),
+                What::Facts => format!("{} datos", route::name(&w.of)),
                 What::Page(n, wide, high) => format!("{} {n} {wide}×{high} {}", route::name(&w.of), w.side),
                 what => format!("{what:?} {}", w.side),
             };
@@ -994,13 +1030,10 @@ pub(crate) mod tests {
         d.pages(0);
         d.answer(Got::Pages(vec![(1000.0, 1000.0); 9]));
         let see = |d: &mut Desk, all: std::ops::Range<u32>| {
-            d.a.begin(NOW);
-            let p = piece(&d.list, HERE, 0, 16.0);
-            d.a.pages(&p);
-            for n in all.clone() {
-                d.a.page(&p, n, (1000, 1000), true);
-            }
-            d.asked.extend(d.a.asks(0.0));
+            d.turn(true, 0, |a, p| {
+                a.pages(p);
+                all.for_each(|n| _ = a.page(p, n, (1000, 1000), true));
+            });
             while !d.asked.is_empty() {
                 d.answer(Got::Large(1000, 1000));
             }
@@ -1015,6 +1048,112 @@ pub(crate) mod tests {
         d.draw();
         assert!(d.a.trim());
         assert_eq!((d.a.images().len(), d.pages(0)), (0, Pages::Soon));
+    }
+
+    fn fact(key: &str, text: &str) -> Fact {
+        Fact { key: key.into(), name: key.into(), text: text.into() }
+    }
+
+    #[test]
+    fn lo_que_sabe_windows_de_un_archivo() {
+        let (away, odd) = (Raw { bits: AWAY, ..photo("d.jpg") }, Raw { odd: true, ..photo("e.jpg ") });
+        let mut d = Desk::new(&[photo("a.jpg"), photo("b.jpg"), folder("c"), away, odd, file("f.jpg")], 16.0);
+        assert_eq!((d.facts(0, false), d.says()), (None, vec![]));
+        assert_eq!((d.facts(0, true), d.says()), (None, vec!["a.jpg datos".into()]));
+        assert_eq!((d.facts(0, true), d.asked.len(), d.asked[0].of.as_str()), (None, 1, r"C:\uno\a.jpg"));
+        let all: Rc<[_]> = [fact("Title", "Mar"), fact("Author", "Ana")].into();
+        assert!(d.answer(Got::Facts(all.to_vec())));
+        assert_eq!((d.facts(0, true), d.asked.len()), (Some(all.clone()), 0));
+        // Del que no se sabe nada no se vuelve a preguntar. De los que no se pueden abrir y del que está vacío, nunca.
+        let none: Option<Rc<[Fact]>> = Some(Rc::default());
+        d.facts(1, true);
+        assert!(d.answer(Got::Nothing));
+        for i in 1..6 {
+            assert_eq!((d.facts(i, true), d.asked.len()), (none.clone(), 0), "{i}");
+        }
+        // Si cambia, se lee lo de antes hasta que llega lo de ahora.
+        d.list = listing(&[Raw { changed: 2, ..photo("a.jpg") }]);
+        assert_eq!((d.facts(0, true), d.says()), (Some(all), vec!["a.jpg datos".into()]));
+        d.answer(Got::Facts(vec![fact("Title", "Luna")]));
+        let all = Some(Rc::from([fact("Title", "Luna")]));
+        assert_eq!((d.facts(0, true), d.asked.len()), (all.clone(), 0));
+        // Y al mirarlo todo otra vez.
+        d.a.renew();
+        assert_eq!((d.facts(0, true), d.says()), (all, vec!["a.jpg datos".into()]));
+        d.answer(Got::Facts(vec![]));
+        assert_eq!((d.facts(0, true), d.asked.len()), (none, 0));
+    }
+
+    /// Las del panel de detalles se guardan mientras él siga igual. Las de la vista rápida, mientras está abierta.
+    #[test]
+    fn lo_del_panel_y_lo_de_la_vista_rapida() {
+        const HALL: (u32, u32) = (300, 200);
+        let names: Vec<_> = (0..4).map(|i| format!("{i}.jpg")).collect();
+        let all: Vec<_> = names.iter().map(|n| photo(n)).collect();
+        let mut d = Desk::new(&all, 16.0);
+        // Lo que se tiene después de ver uno en el panel, y en la vista rápida si se dice en qué hueco.
+        let see = |d: &mut Desk, i: u32, hall: (u32, u32), room: Option<(u32, u32)>| {
+            for _ in 0..2 {
+                d.turn(room.is_some(), i, |a, p| {
+                    a.facts(p, true);
+                    a.large(p, hall, true);
+                    if let Some(room) = room {
+                        a.large(p, room, true);
+                    }
+                });
+                while let Some(w) = d.asked.first() {
+                    let got = match w.what {
+                        What::Look(w, h) => Got::Large(w, h),
+                        _ => Got::Facts(vec![fact("Title", "Mar")]),
+                    };
+                    d.answer(got);
+                }
+                d.a.trim();
+            }
+            let mut all: Vec<_> = d.a.all.values().map(|o| o.what).collect();
+            all.sort_by_key(|what| format!("{what:?}"));
+            all
+        };
+        let (facts, hall, room) = (What::Facts, What::Look(300, 200), What::Look(900, 500));
+        assert_eq!(see(&mut d, 0, HALL, None), [facts, hall]);
+        assert_eq!(see(&mut d, 1, HALL, None), [facts, facts, hall, hall]);
+        assert_eq!(see(&mut d, 1, HALL, Some(ROOM)), [facts, facts, hall, hall, room]);
+        let both = [facts, facts, facts, hall, hall, hall, room, room];
+        assert_eq!(see(&mut d, 2, HALL, Some(ROOM)), both);
+        // Con la vista rápida abierta en algo que no se ve en grande, las suyas siguen ahí.
+        d.turn(true, 2, |a, p| _ = a.facts(p, true));
+        assert!(!d.a.trim());
+        // Al cerrarla se sueltan, y al cambiar el panel de ancho las de antes.
+        assert_eq!(see(&mut d, 2, HALL, None), both[..6]);
+        assert_eq!(see(&mut d, 2, (200, 200), None), [facts, facts, facts, What::Look(200, 200)]);
+        // Y sin panel, todo.
+        let many = |d: &Desk| d.a.all.values().filter(|o| o.what.is_large()).count();
+        d.finish();
+        assert!(d.a.trim());
+        assert_eq!(many(&d), 0);
+        // Lo que se sabe de muchos también ocupa.
+        let names: Vec<_> = (0..100).map(|i| format!("{i}.mp3")).collect();
+        d.list = listing(&names.iter().map(|n| photo(n)).collect::<Vec<_>>());
+        for i in 0..100 {
+            d.facts(i, true);
+            d.answer(Got::Facts(vec![fact("Comment", &"a".repeat(1 << 20))]));
+            d.a.trim();
+        }
+        assert_eq!(many(&d), 8);
+    }
+
+    /// De los que hay miniatura, aunque en la lista solo se vean los iconos.
+    #[test]
+    fn de_cuales_se_puede_ver_lo_que_hay_dentro() {
+        let away = Raw { bits: AWAY, ..photo("c.jpg") };
+        let all = [photo("a.jpg"), photo("b.txt"), away, file("d.jpg"), Raw { odd: true, ..photo("e.jpg ") }];
+        let mut d = Desk::new(&[&all[..], &[folder("f.jpg"), photo("g.jpg")]].concat(), 16.0);
+        let mut shows = |photos: bool| -> Vec<bool> {
+            d.a.photos = photos;
+            (0..7).map(|i| d.a.shows(&piece(&d.list, HERE, i, 16.0), &mut Empty)).collect()
+        };
+        assert_eq!(shows(true), [true, false, false, false, false, false, true]);
+        assert_eq!(shows(false), [false; 7]);
     }
 
     /// Van antes que las pequeñas, y no esperan a que se acaben.

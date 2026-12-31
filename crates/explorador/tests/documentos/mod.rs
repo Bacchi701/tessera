@@ -1,4 +1,4 @@
-//! Documentos de muestra para las pruebas, escritos a mano.
+//! Documentos y sonidos de muestra para las pruebas, escritos a mano.
 #![allow(dead_code)]
 
 /// Una página, y algo pintado en ella: una franja azul arriba, de lado a lado, y un trozo rojo abajo a la izquierda.
@@ -8,6 +8,21 @@ pub const DRAWN: &str = "1 0 0 rg 0 0 100 50 re f 0 0 1 rg 0 150 300 50 re f";
 /// Un PDF con esas páginas: lo que dice cada una de sí misma, y lo que pinta.
 pub fn pdf(pages: &[(&str, &str)]) -> Vec<u8> {
     write(objects(pages), "")
+}
+
+/// Un sonido de tantos segundos, sin nada que oír.
+pub fn sound(seconds: u32) -> Vec<u8> {
+    const RATE: u32 = 8000;
+    let long = RATE * seconds;
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + long).to_le_bytes());
+    out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    // Un byte en cada punto.
+    out.extend([RATE, RATE].iter().flat_map(|n| n.to_le_bytes()));
+    out.extend(b"\x01\0\x08\0data");
+    out.extend(long.to_le_bytes());
+    out.resize(out.len() + long as usize, 0x80);
+    out
 }
 
 /// Uno de una página que no se abre sin su contraseña.

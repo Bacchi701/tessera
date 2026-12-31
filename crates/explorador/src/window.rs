@@ -719,6 +719,7 @@ impl Desk {
 
 impl Program for Desk {
     fn draw(&mut self, room: (f32, f32), _: f32, look: &Look, r: &Renderer) -> Scene {
+        self.pictures.peeks(self.b.seen().is_some());
         let (b, m, open) = (&mut self.b, self.m, &self.open);
         let draw = |art: &dyn Art| {
             // Los dibujos del menú abierto también se ven, y los que falten se piden.
@@ -977,6 +978,9 @@ impl Program for Desk {
         let sheet = b.sheet().map(|p| start(p.writer.text()));
         let (inside, page) = (format!("{:?}", b.seen_inside()), b.seen_page(self.m.now));
         let peek = |i| json!({"path": t.path(i), "inside": inside, "text": sheet, "page": page});
+        // El panel de detalles va desde su orilla hasta la de la ventana.
+        let edge = self.acts.iter().position(|a| *a == Act::FactsEdge).and_then(|i| w.place_of(&Command::Pick(i)));
+        let facts = edge.map(|r| w.reads(Rect { w: r.w + i32::from(i16::MAX), ..r }));
         let over = self.under.as_ref().map(|(_, fate)| fate.as_ref().map(|f| f.says.replace("%1", &f.name)));
         json!({
             "title": b.title(), "at": b.at(), "tabs": b.tabs().iter().map(tab).collect::<Vec<_>>(),
@@ -989,7 +993,7 @@ impl Program for Desk {
             "caret": self.caret.map(|r| pixels(r, w)), "menu_of": self.open.as_ref().map(|m| format!("{m:?}")),
             "columns": COLUMNS.map(|by| b.prefs.columns.get(by).map(|c| c.wide)), "going": self.going,
             "drawn": !self.is_new, "images": images, "photos": photos, "missing": missing, "maker": maker,
-            "over": over.map(Option::unwrap_or_default), "peek": b.seen().map(peek),
+            "over": over.map(Option::unwrap_or_default), "peek": b.seen().map(peek), "facts": facts,
             "buttons": self.acts.iter().enumerate().map(button).collect::<Vec<_>>(),
         })
     }

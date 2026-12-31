@@ -711,6 +711,20 @@ impl Window {
         self.surface.place_of(c)
     }
 
+    /// Para las pruebas: lo que se lee en un trozo de la pantalla, según se ha dibujado.
+    pub fn reads(&self, zone: Rect) -> Vec<&str> {
+        let mut all = vec![];
+        for op in &self.surface.scene.ops {
+            if let Op::Text { rect, text, .. } = op
+                && let at = self.surface.on_screen(*rect)
+                && zone.contains(at.x, at.y)
+            {
+                all.push(text.as_str());
+            }
+        }
+        all
+    }
+
     pub fn has_menu(&self) -> bool {
         !self.menu.is_empty()
     }

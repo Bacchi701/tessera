@@ -61,13 +61,6 @@ fn se_recorren_las_carpetas() {
     std::fs::remove_dir_all(&dir.0).unwrap();
 }
 
-/// Los Windows de servidor vienen de fábrica sin miniaturas.
-fn with_photos() {
-    let advanced = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
-    let args = ["add", advanced, "/v", "IconsOnly", "/t", "REG_DWORD", "/d", "0", "/f"];
-    assert!(Command::new("reg").args(args).output().unwrap().status.success());
-}
-
 fn fill(own: &Place) {
     own.folder("alfa/más adentro");
     own.folder("Beta");

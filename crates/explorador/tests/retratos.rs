@@ -8,7 +8,7 @@ mod documentos;
 mod muestras;
 
 use comun::*;
-use documentos::{BOX, DRAWN, locked, pdf, repeated};
+use documentos::{BOX, DRAWN, locked, pdf, repeated, sound};
 use muestras::{png, points};
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -17,6 +17,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use tessera_core::album::{Disk, Want, What};
+use tessera_core::browse_facts::Fact;
 use tessera_core::browse_prefs::Known;
 
 /// El mismo icono, según por dónde se le pida a Windows, puede venir con algún punto un poco distinto.
@@ -63,13 +64,15 @@ impl Maker {
             let mut head = [0; 21];
             while out.read_exact(&mut head).is_ok() {
                 let [side, w, h] = [9, 13, 17].map(|at| u32::from_le_bytes(*head[at..].first_chunk().unwrap()));
-                // Las grandes no van en un cuadro, y de cada página de un documento son dos números.
+                // Las grandes no van en un cuadro, de cada página de un documento son dos números, y de lo que se sabe
+                // de un archivo viene lo que ocupa.
                 let (side, long) = match head[8] {
-                    2 => (w, w * h),
-                    3 => (side, side * 2),
-                    _ => (side, side * side),
+                    2 => (w, w * h * 4),
+                    3 => (side, side * 8),
+                    5 => (side, side),
+                    _ => (side, side * side * 4),
                 };
-                let mut dots = vec![0; long as usize * 4];
+                let mut dots = vec![0; long as usize];
                 out.read_exact(&mut dots).unwrap();
                 let id = u64::from_le_bytes(*head.first_chunk().unwrap());
                 let _ = to.send((id, head[8], Image { side, photo: (w, h), dots }));
@@ -130,6 +133,17 @@ impl Maker {
         let (got, image) = self.next();
         assert_eq!(got, id);
         image
+    }
+
+    /// Lo que sabe Windows de un archivo: lo que es cada cosa, sin «System.», y lo que dice.
+    fn facts(&mut self, path: &Path) -> Vec<(String, String)> {
+        let start = Instant::now();
+        let id = self.ask(What::Facts, path.to_str().unwrap(), 0);
+        let (got, how, all) = self.hear();
+        assert_eq!((got, how), (id, 5));
+        let all: Vec<Fact> = serde_json::from_slice(&all.dots).unwrap();
+        println!("de «{}», en {:?}: {all:?}", path.file_name().unwrap().display(), start.elapsed());
+        all.into_iter().map(|own| (own.key.trim_start_matches("System.").into(), own.text)).collect()
     }
 }
 
@@ -361,6 +375,57 @@ fn lo_que_hay_en_grande() {
     }
     assert!(m.look(&p.0.join("no está.jpg"), room).is_none());
     assert_eq!(stored(), was);
+}
+
+/// En un hueco pequeño, como el del panel de detalles, sale de las que Windows guarda.
+#[test]
+fn lo_que_hay_en_pequeno() {
+    let (mut m, p) = (Maker::new(), Place::new("panel"));
+    let (red, room) = ([200, 30, 20], (232, 174));
+    for (name, (w, h), want) in [
+        ("ancha.bmp", (3000, 1000), (232, 77)),
+        ("alta.bmp", (1000, 3000), (58, 174)),
+        ("mediana.bmp", (240, 180), (232, 174)),
+        ("chica.bmp", (20, 10), (20, 10)),
+    ] {
+        let path = p.file(name, &photo(w, h, red));
+        for _ in 0..2 {
+            let start = Instant::now();
+            let i = m.look(&path, room).unwrap_or_else(|| panic!("{name}"));
+            println!("«{name}», en {:?}", start.elapsed());
+            assert_eq!(i.photo, want, "{name}");
+            let near = |[b, g, r, a]: [u8; 4]| [r, g, b].iter().zip(red).all(|(a, b)| a.abs_diff(b) <= 3) && a == 255;
+            for (x, y) in [(0, 0), (want.0 / 2, want.1 / 2), (want.0 - 1, want.1 - 1)] {
+                assert!(near(i.at(x, y)), "{name}, en {x},{y}: {:?}", i.at(x, y));
+            }
+        }
+    }
+    assert!(m.look(&p.file("rota.bmp", b"nada"), room).is_none());
+}
+
+/// Lo que sabe Windows de un archivo, sin lo que ya dice la lista.
+#[test]
+fn lo_que_sabe_windows() {
+    let (mut m, p) = (Maker::new(), Place::new("datos"));
+    let windows = PathBuf::from(std::env::var("SystemRoot").unwrap());
+    let own =
+        |all: &[(&str, &str)]| all.iter().map(|(key, text)| (key.to_string(), text.to_string())).collect::<Vec<_>>();
+    let dots = points(40, 20, |_, _| vec![255, 0, 0, 255]);
+    let picture = m.facts(&p.file("ñandú 日本.png", &png(40, 20, 8, 6, &dots, &[])));
+    assert_eq!(picture, own(&[("Image.Dimensions", "40 x 20")]));
+    let sound = m.facts(&p.file("diez.wav", &sound(10)));
+    assert_eq!(sound, own(&[("Media.Duration", "00:00:10"), ("Audio.EncodingBitrate", "64kbps")]));
+    let program = m.facts(&windows.join("regedit.exe"));
+    let keys: Vec<_> = program.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(keys, ["FileDescription", "Company", "FileVersion"]);
+    assert_eq!(program[1].1, "Microsoft Corporation");
+    // De estos no hay más que decir.
+    for (name, data) in [("hoja.txt", &b"hola"[..]), ("rota.jpg", b"nada"), ("roto.wav", b"RIFF"), ("x.exe", b"MZ")] {
+        assert_eq!(m.facts(&p.file(name, data)), [], "{name}");
+    }
+    assert_eq!(m.facts(&p.0.join("no está.jpg")), []);
+    // Los tipos de letra los tiene Windows en un sitio aparte, y ahí no contesta.
+    m.facts(&windows.join(r"Fonts\arial.ttf"));
 }
 
 #[test]

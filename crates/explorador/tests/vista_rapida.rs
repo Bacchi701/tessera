@@ -15,7 +15,6 @@ use muestras::{BLUE, GREEN, RED, SAND, png, points, quarters};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::os::windows::fs::OpenOptionsExt;
-use std::time::Instant;
 use tessera_core::browse_menu::Act;
 use tessera_core::config::DEFAULT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -117,17 +116,6 @@ fn lo_demas(e: &Aparte, own: &Place) {
     capture("v-carpeta");
 }
 
-/// Hace algo y espera a que en esos sitios, contando desde ese, se vean esos colores. Dice lo que ha tardado.
-fn shows(what: &str, (x, y): (i32, i32), all: &[((i32, i32), [u8; 3])], f: impl FnOnce()) {
-    let at: Vec<_> = all.iter().map(|((dx, dy), _)| (x + dx, y + dy)).collect();
-    let is_near =
-        |seen: &u32, want: &[u8; 3]| seen.to_be_bytes()[1..].iter().zip(want).all(|(a, b)| a.abs_diff(*b) < 5);
-    let start = Instant::now();
-    f();
-    until(what, || pixels(&at).iter().zip(all).all(|(seen, (_, want))| is_near(seen, want)));
-    println!("{what}: a los {:?}", start.elapsed());
-}
-
 fn las_imagenes(e: &Aparte, dir: &Place) {
     let own = Place(dir.folder("fotos"));
     let put = |name: &str, all: &[u8]| std::fs::write(own.at(name), all).unwrap();
@@ -152,20 +140,20 @@ fn las_imagenes(e: &Aparte, dir: &Place) {
 
     pick(e, "a.png");
     let first = [((-200, -150), RED), ((200, -150), GREEN), ((-200, 150), BLUE), ((200, 150), SAND), ((420, 0), back)];
-    shows("la primera foto", mid, &first, || tap(VK_SPACE));
+    paints("la primera foto", mid, &first, || tap(VK_SPACE));
     sees(e, &own, "a.png", "Picture");
     capture("v-foto");
     // La siguiente se pide antes de que haga falta.
     ready();
     let high = [((0, -200), GREEN), ((0, 200), GREEN), ((-200, 0), back), ((200, 0), back)];
-    shows("la segunda, que ya estaba", mid, &high, || tap(VK_RIGHT));
+    paints("la segunda, que ya estaba", mid, &high, || tap(VK_RIGHT));
     capture("v-alta");
     ready();
     // Una pequeña se ve a su tamaño, y por donde no tapa hay un gris.
     let gray = [0x76; 3];
     let clear =
         [((-28, -18), RED), ((-3, 18), RED), ((3, -18), gray), ((28, 18), gray), ((0, -24), back), ((34, 0), back)];
-    shows("una pequeña", mid, &clear, || tap(VK_RIGHT));
+    paints("una pequeña", mid, &clear, || tap(VK_RIGHT));
     capture("v-clara");
     // De una rota, su icono.
     tap(VK_RIGHT);
@@ -176,7 +164,7 @@ fn las_imagenes(e: &Aparte, dir: &Place) {
     for _ in 0..2 {
         tap(VK_LEFT);
     }
-    shows("otra vez la primera", mid, &first, || tap(VK_LEFT));
+    paints("otra vez la primera", mid, &first, || tap(VK_LEFT));
     tap(VK_ESCAPE);
     is_shut(e);
 }
@@ -205,7 +193,7 @@ fn los_documentos(e: &Aparte, dir: &Place) {
 
     pick(e, "a.pdf");
     let first = [((-195, 12), red), ((195, 270), red), ((0, 279), back), ((0, 290), green), ((210, 100), back)];
-    shows("un documento", top, &first, || tap(VK_SPACE));
+    paints("un documento", top, &first, || tap(VK_SPACE));
     sees(e, &own, "a.pdf", "Pages");
     assert_eq!(page(&ready()), json!([1, 3]));
     capture("v-pdf");
@@ -218,13 +206,13 @@ fn los_documentos(e: &Aparte, dir: &Place) {
     let (bar, high) = (e.place(&act(Act::PeekBar)).unwrap(), card.h - 40 - 28);
     let last =
         [((-195, high - 270), blue), ((195, high - 12), blue), ((0, high - 290), green), ((0, high - 279), back)];
-    shows("la última", top, &last, || click(bar.center().0, bar.bottom() - 3));
+    paints("la última", top, &last, || click(bar.center().0, bar.bottom() - 3));
     assert_eq!(page(&ready()), json!([3, 3]));
     capture("v-pdf-abajo");
     // Si cambia mientras se ve, se vuelve a mirar.
     let sand = "0.8 0.6 0.4 rg 0 0 300 200 re f";
     let new = [((0, high / 2), [204, 153, 102])];
-    shows("lo nuevo", top, &new, || put("a.pdf", &pdf(&[(BOX, sand)])));
+    paints("lo nuevo", top, &new, || put("a.pdf", &pdf(&[(BOX, sand)])));
     assert_eq!(page(&ready()), json!([1, 1]));
     for (name, picture) in [("b.pdf", "v-pdf-clave"), ("c.pdf", "v-pdf-roto")] {
         tap(VK_RIGHT);

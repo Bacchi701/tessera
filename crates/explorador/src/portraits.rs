@@ -1,7 +1,8 @@
-//! El proceso que hace los iconos y las miniaturas. Para algunos Windows usa código de otros programas: así entra
-//! aquí y no en la ventana, y si se cae no se lleva nada. Vive mientras hace falta y unos segundos más.
+//! El proceso que hace los iconos y las miniaturas, y pregunta a Windows lo que sabe de un archivo. Para algunos Windows
+//! usa código de otros programas: así entra aquí y no en la ventana, y si se cae no se lleva nada. Vive mientras hace
+//! falta y unos segundos más.
 
-use crate::{links, pdf};
+use crate::{facts, links, pdf};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{Error, ErrorKind, Read, Result, Write};
@@ -11,6 +12,7 @@ use std::time::Duration;
 use tessera_app::programs::LISTED;
 use tessera_app::{icons, side, win};
 use tessera_core::album::{Disk, Got, Want, What};
+use tessera_core::browse_facts::Fact;
 use tessera_core::browse_prefs::Known;
 use tessera_core::link::{self, Lead};
 use tessera_core::paint::Pixels;
@@ -38,6 +40,10 @@ const HANDS: usize = 2;
 const MOST: u32 = 1024;
 const LARGE: u32 = 4096;
 const LONG: u32 = 16_384;
+/// Hasta qué lado se le piden a Windows las que él guarda.
+const KEPT: u32 = 256;
+/// Lo más que puede ocupar lo que se sabe de un archivo, en bytes.
+const TOLD: u32 = 256 << 10;
 /// Lo más que puede ocupar este proceso: lo que pida de más, falla. A un documento de un par de KB le caben millones de
 /// páginas, y leerlas todas llenaría la memoria del equipo.
 const FULL: usize = 1 << 30;
@@ -70,6 +76,8 @@ pub enum Made {
     Pages(Vec<(f32, f32)>),
     /// Está protegido, y Windows no lo puede abrir.
     Locked,
+    /// Lo que sabe Windows de un archivo.
+    Facts(Vec<Fact>),
     Nothing,
 }
 
@@ -82,6 +90,7 @@ impl Made {
             Made::Large(p) => Got::Large(p.side, p.high()),
             Made::Pages(all) => Got::Pages(all.clone()),
             Made::Locked => Got::Locked,
+            Made::Facts(all) => Got::Facts(all.clone()),
             Made::Nothing => Got::Nothing,
         }
     }
@@ -89,18 +98,22 @@ impl Made {
 
 impl Reply {
     /// Su número, cómo ha ido, lo que mide de lado y lo que ocupa si es una foto. Detrás, sus puntos. De un documento,
-    /// cuántas páginas son y lo que miden.
+    /// cuántas páginas son y lo que miden. De lo que se sabe de un archivo, los bytes que ocupa y todo ello.
     fn write(&self, to: &mut impl Write) -> Result<()> {
-        let sizes: Vec<u8>;
+        let bytes: Vec<u8>;
         let (how, side, (w, h), rest) = match &self.made {
             Made::Nothing => (0, 0, (0, 0), &[][..]),
             Made::Picture(p, photo) => (1, p.side, photo.unwrap_or_default(), &p.data[..]),
             Made::Large(p) => (2, 0, (p.side, p.high()), &p.data[..]),
             Made::Pages(all) => {
-                sizes = all.iter().flat_map(|(w, h)| [*w, *h]).flat_map(f32::to_le_bytes).collect();
-                (3, all.len() as u32, (0, 0), &sizes[..])
+                bytes = all.iter().flat_map(|(w, h)| [*w, *h]).flat_map(f32::to_le_bytes).collect();
+                (3, all.len() as u32, (0, 0), &bytes[..])
             }
             Made::Locked => (4, 0, (0, 0), &[][..]),
+            Made::Facts(all) => {
+                bytes = serde_json::to_vec(all)?;
+                (5, bytes.len() as u32, (0, 0), &bytes[..])
+            }
         };
         let mut head = self.id.to_le_bytes().to_vec();
         head.push(how);
@@ -133,6 +146,7 @@ impl Reply {
                 Made::Pages(all.as_chunks().0.iter().map(|[w, h]| (*w, *h)).collect())
             }
             4 => Made::Locked,
+            5 if side <= TOLD => Made::Facts(serde_json::from_slice(&rest(side)?)?),
             _ => return Err(Error::from(ErrorKind::InvalidData)),
         };
         Ok(Self { id: u64::from_le_bytes(*id), made })
@@ -270,6 +284,10 @@ fn make(w: &Want) -> Made {
         }
         What::Page(n, wide, high) => {
             return pdf::page(&w.of, n, (wide, high)).map_or(Made::Nothing, Made::Large);
+        }
+        What::Facts => {
+            prepare();
+            return Made::Facts(facts::of(&w.of));
         }
     };
     icon.map_or(Made::Nothing, |p| Made::Picture(p, None))
@@ -428,15 +446,19 @@ fn bitmap(of: &IShellItemImageFactory, side: u32, how: SIIGBF) -> Option<(Pixels
     Some((icons::from_bitmap(own, side)?, size))
 }
 
-/// Lo que hay en un archivo, sin salirse de ese hueco. Windows no la guarda: una ocupa en el disco más que mil iconos.
+/// Lo que hay en un archivo, sin salirse de ese hueco. Para uno pequeño vale la que guarda Windows, que es también la de
+/// la lista. De las grandes no guarda ninguna: una ocupa en el disco más que mil iconos.
 fn look(path: &str, room: (u32, u32)) -> Option<Pixels> {
     prepare();
-    let how = WTS_FLAGS(WTS_EXTRACTDONOTCACHE.0 | WTS_SCALETOREQUESTEDSIZE.0);
+    let (side, how) = match room.0.max(room.1) {
+        ..=KEPT => (KEPT, WTS_EXTRACT),
+        side => (side, WTS_FLAGS(WTS_EXTRACTDONOTCACHE.0 | WTS_SCALETOREQUESTEDSIZE.0)),
+    };
     let make = || unsafe {
         let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
         let maker: IThumbnailCache = CoCreateInstance(&LocalThumbnailCache, None, CLSCTX_ALL)?;
         let mut made = None;
-        maker.GetThumbnail(&item, room.0.max(room.1), how, Some(&mut made), None, None)?;
+        maker.GetThumbnail(&item, side, how, Some(&mut made), None, None)?;
         // El mapa de bits es suyo: al soltarla deja de valer.
         let made: ISharedBitmap = made.ok_or(E_FAIL)?;
         windows::core::Result::Ok(icons::dots(made.GetSharedBitmap()?, LARGE as i32))
@@ -468,6 +490,9 @@ mod tests {
     #[test]
     fn lo_que_se_contesta_se_entiende() {
         let dots = |w: u32, h: u32| Pixels { side: w, data: (0..w * h * 4).map(|i| i as u8).collect() };
+        let fact = |text: &str| Fact { key: "System.Title".into(), name: "Título".into(), text: text.into() };
+        // Lo más que puede haber.
+        let most = Fact { key: "日".repeat(300), name: "\"".repeat(300), text: "\\".repeat(300) };
         let all = || {
             [
                 (1, Made::Picture(dots(3, 3), None)),
@@ -478,6 +503,9 @@ mod tests {
                 (10, Made::Pages(vec![(816.0, 1056.0), (0.5, 1e9), (400.0, 266.67)])),
                 (11, Made::Locked),
                 (12, Made::Large(dots(3, LONG))),
+                (13, Made::Facts(vec![fact("«Mar» \"y\" 日本 🌊"), fact("")])),
+                (14, Made::Facts(vec![])),
+                (15, Made::Facts(vec![most.clone(); 40])),
             ]
         };
         let mut said = vec![];
@@ -488,7 +516,7 @@ mod tests {
             assert_eq!((read.id, read.made.got()), (id, made.got()));
             let data = |made: Made| match made {
                 Made::Picture(p, _) | Made::Large(p) => Some((p.side, p.data)),
-                Made::Pages(_) | Made::Locked | Made::Nothing => None,
+                Made::Pages(_) | Made::Locked | Made::Facts(_) | Made::Nothing => None,
             };
             assert!(data(read.made) == data(made), "{id}");
         }
@@ -514,6 +542,9 @@ mod tests {
             (3, [0, 0, 0]),
             (3, [pdf::MANY + 1, 0, 0]),
             (5, [0, 0, 0]),
+            (5, [4, 0, 0]),
+            (5, [TOLD + 1, 0, 0]),
+            (6, [0, 0, 0]),
         ] {
             assert!(odd(how, sizes), "{how} {sizes:?}");
         }

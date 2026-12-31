@@ -5,6 +5,7 @@ use crate::portraits::{self, Made, ORDER, Reply};
 use std::cell::RefCell;
 use std::fs::File;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tessera_app::frame::Waker;
 use tessera_app::side::Side;
@@ -12,6 +13,7 @@ use tessera_app::surface::Renderer;
 use tessera_app::{log, paths};
 use tessera_core::album::{Album, Kept, Shelf, pack};
 use tessera_core::browse::{Art, Large, Pages, Picture, Piece};
+use tessera_core::browse_facts::Fact;
 use tessera_core::paint::Source;
 
 const FILE: &str = "explorador-iconos";
@@ -140,6 +142,11 @@ impl Pictures {
         self.album.get_mut().photos = on;
     }
 
+    /// La vista rápida está abierta, o no.
+    pub fn peeks(&mut self, on: bool) {
+        self.album.get_mut().is_open = on;
+    }
+
     /// Hay que volver a hacerlas, que pueden haber cambiado.
     pub fn renew(&mut self) {
         self.album.get_mut().renew();
@@ -163,6 +170,15 @@ impl Art for Wall<'_> {
     fn of(&self, p: &Piece) -> Option<Picture> {
         let mut shelf = self;
         self.album.borrow_mut().of(p, self.scale, &mut shelf)
+    }
+
+    fn shows(&self, p: &Piece) -> bool {
+        let mut shelf = self;
+        self.album.borrow_mut().shows(p, &mut shelf)
+    }
+
+    fn facts(&self, p: &Piece, asks: bool) -> Option<Rc<[Fact]>> {
+        self.album.borrow_mut().facts(p, asks)
     }
 
     fn large(&self, p: &Piece, room: (u32, u32), asks: bool) -> Large {

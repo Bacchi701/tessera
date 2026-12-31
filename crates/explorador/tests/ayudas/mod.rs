@@ -4,6 +4,8 @@
 use crate::comun::*;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
 use tessera_app::copies;
 use tessera_app::win::{self, hwnd, id};
 use tessera_core::browse_menu::Act;
@@ -97,6 +99,24 @@ pub fn says(e: &Aparte, text: &str) {
 pub fn back(e: &Aparte, k: VIRTUAL_KEY, text: &str) {
     chord(&[VK_CONTROL, k]);
     says(e, text);
+}
+
+/// Los Windows de servidor vienen de fábrica sin miniaturas.
+pub fn with_photos() {
+    let advanced = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+    let args = ["add", advanced, "/v", "IconsOnly", "/t", "REG_DWORD", "/d", "0", "/f"];
+    assert!(Command::new("reg").args(args).output().unwrap().status.success());
+}
+
+/// Hace algo y espera a que en esos sitios, contando desde ese, se vean esos colores. Dice lo que ha tardado.
+pub fn paints(what: &str, (x, y): (i32, i32), all: &[((i32, i32), [u8; 3])], f: impl FnOnce()) {
+    let at: Vec<_> = all.iter().map(|((dx, dy), _)| (x + dx, y + dy)).collect();
+    let is_near =
+        |seen: &u32, want: &[u8; 3]| seen.to_be_bytes()[1..].iter().zip(want).all(|(a, b)| a.abs_diff(*b) < 5);
+    let start = Instant::now();
+    f();
+    until(what, || pixels(&at).iter().zip(all).all(|(seen, (_, want))| is_near(seen, want)));
+    println!("{what}: a los {:?}", start.elapsed());
 }
 
 /// Lo que se lee en la ventana de otro programa, dónde está y qué es.
