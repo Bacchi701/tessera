@@ -72,6 +72,7 @@ pub struct Live {
     apps: Vec<AppTrack>,
     spaces: Vec<WsTrack>,
     at: Option<Track>,
+    dot: Track,
     /// La primera vez se dibuja todo en su sitio, sin animar nada.
     started: bool,
     busy: bool,
@@ -156,6 +157,12 @@ impl Live {
         self.busy = self.moves(now);
     }
 
+    /// Hay avisos sin ver, o ya no.
+    pub fn dot(&mut self, any: bool, now: f64, seconds: f32) {
+        self.dot.go(on(any), now, seconds);
+        self.busy = self.moves(now);
+    }
+
     /// Un programa sigue a la vista, aunque se esté yendo.
     pub fn shows(&self, image: u64) -> bool {
         self.apps.iter().any(|a| a.image == image)
@@ -170,6 +177,7 @@ impl Live {
         self.apps.iter().any(|a| a.moves(now))
             || self.spaces.iter().any(|s| s.shown.moves(now))
             || self.at.is_some_and(|t| t.moves(now))
+            || self.dot.moves(now)
     }
 
     /// Deja en `d` lo que se ve en este instante y olvida lo que ya se fue.
@@ -194,6 +202,7 @@ impl Live {
             leaving: s.leaving,
         }));
         d.at = self.at.map(|t| t.at(now));
+        d.dot = seen(&self.dot);
         self.busy = self.moves(now);
     }
 }
@@ -278,6 +287,23 @@ mod tests {
         l.follow(&call(1), &[], 6.0, 0.0);
         assert!(!l.moves(6.0));
         assert_eq!(look(&mut l, 6.1).apps[1].call, 1.0);
+    }
+
+    #[test]
+    fn el_punto_de_los_avisos_crece_y_se_encoge() {
+        let mut l = Live::default();
+        l.follow(&[], &[], 0.0, 0.2);
+        l.dot(false, 0.0, 0.2);
+        assert!(look(&mut l, 0.0).dot == 0.0 && !l.busy());
+        l.dot(true, 1.0, 0.2);
+        assert!(l.busy());
+        let half = look(&mut l, 1.05).dot;
+        assert!(half > 0.0 && half < 1.0 && l.busy(), "{half}");
+        assert!(look(&mut l, 1.3).dot == 1.0 && !l.busy());
+        l.dot(true, 1.3, 0.2);
+        assert!(!l.busy(), "ya estaba");
+        l.dot(false, 2.0, 0.0);
+        assert!(look(&mut l, 2.0).dot == 0.0 && !l.busy());
     }
 
     #[test]

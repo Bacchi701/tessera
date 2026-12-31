@@ -39,35 +39,41 @@ pub struct Reading {
     pub all: Vec<Process>,
 }
 
-/// Lo que gasta: % del equipo entero, bytes y bytes por segundo.
+/// Lo que gasta: % del equipo entero, bytes y bytes por segundo. Nada en lo que aún no se ha medido.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Load {
-    pub cpu: f32,
+    pub cpu: Option<f32>,
     pub memory: u64,
-    pub io: u64,
+    pub io: Option<u64>,
 }
 
 impl Load {
     fn add(self, o: Load) -> Load {
-        Load { cpu: (self.cpu + o.cpu).min(100.0), memory: self.memory + o.memory, io: self.io + o.io }
+        fn both<T>(a: Option<T>, b: Option<T>, add: impl Fn(T, T) -> T) -> Option<T> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(add(a, b)),
+                (a, b) => a.or(b),
+            }
+        }
+        let cpu = both(self.cpu, o.cpu, |a, b| (a + b).min(100.0));
+        Load { cpu, memory: self.memory + o.memory, io: both(self.io, o.io, |a, b| a + b) }
     }
 }
 
-/// Lo que ha gastado cada proceso entre las dos lecturas. Sin la anterior no
-/// se sabe, y sale cero.
-pub fn loads(before: Option<&Reading>, now: &Reading, cores: u32) -> HashMap<Id, Load> {
+/// Lo que ha gastado cada proceso entre las dos lecturas. Sin la anterior, lo último que se supo de él.
+pub fn loads(before: Option<&Reading>, last: &HashMap<Id, Load>, now: &Reading, cores: u32) -> HashMap<Id, Load> {
     let past: HashMap<Id, &Process> = before.iter().flat_map(|r| &r.all).map(|p| (p.id, p)).collect();
     let ms = before.map_or(0, |r| now.at_ms.saturating_sub(r.at_ms));
     now.all
         .iter()
         .map(|p| {
-            let mut load = Load { memory: p.memory, ..Load::default() };
+            let mut load = Load { memory: p.memory, ..last.get(&p.id).copied().unwrap_or_default() };
             if ms > 0 {
                 // El que no estaba nació entre las dos: cuenta entero.
                 let (cpu, io) = past.get(&p.id).map_or((0, 0), |b| (b.cpu, b.io));
                 let room = ms as f64 * 10_000.0 * cores.max(1) as f64;
-                load.cpu = (p.cpu.saturating_sub(cpu) as f64 / room * 100.0).min(100.0) as f32;
-                load.io = (p.io.saturating_sub(io) as f64 * 1000.0 / ms as f64) as u64;
+                load.cpu = Some((p.cpu.saturating_sub(cpu) as f64 / room * 100.0).min(100.0) as f32);
+                load.io = Some((p.io.saturating_sub(io) as f64 * 1000.0 / ms as f64) as u64);
             }
             (p.id, load)
         })
@@ -170,14 +176,18 @@ fn found(filter: &str, name: &str, members: &[&Process]) -> bool {
 
 /// Lo que se lee del gasto, en las columnas de [`PROCESSES`].
 fn spent(l: &Load, spanish: bool) -> [Cell; 3] {
-    let cpu = Cell::figure(percent(l.cpu, spanish), tenths(l.cpu as f64));
-    let memory = Cell::figure(bytes(l.memory, spanish), megas(l.memory));
-    let disk = Cell::figure(bytes(l.io, spanish) + "/s", megas(l.io));
     let mega = 1_048_576.0;
+    let unknown = || Cell::text("–");
+    let cpu = |v: f32| Cell { heat: heat(v, 0.05, 60.0), ..Cell::figure(percent(v, spanish), tenths(v as f64)) };
+    let memory = Cell::figure(bytes(l.memory, spanish), megas(l.memory));
+    let disk = |v: u64| {
+        let heat = heat(v as f32, 0.05 * mega, 100.0 * mega);
+        Cell { heat, ..Cell::figure(bytes(v, spanish) + "/s", megas(v)) }
+    };
     [
-        Cell { heat: heat(l.cpu, 0.05, 60.0), ..cpu },
+        l.cpu.map_or_else(unknown, cpu),
         Cell { heat: heat(l.memory as f32, 50.0 * mega, 2048.0 * mega), ..memory },
-        Cell { heat: heat(l.io as f32, 0.05 * mega, 100.0 * mega), ..disk },
+        l.io.map_or_else(unknown, disk),
     ]
 }
 
@@ -573,7 +583,7 @@ mod tests {
     }
 
     fn cpu(all: &[(u32, f32)]) -> HashMap<Id, Load> {
-        all.iter().map(|&(pid, cpu)| (id(pid, 1), Load { cpu, ..Load::default() })).collect()
+        all.iter().map(|&(pid, cpu)| (id(pid, 1), Load { cpu: Some(cpu), io: Some(0), memory: 0 })).collect()
     }
 
     fn names(rows: &[Row]) -> Vec<&str> {
@@ -597,18 +607,40 @@ mod tests {
         // Medio segundo de procesador en un segundo y dos núcleos: un cuarto del equipo.
         let a = reading(1000, [p(10, 1)]);
         let b = reading(2000, [Process { cpu: 5_000_000, io: 300, ..p(10, 1) }]);
-        let l = loads(Some(&a), &b, 2)[&id(10, 1)];
-        assert_eq!((l.cpu, l.io), (25.0, 300));
-        assert_eq!(loads(None, &b, 2)[&id(10, 1)].cpu, 0.0);
-        // Dos lecturas en el mismo instante no dividen entre cero.
-        assert_eq!(loads(Some(&b), &b, 2)[&id(10, 1)].cpu, 0.0);
+        let l = loads(Some(&a), &HashMap::new(), &b, 2);
+        assert_eq!((l[&id(10, 1)].cpu, l[&id(10, 1)].io), (Some(25.0), Some(300)));
+        // Sin nada con que comparar vale lo último que se supo de cada uno, y de los nuevos no se sabe. Dos lecturas
+        // en el mismo instante tampoco dicen nada: no se divide entre cero.
+        let c = reading(2000, [Process { memory: 7, ..p(10, 1) }, p(11, 1)]);
+        for before in [None, Some(&b)] {
+            let l = loads(before, &l, &c, 2);
+            assert_eq!(l[&id(10, 1)], Load { cpu: Some(25.0), memory: 7, io: Some(300) });
+            assert_eq!(l[&id(11, 1)], Load::default());
+        }
+    }
+
+    /// Un cero que no se ha medido se leería como que no gasta nada.
+    #[test]
+    fn lo_que_aun_no_se_ha_medido_no_es_cero() {
+        let now = reading(1000, [Process { memory: 3 << 20, ..p(10, 1) }, p(11, 1)]);
+        let v = View { spanish: true, ..View::default() };
+        let new = loads(None, &HashMap::new(), &now, 2);
+        let l = list(&now, &new, &[], &v);
+        let read = |r: &Row| r.cells.iter().map(|c| c.text.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            (names(&l.rows), read(&l.rows[0])),
+            (vec!["p10", "p11"], vec!["–".into(), "3,0 MB".into(), "–".into()])
+        );
+        assert_eq!(l.totals, ["–", "3,0 MB", "–"]);
+        let l = details(&now, &new, &[], &plain, &owner, &v);
+        assert_eq!((l.totals[3].as_str(), l.rows[0].cells[3].text.as_str()), ("–", "–"));
     }
 
     #[test]
     fn un_numero_reutilizado_es_otro_proceso() {
         let a = reading(1000, [Process { cpu: 90_000_000, ..p(10, 1) }]);
         let b = reading(2000, [Process { cpu: 1_000_000, ..p(10, 7) }]);
-        assert_eq!(loads(Some(&a), &b, 1)[&id(10, 7)].cpu, 10.0);
+        assert_eq!(loads(Some(&a), &HashMap::new(), &b, 1)[&id(10, 7)].cpu, Some(10.0));
     }
 
     #[test]
@@ -658,7 +690,7 @@ mod tests {
         let l = list(&reading(0, all), &cpu(&[(1, 1.0), (2, 3.0)]), &[win(1)], &v);
         let b = Key::Back(r"c:\b.exe".into());
         assert_eq!(keys(&l), [app, Key::One(id(2, 1)), Key::One(id(1, 1)), b]);
-        assert_eq!((l.rows[0].load.cpu, l.rows[0].open), (4.0, true));
+        assert_eq!((l.rows[0].load.cpu, l.rows[0].open), (Some(4.0), true));
         assert_eq!(names(&l.rows), ["a", "a", "Ventana 1", "b"]);
         assert_eq!(l.totals, ["4,0 %", "0 MB", "0 MB/s"]);
         // Las aplicaciones y lo demás, cada cosa con su título y cuántas son.
@@ -679,7 +711,8 @@ mod tests {
     #[test]
     fn el_tiempo_libre_no_es_un_programa() {
         let now = reading(0, [p(0, 0), p(4, 0)]);
-        let free = HashMap::from([(id(0, 0), Load { cpu: 97.0, ..Load::default() })]);
+        let load = |cpu| Load { cpu: Some(cpu), ..Load::default() };
+        let free = HashMap::from([(id(0, 0), load(97.0)), (id(4, 0), load(0.0))]);
         let l = list(&now, &free, &[], &View::default());
         assert_eq!((names(&l.rows), l.totals[0].as_str()), (vec!["p4"], "0%"));
         assert_eq!(details(&now, &free, &[], &plain, &owner, &View::default()).rows.len(), 1);
@@ -688,10 +721,11 @@ mod tests {
     #[test]
     fn llama_la_atencion_lo_que_gasta() {
         let heats = |l: Load| spent(&l, true).iter().map(|c| c.heat).collect::<Vec<_>>();
-        assert_eq!(heats(Load { cpu: 0.04, memory: 40 << 20, io: 1000 }), [0.0; 3]);
-        assert_eq!(heats(Load { cpu: 100.0, memory: 9 << 30, io: 1 << 30 }), [1.0; 3]);
+        assert_eq!(heats(Load { cpu: Some(0.04), memory: 40 << 20, io: Some(1000) }), [0.0; 3]);
+        assert_eq!(heats(Load { cpu: Some(100.0), memory: 9 << 30, io: Some(1 << 30) }), [1.0; 3]);
         // Un cambio pequeño se ve igual.
-        assert_eq!(heats(Load { cpu: 10.0, ..Load::default() }), heats(Load { cpu: 10.4, ..Load::default() }));
+        let cpu = |v| heats(Load { cpu: Some(v), ..Load::default() });
+        assert_eq!(cpu(10.0), cpu(10.4));
     }
 
     fn of(pid: u32, session: u32, file: &str) -> Process {
@@ -714,7 +748,7 @@ mod tests {
         // Lo que es de Windows no es de nadie, pero cuenta en el total.
         assert_eq!(names(&l.rows), ["Ana", "b", "a", "Bea · Desconectada"]);
         assert_eq!(l.rows[2].key, Key::Within(1, r"c:\a.exe".into()));
-        assert_eq!((l.rows[0].load.cpu, l.rows[2].load.cpu), (7.0, 3.0));
+        assert_eq!((l.rows[0].load.cpu, l.rows[2].load.cpu), (Some(7.0), Some(3.0)));
         assert_eq!(l.rows.iter().map(|r| r.depth).collect::<Vec<_>>(), [0, 1, 1, 0]);
         assert_eq!(l.rows[0].ids.len(), 3);
         assert_eq!((l.totals[0].as_str(), l.titles.len()), ("58,0 %", 0));
@@ -736,7 +770,7 @@ mod tests {
         let asleep = Process { asleep: true, ..named_file(7, 1, 0, "calma.exe") };
         let now = reading(0, [named_file(30, 1, 0, "spotify.exe"), asleep, p(9, 1)]);
         let hung = Win { hung: true, ..win(9) };
-        let loads = HashMap::from([(id(30, 1), Load { cpu: 12.0, memory: 200 << 20, io: 5 })]);
+        let loads = HashMap::from([(id(30, 1), Load { cpu: Some(12.0), memory: 200 << 20, io: Some(5) })]);
         let v = View { sort: Sort::Pid, up: true, spanish: true, ..View::default() };
         let l = details(&now, &loads, &[win(30), hung], &plain, &owner, &v);
         assert_eq!(names(&l.rows), ["calma.exe", "p9.exe", "spotify.exe"]);

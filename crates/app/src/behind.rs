@@ -82,6 +82,36 @@ pub struct Scene {
     pub windows: Vec<(isize, Rect)>,
 }
 
+/// Las dos maneras de enseñar lo que hay detrás de un vidrio.
+#[derive(Clone)]
+pub struct Sides {
+    /// Con las imágenes vivas de las ventanas. Si algo cambia ahí, el compositor las dibuja todas otra vez.
+    pub clear: ContainerVisual,
+    /// Con el desenfoque de Windows, que parte de lo que ya está en la pantalla: cuesta poco, y lo mismo haya las
+    /// ventanas que haya.
+    pub calm: ContainerVisual,
+}
+
+/// Un vidrio que se ve.
+struct Pane {
+    window: isize,
+    /// Hasta dónde puede llegar a enseñar, y hasta dónde se ha mirado: algo más, para que pueda moverse un poco.
+    shows: Rect,
+    area: Rect,
+    sides: Sides,
+    /// Algo se mueve por ahí con el ratón y enseña el desenfoque de Windows. Las imágenes vivas habría que
+    /// dibujarlas en cada cuadro: con varios programas abiertos, la ventana iba a diez por segundo.
+    is_calm: bool,
+}
+
+impl Pane {
+    fn show(&mut self, calm: bool) -> Result<()> {
+        self.is_calm = calm;
+        self.sides.calm.SetIsVisible(calm)?;
+        self.sides.clear.SetIsVisible(!calm)
+    }
+}
+
 /// La imagen viva de una ventana.
 struct Shot {
     of: Sight,
@@ -129,11 +159,14 @@ pub struct View {
     pub all: ContainerVisual,
     /// De la de más arriba a la de más abajo. Solo las hay mientras se ve algún vidrio.
     shots: RefCell<Vec<Shot>>,
-    /// Los vidrios que se ven y hasta dónde pueden llegar a enseñar.
-    panes: RefCell<Vec<(isize, Rect)>>,
+    panes: RefCell<Vec<Pane>>,
     /// Alguna ventana no tiene imagen solo porque la tapa otra.
     covered: Cell<bool>,
     scene: RefCell<Option<Scene>>,
+    /// La ventana que se está moviendo con el ratón.
+    dragged: Cell<isize>,
+    /// Cuántas veces se le ha preguntado a Windows qué hay.
+    pub asked: Cell<u64>,
 }
 
 impl View {
@@ -158,6 +191,8 @@ impl View {
                 panes: RefCell::default(),
                 covered: Cell::new(false),
                 scene: RefCell::default(),
+                dragged: Cell::new(0),
+                asked: Cell::new(0),
             };
             Ok((compositor, view))
         }
@@ -177,20 +212,29 @@ impl View {
     }
 
     /// Un vidrio puede enseñar esa parte de la pantalla, o ha dejado de verse.
-    pub fn watch(&self, pane: HWND, area: Option<Rect>) -> Result<()> {
-        let mut panes = self.panes.borrow_mut();
-        let known = panes.iter().position(|(p, _)| *p == win::id(pane));
-        match (known, area) {
-            (Some(i), Some(area)) if panes[i].1.covers(&area) => return Ok(()),
-            (Some(i), Some(area)) => panes[i].1 = area.grow(ROOM),
-            (None, Some(area)) => panes.push((win::id(pane), area.grow(ROOM))),
-            (Some(i), None) => drop(panes.swap_remove(i)),
+    pub fn watch(&self, pane: HWND, shows: Option<Rect>, sides: &Sides) -> Result<()> {
+        let (window, mut panes) = (win::id(pane), self.panes.borrow_mut());
+        let known = panes.iter().position(|p| p.window == window);
+        match (known, shows) {
+            (Some(i), Some(shows)) => {
+                let p = &mut panes[i];
+                p.shows = shows;
+                // Lo que haya se mira cuando pare.
+                if p.is_calm || p.area.covers(&shows) {
+                    return Ok(());
+                }
+                p.area = shows.grow(ROOM);
+            }
+            (None, Some(shows)) => {
+                panes.push(Pane { window, shows, area: shows.grow(ROOM), sides: sides.clone(), is_calm: false });
+            }
+            (Some(i), None) => panes.swap_remove(i).show(false)?,
             (None, None) => return Ok(()),
         }
         let nobody = panes.is_empty();
         drop(panes);
         if !nobody {
-            return self.refresh();
+            return self.refresh().map(|_| ());
         }
         // Que Windows no tenga que hacer ninguna imagen, menos aún en un juego.
         win::set_visible(self.owner, false);
@@ -199,12 +243,18 @@ impl View {
         self.commit()
     }
 
-    /// Pone al día qué ventanas hay detrás de los vidrios y dónde. Falla si el compositor de
-    /// Windows se ha reiniciado, que olvida las imágenes: hay que hacer otro vidrio.
-    pub fn refresh(&self) -> Result<()> {
+    /// Pone al día qué ventanas hay detrás de los vidrios y dónde. Devuelve si algo ha cambiado. Falla si
+    /// el compositor de Windows se ha reiniciado, que olvida las imágenes: hay que hacer otro vidrio.
+    pub fn refresh(&self) -> Result<bool> {
         if !self.is_seen() {
-            return Ok(());
+            return Ok(false);
         }
+        // Por si no se ha sabido que la soltaron.
+        let dragged = self.dragged.get();
+        if dragged != 0 && !win::is_held(win::hwnd(dragged)) {
+            self.drag(None)?;
+        }
+        self.asked.set(self.asked.get() + 1);
         let mut old = self.shots.take();
         if let Some(s) = old.last()
             && unsafe { IsWindow(Some(win::hwnd(s.of.window))) }.as_bool()
@@ -235,19 +285,62 @@ impl View {
         }
         self.shots.replace(shots);
         // Las que sobran se sueltan al volver, cuando ya no se ven.
-        if same { Ok(()) } else { self.commit() }
+        if !same {
+            self.commit()?;
+        }
+        Ok(!same)
     }
 
     /// Se abre o cambia la vista general, o se cierra.
     pub fn stage(&self, scene: Option<Scene>) -> Result<()> {
         self.scene.replace(scene);
-        self.refresh()
+        self.refresh().map(|_| ())
+    }
+
+    /// Se empieza a mover o a estirar una ventana con el ratón, o se suelta. Si es la de un vidrio propio, se dice
+    /// cuál es el vidrio.
+    pub fn drag(&self, window: Option<HWND>) -> Result<()> {
+        self.dragged.set(window.map_or(0, win::id));
+        if let Some(h) = window {
+            return self.touch(h);
+        }
+        if !self.is_calm() {
+            return Ok(());
+        }
+        self.panes.borrow_mut().iter_mut().filter(|p| p.is_calm).for_each(|p| p.area = p.shows.grow(ROOM));
+        // Primero se mira: al aclararse, lo de detrás tiene que estar ya en su sitio.
+        self.refresh()?;
+        self.panes.borrow_mut().iter_mut().filter(|p| p.is_calm).try_for_each(|p| p.show(false))?;
+        self.commit()
+    }
+
+    /// La que se mueve pasa por ahí: los vidrios que toca dejan las imágenes vivas hasta que se suelte.
+    fn touch(&self, h: HWND) -> Result<()> {
+        let at = win::window_rect(h);
+        let is_near = |p: &Pane| p.window == win::id(h) || at.is_some_and(|at| at.overlap(&p.shows).is_some());
+        let mut changed = false;
+        for p in self.panes.borrow_mut().iter_mut().filter(|p| !p.is_calm && is_near(p)) {
+            p.show(true)?;
+            changed = true;
+        }
+        if changed { self.commit() } else { Ok(()) }
+    }
+
+    /// Algún vidrio enseña el desenfoque de Windows.
+    pub fn is_calm(&self) -> bool {
+        self.panes.borrow().iter().any(|p| p.is_calm)
     }
 
     /// Una ventana se ha movido o cambia de tamaño.
     pub fn moved(&self, h: HWND) -> Result<()> {
+        if self.dragged.get() == win::id(h) && self.scene.borrow().is_none() {
+            return self.touch(h);
+        }
         let Some(at) = win::visible_rect(h).filter(|_| self.is_seen()) else { return Ok(()) };
-        if self.scene.borrow().is_some() { self.refresh() } else { self.follow(win::id(h), at) }
+        if self.scene.borrow().is_none() {
+            return self.follow(win::id(h), at);
+        }
+        self.refresh().map(|_| ())
     }
 
     /// La vista general lleva una ventana agarrada con el ratón.
@@ -262,7 +355,7 @@ impl View {
     /// Una ventana se ve ahora en otro sitio. Mientras se arrastra pasa en cada cuadro: si se
     /// puede, solo se mira esa.
     fn follow(&self, window: isize, at: Rect) -> Result<()> {
-        let near = self.panes.borrow().iter().any(|(_, area)| area.overlap(&at).is_some());
+        let near = self.panes.borrow().iter().any(|p| p.area.overlap(&at).is_some());
         let mut shots = self.shots.borrow_mut();
         match shots.iter_mut().find(|s| s.of.window == window) {
             Some(s) if s.of.at == at => return Ok(()),
@@ -276,28 +369,27 @@ impl View {
             _ => {}
         }
         drop(shots);
-        self.refresh()
+        self.refresh().map(|_| ())
     }
 
     /// Las ventanas que se ven a través de algún vidrio, de la de más arriba a la de más abajo.
     fn sights(&self) -> Vec<Sight> {
         let (me, desktop) = (std::process::id(), unsafe { GetShellWindow() });
-        // Ninguna de las propias: los vidrios se verían a sí mismos. Ni, desde un programa
-        // aparte, los vidrios de Tessera: si uno viera al otro, se redibujarían los dos sin parar.
-        let apart = unsafe { FindWindowW(crate::app::CLASS_MAIN, None) }.is_ok_and(|h| win::pid(h) != me);
-        let own = |h| win::pid(h) == me || (apart && win::class(h) == "TesseraGlass");
+        // Ninguna de las propias: los vidrios se verían a sí mismos. Ni los de otro programa de Tessera: cada uno
+        // haría dibujar otra vez todos los que tiene debajo, y si dos se vieran entre sí, sin parar.
+        let own = |h| win::pid(h) == me || win::class(h) == "TesseraGlass";
         let (panes, scene) = (self.panes.borrow(), self.scene.borrow());
         let (mut through, mut out) = (Through::default(), vec![]);
         let mut hidden = None;
         for h in win::top_level() {
-            if let Some((_, area)) = panes.iter().find(|(p, _)| *p == win::id(h)) {
-                through.pane(*area);
+            if let Some(p) = panes.iter().find(|p| p.window == win::id(h)) {
+                through.pane(p.area);
+            } else if !unsafe { IsWindowVisible(h) }.as_bool() {
+                // Hay cientos, y esto se mira a cada rato: ni una pregunta más.
             } else if let Some(s) = scene.as_ref().filter(|s| s.stage == win::id(h)) {
-                if unsafe { IsWindowVisible(h) }.as_bool() {
-                    let shown = s.windows.iter().filter(|(_, at)| through.window(*at, Some(*at)));
-                    out.extend(shown.map(|&(window, at)| Sight { window, at, alpha: 255 }));
-                    hidden = Some(s.area);
-                }
+                let shown = s.windows.iter().filter(|(_, at)| through.window(*at, Some(*at)));
+                out.extend(shown.map(|&(window, at)| Sight { window, at, alpha: 255 }));
+                hidden = Some(s.area);
             } else if h != desktop
                 && !own(h)
                 && let Some((w, solid)) = sight(h)

@@ -102,6 +102,25 @@ fn ventana() {
         let through = pixel(at.0, at.1);
         force_effects();
         until("vidrio otra vez", || looks(at, through));
+
+        // Con todo quieto se mira cada vez menos qué ventanas hay detrás. Si cambia la de delante, al momento.
+        let glances = || t.view()["glances"].as_u64().unwrap();
+        wait(8000);
+        let was = glances();
+        wait(9000);
+        let (calm, was) = (glances() - was, glances());
+        let other = open("otra", Shape { color: 0x20E020, ..NORMAL });
+        until_ms(500, "se mira al momento", || glances() > was);
+        close(other);
+        println!("quieta, mira {calm} veces en 9 segundos");
+        assert!(calm <= 3, "{calm} veces");
+        // Y la que se va ella sola deja de verse.
+        win::to_front(hwnd(t.hwnd));
+        wait(8000);
+        let at = (r.right() - 12, r.bottom() - 6);
+        let through = pixel(at.0, at.1);
+        close(red);
+        until("ya no está detrás", || !looks(at, through));
     }
     close(light);
     close(red);

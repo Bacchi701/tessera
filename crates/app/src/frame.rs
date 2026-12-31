@@ -6,7 +6,7 @@
 
 use crate::board::{self, Board};
 use crate::glass::Style;
-use crate::glazier::{Glazier, NoGlass};
+use crate::glazier::{Glance, Glazier, NoGlass};
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, wheel_lines, wide};
 use crate::{animator, log, paths, sample};
@@ -58,6 +58,11 @@ const T_BEHIND: usize = 1;
 const T_PROGRAM: usize = 2;
 /// El tablero se perdió con el compositor de Windows, y hay que volver a hacerlo.
 const T_BOARD: usize = 3;
+/// Cada cuánto se mira qué ventanas hay detrás del vidrio, en milisegundos. Windows avisa de la que pasa
+/// delante y de la que se arrastra, pero no de la que se abre por detrás o se cierra ella sola. Mientras
+/// todo siga igual, cada vez menos.
+const SOON: u32 = 1000;
+const LATE: u32 = 4000;
 /// Reloj de los submenús.
 const T_MENU: usize = 4;
 /// Lo que se espera con el ratón parado para abrir o cerrar un submenú: da tiempo a llegar
@@ -280,6 +285,8 @@ pub struct Window {
     others: Vec<Hook>,
     /// Los pasos de la que se arrastra.
     dragged: Option<Hook>,
+    /// Cada cuánto se mira ahora qué hay detrás. Cero, nunca.
+    every: u32,
     /// Cuándo se guardó la configuración que se está usando.
     stamp: Option<SystemTime>,
     scroll: Track,
@@ -316,6 +323,8 @@ pub struct Window {
     /// Último sitio sin maximizar.
     normal: Rect,
     paints: u64,
+    /// Las veces que se ha mirado qué hay detrás del vidrio.
+    glances: u64,
 }
 
 impl Window {
@@ -849,7 +858,6 @@ impl Window {
     /// Mientras se ve el vidrio se entera de qué ventanas pasan por detrás; y si Windows no puede
     /// ponerlo, por si es solo un momento, se le pide otra vez.
     fn watch_behind(&mut self) {
-        let h = Some(self.surface.hwnd);
         let on = self.glazier.glass.is_some() && self.seen;
         if !on {
             (self.others, self.dragged) = (vec![], None);
@@ -860,13 +868,17 @@ impl Window {
             ];
             self.others = of.map(|(first, last)| Hook::new(first, last, None)).into();
         }
-        unsafe {
-            if on || self.is_missing() {
-                SetTimer(h, T_BEHIND, 1000, None);
-            } else {
-                let _ = KillTimer(h, T_BEHIND);
-            }
+        if on || self.is_missing() {
+            self.look_every(SOON);
+        } else {
+            self.every = 0;
+            let _ = unsafe { KillTimer(Some(self.surface.hwnd), T_BEHIND) };
         }
+    }
+
+    fn look_every(&mut self, ms: u32) {
+        self.every = ms;
+        unsafe { SetTimer(Some(self.surface.hwnd), T_BEHIND, ms, None) };
     }
 
     /// Falta el vidrio que se pidió, y puede volver en cualquier momento.
@@ -876,20 +888,32 @@ impl Window {
 
     fn on_other(&mut self, event: u32, h: HWND) {
         match event {
-            EVENT_SYSTEM_MOVESIZESTART => {
-                self.dragged = Some(Hook::new(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, Some(h)));
+            EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND => {
+                let of = (event == EVENT_SYSTEM_MOVESIZESTART).then_some(h);
+                let hook = |h| Hook::new(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, Some(h));
+                self.dragged = of.map(hook);
+                // Si falla, se ve al mirar.
+                let _ = self.glazier.glass.as_ref().map(|g| g.drag(of));
             }
-            EVENT_SYSTEM_MOVESIZEEND => self.dragged = None,
             EVENT_OBJECT_LOCATIONCHANGE if self.glazier.glass.as_ref().is_none_or(|g| g.moved(h).is_ok()) => return,
             _ => {}
         }
-        self.look_behind();
+        self.look_behind(true);
     }
 
-    /// Cuáles son las ventanas de detrás y en qué orden están.
-    fn look_behind(&mut self) {
-        if (self.seen && self.glazier.look().is_err()) || self.is_missing() {
-            self.glaze();
+    /// Cuáles son las ventanas de detrás y en qué orden están. Lo que acaba de cambiar puede no haber
+    /// acabado: entonces se vuelve a mirar pronto.
+    fn look_behind(&mut self, stirs: bool) {
+        self.glances += 1;
+        let seen = if self.seen { self.glazier.look() } else { Ok(Glance::default()) };
+        match seen {
+            Ok(g) if !self.is_missing() => {
+                let next = if stirs || g.changed || g.soon { SOON } else { (self.every * 2).min(LATE) };
+                if self.every != 0 && next != self.every {
+                    self.look_every(next);
+                }
+            }
+            _ => self.glaze(),
         }
     }
 
@@ -927,7 +951,12 @@ impl Window {
         let now = self.now();
         let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
         match msg {
-            WM_WINDOWPOSCHANGED | WM_SHOWWINDOW | WM_SIZE | WM_EXITSIZEMOVE => self.settle(p),
+            WM_WINDOWPOSCHANGED | WM_SHOWWINDOW | WM_SIZE => self.settle(p),
+            WM_ENTERSIZEMOVE => self.surface.drag(true),
+            WM_EXITSIZEMOVE => {
+                self.settle(p);
+                self.surface.drag(false);
+            }
             WM_DPICHANGED => {
                 self.surface.scale = (wp & 0xFFFF) as f32 / 96.0;
                 set_min(&self.options, self.surface.scale);
@@ -958,9 +987,9 @@ impl Window {
                     self.release(p);
                 }
                 p.on(Input::Front(on), self);
-                self.look_behind();
+                self.look_behind(true);
             }
-            WM_TIMER if wp == T_BEHIND => self.look_behind(),
+            WM_TIMER if wp == T_BEHIND => self.look_behind(false),
             WM_TIMER if wp == T_PROGRAM => {
                 let _ = unsafe { KillTimer(Some(self.surface.hwnd), T_PROGRAM) };
                 p.on(Input::Woken, self);
@@ -1046,7 +1075,7 @@ impl Window {
                 let (turns, at) = ((wp >> 16) as i16 as f32 / WHEEL_DELTA as f32, self.surface.rect);
                 p.on(Input::Sideways { turns, at: (x - at.x, y - at.y) }, self);
             }
-            WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+            WM_MBUTTONDOWN => {
                 let had = !self.menu.is_empty();
                 self.close_menu();
                 self.middle = self.at((x, y)).filter(|_| !had).cloned();
@@ -1124,6 +1153,9 @@ impl Window {
                 v["window"] = (self.surface.hwnd.0 as isize).into();
                 v["glass"] = self.glazier.glass.as_ref().map(|g| format!("{:?}", g.style.kind)).into();
                 v["paints"] = self.paints.into();
+                v["glances"] = self.glances.into();
+                let (calm, asked) = self.glazier.glass.as_ref().map(|g| g.state()).unwrap_or_default();
+                (v["calm"], v["asked"]) = (calm.into(), asked.into());
                 // Los elementos de todos los niveles, seguidos.
                 let mut items = vec![];
                 for (level, l) in self.menu.iter().enumerate() {
@@ -1374,7 +1406,15 @@ impl Hook {
     fn new(first: u32, last: u32, of: Option<HWND>) -> Self {
         unsafe extern "system" fn on_event(_: HWINEVENTHOOK, e: u32, h: HWND, object: i32, child: i32, _: u32, _: u32) {
             if object == OBJID_WINDOW.0 && child == 0 && !h.is_invalid() {
-                QUEUE.with(|q| q.borrow_mut().push_back((0, WM_OTHER, e as usize, win::id(h))));
+                let is_move = |e: &Event| (e.1, e.2) == (WM_OTHER, EVENT_OBJECT_LOCATIONCHANGE as usize);
+                let e = (0, WM_OTHER, e as usize, win::id(h));
+                QUEUE.with(|q| {
+                    let mut q = q.borrow_mut();
+                    // Dónde está se mira al atenderlo: con el que ya espera basta.
+                    if !is_move(&e) || !q.iter().rev().take_while(|o| is_move(o)).any(|o| *o == e) {
+                        q.push_back(e);
+                    }
+                });
             }
         }
         let (mut pid, how) = (0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -1420,6 +1460,17 @@ fn follow_caret(h: HWND) {
             let _ = ImmSetCompositionWindow(ime, &form);
         }
         let _ = ImmReleaseContext(h, ime);
+    }
+}
+
+/// Al pulsar un botón dos veces seguidas, Windows le da otro nombre a la segunda. Con el izquierdo importa. Con
+/// los demás es una más, y llamándola como a la primera no se queda sin atender.
+fn plain(msg: u32) -> u32 {
+    match msg {
+        WM_RBUTTONDBLCLK => WM_RBUTTONDOWN,
+        WM_MBUTTONDBLCLK => WM_MBUTTONDOWN,
+        WM_XBUTTONDBLCLK => WM_XBUTTONDOWN,
+        _ => msg,
     }
 }
 
@@ -1494,6 +1545,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         // Cuando se atienda, Ctrl o Mayús pueden estar ya sueltas: se apunta cómo están ahora.
         let extra = if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) { Mods::held().pack() } else { lp.0 };
+        let msg = plain(msg);
         QUEUE.with(|q| {
             let mut q = q.borrow_mut();
             if win::presses(msg) {
@@ -1599,9 +1651,8 @@ fn place(o: &Options, kept: Option<&Memory>) -> Option<(Rect, f32)> {
     {
         return Some((m.rect, s.scale));
     }
-    let mut p = POINT::default();
-    let _ = unsafe { GetCursorPos(&mut p) };
-    let s = screens.iter().find(|s| s.full.contains(p.x, p.y)).or(screens.iter().find(|s| s.primary))?;
+    let (x, y) = win::pointer();
+    let s = screens.iter().find(|s| s.full.contains(x, y)).or(screens.iter().find(|s| s.primary))?;
     let px = |v: f32, most: i32| ((v * s.scale).round() as i32).min(most - most / 10);
     let (w, h) = (px(o.size.0, s.work.w), px(o.size.1, s.work.h));
     let (x, y) = s.work.center();
@@ -1691,6 +1742,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             title: title.into(),
             others: vec![],
             dragged: None,
+            every: 0,
             options: o,
             surface,
             renderer,
@@ -1718,6 +1770,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             started: Instant::now(),
             normal: at,
             paints: 0,
+            glances: 0,
         };
         window.theme();
         let (own, zoomed) = kept.map_or((Value::Null, false), |m| (m.own, m.zoomed));

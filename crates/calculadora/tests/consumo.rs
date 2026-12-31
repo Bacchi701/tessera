@@ -160,8 +160,8 @@ fn cumple_las_metas() {
         assert!(swaying.own < there.own && swaying.ram < there.ram, "{swaying:?} {there:?}");
         assert!(best < fastest, "{best} ms frente a {fastest} ms");
     }
-    assert!(still.own <= 0.05 && still.ram <= 6.0, "{still:?}");
-    assert!(drawn.own <= 0.05 && drawn.ram <= 6.0, "{drawn:?}");
-    assert!(hidden.own <= 0.05 && hidden.ram <= 6.0, "{hidden:?}");
+    assert!(still.own <= 0.03 && still.ram <= 6.0, "{still:?}");
+    assert!(drawn.own <= 0.03 && drawn.ram <= 6.0, "{drawn:?}");
+    assert!(hidden.own <= 0.03 && hidden.ram <= 6.0, "{hidden:?}");
     assert!(best < 1000, "{best} ms");
 }

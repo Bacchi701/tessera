@@ -78,8 +78,8 @@ fn deja_ver_lo_de_detras() {
     let full = win::screens()[0].full;
     place(full.right() - 260);
     paint(below, 0xF4F4F4, false);
-    let status = t.button("Panel(Controls)").unwrap();
-    let date = Rect::new(status.x + status.w / 4, status.y + 6, status.w * 2 / 5, status.h - 12);
+    let clock = t.button("Panel(Notices)").unwrap();
+    let date = Rect::new(clock.x + 4, clock.y + 6, clock.w * 3 / 5, clock.h - 12);
     until("claro hasta el canto", || pixel(date.x, full.bottom() - 12) & 255 > 90);
     let seen = contrast(date);
     println!("la fecha resalta {seen} sobre fondo claro");
@@ -122,19 +122,33 @@ fn deja_ver_lo_de_detras() {
     until("delante", || front() == a);
     let state = || t.ask("query state");
     let panel = || state()["panel"].as_i64().map(|p| p as isize);
+    // Se deslizan al abrirse y al cerrarse. Decirle al vidrio qué tiene detrás en cada cuadro, y no solo al
+    // ponerlo, obligaría a Windows a volver a dibujarlo entero cada vez.
+    let aims = || stats()["glass_aims"].as_u64().unwrap();
     for (name, color) in [("claro", 0xF4F4F4), ("oscuro", 0x281E1A)] {
         paint(a, color, true);
         t.ask("toggle controls");
         until("panel", || panel().is_some());
         wait(900);
         capture(&format!("v-panel-{name}"));
+        let before = aims();
         t.ask("toggle controls");
         until("sin panel", || panel().is_none());
+        assert_eq!(aims() - before, 0, "al cerrarse el panel");
         until("el teclado vuelve del panel", || front() == a);
+        t.ask("toggle notices");
+        until("avisos", || panel().is_some());
+        wait(900);
+        capture(&format!("v-avisos-{name}"));
+        t.ask("toggle notices");
+        until("sin avisos", || panel().is_none());
+        until("el teclado vuelve de los avisos", || front() == a);
+        let before = aims();
         right_click(at.0, at.1);
         until("menú", || t.item("Personalizar").is_some());
         wait(500);
         capture(&format!("v-menu-{name}"));
+        assert_eq!(aims() - before, 1, "al abrirse un menú");
         for item in ["Personalizar", "Administrador"] {
             let r = rect(&t.item(item).unwrap()["rect"]);
             let seen = contrast(r);
@@ -144,6 +158,7 @@ fn deja_ver_lo_de_detras() {
         tap(VK_ESCAPE);
         until("sin menú", || t.item("Personalizar").is_none());
         until("el teclado vuelve del menú", || front() == a);
+        assert_eq!(aims() - before, 1, "al cerrarse un menú");
     }
 
     // En la vista general se ve a través de la tira y de los menús lo que hay en ella, y no las

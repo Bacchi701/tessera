@@ -50,6 +50,7 @@ fn about(c: &Command, spanish: bool) -> Option<(usize, String)> {
         Command::Panel(Panel::Launcher) => (TESSERA, tr("Inicio y búsqueda", "Start and search")),
         Command::Overview => (TESSERA, tr("Todas las ventanas a la vista", "See every window")),
         Command::Panel(Panel::Controls) => (TESSERA, tr("Centro de control", "Control center")),
+        Command::Panel(Panel::Notices) => (TESSERA, tr("Notificaciones y calendario", "Notifications and calendar")),
         Command::Panel(Panel::Tray) => (TESSERA, tr("Iconos ocultos", "Hidden icons")),
         Command::QuickMenu => (TESSERA, tr("Herramientas de Windows", "Windows tools")),
         Command::Panel(Panel::Keys) => (TESSERA, tr("Esta hoja", "This sheet")),
@@ -97,7 +98,9 @@ fn about(c: &Command, spanish: bool) -> Option<(usize, String)> {
         Command::Send(_) => (SPACES, tr("Llevar la ventana a otro", "Send the window to another")),
         Command::FocusMonitor(_) => (SPACES, tr("Ir a otra pantalla", "Go to another screen")),
         Command::SendMonitor(_) => (SPACES, tr("Llevar la ventana a otra pantalla", "Send to another screen")),
-        Command::Pick(_) | Command::Fold(_) | Command::VolumeSlider | Command::Scrollbar => return None,
+        Command::Pick(_) | Command::Fold(_) | Command::Scrollbar | Command::Dial(_) => {
+            return None;
+        }
     })
 }
 

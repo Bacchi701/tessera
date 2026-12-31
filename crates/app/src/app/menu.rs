@@ -4,19 +4,21 @@
 
 use super::bars::{PATIENCE, What};
 use super::panel::View;
-use super::{App, NoGlass, T_MENU};
+use super::{App, NoGlass, T_MENU, moved_to};
 use crate::programs::How;
 use crate::surface::{self, Renderer, Surface};
 use crate::win::{self, Screen, id};
 use crate::{autostart, clipboard, helper, input, openers, paths, programs, replace, tweaks};
 use tessera_core::bridge::State;
 use tessera_core::catalog::Group;
+use tessera_core::center::{Ask, Dial, Do, Tile};
 use tessera_core::command::{Command, Panel, Power, WORKSPACES};
 use tessera_core::config::{Edge, GlassStyle, Settings};
 use tessera_core::edit::{self, Place};
 use tessera_core::geom::Rect;
 use tessera_core::layout::Layout;
 use tessera_core::menu::{self, Does, Item};
+use tessera_core::notices::Note;
 use tessera_core::ui::Color;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -66,6 +68,8 @@ pub(super) enum Act {
     Helper(&'static str),
     /// Pone o quita el reemplazo de las herramientas de Windows.
     Tools(bool),
+    /// Algo del centro de control o de los avisos.
+    Dial(Do),
     /// Salir sin dejar nada en Windows.
     Leave,
 }
@@ -85,7 +89,12 @@ impl Act {
     fn stays(&self) -> bool {
         match self {
             Act::Set(_) | Act::Accent(_) | Act::Layout(..) | Act::Autostart(_) | Act::SeeThrough => true,
-            Act::Run(c) => matches!(c, Command::DarkMode | Command::TogglePause | Command::Mute),
+            Act::Run(c) | Act::Dial(Do::Run(c)) => {
+                matches!(c, Command::DarkMode | Command::TogglePause | Command::Mute)
+            }
+            // Cambiar de pantallas puede llevarse por delante la del menú.
+            Act::Dial(Do::Ask(a)) => !matches!(a, Ask::Project(_)),
+            Act::Dial(Do::Tiles(_)) => true,
             _ => false,
         }
     }
@@ -111,14 +120,16 @@ pub(super) enum About {
     Installed(String),
     /// Un archivo o una carpeta del inicio.
     File(String),
-    /// Una parte del centro de control.
-    Dial(Command),
+    /// Algo del centro de control o de los avisos.
+    Dial(Dial),
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum At {
     /// Centrado junto a algo de la barra.
     Bar(Rect),
+    /// Debajo de algo de un panel, o encima si no cabe.
+    Near(Rect),
     Point(i32, i32),
 }
 
@@ -144,6 +155,8 @@ pub(super) struct Menu {
     back: isize,
     /// El último en el que estuvo el puntero.
     over: usize,
+    /// Dónde está el puntero.
+    pointer: (i32, i32),
 }
 
 impl Menu {
@@ -167,7 +180,7 @@ const AUTOHIDE: Place = Place { section: "bar", nth: 0, key: "autohide" };
 const BAR_SCALE: Place = Place { section: "bar", nth: 0, key: "scale" };
 const COLORS: Place = Place { section: "theme", nth: 0, key: "colors" };
 
-fn one(section: &'static str, key: &'static str) -> Place {
+pub(super) fn one(section: &'static str, key: &'static str) -> Place {
     Place { section, nth: 0, key }
 }
 
@@ -218,7 +231,7 @@ impl App {
             About::Tessera => self.about_tessera(true),
             About::Installed(id) => self.about_installed(id),
             About::File(path) => self.about_file(path),
-            About::Dial(c) => self.about_dial(c),
+            About::Dial(d) => self.about_dial(*d),
         })
     }
 
@@ -786,23 +799,14 @@ impl App {
         ]
     }
 
-    fn about_dial(&self, c: &Command) -> Items {
-        let tr = self.tr();
-        match c {
-            Command::Mute | Command::VolumeSlider => self.sound(),
-            Command::TogglePause => self.tiling(),
-            Command::DarkMode => vec![
-                open("dark", tr("Colores", "Colors"), "ms-settings:colors"),
-                open("moon", tr("Luz nocturna", "Night light"), "ms-settings:nightlight"),
-                open("brush", tr("Temas", "Themes"), "ms-settings:themes"),
-            ],
-            Command::Open(_) => vec![
-                open("network", tr("Red e internet", "Network and internet"), "ms-settings:network-status"),
-                open("wifi", "Wi-Fi", "ms-settings:network-wifi"),
-                open("lock", "VPN", "ms-settings:network-vpn"),
-            ],
-            Command::PeekTaskbar => self.about_icons(),
-            _ => self.about_status(),
+    fn about_dial(&self, d: Dial) -> Items {
+        let Some(View::Dials(open)) = self.panel.as_ref().map(|p| &p.view) else { return vec![] };
+        let own = menu::map(open.menu(d, self.now()), &mut Act::Dial);
+        match d {
+            // Cómo se colocan las ventanas es cosa de aquí.
+            Dial::Tile(Tile::Tiling) => self.tiling().into_iter().chain(own).collect(),
+            Dial::More(Tile::Tiling) => self.tiling(),
+            _ => own,
         }
     }
 
@@ -885,12 +889,13 @@ impl App {
             Act::Autostart(on) => self.report(autostart::set(on)),
             Act::Helper(what) => self.change_helper(what),
             Act::Tools(on) => self.change_tools(on),
+            Act::Dial(d) => self.choose_dial(d),
             Act::Leave => (self.quit, self.traceless) = (true, true),
         }
     }
 
     /// Cambia el archivo de configuración, solo si el resultado vale, y lo aplica.
-    fn configure(&mut self, change: impl FnOnce(&str) -> Option<String>) {
+    pub(super) fn configure(&mut self, change: impl FnOnce(&str) -> Option<String>) {
         let file = paths::config();
         let done = paths::read_config(&file).and_then(|text| {
             let new = change(&text).ok_or("no se encontró dónde cambiarlo en la configuración")?;
@@ -921,7 +926,7 @@ impl App {
             },
             Some(Command::Workspace(n)) => About::Space(n),
             Some(Command::Panel(Panel::Launcher)) => About::Windows,
-            Some(Command::Panel(Panel::Controls)) => About::Status,
+            Some(Command::Panel(Panel::Controls | Panel::Notices)) => About::Status,
             Some(Command::Panel(Panel::Tray)) => About::Icons,
             _ => About::Bar,
         };
@@ -943,6 +948,37 @@ impl App {
         self.open_menu(About::Windows, At::Bar(button.unwrap_or(corner)));
     }
 
+    /// El de algo de un panel, junto a ello.
+    pub(super) fn dial_menu(&mut self, d: Dial, keyboard: bool) {
+        let Some(p) = self.panel.as_ref().filter(|p| !p.closing) else { return };
+        // El de la flecha de un botón va con el botón entero.
+        let of = if let Dial::More(t) = d { Dial::Tile(t) } else { d };
+        let near = p.surface.place_of(&Command::Dial(of)).unwrap_or(p.surface.rect);
+        self.open_menu(About::Dial(d), At::Near(near));
+        if keyboard && self.menu_on().is_some() && self.menu_dial() == Some(d) {
+            let items = self.menu.as_ref().and_then(|m| m.levels.first()).map(|l| &l.items);
+            self.select(0, items.and_then(|i| menu::step(i, None, 1)));
+        }
+    }
+
+    /// De qué parte de un panel es el menú que hay, aunque se esté yendo.
+    pub(super) fn menu_dial(&self) -> Option<Dial> {
+        self.menu.as_ref().and_then(|m| if let About::Dial(d) = m.about { Some(d) } else { None })
+    }
+
+    /// Lo que enseña un panel ha cambiado, y eso es ahora aquello de lo que era el menú. Si ya no está, se
+    /// cierra.
+    pub(super) fn follow_menu(&mut self, to: Option<Dial>) {
+        let Some(to) = to else { return self.close_menu(true) };
+        let items = self.items(&About::Dial(to));
+        let Some(m) = self.menu.as_mut().filter(|m| m.closing.is_none()) else { return };
+        m.about = About::Dial(to);
+        // Lo que se está mirando no cambia de sitio.
+        if m.levels.first().is_some_and(|l| menu::alike(&l.items, &items)) {
+            self.refresh_menu();
+        }
+    }
+
     pub(super) fn open_menu(&mut self, about: About, at: At) {
         if matches!(about, About::Status | About::Dial(_)) {
             self.refresh_volume();
@@ -954,7 +990,7 @@ impl App {
         self.drop_preview();
         self.recheck_foreground();
         let (px, py) = match at {
-            At::Bar(r) => r.center(),
+            At::Bar(r) | At::Near(r) => r.center(),
             At::Point(x, y) => (x, y),
         };
         let near = self.screens.iter().find(|s| s.full.contains(px, py)).or(self.screens.first());
@@ -971,13 +1007,18 @@ impl App {
         };
         let hwnd = id(surface.hwnd);
         let area = self.menu_area(&screen);
-        self.menu = Some(Menu { about, renderer, levels: vec![], closing: None, back, over: 0 });
+        let pointer = win::pointer();
+        self.menu = Some(Menu { about, renderer, levels: vec![], closing: None, back, over: 0, pointer });
         self.push_level(surface, items, 0, |(w, h)| match at {
             At::Bar(r) => {
                 let x = (r.x + (r.w - w) / 2).min(area.right() - w).max(area.x);
                 let below = py < area.y + area.h / 2;
                 let y = if below { area.y } else { area.bottom() - h };
                 (Rect::new(x, y, w, h), if below { -TRAVEL } else { TRAVEL })
+            }
+            At::Near(r) => {
+                let (rect, above) = menu::beside(r, (w, h), area, (4.0 * screen.scale).round() as i32);
+                (rect, if above { TRAVEL } else { -TRAVEL })
             }
             At::Point(x, y) => {
                 let x = if x + w > area.right() { x - w } else { x };
@@ -1180,6 +1221,7 @@ impl App {
         };
         if act.stays() {
             self.act(act);
+            self.refresh_own();
             return self.refresh_menu();
         }
         // Lo que se abre o se trae delante ya se lleva el teclado.
@@ -1193,8 +1235,14 @@ impl App {
     }
 
     pub(super) fn on_menu(&mut self, h: HWND, msg: u32, wp: usize, lp: isize) {
-        let Some(m) = self.menu.as_ref().filter(|m| m.closing.is_none()) else { return };
+        let Some(m) = self.menu.as_mut().filter(|m| m.closing.is_none()) else { return };
         let Some(level) = m.level(h) else { return };
+        // Un puntero quieto no elige nada, aunque le salga algo debajo.
+        let to = moved_to(wp);
+        if msg == WM_MOUSEMOVE && std::mem::replace(&mut m.pointer, to) == to {
+            return;
+        }
+        let Some(m) = &self.menu else { return };
         let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
         let under = match m.levels[level].surface.hit(x, y).map(|h| &h.command) {
             Some(Command::Pick(n)) => Some(*n),
@@ -1310,7 +1358,17 @@ impl App {
         let at = At::Point(p.surface.rect.x + x, p.surface.rect.y + y);
         match (&p.view, on) {
             (View::Launcher(_), Some(Command::Pick(n))) => self.home_menu(n, Some(at)),
-            (View::Controls(_), on) => self.open_menu(About::Dial(on.unwrap_or(Command::Reload)), at),
+            (View::Dials(d), on) => {
+                let on = if let Some(Command::Dial(d)) = on { Some(About::Dial(d)) } else { None };
+                // Donde no hay nada, o nada más que hacer, el de todo el panel.
+                let own = on.filter(|a| !self.items(a).is_empty());
+                let all = || match d.is(Panel::Controls) {
+                    true => About::Status,
+                    false => About::Dial(Dial::Note(Note::Settings)),
+                };
+                let about = own.unwrap_or_else(all);
+                self.open_menu(about, at);
+            }
             _ => {}
         }
     }

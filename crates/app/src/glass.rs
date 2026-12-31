@@ -6,13 +6,14 @@
 //! Hay dos. El esmerilado usa el desenfoque que Windows ofrece a los programas, muy fuerte y
 //! siempre igual. El líquido parte de la imagen viva de lo que tiene detrás (`behind.rs`), la
 //! dobla en los bordes como una lente y la desenfoca un poco, menos cuanto más cerca del canto;
-//! para eso hacen falta funciones de Windows sin documentar, y si no están se usa el otro.
+//! para eso hacen falta funciones de Windows sin documentar, y si no están se usa el otro. Mientras
+//! se arrastra una ventana, los que ella toca enseñan el desenfoque de Windows, que apenas cuesta.
 //!
 //! La forma de describir los efectos al compositor se aprendió de `smooth-compose`
 //! (github.com/fursonek/smooth, MIT o Apache-2.0). Que esas funciones existen y qué se les
 //! pasa lo contó ADeltaX en un gist público; aquí no hay código suyo.
 
-use crate::behind::{Scene, View};
+use crate::behind::{Scene, Sides, View};
 use crate::{log, win};
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
@@ -166,6 +167,15 @@ impl Style {
         let sharp = effect(CLSID_D2D1AlphaMask, vec![], vec![behind, named(h!("canto"))?]);
         let over = Value::Choice(D2D1_COMPOSITE_MODE_SOURCE_OVER.0 as u32);
         let seen = effect(CLSID_D2D1Composite, vec![over], vec![soft, sharp]);
+        self.lit(seen)
+    }
+
+    /// Con el desenfoque de Windows y la misma luz.
+    fn calm(&self) -> Result<IGraphicsEffect> {
+        self.lit(named(h!("detras"))?)
+    }
+
+    fn lit(&self, seen: IGraphicsEffectSource) -> Result<IGraphicsEffect> {
         let (gain, power, lift) = if self.tone.is_light() { (0.4, 1.0, 0.6) } else { (0.62, 0.65, 0.0) };
         let mut curve = vec![];
         for _ in 0..3 {
@@ -190,6 +200,8 @@ pub struct Glass {
     pub style: Style,
     compositor: Compositor,
     maker: Maker,
+    /// Las veces que se le ha dicho a un vidrio qué tiene detrás.
+    aims: Cell<u64>,
 }
 
 /// De dónde sale lo que se ve a través.
@@ -230,22 +242,45 @@ impl Glass {
             let (compositor, view) = View::new()?;
             // Si no puede ser, mejor saberlo aquí que con un panel ya abierto y sin fondo.
             compositor.CreateEffectFactory(&style.liquid(1.0)?)?;
-            return Ok(Glass { style, compositor, maker: Maker::Liquid(view) });
+            return Ok(Glass { style, compositor, maker: Maker::Liquid(view), aims: Cell::new(0) });
         }
         let controller = CompositorController::new()?;
         let compositor = controller.Compositor()?;
         let brush = compositor.CreateEffectFactory(&style.frosted()?)?.CreateBrush()?;
         brush.SetSourceParameter(h!("detras"), &compositor.CreateHostBackdropBrush()?)?;
-        Ok(Glass { style, compositor, maker: Maker::Frosted { controller, brush: brush.cast()? } })
+        let maker = Maker::Frosted { controller, brush: brush.cast()? };
+        Ok(Glass { style, compositor, maker, aims: Cell::new(0) })
     }
 
     /// Mira otra vez qué ventanas hay detrás y dónde. Falla si Windows ya no da las imágenes:
     /// hay que hacer otro vidrio.
-    pub fn refresh(&self) -> Result<()> {
+    pub fn refresh(&self) -> Result<bool> {
         match &self.maker {
             Maker::Liquid(view) => view.refresh(),
+            Maker::Frosted { .. } => Ok(false),
+        }
+    }
+
+    /// Se empieza a mover o a estirar una ventana de otro programa con el ratón, o se suelta.
+    pub fn drag(&self, window: Option<HWND>) -> Result<()> {
+        match &self.maker {
+            Maker::Liquid(view) => view.drag(window),
             Maker::Frosted { .. } => Ok(()),
         }
+    }
+
+    /// Algún vidrio enseña el desenfoque de Windows mientras se mueve lo que toca, y cuántas veces se le ha
+    /// preguntado a Windows qué ventanas hay detrás.
+    pub fn state(&self) -> (bool, u64) {
+        match &self.maker {
+            Maker::Liquid(view) => (view.is_calm(), view.asked.get()),
+            Maker::Frosted { .. } => (true, 0),
+        }
+    }
+
+    /// Cuántas veces se le ha dicho a un vidrio qué tiene detrás.
+    pub fn aims(&self) -> u64 {
+        self.aims.get()
     }
 
     /// Una ventana se ha movido. Solo importa si estaba, o está ahora, detrás de algún vidrio.
@@ -288,10 +323,10 @@ impl Glass {
     }
 
     fn target(&self, hwnd: HWND) -> Result<CompositionTarget> {
+        win::set_dwm(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 1u32);
         match &self.maker {
             Maker::Liquid(view) => view.target(hwnd),
             Maker::Frosted { .. } => {
-                win::set_dwm(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, 1u32);
                 let interop: ICompositorDesktopInterop = self.compositor.cast()?;
                 unsafe { interop.CreateDesktopWindowTarget(hwnd, true)?.cast() }
             }
@@ -362,11 +397,24 @@ struct Cut {
 }
 
 impl Body {
-    fn cut(&self) -> &Cut {
+    /// Lo que se ve de cada manera.
+    fn cuts(&self) -> (&Cut, Option<&Cut>) {
         match self {
-            Body::Frosted(cut) => cut,
-            Body::Liquid(lens) => &lens.cut,
+            Body::Frosted(cut) => (cut, None),
+            Body::Liquid(lens) => (&lens.cut, Some(&lens.calm)),
         }
+    }
+
+    fn put(&self, on: &Sides) -> Result<()> {
+        let (clear, calm) = self.cuts();
+        on.clear.Children()?.InsertAtTop(&clear.sprite)?;
+        calm.map_or(Ok(()), |cut| on.calm.Children()?.InsertAtTop(&cut.sprite))
+    }
+
+    fn take(&self, from: &Sides) -> Result<()> {
+        let (clear, calm) = self.cuts();
+        from.clear.Children()?.Remove(&clear.sprite)?;
+        calm.map_or(Ok(()), |cut| from.calm.Children()?.Remove(&cut.sprite))
     }
 }
 
@@ -426,6 +474,7 @@ impl Tile {
 /// Lo que comparten los trozos de vidrio líquido de una ventana.
 struct Kit {
     factory: CompositionEffectFactory,
+    calm: CompositionEffectBrush,
     /// Los cuatro lados del canto: izquierda, derecha, arriba y abajo.
     fades: [CompositionLinearGradientBrush; 4],
 }
@@ -433,8 +482,11 @@ struct Kit {
 impl Kit {
     fn new(c: &Compositor, style: &Style, scale: f32) -> Result<Kit> {
         let (left, right, top, bottom) = ((0.0, 0.5), (1.0, 0.5), (0.5, 0.0), (0.5, 1.0));
+        let calm = c.CreateEffectFactory(&style.calm()?)?.CreateBrush()?;
+        calm.SetSourceParameter(h!("detras"), &c.CreateHostBackdropBrush()?)?;
         Ok(Kit {
             factory: c.CreateEffectFactory(&style.liquid(scale)?)?,
+            calm,
             fades: [fade(c, left, right)?, fade(c, right, left)?, fade(c, top, bottom)?, fade(c, bottom, top)?],
         })
     }
@@ -446,6 +498,8 @@ impl Kit {
 /// la curva, el compositor repetía el desenfoque entero en cada una.
 struct Lens {
     cut: Cut,
+    /// Lo mismo con el desenfoque de Windows.
+    calm: Cut,
     bent: CompositionVisualSurface,
     /// Dónde se ve nítido: cuatro tiras que se apagan hacia dentro, juntas en otra imagen.
     rim: CompositionVisualSurface,
@@ -484,15 +538,17 @@ impl Lens {
         let brush = kit.factory.CreateBrush()?;
         brush.SetSourceParameter(h!("detras"), &behind)?;
         brush.SetSourceParameter(h!("canto"), &sharp)?;
-        let cut = Cut::new(c)?;
+        let (cut, calm) = (Cut::new(c)?, Cut::new(c)?);
         cut.sprite.SetBrush(&brush)?;
+        calm.sprite.SetBrush(&kit.calm)?;
         let (_held, size) = ([source, grid, edge], Vector2::default());
-        Ok(Lens { cut, bent, rim, strips, near, black, cells, _held, size, bevel: 0.0, bend: Cell::new(None) })
+        Ok(Lens { cut, calm, bent, rim, strips, near, black, cells, _held, size, bevel: 0.0, bend: Cell::new(None) })
     }
 
     /// Le da forma. Falta decirle dónde está, con [`Lens::aim`].
     fn shape(&mut self, r: RectF, radius: f32, scale: f32) -> Result<()> {
         let size = self.cut.shape(r, radius)?;
+        self.calm.shape(r, radius)?;
         let bevel = (BEVEL * scale).min(0.35 * size.x.min(size.y));
         (self.size, self.bevel) = (size, bevel);
         self.bend.set(None);
@@ -548,6 +604,7 @@ pub struct Pane {
     hwnd: HWND,
     _target: CompositionTarget,
     root: ContainerVisual,
+    sides: Sides,
     shadow: Option<Shadow>,
     pieces: Vec<(Piece, Body)>,
     /// Solo con el vidrio líquido.
@@ -556,6 +613,8 @@ pub struct Pane {
     /// Lo que sobresale la ventana por cada lado, para que quepa la sombra.
     margin: i32,
     at: Cell<Option<Rect>>,
+    /// Dónde se va a quedar.
+    rest: Cell<Option<Rect>>,
     seen: Cell<f32>,
     on: Cell<bool>,
 }
@@ -570,13 +629,17 @@ impl Pane {
             let root = c.CreateContainerVisual()?;
             target.SetRoot(&root)?;
             let shadow = floats.then(|| Shadow::new(c, &root, scale)).transpose()?;
+            let sides = Sides { clear: c.CreateContainerVisual()?, calm: c.CreateContainerVisual()? };
+            sides.calm.SetIsVisible(false)?;
+            root.Children()?.InsertAtTop(&sides.calm)?;
+            root.Children()?.InsertAtTop(&sides.clear)?;
             let kit = match &glass.maker {
                 Maker::Liquid(_) => Some(Kit::new(c, &glass.style, scale)?),
                 Maker::Frosted { .. } => None,
             };
-            Ok((target, root, shadow, kit))
+            Ok((target, root, sides, shadow, kit))
         };
-        let (target, root, shadow, kit) = build().inspect_err(|_| {
+        let (target, root, sides, shadow, kit) = build().inspect_err(|_| {
             let _ = unsafe { DestroyWindow(hwnd) };
         })?;
         let margin = if floats { ((BLUR + DROP) * 1.2 * scale).ceil() as i32 } else { 0 };
@@ -585,12 +648,14 @@ impl Pane {
             hwnd,
             _target: target,
             root,
+            sides,
             shadow,
             pieces: vec![],
             kit,
             scale,
             margin,
             at: Cell::new(None),
+            rest: Cell::new(None),
             seen: Cell::new(1.0),
             on: Cell::new(false),
         };
@@ -609,7 +674,7 @@ impl Pane {
             }
             _ => return Err(E_UNEXPECTED.into()),
         };
-        self.root.Children()?.InsertAtTop(&body.cut().sprite)?;
+        body.put(&self.sides)?;
         Ok(body)
     }
 
@@ -623,7 +688,7 @@ impl Pane {
         let mut changed = false;
         while self.pieces.len() > pieces.len() {
             if let Some((_, body)) = self.pieces.pop() {
-                self.root.Children()?.Remove(&body.cut().sprite)?;
+                body.take(&self.sides)?;
                 changed = true;
             }
         }
@@ -657,7 +722,8 @@ impl Pane {
 
     /// Dice a cada trozo qué parte de la pantalla tiene detrás.
     fn aim(&self) -> Result<()> {
-        let Some(at) = self.at.get().filter(|_| self.kit.is_some()) else { return Ok(()) };
+        let Some(at) = self.rest.get().filter(|_| self.kit.is_some()) else { return Ok(()) };
+        self.glass.aims.set(self.glass.aims.get() + 1);
         let screen = win::screen_at(at).unwrap_or(at);
         for (p, body) in &self.pieces {
             if let Body::Liquid(lens) = body {
@@ -669,13 +735,17 @@ impl Pane {
         Ok(())
     }
 
-    /// Sigue a la superficie: dónde está y cuánto se ve.
-    pub fn place(&self, r: Rect, seen: f32) -> Result<()> {
+    /// Sigue a la superficie: dónde está, lo que le falta para llegar a donde se va a quedar y cuánto se ve.
+    /// Mientras llega ya enseña lo que tendrá detrás entonces: si no, Windows lo dibujaría entero en cada cuadro.
+    pub fn place(&self, r: Rect, off: i32, seen: f32) -> Result<()> {
         let mut changed = false;
         if self.at.replace(Some(r)) != Some(r) {
             let m = self.margin;
             let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOREDRAW;
             unsafe { SetWindowPos(self.hwnd, None, r.x - m, r.y - m, r.w + 2 * m, r.h + 2 * m, flags)? };
+        }
+        let rest = Rect { y: r.y - off, ..r };
+        if self.rest.replace(Some(rest)) != Some(rest) {
             self.aim()?;
             self.watch();
             changed = matches!(self.glass.maker, Maker::Liquid(_));
@@ -691,8 +761,20 @@ impl Pane {
         self.hwnd
     }
 
+    /// La ventana a la que acompaña se empieza a mover o a estirar con el ratón, o se suelta.
+    pub fn drag(&self, on: bool) {
+        let Maker::Liquid(view) = &self.glass.maker else { return };
+        if let Err(e) = view.drag(on.then_some(self.hwnd)) {
+            log::line(&format!("vidrio: {}", e.message()));
+        }
+    }
+
     /// Justo detrás de la superficie a la que acompaña.
     pub fn under(&self, front: HWND) {
+        // Al arrastrarla pasa en cada movimiento.
+        if unsafe { GetWindow(front, GW_HWNDNEXT) }.is_ok_and(|h| h == self.hwnd) {
+            return;
+        }
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         let _ = unsafe { SetWindowPos(self.hwnd, Some(front), 0, 0, 0, 0, flags) };
     }
@@ -706,8 +788,8 @@ impl Pane {
     /// Lo que se ve a través y hasta dónde, o que ya no se ve nada.
     fn watch(&self) {
         let Maker::Liquid(view) = &self.glass.maker else { return };
-        let area = self.at.get().filter(|_| self.on.get()).map(|r| r.grow((BEND * self.scale).ceil() as i32));
-        if let Err(e) = view.watch(self.hwnd, area) {
+        let area = self.rest.get().filter(|_| self.on.get()).map(|r| r.grow((BEND * self.scale).ceil() as i32));
+        if let Err(e) = view.watch(self.hwnd, area, &self.sides) {
             log::line(&format!("vidrio: {}", e.message()));
         }
     }

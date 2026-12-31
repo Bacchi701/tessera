@@ -2,7 +2,9 @@
 
 mod apps;
 mod bars;
+mod dials;
 mod menu;
+mod news;
 mod overview;
 mod panel;
 mod preview;
@@ -34,11 +36,14 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use tessera_core::anim::Easing;
 use tessera_core::bridge::State;
+use tessera_core::center::Known;
 use tessera_core::command::{Command, Media, Panel, Power};
 use tessera_core::config::{self, Corners, Layer, Settings};
+use tessera_core::cpu::{Counts, Past};
 use tessera_core::geom::{Dir, Rect};
 use tessera_core::keys::{self, Chord};
 use tessera_core::layout::Layout;
+use tessera_core::notices::Notice;
 use tessera_core::panels::Look;
 use tessera_core::policy::Activity;
 use tessera_core::rules;
@@ -69,7 +74,8 @@ pub const WM_DENIED: u32 = WM_APP + 3;
 const WM_APPBAR: u32 = WM_APP + 4;
 const WM_PROGRAM: u32 = WM_APP + 5;
 const WM_INDEX: u32 = WM_APP + 6;
-const WM_MUSIC: u32 = WM_APP + 7;
+/// Hay algo de quien le pregunta a Windows lo que enseñan el centro de control y los avisos.
+const WM_CENTER: u32 = WM_APP + 7;
 pub const WM_KEYS: u32 = WM_APP + 8;
 const WM_ELEVATED: u32 = WM_APP + 9;
 const WM_VOLUME: u32 = WM_APP + 10;
@@ -81,6 +87,8 @@ const WM_ANSWER: u32 = WM_APP + 12;
 const WM_REPLACED: u32 = WM_APP + 13;
 /// Hay una respuesta de quien busca los archivos.
 const WM_FILES: u32 = WM_APP + 14;
+/// Ya se sabe si queda algún aviso sin ver.
+const WM_NEWS: u32 = WM_APP + 15;
 
 pub(crate) const CLASS_MAIN: PCWSTR = w!("TesseraMain");
 
@@ -104,6 +112,7 @@ const T_PREVIEW: usize = 17;
 const T_GLASS: usize = 18;
 const T_FRONT: usize = 19;
 const T_FILES: usize = 20;
+const T_NEWS: usize = 21;
 
 /// La calculadora de Tessera. Se usa encima de otra cosa: colocarla con las demás les quitaría sitio.
 const CALCULATOR: &str = "TesseraCalculadora";
@@ -153,11 +162,22 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             push(Event::Message(h, msg, 0, 0));
             return LRESULT(0);
         }
-        _ if win::presses(msg) => push(Event::Message(h, WM_MOUSEMOVE, wp.0, lp.0)),
         _ => {}
     }
-    push(Event::Message(h, msg, wp.0, lp.0));
+    if msg == WM_MOUSEMOVE || win::presses(msg) {
+        push(Event::Message(h, WM_MOUSEMOVE, unsafe { GetMessagePos() } as usize, lp.0));
+    }
+    if msg != WM_MOUSEMOVE {
+        push(Event::Message(h, msg, wp.0, lp.0));
+    }
     unsafe { DefWindowProcW(h, msg, wp, lp) }
+}
+
+/// Dónde de la pantalla estaba el puntero al hacer un movimiento, por el `wp` que le pone `wndproc`. Windows también
+/// dice que se mueve cuando está quieto y lo que se mueve, o sale, es la ventana que tiene debajo; y si se le
+/// pregunta al atenderlo, el puntero puede estar ya en otro sitio.
+fn moved_to(wp: usize) -> (i32, i32) {
+    (wp as i16 as i32, (wp >> 16) as i16 as i32)
 }
 
 unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, event: u32, h: HWND, object: i32, child: i32, _: u32, _: u32) {
@@ -258,6 +278,8 @@ struct App {
     screens: Vec<Screen>,
     data: Data,
     sampler: Sampler,
+    /// Lo que se ha usado el procesador hasta hace poco, para que lo que se abra lo diga desde el principio.
+    past: Past<Counts>,
     renderer: Renderer,
     glazier: Glazier,
     /// Ya está previsto mirar qué tiene detrás el vidrio.
@@ -352,6 +374,11 @@ struct App {
     /// Ventanas por uso, la última primero.
     recent: Vec<isize>,
     panel: Option<panel::Open>,
+    /// Lo que se sabía del equipo la última vez que se abrió el centro de control.
+    known: Option<Known>,
+    /// Los avisos que quedaban la última vez que se vieron. Solo están aquí, y no en ningún archivo.
+    notices: Option<Vec<Notice>>,
+    dot: news::Dot,
     menu: Option<menu::Menu>,
     /// Las ventanas de un programa, sobre su botón, y el programa bajo el puntero.
     preview: Option<preview::Preview>,
@@ -421,6 +448,7 @@ impl App {
                 screens: vec![],
                 data: Data::default(),
                 sampler,
+                past: Past::new(0, 1000..=120_000),
                 renderer,
                 glazier: Glazier::new("vidrio.json"),
                 glass_due: false,
@@ -481,6 +509,9 @@ impl App {
                 owners: HashMap::new(),
                 recent: vec![],
                 panel: None,
+                known: None,
+                notices: None,
+                dot: news::Dot::default(),
                 menu: None,
                 preview: None,
                 hovered: None,
@@ -550,6 +581,7 @@ impl App {
         self.flush();
         self.watch_keys();
         self.host_icons();
+        self.follow_news();
         if let Err(e) = guard::start() {
             log::line(&format!("sin proceso guardián: {e}"));
         }
@@ -606,21 +638,22 @@ impl App {
                 }
             }
             unsafe {
-                let handles: Vec<HANDLE> = self.watch.into_iter().collect();
+                let handles: Vec<HANDLE> = self.watch.into_iter().chain(self.dot.event()).collect();
                 let some = (!handles.is_empty()).then_some(handles.as_slice());
                 let wait = if moving { 0 } else { INFINITE };
                 let r = MsgWaitForMultipleObjectsEx(some, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 self.wakeups += 1;
+                let jumped = handles.get((r.0 - WAIT_OBJECT_0.0) as usize).copied();
                 if r == WAIT_FAILED {
-                    // El manejador dejó de ser válido; se sigue sin vigilar.
-                    self.watch = None;
-                } else if r == WAIT_OBJECT_0
-                    && let Some(w) = self.watch
-                {
+                    // Alguno dejó de ser válido; se sigue sin vigilar.
+                    (self.watch, self.dot) = (None, news::Dot::default());
+                } else if let Some(w) = jumped.filter(|j| self.watch == Some(*j)) {
                     self.timer(T_RELOAD, 150);
                     if FindNextChangeNotification(w).is_err() {
                         self.watch = None;
                     }
+                } else if jumped.is_some() {
+                    self.news_came();
                 }
                 let mut m = MSG::default();
                 while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
@@ -773,7 +806,7 @@ impl App {
                 // Sobre los escritorios, la rueda pasa de uno a otro; en el resto, volumen.
                 match on {
                     Some(Command::Workspace(_)) => self.step_workspace(if up { -1 } else { 1 }),
-                    Some(Command::Panel(Panel::Controls)) => {
+                    Some(Command::Panel(Panel::Controls | Panel::Notices)) => {
                         self.run_command(&Command::Volume(if up { 2 } else { -2 }));
                     }
                     _ => {}
@@ -809,11 +842,8 @@ impl App {
                 self.sampler.audio.heard();
                 self.refresh_volume();
             }
-            WM_MUSIC if lp != 0 => {
-                // SAFETY: lo crea y lo cede `toggle_panel`.
-                let found = unsafe { Box::from_raw(lp as *mut Option<(String, String)>) };
-                self.set_playing(*found);
-            }
+            WM_CENTER => self.hear_dials(),
+            WM_NEWS => self.hear_news(),
             WM_ELEVATED => {
                 let text = match (wp != 0, helper::installed()) {
                     (false, _) => "No se hizo ningún cambio.",
@@ -839,9 +869,8 @@ impl App {
                 self.ask_helper();
             }
             WM_TRAY if matches!(lp as u32, WM_RBUTTONUP | WM_LBUTTONUP) => {
-                let mut p = POINT::default();
-                let _ = unsafe { GetCursorPos(&mut p) };
-                self.open_menu(About::Tessera, At::Point(p.x, p.y));
+                let (x, y) = win::pointer();
+                self.open_menu(About::Tessera, At::Point(x, y));
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => self.timer(T_SCREENS, 200),
             WM_DWMCOMPOSITIONCHANGED => {
@@ -887,6 +916,7 @@ impl App {
     fn on_timer(&mut self, which: usize) {
         match which {
             T_CLOCK => {
+                self.glance();
                 self.data.snap.time = sample::now();
                 self.schedule_clock();
                 self.paint();
@@ -928,13 +958,7 @@ impl App {
                 self.refresh_apps();
                 self.paint();
             }
-            T_PANEL => {
-                self.timer(T_PANEL, 1000);
-                self.sample_dials();
-                if !self.sampler.audio.tells() {
-                    self.refresh_volume();
-                }
-            }
+            T_PANEL => self.tick_dials(),
             T_FOLLOW => self.follow_moves(),
             T_HELPER => {
                 self.stop_timer(T_HELPER);
@@ -946,6 +970,7 @@ impl App {
             T_PREVIEW => self.preview_due(),
             T_GLASS => self.follow_glass(),
             T_FILES => self.enter_now(),
+            T_NEWS => self.look_news(),
             T_STAGE => self.end_transition(),
             T_VERIFY => {
                 self.stop_timer(T_VERIFY);
@@ -965,6 +990,7 @@ impl App {
                 self.stop_timer(T_SCREENS);
                 self.refresh_glass();
                 self.refresh_screens(false);
+                self.refresh_own();
             }
             _ => {}
         }
@@ -989,6 +1015,11 @@ impl App {
             // Lo que pasa dentro de una ventana no cambia cuáles hay.
             _ if win::style(win::hwnd(h)).0.contains(WS_CHILD) => {}
             (EVENT_OBJECT_LOCATIONCHANGE, Some(g)) if g.moved(win::hwnd(h)).is_ok() => {}
+            (EVENT_SYSTEM_MOVESIZESTART, Some(g)) if g.drag(Some(win::hwnd(h))).is_ok() => {}
+            (EVENT_SYSTEM_MOVESIZEEND, Some(g)) => {
+                let _ = g.drag(None);
+                self.glance_soon();
+            }
             _ => self.glance_soon(),
         }
         // Ya ha hecho lo que se le mandó.
@@ -1268,9 +1299,8 @@ impl App {
             self.wm.resized(h, Rect::new(l, t, r - l, b - t));
             return self.wm.tile_of(h) != Some(old);
         }
-        let mut p = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut p) };
-        match self.wm.tile_at(p.x, p.y).filter(|o| *o != h) {
+        let (x, y) = win::pointer();
+        match self.wm.tile_at(x, y).filter(|o| *o != h) {
             Some(other) => {
                 self.wm.swap(h, other);
                 self.wm.on_focus(h);
@@ -1298,6 +1328,7 @@ impl App {
         if pid == 0 || pid == std::process::id() || win::class(w) == programs::OWNER {
             return;
         }
+        self.glance();
         let h = id(w);
         // Al ocultar la activa, Windows elige otra, que puede ser la siguiente por ocultar. No
         // la ha pedido nadie, y volver a su escritorio desharía el cambio.
@@ -1326,6 +1357,7 @@ impl App {
             if !self.asked.contains_key(&h) {
                 self.hurry();
             }
+            self.used_news();
             listen(&mut self.title_hook, EVENT_OBJECT_NAMECHANGE, w);
             listen(&mut self.moves_hook, EVENT_OBJECT_LOCATIONCHANGE, w);
             if self.wm.is_managed(previous) {
@@ -1454,6 +1486,7 @@ impl App {
             self.sampler.forget();
             self.sample();
             self.schedule();
+            self.wait_news();
             self.paint();
         } else {
             self.stop_timer(T_CLOCK);
@@ -1679,8 +1712,8 @@ impl App {
         self.stop_timer(T_GLASS);
         self.glass_due = false;
         match self.glazier.look() {
-            Ok(false) => {}
-            Ok(true) => self.timer(T_GLASS, 1000),
+            Ok(g) if g.soon => self.timer(T_GLASS, 1000),
+            Ok(_) => {}
             Err(e) => {
                 log::line(&format!("vidrio: {e}"));
                 self.refresh_glass();
@@ -1783,6 +1816,7 @@ impl App {
         if !stays {
             self.land();
         }
+        self.refresh_own();
     }
 
     fn obey(&mut self, cmd: &Command) {
@@ -1836,7 +1870,7 @@ impl App {
             Command::Snap(to) => self.snap(*to),
             Command::WorkspaceStep(by) => self.step_workspace(*by),
             Command::Overview => self.toggle_overview(),
-            Command::Pick(_) | Command::Fold(_) | Command::VolumeSlider | Command::Scrollbar => {}
+            Command::Pick(_) | Command::Fold(_) | Command::Dial(_) | Command::Scrollbar => {}
             _ => {
                 let Outcome { relayout, focus } = self.wm.run(cmd);
                 // Primero el foco: al ocultar la ventana activa, Windows elegiría
@@ -1986,8 +2020,9 @@ impl App {
     fn refresh_volume(&mut self) {
         let now = self.sampler.audio.level();
         self.show_volume(now);
-        if self.data.snap.volume != now {
-            self.data.snap.volume = now;
+        let shown = now.map(sample::shown);
+        if self.data.snap.volume != shown {
+            self.data.snap.volume = shown;
             self.paint();
         }
     }
@@ -2082,6 +2117,7 @@ impl App {
             false => recovery::restore_taskbar(),
         }
         self.host_icons();
+        self.follow_news();
         self.restyle();
         self.refresh_glass();
         self.keys = None;
@@ -2095,6 +2131,7 @@ impl App {
         } else {
             self.refresh_screens(true);
         }
+        self.refresh_own();
         log::line("configuración aplicada");
     }
 
@@ -2178,6 +2215,7 @@ impl App {
             "hosting": self.icons.as_ref().is_some_and(notify::Host::ready),
             "buttons": buttons,
             "moving": self.moving(),
+            "news": self.dot.on(),
             "foreground": self.foreground,
             "config_error": self.config_error,
         })
@@ -2203,6 +2241,7 @@ impl App {
             "activity": self.activity,
             "glass": self.glazier.glass.is_some(),
             "glass_style": self.glazier.glass.as_ref().map(|g| format!("{:?}", g.style.kind).to_lowercase()),
+            "glass_aims": self.glazier.glass.as_ref().map(|g| g.aims()),
             "no_glass": self.no_glass.map(NoGlass::reason),
         })
     }
@@ -2243,4 +2282,45 @@ fn memory() -> (f32, f32, f32) {
 
 fn a_ms(a: &config::Animations) -> u32 {
     if a.enabled { a.duration_ms } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cada_movimiento_lleva_el_punto_en_que_se_hizo() {
+        let class = w!("TesseraPruebaMovimientos");
+        unsafe {
+            let of = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wndproc),
+                hInstance: win::instance(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassExW(&of), 0);
+            let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+            let (x, y) = (100, 100);
+            let h = CreateWindowExW(ex, class, None, WS_POPUP, x, y, 300, 300, None, None, None, None).unwrap();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            // El movimiento se saca con el puntero en un sitio y se atiende con el puntero en otro.
+            let mut m = MSG::default();
+            let start = Instant::now();
+            while (m.lParam.0 as i16, (m.lParam.0 >> 16) as i16) != (20, 30) {
+                assert!(start.elapsed() < Duration::from_secs(10), "no llega el movimiento");
+                SetCursorPos(x + 20, y + 30).unwrap();
+                let _ = PeekMessageW(&mut m, Some(h), WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE);
+            }
+            SetCursorPos(x + 200, y + 200).unwrap();
+            assert_eq!(win::pointer(), (x + 200, y + 200));
+            EVENTS.take();
+            DispatchMessageW(&m);
+            let heard: Vec<_> = EVENTS.take().into();
+            DestroyWindow(h).unwrap();
+            let [Event::Message(_, WM_MOUSEMOVE, wp, _)] = heard[..] else { panic!("{} mensajes", heard.len()) };
+            assert_eq!(moved_to(wp), (x + 20, y + 30));
+        }
+        assert_eq!(moved_to(0xFFFB_0007), (7, -5), "en una pantalla de encima");
+    }
 }

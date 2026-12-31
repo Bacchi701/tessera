@@ -3,13 +3,13 @@
 //! quien lo abre. Son muchos miles de anotaciones: las junta un proceso corto, y lo que
 //! ocupan se va con él.
 
-use crate::processes::{description, drives, plain};
+use crate::processes::drives;
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use tessera_app::index::Index;
-use tessera_app::programs;
+use tessera_app::programs::{self, description, plain};
 use tessera_core::usage::{History, Program, Record, Used, sum};
 use windows::Management::Deployment::PackageManager;
 use windows::Win32::Foundation::*;

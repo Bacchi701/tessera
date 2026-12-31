@@ -1,7 +1,8 @@
 //! Disposición de barra y widgets. Convierte un árbol declarativo en una lista
 //! de dibujo; si la lista no cambia respecto a la anterior no se repinta nada.
 
-use crate::command::Command;
+use crate::center::Dial;
+use crate::command::{Command, Panel};
 use crate::template::{Snapshot, Source, Template};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -288,6 +289,37 @@ impl Op {
             Op::Scroll(s) => s.map_or(RectF::default(), |s| s.clip),
         }
     }
+
+    /// Lo corre a un lado y deja ver solo esa parte de él, de 0 a 1.
+    pub fn drift(&mut self, dx: f32, seen: f32) {
+        match self {
+            Op::Rect { rect, color, .. }
+            | Op::Text { rect, color, .. }
+            | Op::Ring { rect, color, .. }
+            | Op::Wave { rect, color } => {
+                rect.x += dx;
+                *color = color.faded(seen);
+            }
+            Op::Edge { rect, light, .. } => {
+                rect.x += dx;
+                *light = light.map(|c| c.faded(seen));
+            }
+            Op::Image { rect, alpha, .. } => {
+                rect.x += dx;
+                *alpha *= seen;
+            }
+            Op::Graph { points, color, .. } => {
+                points.iter_mut().for_each(|p| p.0 += dx);
+                *color = color.faded(seen);
+            }
+            Op::Line { runs, color, clip, .. } => {
+                runs.iter_mut().flatten().for_each(|p| p.0 += dx);
+                clip.x += dx;
+                *color = color.faded(seen);
+            }
+            Op::Scroll(s) => s.iter_mut().for_each(|s| s.clip.x += dx),
+        }
+    }
 }
 
 /// Las operaciones que se ven y dónde pinta cada una, contando con las listas que se desplazan.
@@ -365,6 +397,11 @@ pub struct Hit {
 }
 
 impl Hit {
+    /// Lo que es, si es de un panel.
+    pub fn dial(&self) -> Option<Dial> {
+        if let Command::Dial(d) = self.command { Some(d) } else { None }
+    }
+
     /// Dónde se ve en la superficie, si se ve.
     pub fn seen(&self) -> Option<RectF> {
         self.within.map_or(Some(self.rect), |s| s.seen(&self.rect))
@@ -566,6 +603,8 @@ pub struct Data {
     /// Escritorio activo; mientras se cambia, un punto entre dos.
     pub at: Option<f32>,
     pub apps: Vec<AppCell>,
+    /// Lo que se ve el punto del botón de los avisos: nada si no hay ninguno sin ver.
+    pub dot: f32,
     pub history: BTreeMap<Source, VecDeque<f32>>,
 }
 
@@ -588,6 +627,8 @@ const WS_PAD: f32 = 9.0;
 const APP_PAD: f32 = 8.0;
 /// La marca de un programa que pide atención.
 const CALL: Color = Color { r: 0xFF, g: 0xB4, b: 0x54, a: 0xFF };
+/// Lo que mide el punto del botón de los avisos.
+const DOT: f32 = 6.0;
 
 impl Node {
     pub fn sources(&self, all: &mut BTreeSet<Source>, graphs: &mut BTreeSet<Source>) {
@@ -604,8 +645,25 @@ impl Node {
         }
     }
 
-    fn is_spacer(&self) -> bool {
+    /// Se queda con el sitio que sobra.
+    pub(crate) fn is_spacer(&self) -> bool {
         matches!(self.kind, Kind::Spacer) && self.width.is_none() && self.height.is_none()
+    }
+
+    /// Al pulsarlo, o al pulsar algo de lo que lleva dentro, pasa algo.
+    pub(crate) fn clicks(&self) -> bool {
+        self.on_click.is_some()
+            || match &self.kind {
+                Kind::Row(c) | Kind::Column(c) => c.iter().any(Node::clicks),
+                Kind::Apps { .. } | Kind::Workspaces { .. } => true,
+                _ => false,
+            }
+    }
+
+    /// Al pulsarlo, o al pulsar algo de lo que lleva dentro, pasa eso.
+    pub(crate) fn runs(&self, c: &Command) -> bool {
+        let inside = if let Kind::Row(all) | Kind::Column(all) = &self.kind { &all[..] } else { &[] };
+        self.on_click.as_ref() == Some(c) || inside.iter().any(|n| n.runs(c))
     }
 
     pub fn size(&self, d: &Data, m: &dyn Measure) -> (f32, f32) {
@@ -644,12 +702,19 @@ impl Node {
 
     /// Lo mismo, con el fondo ya puesto.
     pub fn fill(&self, rect: RectF, d: &Data, m: &dyn Measure, out: &mut Scene) {
-        if let Some(command) = &self.on_click {
-            // Algo de aire alrededor, para que el resalte no quede pegado al texto.
-            let grown = RectF::new(rect.x - 6.0, rect.y - 4.0, rect.w + 12.0, rect.h + 8.0);
-            let radius = self.radius.max(6.0);
-            out.click(if self.background.is_some() { rect } else { grown }, radius, command.clone());
+        let Some(command) = &self.on_click else { return self.content(rect, d, m, out) };
+        // Algo de aire alrededor, para que el resalte no quede pegado al texto.
+        let grown = RectF::new(rect.x - 6.0, rect.y - 4.0, rect.w + 12.0, rect.h + 8.0);
+        let hit = if self.background.is_some() { rect } else { grown };
+        out.click(hit, self.radius.max(6.0), command.clone());
+        self.content(rect, d, m, out);
+        if d.dot > 0.0 && *command == Command::Panel(Panel::Notices) {
+            let dot = RectF::new(hit.right() - DOT, hit.y, DOT, DOT).inset(DOT / 2.0 * (1.0 - d.dot));
+            out.rect(dot, dot.w / 2.0, CALL.faded(d.dot));
         }
+    }
+
+    fn content(&self, rect: RectF, d: &Data, m: &dyn Measure, out: &mut Scene) {
         let inner = rect.inset(self.padding);
         let fraction = |v: &Source, max: f32| (v.value(&d.snap) / max.max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
         match &self.kind {
@@ -872,16 +937,57 @@ pub fn bar(zones: &[Node; 3], area: RectF, island: Option<Island>, d: &Data, m: 
     }
 }
 
+/// Parte un texto por sus saltos de línea y por las palabras o, si una no cabe entera, por donde toque.
+/// Lo que pase de `most` renglones no se dice, ni se mide.
+pub fn rows(text: &str, wide: f32, font: &Font, m: &dyn Measure, most: usize) -> Vec<String> {
+    let fits = |t: &str| m.text(t, font).0 <= wide;
+    let (mut out, mut now) = (vec![], String::new());
+    for line in text.lines() {
+        for word in line.split_whitespace() {
+            let gap = if now.is_empty() { "" } else { " " };
+            if fits(&format!("{now}{gap}{word}")) {
+                now = format!("{now}{gap}{word}");
+                continue;
+            }
+            if !now.is_empty() {
+                out.push(std::mem::take(&mut now));
+            }
+            for c in word.chars() {
+                if !now.is_empty() && !fits(&format!("{now}{c}")) {
+                    out.push(std::mem::take(&mut now));
+                }
+                now.push(c);
+                if out.len() > most {
+                    break;
+                }
+            }
+            if out.len() > most {
+                break;
+            }
+        }
+        if !now.is_empty() {
+            out.push(std::mem::take(&mut now));
+        }
+        if out.len() > most {
+            break;
+        }
+    }
+    if out.len() > most {
+        out.truncate(most);
+        let last = &mut out[most - 1];
+        last.push('…');
+        while !fits(last) && last.chars().count() > 2 {
+            last.truncate(last.trim_end_matches('…').char_indices().next_back().map_or(0, |(i, _)| i));
+            last.push('…');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct Mono;
-    impl Measure for Mono {
-        fn text(&self, t: &str, f: &Font) -> (f32, f32) {
-            (t.chars().count() as f32 * f.size * 0.5, f.size)
-        }
-    }
+    use crate::panels::tests::Mono;
 
     fn node(kind: Kind) -> Node {
         Node {
@@ -913,6 +1019,34 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn todo_se_corre_y_se_desvanece() {
+        let c = Color { r: 9, g: 9, b: 9, a: 200 };
+        let half = c.faded(0.5);
+        let at = |x: f32| RectF::new(x, 5.0, 20.0, 10.0);
+        let font = Font::new("x", 12.0, 400);
+        let flow = Flow::Line(Align::Left);
+        let make = |x: f32, color: Color, alpha: f32| {
+            vec![
+                Op::Rect { rect: at(x), radius: 2.0, color },
+                Op::Text { rect: at(x), text: "a".into(), font: font.clone(), color, flow },
+                Op::Ring { rect: at(x), thickness: 1.0, fraction: 0.5, color },
+                Op::Edge { rect: at(x), radius: 2.0, line: 1.0, light: [color; 4] },
+                Op::Image { rect: at(x), image: 7, alpha },
+                Op::Graph { points: vec![(x, 1.0), (x + 9.0, 2.0)], base: 9.0, color },
+                Op::Line { runs: vec![vec![(x, 1.0), (x + 9.0, 2.0)]], width: 1.0, color, clip: at(x) },
+                Op::Wave { rect: at(x), color },
+                Op::Scroll(Some(Scroll { clip: at(x), by: 3.0, long: 90.0 })),
+                Op::Scroll(None),
+            ]
+        };
+        let mut all = make(10.0, c, 0.8);
+        all.iter_mut().for_each(|o| o.drift(-4.0, 0.5));
+        assert_eq!(all, make(6.0, half, 0.4));
+        all.iter_mut().for_each(|o| o.drift(4.0, 1.0));
+        assert_eq!(all, make(10.0, half, 0.4));
     }
 
     #[test]
@@ -971,6 +1105,31 @@ mod tests {
         for bad in ["", "#", "123456", "#12345", "#ñ1234", "#zzzzzz"] {
             assert_eq!(Color::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn el_boton_de_los_avisos_lleva_un_punto_si_hay_alguno_sin_ver() {
+        let look = |panel, dot| {
+            let mut n = text("07:30");
+            n.on_click = Some(Command::Panel(panel));
+            let mut s = Scene::default();
+            n.draw(RectF::new(10.0, 10.0, 40.0, 16.0), &Data { dot, ..Default::default() }, &Mono, &mut s);
+            s
+        };
+        let plain = look(Panel::Notices, 0.0);
+        assert_eq!(plain.ops.len(), 1);
+        assert_eq!(look(Panel::Controls, 1.0).ops, plain.ops, "los demás botones no");
+        // Dentro del botón, arriba a la derecha y sin tocar la hora ni moverla.
+        let s = look(Panel::Notices, 1.0);
+        assert_eq!((&s.ops[..1], &s.hits), (&plain.ops[..], &plain.hits));
+        let Op::Rect { rect, radius, color } = s.ops[1] else { panic!("{:?}", s.ops) };
+        let hit = s.hits[0].rect;
+        assert_eq!((rect.w, rect.h, radius, color), (DOT, DOT, DOT / 2.0, CALL));
+        assert_eq!((rect.right(), rect.y), (hit.right(), hit.y));
+        assert_eq!(s.ops.len(), 2);
+        // Crece desde su centro.
+        let Op::Rect { rect: half, radius, color } = look(Panel::Notices, 0.5).ops[1] else { panic!() };
+        assert_eq!((half, radius, color), (rect.inset(DOT / 4.0), DOT / 4.0, CALL.faded(0.5)));
     }
 
     #[test]
@@ -1182,5 +1341,46 @@ mod tests {
         assert_eq!(d.history[&Source::Cpu].len(), HISTORY);
         d.record(&BTreeSet::new());
         assert!(d.history.is_empty());
+    }
+
+    #[test]
+    fn se_parte_por_las_palabras() {
+        let font = Font::new("x", 20.0, 400);
+        let rows = |t: &str, wide: f32, most: usize| rows(t, wide * 10.0, &font, &Mono, most);
+        assert_eq!(rows("uno dos tres", 8.0, 9), ["uno dos", "tres"]);
+        assert_eq!(rows("uno dos tres", 7.0, 9), ["uno dos", "tres"]);
+        assert_eq!(rows("uno dos tres", 6.0, 9), ["uno", "dos", "tres"]);
+        assert_eq!(rows("abcdefgh ij", 3.0, 9), ["abc", "def", "gh", "ij"]);
+        assert_eq!(rows("a bcdef", 3.0, 9), ["a", "bcd", "ef"]);
+        assert_eq!(rows("uno dos tres", 4.0, 2), ["uno", "dos…"]);
+        assert_eq!(rows("uno dos tres", 3.0, 2), ["uno", "do…"]);
+        assert_eq!(rows("uno dos", 3.0, 2), ["uno", "dos"]);
+        assert_eq!(rows("  ", 3.0, 2), Vec::<String>::new());
+        assert_eq!(rows("ab", 0.0, 9), ["a", "b"]);
+    }
+
+    #[test]
+    fn cada_salto_de_linea_empieza_un_renglon() {
+        let font = Font::new("x", 20.0, 400);
+        let rows = |t: &str, wide: f32, most: usize| rows(t, wide * 10.0, &font, &Mono, most);
+        assert_eq!(rows("uno\r\ndos\n\n tres cuatro\n", 12.0, 9), ["uno", "dos", "tres cuatro"]);
+        assert_eq!(rows("uno dos\ntres", 5.0, 9), ["uno", "dos", "tres"]);
+        assert_eq!(rows("uno\ndos\ntres", 12.0, 2), ["uno", "dos…"]);
+    }
+
+    #[test]
+    fn un_texto_larguisimo_no_cuesta_mas_que_lo_que_se_ve() {
+        struct Counted(std::cell::Cell<usize>);
+        impl Measure for Counted {
+            fn text(&self, t: &str, f: &Font) -> (f32, f32) {
+                self.0.set(self.0.get() + 1);
+                Mono.text(t, f)
+            }
+        }
+        for text in ["palabra ".repeat(100_000), "x".repeat(100_000), "renglón\n".repeat(100_000)] {
+            let m = Counted(Default::default());
+            assert_eq!(rows(&text, 200.0, &Font::new("x", 20.0, 400), &m, 3).len(), 3);
+            assert!(m.0.get() < 200, "{}", m.0.get());
+        }
     }
 }

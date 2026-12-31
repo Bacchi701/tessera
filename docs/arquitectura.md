@@ -17,7 +17,7 @@ principal los procesa de uno en uno, actualiza el modelo y aplica la diferencia.
 
 | Hilo | Cuándo despierta |
 | --- | --- |
-| Principal | Eventos de ventanas, atajos, cambios en la configuración y temporizadores |
+| Principal | Eventos de ventanas, atajos, notificaciones que llegan, cambios en la configuración y temporizadores |
 | Animador | Solo mientras algo se mueve |
 | Teclas | Con cada pulsación, si `[keyboard]` lo pide; nunca durante un juego |
 | Iconos de notificación | Cuando un programa cambia el suyo |
@@ -30,7 +30,7 @@ termina:
 | Proceso | Vida |
 | --- | --- |
 | Índice de programas e iconos | Un par de segundos cuando cambian los programas instalados |
-| Qué suena | Un instante al abrir los ajustes rápidos |
+| Preguntas a Windows | Con el centro de control o las notificaciones abiertos, y un instante después de llegar una |
 | Abrir un programa | Hasta que enseña su ventana, tres segundos como mucho. Windows carga para ello decenas de bibliotecas, que así no se quedan en Tessera ni detienen su dibujo |
 | Buscar archivos | Desde la segunda letra que escribes en el inicio hasta que lo cierras. Es quien pregunta al índice de Windows |
 | Repaso | Un instante después de que Tessera termine, para devolver lo que hubiera quedado a medias |
@@ -80,8 +80,8 @@ uno dormido, de menos de 1 MB.
     apaga hacia el canto para que se vea cómo dobla, y una curva que baja lo muy claro para
     que se lea. Las letras de color tenue se aclaran a medias por lo mismo. Las imágenes
     siguen solas a lo que pinta cada programa; dónde está cada ventana se lo dice Tessera
-    cuando Windows avisa de un cambio, y con la que se arrastra, en cada cuadro. En la vista
-    general, donde las de verdad quedan tapadas, cuenta lo que se ve en ella (`Scene`). Sin
+    cuando Windows avisa de un cambio. En la vista general, donde las de verdad quedan
+    tapadas, cuenta lo que se ve en ella (`Scene`), y la que se arrastra en cada cuadro. Sin
     ningún vidrio a la vista, como en un juego, se sueltan. No se captura la pantalla: los
     puntos no llegan a este programa.
   - Lo que cuesta no se ve en Tessera sino en `dwm.exe`. Por eso las imágenes van sueltas y no
@@ -89,6 +89,21 @@ uno dormido, de menos de 1 MB.
     cualquier aviso, y por eso todo se junta antes de desenfocar: una imagen usada a varios
     tamaños se calcula entera para cada uno. Quieto lo de detrás, no trabaja nadie; lo
     comprueba `tests/vidrio.rs`.
+  - Mientras se arrastra o se estira una ventana, los vidrios que toca, y el suyo si es de un
+    programa propio, dejan las imágenes vivas y enseñan el desenfoque de Windows con la misma
+    luz: parte de lo que el compositor ya tiene en la pantalla y cuesta lo mismo haya lo que
+    haya detrás. Con las imágenes vivas dibujaba en cada cuadro todas las ventanas de debajo, y
+    el bloc de notas encima de la calculadora cambiaba de sitio 9 veces por segundo donde otra
+    ventana lo hacía 55. Al soltarla se mira una vez y vuelve el claro. Por lo mismo ningún
+    vidrio enseña el de otro programa: calcularía también los que ese tiene debajo. Lo
+    comprueba `tests/vidrio_al_arrastrar.rs`.
+  - Un panel o un menú que se abre se desliza hasta su sitio, y desde el primer cuadro su vidrio
+    enseña lo que tendrá detrás al quedarse quieto. Si siguiera al panel, el compositor
+    tendría que calcular la lente entera en cada cuadro, justo cuando más trabajo hay.
+  - Los programas propios (`frame.rs`) solo le piden a Windows que avise de la ventana que pasa
+    delante y de la que se arrastra. De la que se abre por detrás o se cierra ella sola no se
+    enteran, y por eso miran de vez en cuando: al segundo de un cambio y, mientras todo siga
+    igual, a los dos y luego cada cuatro. Es casi lo único que gastan quietos.
   - Usa funciones de Windows sin documentar. Si faltan o fallan se usa el **esmerilado**, el
     desenfoque que Windows ofrece a los programas. Por si en alguna edición cerraran el
     programa, se apunta antes de usarlas (`vidrio.json`) y se borra al verlo puesto: con dos
@@ -119,6 +134,10 @@ uno dormido, de menos de 1 MB.
     pero sin degradados, que piden cargarlo entero.
   - A cambio, los lectores de pantalla no leen lo que se dibuja así. Es algo pendiente.
 - **Memoria.** Cada panel carga lo suyo al abrirse y lo suelta entero al cerrarse.
+- **Arrancar.** `tessera.exe` se arranca muchas veces, con cada programa que se abre y con el
+  centro de control. Por eso las bibliotecas de Windows se cargan la primera vez que se usan y no
+  todas al empezar, que costaba doce milésimas de segundo de procesador cada vez. La lista está en
+  `build.rs`, y `tests/bibliotecas.rs` falla si se queda alguna fuera.
 - **Juegos.** Con una ventana a pantalla completa se detienen temporizadores,
   dibujo y animaciones, y se oculta la barra de ese monitor con su vidrio. También con la
   sesión bloqueada o la pantalla apagada. El ahorro de batería quita las animaciones.
@@ -154,6 +173,43 @@ contesta a lo último.
 - Lo que al abrirse ejecuta algo no se elige solo. Lo borrado hace un momento no sale, y
   tampoco lo que guardan los programas en `AppData` y `ProgramData`.
 
+## Centro de control y notificaciones
+
+Qué hay en los dos paneles, cómo se ve y qué hace cada clic y cada tecla está en `core` (`center.rs` y
+`notices.rs`, cada uno con su `_view`), sin nada de Windows. Preguntarle a Windows por todo eso carga
+decenas de bibliotecas. Lo hace otro proceso, `tessera.exe --centro` (`center/`), que nace al abrir uno
+de los dos y termina al cerrarlo. Dentro, cada cosa va en su hilo, porque algunas tardan: un monitor
+puede necesitar décimas de segundo para decir su brillo.
+
+- **Sin esperas.** El panel sale en el acto, con lo que se sabía la última vez, y lo que falta llega
+  después. Lo que pides se ve hecho antes de que Windows conteste. Si Windows no quiere hacerlo, el panel
+  lo dice; si en cinco segundos no contesta, vuelve a verse como estaba.
+- **El uso del procesador** no cuenta lo que cuesta abrir el panel (`core/cpu.rs`). Al principio se ve la
+  media desde la última vez que cambiaste de ventana, y lo que se lee en el primer medio segundo no se usa.
+- **Lo que Windows avisa no se vuelve a preguntar**: el sonido, la red, el Wi-Fi y el Bluetooth. Del modo
+  de energía y de la luz nocturna no avisa, y se miran cada dos segundos, solo con el panel abierto.
+- **Lo que suena** (`center/media.rs`) avisa, pero también se mira cada dos segundos. Si se reinicia el
+  servicio de Windows que lleva la cuenta, a quien le hubiera preguntado antes ya no le dice nada, y tampoco
+  le falla. Por eso se le pregunta cada vez desde el principio, que cuesta menos de dos milésimas de segundo.
+- **Las notificaciones** (`center/notices.rs`). Lo que cuesta es saber de qué programa es cada una, y por
+  eso solo se leen las que no se conocían. Cuando llega una, Windows lo apunta en su registro, y esperar a
+  que ese apunte cambie (`arrivals.rs`) no gasta nada. De las que se quitan en otro sitio no avisa: se
+  vuelve a pedir la lista tras un descanso mil veces más largo que lo que se tardó en leerla, y de medio
+  minuto como mucho.
+- **El punto de la hora** (`news.rs`). Con los paneles cerrados solo queda esa espera. Cuando llega una, se
+  deja que se vaya su cartel, y entonces ese otro proceso mira una vez si sigue ahí y termina. Con el punto
+  puesto solo se vuelve a mirar al pasar a otra ventana, porque muchos programas quitan las suyas cuando se
+  leen en ellos. Entre una vez y otra pasa medio minuto como mínimo.
+- **Lo que Windows no documenta.** La salida de sonido se cambia como lo hacen todos los programas que la
+  cambian, y la luz nocturna, reescribiendo el valor en el que Windows la guarda. Si ese valor no es
+  exactamente como se espera no se toca, y el botón abre su página de Configuración.
+- **Si ese proceso se cae** se arranca otro, una vez. A la segunda, las notificaciones las enseña Windows,
+  y el centro de control sigue con lo que sabe Tessera.
+- **Límites comprobados** (`crates/app/tests/consumo_paneles.rs`): cada panel se abre y se cierra cuatro
+  veces al lado del de Windows, en la misma máquina y con las mismas notificaciones. Entre Tessera, ese otro
+  proceso y los servicios de Windows que trabajan para ellos tienen que gastar menos procesador que los de
+  Windows; abiertos, ocupar menos de 6 MB, y al cerrarlos, dejar menos de uno.
+
 ## Administrador de tareas
 
 Es un programa aparte para que Tessera no gaste más por tenerlo. Ocupa el lugar del de
@@ -169,7 +225,13 @@ de Tessera solo con el reemplazo puesto.
   Windows reutiliza los números.
 - **Cifras.** El procesador, sobre todo el equipo, como el de Windows. El disco suma lo que
   cada proceso lee y escribe, también lo que sale de la memoria, y puede dar más que el de
-  Windows. En la tarjeta gráfica cuenta su motor más ocupado.
+  Windows. En la tarjeta gráfica cuenta su motor más ocupado. La lista sale enseguida, con
+  una raya en lo que aún no se ha medido: lo que se lee en el primer medio segundo no se
+  usa, porque contaría lo que cuesta abrir la ventana.
+- **Nombres.** Cómo se llama un programa lo dice su archivo, y abrir uno por uno los de todos
+  los procesos era la cuarta parte de lo que costaba abrir la ventana. Se recuerdan de una
+  vez para otra en `nombres.json`, con el tamaño y la fecha de cada archivo: si algo de eso
+  cambia, se vuelve a leer. La ruta se le pregunta a Windows sin abrir el proceso.
 - **De quién es cada proceso** (`owners.rs`). Se le pregunta una sola vez. Sin permisos de
   administrador algunos no contestan: entonces lo dice el servicio que corre en él o, en los
   de Windows que usan siempre la misma cuenta, su nombre. Si no se sabe, sale una raya.
@@ -211,7 +273,7 @@ Es un programa aparte, con la misma ventana (`frame.rs`) que el Administrador de
 - **Con cuál se abren tus fotos** (`openers.rs`) lo eliges tú en la Configuración de Windows, que no
   deja que un programa lo cambie. Tessera solo se apunta en esa lista, en tu cuenta y sin permisos
   de administrador, y se borra de ella con `photos = false` o al dejar Windows como estaba.
-- **Límites comprobados** (`crates/fotos/tests/consumo.rs`): 8 MB y 0,1 % de un núcleo con una foto
+- **Límites comprobados** (`crates/fotos/tests/consumo.rs`): 8 MB y 0,03 % de un núcleo con una foto
   de 24 megapíxeles a la vista, y lo mismo minimizado.
 
 ## Mapa del disco
@@ -238,7 +300,7 @@ Papelera lo que se le pida.
 - **Lo que no se ofrece borrar**: lo de Windows, los programas, las carpetas de cada usuario y lo
   marcado como del sistema. Tampoco nada antes de haberlo leído todo, ni lo que tenga un nombre
   acabado en punto o en espacio: Windows se lo quita, y borraría otra cosa.
-- **Límites comprobados** (`crates/disco/tests/consumo.rs`): 18 MB y 0,1 % de un núcleo con la
+- **Límites comprobados** (`crates/disco/tests/consumo.rs`): 18 MB y 0,03 % de un núcleo con la
   carpeta de Windows entera ya leída, y lo mismo minimizado.
 
 ## Calculadora
@@ -258,7 +320,7 @@ Windows, y las que se escriben en el inicio de Tessera las hace el mismo código
   hasta donde se ve. Lo que pide el ratón se hace una vez por cuadro, aunque avise más veces.
 - **Comparada con otros programas**: las cuentas y las funciones, con `decimal` y `mpmath`, y los
   conversores, con `pint`, todos de Python.
-- **Límites comprobados** (`crates/calculadora/tests/consumo.rs`): 6 MB y 0,05 % de un núcleo
+- **Límites comprobados** (`crates/calculadora/tests/consumo.rs`): 6 MB y 0,03 % de un núcleo
   quieta, también con una gráfica a la vista, y lo mismo minimizada.
 
 ## Bloc de notas
@@ -295,7 +357,7 @@ guardar como estaba; con uno de 40 MB tardaba casi tres segundos y ocupaba 97.
   `notepad.exe` no se toca: abre siempre el de Windows.
 - **Probado a golpes.** Las pruebas de `core` juegan miles de partidas de teclas, clics, archivos que
   cambian y cierres de repente, y comparan cada una con un modelo sencillo que no puede perder nada.
-- **Límites comprobados** (`crates/notas/tests/consumo.rs`): 6 MB y 0,05 % de un núcleo con un texto a
+- **Límites comprobados** (`crates/notas/tests/consumo.rs`): 6 MB y 0,03 % de un núcleo con un texto a
   la vista, y lo mismo minimizada. Con un archivo de 36 MB, 50.
 
 ## En el lugar de las herramientas de Windows
@@ -354,11 +416,14 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
   confirmación. El puente está en la misma carpeta. Abierto como administrador solo abre el
   programa de Windows: no pregunta a Tessera ni lee nada que otro programa pueda cambiar.
 - **DLL solo del sistema.** El ejecutable no busca bibliotecas en su propia carpeta,
-  así que un archivo dejado en Descargas no puede colarse.
+  así que un archivo dejado en Descargas no puede colarse. Para las que se cargan más tarde lo
+  dice la primera línea del programa, y `tests/bibliotecas.rs` lo prueba en una carpeta llena de
+  archivos que se llaman como ellas.
 - **Sin red.** No se conecta a internet ni envía datos: buscar en la web abre tu
   navegador. El registro local no guarda títulos de ventanas. Cuántas veces abres cada
   programa se anota solo en tu equipo, en `usos.json`, para ordenar el inicio; lo que
-  apunta Windows se lee al abrirlo y no se guarda.
+  apunta Windows se lee al abrirlo y no se guarda. También se queda en tu equipo
+  `nombres.json`: qué programas ha visto en marcha el Administrador de tareas y cómo se llaman.
 - **Lo que buscas.** Se pregunta al índice de Windows, en el mismo equipo. Va al proceso que
   busca por su entrada y no por la línea de órdenes, que cualquier programa puede leer, y no se
   escribe en ningún sitio. Si algo no se puede abrir, el registro dice qué clase de archivo era
@@ -380,11 +445,15 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
   nada de un texto, ni su nombre ni su carpeta, y al proceso que pregunta o imprime le llega por su
   entrada, que no ve nadie más. El corrector trabaja en el equipo. «Añadir al diccionario» apunta la
   palabra en el de Windows, que vale para todos los programas.
+- **Lo que dicen las notificaciones y lo que suena.** No se escribe en ningún archivo ni en el registro, y
+  `tesserac` no lo cuenta. Las que quedaban al cerrar el panel se recuerdan en la memoria de Tessera, para
+  enseñarlas al abrirlo otra vez. Tessera no se da permiso para leerlas: se da y se quita en la
+  Configuración de Windows, en «Privacidad y seguridad».
 - **Registro de Windows.** Solo escribe en una lista cerrada de valores del usuario
-  actual y guarda antes el original. El visor de fotos y el bloc de notas se apuntan aparte, en
-  valores que son solo suyos (`openers.rs`). La excepción es el reemplazo de las herramientas de
-  Windows, que es del equipo entero: lo justo para desviar cada una, y solo si no había nada de
-  otro programa.
+  actual y guarda antes el original. La luz nocturna se cambia solo cuando la pulsas. El visor de
+  fotos y el bloc de notas se apuntan aparte, en valores que son solo suyos (`openers.rs`). La excepción
+  es el reemplazo de las herramientas de Windows, que es del equipo entero: lo justo para desviar cada
+  una, y solo si no había nada de otro programa.
 - **Programas externos.** Solo se lanzan los de tu configuración, sin intérprete de
   comandos. Cualquiera que pueda editar ese archivo puede hacer que Tessera abra
   un programa, igual que con el inicio automático de Windows.

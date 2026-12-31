@@ -111,6 +111,11 @@ impl Date {
         self.format(if spanish { "%A, %e de %B de %Y" } else { "%A, %B %e, %Y" }, spanish)
     }
 
+    /// «lunes, 28 de diciembre».
+    pub fn day_text(self, spanish: bool) -> String {
+        self.format(if spanish { "%A, %e de %B" } else { "%A, %B %e" }, spanish)
+    }
+
     /// «diciembre de 2026».
     pub fn month_text(self, spanish: bool) -> String {
         self.format(if spanish { "%B de %Y" } else { "%B %Y" }, spanish)

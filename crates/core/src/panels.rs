@@ -1,10 +1,13 @@
-//! Paneles: centro de control, iconos de notificación y cambio de ventana. Cada uno
-//! recibe lo que hay que enseñar y devuelve un dibujo y su tamaño, en puntos. El de
-//! inicio está en [`crate::start`].
+//! Paneles: iconos de notificación y cambio de ventana. Cada uno recibe lo que hay que
+//! enseñar y devuelve un dibujo y su tamaño, en puntos. El de inicio está en
+//! [`crate::start`]; el centro de control y los avisos, en [`crate::center`] y
+//! [`crate::notices`], y usan lo que hay aquí en común.
 
-use crate::command::{Command, Media};
-use crate::dates::days_in;
-use crate::template::Time;
+use crate::center::{Dial, Do, Tell};
+use crate::command::Command;
+use crate::menu::Item;
+use crate::reach::{Hand, Key, under};
+use crate::roll::Roll;
 use crate::ui::{Align, Color, Font, Measure, Op, RectF, Scene};
 
 /// Colores y letra de los paneles, sacados del tema.
@@ -123,6 +126,27 @@ pub fn symbol(name: &str) -> Option<char> {
         "zoomout" => '\u{E71F}',
         "fit" => '\u{E9A6}',
         "home" => '\u{E80F}',
+        "bluetooth" => '\u{E702}',
+        "airplane" => '\u{E709}',
+        "energy" => '\u{E945}',
+        "night" => '\u{F08C}',
+        "quiet" => '\u{E7ED}',
+        "project" => '\u{EBC6}',
+        "cast" => '\u{EC15}',
+        "captions" => '\u{E7F0}',
+        "accessibility" => '\u{E776}',
+        "narrator" => '\u{ED4D}',
+        "hotspot" => '\u{E88A}',
+        "share" => '\u{F3E2}',
+        "vpn" => '\u{E705}',
+        "mobile" => '\u{E870}',
+        "offline" => '\u{F384}',
+        "brightness" => '\u{E706}',
+        "microphone" => '\u{E720}',
+        "speakers" => '\u{E7F5}',
+        "headphones" => '\u{E7F6}',
+        "headset" => '\u{E95B}',
+        "battery" => '\u{E83F}',
         "enter" => '\u{E751}',
         _ => return None,
     })
@@ -164,141 +188,163 @@ impl Look {
     }
 }
 
-const SIDE: f32 = 18.0;
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Controls {
-    pub time: Time,
-    pub spanish: bool,
-    /// De 0 a 100; negativo si está silenciado.
-    pub volume: Option<f32>,
-    pub dark: bool,
-    pub tiling: bool,
-    /// Qué suena, si algún programa lo cuenta.
-    pub playing: Option<(String, String)>,
-    /// Falta hasta que pasa el tiempo de la primera medida.
-    pub cpu: Option<f32>,
-    pub ram: f32,
-    pub own_mb: f32,
+/// Con qué se dibuja un panel que se mueve.
+pub struct Kit<'a> {
+    pub look: &'a Look,
+    pub letters: &'a dyn Measure,
+    /// Lo que hay de alto para el panel, en puntos, y cuántos píxeles son cada punto.
+    pub room: f32,
+    pub scale: f32,
+    pub now: f64,
+    /// Con animaciones.
+    pub moves: bool,
 }
 
-pub fn controls(v: &Controls, k: &Look, m: &dyn Measure) -> ((f32, f32), Scene) {
-    let (w, h) = (360.0, if v.playing.is_some() { 624.0 } else { 584.0 });
-    let mut s = k.frame(w, h);
-    let tr = |es: &'static str, en: &'static str| if v.spanish { es } else { en };
-    let inner = w - 2.0 * SIDE;
-    let mut y = SIDE;
+/// Un panel que se usa con el ratón y con el teclado. La ventana que lo enseña le cuenta lo que pasa y
+/// hace lo que le devuelve.
+pub trait Board {
+    /// El panel y lo que mide.
+    fn draw(&mut self, k: &Kit) -> ((f32, f32), Scene);
 
-    // Interruptores.
-    let gap = 10.0;
-    let bw = (inner - gap) / 2.0;
-    let tiles = [
-        ("dark", tr("Modo oscuro", "Dark mode"), v.dark, Command::DarkMode),
-        ("layout", tr("Mosaico", "Tiling"), v.tiling, Command::TogglePause),
-        ("network", tr("Red", "Network"), false, Command::Open("ms-availablenetworks:".into())),
-        ("taskbar", tr("Barra de Windows", "Windows taskbar"), false, Command::PeekTaskbar),
-    ];
-    for (i, (icon, label, on, command)) in tiles.into_iter().enumerate() {
-        let b = RectF::new(SIDE + (i % 2) as f32 * (bw + gap), y + (i / 2) as f32 * 62.0, bw, 52.0);
-        s.rect(b, 10.0, if on { k.accent.faded(0.28) } else { k.card });
-        s.click(b, 10.0, command);
-        let color = if on { k.ink() } else { k.text };
-        s.text(RectF::new(b.x + 8.0, b.y, 32.0, b.h), glyph(icon), &k.symbols(16.0), color, Align::Center);
-        s.text(RectF::new(b.x + 44.0, b.y, b.w - 50.0, b.h), label, &k.font(12.5, 500), k.text, Align::Left);
+    /// Lo que se acaba de oír del otro proceso.
+    fn hear(&mut self, t: Tell, now: f64);
+
+    /// Lo que hace un clic, o Intro.
+    fn click(&mut self, d: Dial, now: f64) -> Vec<Do>;
+
+    /// Lo demás que se puede hacer con algo.
+    fn menu(&self, d: Dial, now: f64) -> Vec<Item<Do>>;
+
+    /// Eso sigue estando: su menú puede seguir abierto.
+    fn there(&self, d: Dial, now: f64) -> bool;
+
+    /// Lo que hace una tecla.
+    fn key(&mut self, k: Key, now: f64, moves: bool) -> Vec<Do>;
+
+    /// Lo que hace la rueda ahí. `lines` es lo que Windows dice que mueve cada muesca.
+    fn wheel(&mut self, turns: f32, lines: f32, s: &Scene, at: (f32, f32), now: f64, moves: bool) -> Vec<Do>;
+
+    /// Lo que tiene marcado el teclado.
+    fn hand(&mut self) -> &mut Hand;
+
+    /// La lista que se desplaza.
+    fn list(&mut self) -> &mut Roll;
+
+    /// Hay algo a medias: hay que volver a dibujar en el próximo cuadro.
+    fn stirs(&self) -> bool;
+
+    /// Algo se va a pedir, desde aquí o desde un menú.
+    fn choose(&mut self, _d: &Do, _now: f64) {}
+
+    /// El botón del ratón baja ahí. Devuelve si es para arrastrar algo.
+    fn grab(&mut self, s: &Scene, at: (f32, f32), now: f64, moves: bool) -> bool {
+        self.list().grab(s, at, now, moves)
     }
-    y += 2.0 * 62.0 + 4.0;
 
-    // Volumen.
-    let muted = v.volume.is_none_or(|v| v < 0.0);
-    let b = RectF::new(SIDE, y, 36.0, 36.0);
-    s.click(b, 8.0, Command::Mute);
-    s.text(b, glyph(if muted { "mute" } else { "volume" }), &k.symbols(16.0), k.text, Align::Center);
-    let level = v.volume.unwrap_or(0.0).max(0.0) / 100.0;
-    let track = RectF::new(SIDE + 46.0, y + 15.0, inner - 46.0 - 44.0, 6.0);
-    s.rect(track, 3.0, k.text.faded(0.16));
-    let full = (track.w * level).round();
-    s.rect(RectF::new(track.x, track.y, full, 6.0), 3.0, k.accent);
-    s.rect(RectF::new(track.x + full - 8.0, track.y - 5.0, 16.0, 16.0), 8.0, k.accent);
-    s.click(RectF::new(track.x, y, track.w, 36.0), 0.0, Command::VolumeSlider);
-    let text = if muted { "–".into() } else { format!("{:.0}", level * 100.0) };
-    s.text(RectF::new(SIDE + inner - 36.0, y, 36.0, 36.0), text, &k.font(13.0, 600), k.text, Align::Right);
-    y += 48.0;
-
-    // Música.
-    let card = if v.playing.is_some() { 92.0 } else { 52.0 };
-    let b = RectF::new(SIDE, y, inner, card);
-    s.rect(b, 10.0, k.card);
-    if let Some((title, artist)) = &v.playing {
-        let line = |dy| RectF::new(b.x + 14.0, b.y + dy, b.w - 28.0, 18.0);
-        s.text(line(8.0), title.clone(), &k.font(13.0, 600), k.text, Align::Center);
-        s.text(line(26.0), artist.clone(), &k.font(12.0, 400), k.dim, Align::Center);
+    /// El puntero va por ahí con el botón pulsado.
+    fn drag(&mut self, s: &Scene, at: (f32, f32), now: f64) {
+        self.list().drag(s, at, now);
     }
-    for (i, (icon, what)) in
-        [("previous", Media::Previous), ("play", Media::PlayPause), ("next", Media::Next)].into_iter().enumerate()
-    {
-        let c = RectF::new(b.x + b.w / 2.0 - 66.0 + 44.0 * i as f32, b.y + b.h - 45.0, 44.0, 38.0);
-        s.click(c, 10.0, Command::Media(what));
-        s.text(c, glyph(icon), &k.symbols(16.0), k.text, Align::Center);
-    }
-    y += card + 12.0;
 
-    // Equipo.
-    let meters = [("CPU", v.cpu), ("RAM", Some(v.ram))];
-    for (i, (name, value)) in meters.into_iter().enumerate() {
-        let b = RectF::new(SIDE + i as f32 * (bw + gap), y, bw, 46.0);
-        s.rect(b, 10.0, k.card);
-        s.text(RectF::new(b.x + 12.0, b.y + 5.0, 60.0, 20.0), name, &k.font(12.0, 500), k.dim, Align::Left);
-        let at = RectF::new(b.x + 12.0, b.y + 5.0, b.w - 24.0, 20.0);
-        let text = value.map_or("–".into(), |v| format!("{v:.0}%"));
-        let value = value.unwrap_or(0.0);
-        s.text(at, text, &k.font(12.0, 600), k.text, Align::Right);
-        let bar = RectF::new(b.x + 12.0, b.y + 32.0, b.w - 24.0, 4.0);
-        s.rect(bar, 2.0, k.text.faded(0.14));
-        s.rect(RectF::new(bar.x, bar.y, (bar.w * value / 100.0).round().clamp(0.0, bar.w), 4.0), 2.0, k.accent);
+    /// Se suelta el botón.
+    fn release(&mut self, _now: f64) {
+        self.list().release();
     }
-    y += 58.0;
 
-    calendar(&mut s, RectF::new(SIDE, y, inner, 216.0), v, k);
-    let own = format!("Tessera: {:.0} MB", v.own_mb);
-    let font = k.font(11.0, 400);
-    let tw = m.text(&own, &font).0;
-    s.text(RectF::new(w - SIDE - tw, h - 26.0, tw, 16.0), own, &font, k.dim, Align::Left);
-    ((w, h), s)
-}
-
-/// Mes actual, de lunes a domingo.
-fn calendar(s: &mut Scene, r: RectF, v: &Controls, k: &Look) {
-    let t = &v.time;
-    let title = t.format(if v.spanish { "%B de %Y" } else { "%B %Y" }, v.spanish);
-    s.text(RectF::new(r.x + 4.0, r.y, r.w, 24.0), title, &k.font(13.0, 600), k.text, Align::Left);
-    let cw = r.w / 7.0;
-    let names = if v.spanish { ["L", "M", "X", "J", "V", "S", "D"] } else { ["M", "T", "W", "T", "F", "S", "S"] };
-    for (i, n) in names.into_iter().enumerate() {
-        s.text(RectF::new(r.x + cw * i as f32, r.y + 28.0, cw, 20.0), n, &k.font(11.0, 600), k.dim, Align::Center);
+    /// El botón del ratón baja ahí.
+    fn down(&mut self, s: &Scene, at: (f32, f32), now: f64, moves: bool) {
+        self.hand().leave();
+        self.hand().pressed = under(s, at);
+        self.grab(s, at, now, moves);
     }
-    let (start, days) = month(t);
-    for d in 1..=days {
-        let i = start + d - 1;
-        let cell = RectF::new(r.x + cw * (i % 7) as f32, r.y + 50.0 + 27.0 * (i / 7) as f32, cw, 26.0);
-        let today = d == t.day as u32;
-        if today {
-            s.rect(RectF::new(cell.x + (cw - 26.0) / 2.0, cell.y, 26.0, 26.0), 13.0, k.accent);
+
+    /// Y sube. Es un clic si es en lo mismo.
+    fn up(&mut self, s: &Scene, at: (f32, f32), now: f64) -> Vec<Do> {
+        self.release(now);
+        match self.hand().pressed.take().filter(|d| under(s, at) == Some(*d)) {
+            Some(d) => self.click(d, now),
+            None => vec![],
         }
-        let color = if today { k.background } else { k.text };
-        s.text(
-            cell,
-            d.to_string(),
-            &k.font(12.0, if today { 700 } else { 400 }),
-            Color { a: 255, ..color },
-            Align::Center,
-        );
+    }
+
+    /// Windows se lleva el ratón a medias.
+    fn lost(&mut self, now: f64) {
+        self.hand().pressed = None;
+        self.release(now);
+    }
+
+    /// El puntero está en ese punto de la pantalla. Devuelve si hay que volver a dibujar.
+    fn moved(&mut self, to: (i32, i32)) -> bool {
+        self.hand().moved(to)
+    }
+
+    /// Un cuadro.
+    fn step(&mut self, _now: f64) -> Vec<Do> {
+        vec![]
+    }
+
+    /// La lista se mueve: [`Board::roll`] tiene algo que decir.
+    fn rolls(&self) -> bool;
+
+    /// Por dónde va la lista, si se está moviendo, y si aún le queda. Para esto no hace falta volver
+    /// a dibujar.
+    fn roll(&mut self, now: f64, scale: f32) -> Option<(f32, bool)> {
+        self.list().step(now, scale)
     }
 }
 
-/// Columna del día 1 (lunes = 0) y número de días.
-fn month(t: &Time) -> (u32, u32) {
-    let monday = (t.weekday as i32 + 6) % 7;
-    ((monday - (t.day as i32 - 1)).rem_euclid(7) as u32, days_in(t.year.into(), t.month.into()))
+/// Con qué se escribe una página de un panel.
+pub(crate) struct Pen<'a> {
+    pub s: Scene,
+    pub k: &'a Kit<'a>,
+    /// Lo que tiene marcado el teclado.
+    pub focus: Option<Dial>,
+    pub spanish: bool,
+}
+
+impl Pen<'_> {
+    pub fn tr(&self, es: &'static str, en: &'static str) -> &'static str {
+        if self.spanish { es } else { en }
+    }
+
+    pub fn text(&mut self, r: RectF, text: impl Into<String>, (size, weight): (f32, u16), color: Color, align: Align) {
+        self.s.text(r, text, &self.k.look.font(size, weight), color, align);
+    }
+
+    pub fn icon(&mut self, r: RectF, name: &str, size: f32, color: Color) {
+        self.s.text(r, glyph(name), &self.k.look.symbols(size), color, Align::Center);
+    }
+
+    /// Algo que se pulsa. Lo que lleve va después.
+    pub fn dial(&mut self, r: RectF, radius: f32, d: Dial) {
+        self.s.click(r, radius, Command::Dial(d));
+        self.ring(r, radius, d);
+    }
+
+    /// Por dónde va el dibujo, para [`Pen::fade`].
+    pub fn mark(&self) -> (usize, usize) {
+        (self.s.ops.len(), self.s.hits.len())
+    }
+
+    /// Una fila que aparece o se va: lo que se ha dibujado desde ahí. Hasta que no tiene la mitad de su
+    /// sitio no se ve, para no pisar a la siguiente; y si se está yendo, no se puede pulsar.
+    pub fn fade(&mut self, from: (usize, usize), grown: f32, stays: bool) {
+        if grown <= 0.5 {
+            self.s.ops.truncate(from.0);
+        } else if grown < 1.0 {
+            self.s.ops[from.0..].iter_mut().for_each(|o| o.drift(0.0, 2.0 * grown - 1.0));
+        }
+        if grown <= 0.5 || !stays {
+            self.s.hits.truncate(from.1);
+        }
+    }
+
+    /// La marca del teclado.
+    pub fn ring(&mut self, r: RectF, radius: f32, d: Dial) {
+        if self.focus == Some(d) {
+            self.s.edge(r, radius, 2.0, [self.k.look.ink(); 4]);
+        }
+    }
 }
 
 /// Ventana en el cambio con Alt+Tab. `size` es el de la ventana real.
@@ -507,13 +553,13 @@ pub fn closes(c: &Command) -> bool {
     !matches!(
         c,
         Command::Mute
-            | Command::VolumeSlider
             | Command::Media(_)
             | Command::DarkMode
             | Command::TogglePause
             | Command::Panel(_)
             | Command::Fold(_)
             | Command::Scrollbar
+            | Command::Dial(_)
     )
 }
 
@@ -558,6 +604,130 @@ pub(crate) mod tests {
         }
     }
 
+    /// Un aspecto con un color distinto en cada cosa.
+    pub fn paints() -> Look {
+        let c = |r, a| Color { r, g: 0, b: 0, a };
+        Look {
+            background: c(10, 255),
+            card: c(20, 255),
+            text: c(200, 255),
+            dim: c(90, 255),
+            accent: c(150, 255),
+            ..look()
+        }
+    }
+
+    pub fn texts(s: &Scene) -> Vec<(String, RectF)> {
+        let text = |o: &Op| if let Op::Text { rect, text, .. } = o { Some((text.clone(), *rect)) } else { None };
+        s.ops.iter().filter_map(text).collect()
+    }
+
+    pub fn says(s: &Scene, what: &str) -> bool {
+        texts(s).iter().any(|t| t.0 == what)
+    }
+
+    pub fn dials(s: &Scene) -> Vec<Dial> {
+        let dial = |c: &Command| if let Command::Dial(d) = c { Some(*d) } else { None };
+        s.hits.iter().filter_map(|h| dial(&h.command)).collect()
+    }
+
+    pub fn place(s: &Scene, d: Dial) -> RectF {
+        s.hits.iter().find(|h| h.command == Command::Dial(d)).unwrap_or_else(|| panic!("{d:?}")).rect
+    }
+
+    pub fn within(a: &RectF, b: &RectF) -> bool {
+        a.x >= b.x && a.y >= b.y && a.right() <= b.right() && a.bottom() <= b.bottom()
+    }
+
+    /// Nada se sale, ningún texto tapa a otro y lo que se pulsa no se pisa, salvo lo que está dentro
+    /// de un botón.
+    pub fn tidy(size: (f32, f32), s: &Scene) {
+        inside(size, s);
+        let all = texts(s);
+        for (i, (a, ra)) in all.iter().enumerate() {
+            for (b, rb) in &all[i + 1..] {
+                assert!(!ra.meets(rb) || ra.area() == 0.0 || rb.area() == 0.0, "«{a}» {ra:?} y «{b}» {rb:?}");
+            }
+        }
+        for (i, a) in s.hits.iter().enumerate() {
+            for b in &s.hits[i + 1..] {
+                let (Some(ra), Some(rb)) = (a.seen(), b.seen()) else { continue };
+                assert!(!ra.meets(&rb) || within(&rb, &ra), "{:?} y {:?}", a.command, b.command);
+            }
+        }
+    }
+
+    /// Un panel con su último dibujo: lo que hace la ventana de verdad.
+    pub struct Desk<B> {
+        pub c: B,
+        pub s: Scene,
+        pub now: f64,
+        pub room: f32,
+        pub moves: bool,
+    }
+
+    impl<B: Board> Desk<B> {
+        pub fn new(c: B) -> Self {
+            let mut d = Desk { c, s: Scene::default(), now: 10.0, room: 900.0, moves: false };
+            d.draw();
+            d
+        }
+
+        pub fn draw(&mut self) -> (f32, f32) {
+            let look = paints();
+            let (room, now, moves) = (self.room, self.now, self.moves);
+            let (size, s) = self.c.draw(&Kit { look: &look, letters: &Mono, room, scale: 1.0, now, moves });
+            self.s = s;
+            size
+        }
+
+        pub fn key(&mut self, k: Key) -> Vec<Do> {
+            let does = self.c.key(k, self.now, self.moves);
+            self.draw();
+            does
+        }
+
+        /// El botón del ratón baja y sube.
+        pub fn down(&mut self, at: (f32, f32)) {
+            self.c.down(&self.s, at, self.now, self.moves);
+        }
+
+        pub fn up(&mut self, at: (f32, f32)) -> Vec<Do> {
+            self.c.up(&self.s, at, self.now)
+        }
+
+        pub fn wait(&mut self, seconds: f64) {
+            self.now += seconds;
+            if let Some((by, _)) = self.roll() {
+                self.s.scroll(by);
+            }
+        }
+
+        pub fn roll(&mut self) -> Option<(f32, bool)> {
+            let (rolls, by) = (self.c.rolls(), self.c.roll(self.now, 1.0));
+            assert_eq!(rolls, by.is_some());
+            by
+        }
+
+        /// El anillo que marca lo elegido, y lo que tiene debajo.
+        pub fn ring(&self) -> Option<RectF> {
+            let ring =
+                |o: &Op| if let Op::Edge { rect, line, .. } = o { (*line == 2.0).then_some(*rect) } else { None };
+            let all: Vec<RectF> = self.s.ops.iter().filter_map(ring).collect();
+            assert!(all.len() <= 1, "{all:?}");
+            all.first().copied()
+        }
+
+        pub fn wheel(&mut self, turns: f32, on: Dial) -> Vec<Do> {
+            let r = place(&self.s, on);
+            self.c.wheel(turns, 3.0, &self.s, (r.x + 20.0, r.y + r.h / 2.0), self.now, self.moves)
+        }
+
+        pub fn seen(&self, d: Dial) -> Option<RectF> {
+            self.s.hits.iter().find(|h| h.command == Command::Dial(d)).and_then(|h| h.seen())
+        }
+    }
+
     #[test]
     fn la_vista_previa_cabe_con_cualquier_ventana() {
         let card = |w: f32, h: f32| Card { title: "Título".into(), image: Some(1), size: (w, h), live: true };
@@ -582,28 +752,6 @@ pub(crate) mod tests {
         let ((w, h), s, places) = preview("Un nombre", &[], None, 60.0, &look(), &Mono);
         inside((w, h), &s);
         assert!(w <= 60.0 && places.is_empty() && s.hits.is_empty());
-    }
-
-    #[test]
-    fn el_centro_de_control_cabe_en_cualquier_mes() {
-        // 1 de agosto de 2026 es sábado: ese mes ocupa seis filas.
-        let time = Time { year: 2026, month: 8, day: 31, weekday: 1, ..Default::default() };
-        assert_eq!(month(&time), (5, 31));
-        assert_eq!(month(&Time { year: 2026, month: 12, day: 25, weekday: 5, ..time }), (1, 31));
-        for playing in [None, Some(("Canción".to_string(), "Artista".to_string()))] {
-            for volume in [None, Some(-1.0), Some(0.0), Some(100.0)] {
-                let v = Controls {
-                    time,
-                    volume,
-                    playing: playing.clone(),
-                    cpu: Some(100.0),
-                    spanish: true,
-                    ..Default::default()
-                };
-                let (size, s) = controls(&v, &look(), &Mono);
-                inside(size, &s);
-            }
-        }
     }
 
     #[test]

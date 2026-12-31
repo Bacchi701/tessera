@@ -148,7 +148,7 @@ fn clic_derecho_y_atajos() {
     wait(700);
 
     // El reloj y el botón de inicio.
-    let clock = t.button("Panel(Controls)").unwrap().center();
+    let clock = t.button("Panel(Notices)").unwrap().center();
     right_click(clock.0, clock.1);
     until("menú del reloj", || t.item("Bloquear").is_some());
     wait(300);

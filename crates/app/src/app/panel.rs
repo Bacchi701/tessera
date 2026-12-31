@@ -1,24 +1,22 @@
-//! Paneles abiertos: centro de control, iconos de notificación, cambio de ventana y lo
-//! que tiene en común con ellos el inicio.
+//! Paneles abiertos: iconos de notificación, cambio de ventana, hoja de atajos y lo que tienen
+//! en común con ellos el inicio, el centro de control y los avisos.
 
 use super::bars::PATIENCE;
+use super::dials::Dials;
 use super::start::Home;
-use super::{App, T_FILES, T_PANEL, T_SWITCH, WM_MUSIC};
+use super::{App, T_FILES, T_PANEL, T_SWITCH};
 use crate::surface::{self, Renderer, Surface};
 use crate::thumbs::Thumbs;
 use crate::win::{self, id};
-use crate::{icons, input, log, music, notify, sample, tweaks};
-use std::collections::BTreeSet;
+use crate::{icons, input, log, notify};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 use tessera_core::command::{Command, Panel, Power};
 use tessera_core::config::Edge;
 use tessera_core::geom::Rect;
 use tessera_core::notify::{Gesture, Key};
-use tessera_core::panels::{self, Card, Controls};
+use tessera_core::panels::{self, Card, Kit};
 use tessera_core::sheet;
-use tessera_core::template::{Snapshot, Source};
-use windows::Win32::Foundation::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -29,19 +27,6 @@ const CLOSING: Duration = Duration::from_millis(90);
 const MAX_CARDS: usize = 40;
 
 #[derive(Default)]
-pub(super) struct Dials {
-    /// Solo procesador y memoria; el volumen va por su lado.
-    snap: Snapshot,
-    sampler: sample::Sampler,
-    volume: Option<f32>,
-    playing: Option<(String, String)>,
-    /// El usuario está moviendo el volumen, y hasta dónde lo ha llevado desde el
-    /// último cuadro.
-    sliding: bool,
-    to: Option<i32>,
-}
-
-#[derive(Default)]
 pub(super) struct Switch {
     windows: Vec<isize>,
     selected: usize,
@@ -49,7 +34,7 @@ pub(super) struct Switch {
 }
 
 /// Un icono de notificación en el panel.
-struct Notice {
+struct Icon {
     key: Key,
     name: String,
     image: u64,
@@ -57,8 +42,8 @@ struct Notice {
 }
 
 #[derive(Default)]
-pub(super) struct Notices {
-    icons: Vec<Notice>,
+pub(super) struct Icons {
+    icons: Vec<Icon>,
     /// El que está bajo el puntero.
     over: Option<usize>,
     selected: Option<usize>,
@@ -68,8 +53,9 @@ pub(super) struct Notices {
 
 pub(super) enum View {
     Launcher(Box<Home>),
-    Controls(Box<Dials>),
-    Tray(Notices),
+    /// El centro de control o los avisos.
+    Dials(Box<Dials>),
+    Tray(Icons),
     Switcher(Switch),
     /// La hoja de atajos, y si solo dura lo que se mantenga pulsada la tecla Windows.
     Keys(bool),
@@ -87,19 +73,27 @@ pub(super) struct Open {
     back: isize,
 }
 
+impl Open {
+    /// El centro de control o los avisos, si es lo que enseña y no se está yendo.
+    pub(super) fn dials(&mut self) -> Option<(&mut Dials, &mut Surface, &Renderer)> {
+        match &mut self.view {
+            View::Dials(d) if !self.closing => Some((d, &mut self.surface, &self.renderer)),
+            _ => None,
+        }
+    }
+}
+
 impl App {
     pub(super) fn toggle_panel(&mut self, which: Panel) {
         self.drop_preview();
         self.close_menu(false);
-        let same = self.panel.as_ref().is_some_and(|p| {
-            !p.closing
-                && matches!(
-                    (&p.view, which),
-                    (View::Launcher(_), Panel::Launcher)
-                        | (View::Controls(_), Panel::Controls)
-                        | (View::Tray(_), Panel::Tray)
-                        | (View::Keys(_), Panel::Keys)
-                )
+        let shown = self.panel.as_ref().filter(|p| !p.closing);
+        let same = shown.is_some_and(|p| match &p.view {
+            View::Dials(d) => d.is(which),
+            View::Launcher(_) => which == Panel::Launcher,
+            View::Tray(_) => which == Panel::Tray,
+            View::Keys(_) => which == Panel::Keys,
+            View::Switcher(_) => false,
         });
         if same {
             return self.close_panel(true);
@@ -109,20 +103,19 @@ impl App {
 
     /// `keyboard` si se lleva el teclado.
     fn open_panel(&mut self, which: Panel, keyboard: bool) {
-        self.leave_icons();
+        self.leave_view();
         self.panel = None;
         let view = match which {
             Panel::Launcher => {
                 self.update_index();
                 View::Launcher(Box::new(Home::new()))
             }
-            Panel::Controls => View::Controls(Box::default()),
-            Panel::Tray => View::Tray(Notices::default()),
+            Panel::Controls | Panel::Notices => View::Dials(Box::new(self.new_dials(which))),
+            Panel::Tray => View::Tray(Icons::default()),
             Panel::Keys => View::Keys(!keyboard),
         };
-        let mut p = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut p) };
-        let under = self.screens.iter().find(|s| s.full.contains(p.x, p.y)).or(self.screens.first());
+        let (x, y) = win::pointer();
+        let under = self.screens.iter().find(|s| s.full.contains(x, y)).or(self.screens.first());
         let Some((monitor, scale)) = under.map(|s| (s.id, s.scale)) else { return };
         let (Ok(mut surface), Ok(renderer)) = (Surface::panel(monitor, scale, keyboard), Renderer::new()) else {
             return;
@@ -140,19 +133,7 @@ impl App {
         self.panel = Some(Open { surface, renderer, view, since, closing: false, settled: false, back });
         match which {
             Panel::Launcher => self.fill_home(false),
-            Panel::Controls => {
-                self.sample_dials();
-                self.refresh_volume();
-                let main = id(self.main);
-                music::ask(move |found| {
-                    let boxed = Box::into_raw(Box::new(found)) as isize;
-                    let to = Some(win::hwnd(main));
-                    if unsafe { PostMessageW(to, WM_MUSIC, WPARAM(0), LPARAM(boxed)) }.is_err() {
-                        drop(unsafe { Box::from_raw(boxed as *mut Option<(String, String)>) });
-                    }
-                });
-                self.timer(T_PANEL, 400);
-            }
+            Panel::Controls | Panel::Notices => self.start_dials(),
             Panel::Tray => {
                 if let Some(i) = &self.icons {
                     i.watch(true);
@@ -190,11 +171,17 @@ impl App {
         if menu {
             self.close_menu(false);
         }
-        self.leave_icons();
+        self.leave_view();
         self.tuck_soon(PATIENCE);
         if back && had {
             self.focus((to != 0).then_some(to));
         }
+    }
+
+    /// Lo que enseña el panel ya no se ve: se deja de seguir.
+    fn leave_view(&mut self) {
+        self.leave_icons();
+        self.leave_dials();
     }
 
     /// Pantalla en la que hay un panel de los que salen de la barra.
@@ -214,7 +201,7 @@ impl App {
     pub(super) fn panel_moving(&self) -> bool {
         self.panel.as_ref().is_some_and(|p| {
             let more = match &p.view {
-                View::Controls(d) => d.to.is_some(),
+                View::Dials(d) => d.moves(),
                 View::Launcher(h) => h.moving(),
                 _ => false,
             };
@@ -224,20 +211,15 @@ impl App {
 
     /// Un cuadro del panel.
     pub(super) fn step_panel(&mut self) {
-        // El volumen sigue al ratón una vez por cuadro y no con cada aviso, que
-        // con algunos ratones son mil por segundo.
-        if let Some(View::Controls(d)) = self.panel.as_mut().map(|p| &mut p.view)
-            && let Some(x) = d.to.take()
-        {
-            self.slide(x);
-        }
+        self.step_dials();
         let (now, animated) = (self.now(), self.pace() > 0.0);
         let bottom = self.settings.bars.first().is_none_or(|b| b.edge == Edge::Bottom);
         let Some(p) = &mut self.panel else { return };
         if let View::Launcher(h) = &mut p.view {
             h.step(&self.index, &p.renderer, &mut p.surface, now);
         }
-        if p.surface.busy() {
+        // Lo que se va a volver a dibujar entero no se dibuja dos veces.
+        if p.surface.busy() && !self.panel_stale {
             let _ = p.surface.draw(&p.renderer, now);
         }
         if p.settled {
@@ -297,21 +279,14 @@ impl App {
                 let rect = Rect::new(area.x + gap, along(px(h)), px(w), px(h));
                 p.surface.present(renderer, rect, scene, now)?;
             }
-            View::Controls(d) => {
-                let view = Controls {
-                    time: sample::now(),
-                    spanish: self.settings.spanish,
-                    volume: d.volume,
-                    dark: tweaks::is_dark(),
-                    tiling: !self.activity.paused,
-                    playing: d.playing.clone(),
-                    cpu: d.sampler.cpu.shown(),
-                    ram: d.snap.ram_used as f32 * 100.0 / d.snap.ram_total.max(1) as f32,
-                    own_mb: super::memory().0,
-                };
-                let ((w, h), scene) = panels::controls(&view, &self.look, renderer);
+            View::Dials(d) => {
+                let (room, moves) = ((area.h - 2 * gap) as f32 / scale, self.pace() > 0.0);
+                let ((w, h), scene) = d.draw(&Kit { look: &self.look, letters: renderer, room, scale, now, moves });
                 let rect = Rect::new(area.right() - gap - px(w), along(px(h)), px(w), px(h));
                 p.surface.present(renderer, rect, scene, now)?;
+                if !d.rolls() {
+                    p.surface.settle(now);
+                }
             }
             View::Tray(t) => {
                 let view = panels::Tray {
@@ -417,6 +392,7 @@ impl App {
             }
             WM_RBUTTONUP if !matches!(p.view, View::Tray(_)) => self.panel_menu(x, y),
             WM_CLOSE => self.close_panel(true),
+            _ if matches!(p.view, View::Dials(_)) => self.on_dials(msg, wp, lp),
             WM_KEYDOWN if wp as u16 == VK_ESCAPE.0 => self.close_panel(true),
             _ if matches!(p.view, View::Launcher(_)) => {
                 if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP) {
@@ -424,35 +400,25 @@ impl App {
                 }
                 self.on_home(msg, wp, x, y);
             }
-            WM_LBUTTONDOWN => {
-                let on = p.surface.hit(x, y).is_some_and(|h| h.command == Command::VolumeSlider);
-                p.surface.press(true, now);
-                if let (true, View::Controls(d)) = (on, &mut p.view) {
-                    (d.sliding, d.to) = (true, Some(x));
-                    let _ = unsafe { SetCapture(p.surface.hwnd) };
+            WM_LBUTTONDOWN => p.surface.press(true, now),
+            WM_MOUSEMOVE | WM_MOUSELEAVE => {
+                let View::Tray(t) = &mut p.view else { return };
+                let under = if msg == WM_MOUSEMOVE { p.surface.hit(x, y).map(|h| &h.command) } else { None };
+                let over = if let Some(Command::Pick(i)) = under { Some(*i) } else { None };
+                if over != t.over {
+                    let to = |i: Option<usize>, what| {
+                        if let Some(n) = i.and_then(|i| t.icons.get(i))
+                            && let Some(r) = p.surface.place_of(&Command::Pick(i.unwrap_or_default()))
+                        {
+                            notify::tell(&n.key, what, r.center());
+                        }
+                    };
+                    to(t.over, Gesture::Leave);
+                    to(over, Gesture::Enter);
+                    t.over = over;
+                    self.refresh_panel();
                 }
             }
-            WM_MOUSEMOVE | WM_MOUSELEAVE => match &mut p.view {
-                View::Controls(d) if d.sliding && msg == WM_MOUSEMOVE => d.to = Some(x),
-                View::Tray(t) => {
-                    let under = if msg == WM_MOUSEMOVE { p.surface.hit(x, y).map(|h| &h.command) } else { None };
-                    let over = if let Some(Command::Pick(i)) = under { Some(*i) } else { None };
-                    if over != t.over {
-                        let to = |i: Option<usize>, what| {
-                            if let Some(n) = i.and_then(|i| t.icons.get(i))
-                                && let Some(r) = p.surface.place_of(&Command::Pick(i.unwrap_or_default()))
-                            {
-                                notify::tell(&n.key, what, r.center());
-                            }
-                        };
-                        to(t.over, Gesture::Leave);
-                        to(over, Gesture::Enter);
-                        t.over = over;
-                        self.refresh_panel();
-                    }
-                }
-                _ => {}
-            },
             WM_RBUTTONUP | WM_MBUTTONUP => {
                 if let Some(Command::Pick(i)) = p.surface.hit(x, y).map(|h| h.command.clone())
                     && let View::Tray(_) = p.view
@@ -460,26 +426,11 @@ impl App {
                     self.poke(i, if msg == WM_RBUTTONUP { Gesture::Right } else { Gesture::Middle });
                 }
             }
-            WM_CAPTURECHANGED => {
-                if let View::Controls(d) = &mut p.view {
-                    d.sliding = false;
-                }
-            }
             WM_LBUTTONUP => {
                 p.surface.press(false, now);
-                if let View::Controls(d) = &mut p.view
-                    && std::mem::take(&mut d.sliding)
-                {
-                    let _ = unsafe { ReleaseCapture() };
-                    return;
-                }
                 if let Some(c) = p.surface.hit(x, y).map(|h| h.command.clone()) {
                     self.panel_command(&c);
                 }
-            }
-            WM_MOUSEWHEEL if matches!(p.view, View::Controls(_)) => {
-                let up = (wp >> 16) as i16 > 0;
-                self.panel_command(&Command::Volume(if up { 2 } else { -2 }));
             }
             WM_KEYDOWN => {
                 let View::Tray(t) = &mut p.view else { return };
@@ -504,49 +455,15 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------- centro de control
-
-    pub(super) fn sample_dials(&mut self) {
-        if let Some(View::Controls(d)) = self.panel.as_mut().map(|p| &mut p.view) {
-            let wanted = BTreeSet::from([Source::Cpu, Source::RamUsed]);
-            d.sampler.read(&wanted, &mut d.snap);
-            self.refresh_panel();
-        }
-    }
-
-    pub(super) fn show_volume(&mut self, volume: Option<f32>) {
-        if let Some(View::Controls(d)) = self.panel.as_mut().map(|p| &mut p.view)
-            && d.volume != volume
-        {
-            d.volume = volume;
-            self.refresh_panel();
-        }
-    }
-
     /// Lo que enseña el panel abierto, para las pruebas y `tesserac`.
     pub(super) fn describe_panel(&self) -> serde_json::Value {
-        match self.panel.as_ref().map(|p| &p.view) {
-            Some(View::Controls(d)) => serde_json::json!({"cpu": d.sampler.cpu.shown(), "volume": d.volume}),
-            Some(View::Launcher(h)) => h.describe(self.now()),
-            Some(View::Keys(held)) => serde_json::json!({"keys": held}),
+        let Some(p) = &self.panel else { return serde_json::Value::Null };
+        match &p.view {
+            View::Dials(d) => d.describe(&p.surface.scene),
+            View::Launcher(h) => h.describe(self.now()),
+            View::Keys(held) => serde_json::json!({"keys": held}),
             _ => serde_json::Value::Null,
         }
-    }
-
-    pub(super) fn set_playing(&mut self, playing: Option<(String, String)>) {
-        if let Some(View::Controls(d)) = self.panel.as_mut().map(|p| &mut p.view) {
-            d.playing = playing;
-            self.refresh_panel();
-        }
-    }
-
-    fn slide(&mut self, x: i32) {
-        let Some(p) = &self.panel else { return };
-        let track = p.surface.scene.hits.iter().find(|h| h.command == Command::VolumeSlider).map(|h| h.rect);
-        let Some(track) = track.filter(|t| t.w > 0.0) else { return };
-        let to = (x as f32 / p.surface.scale - track.x) / track.w;
-        self.sampler.audio.set(to);
-        self.refresh_volume();
     }
 
     // --------------------------------------------------- iconos de notificación
@@ -568,7 +485,7 @@ impl App {
             if !p.renderer.has_image(image) {
                 p.renderer.add_image(image, picture);
             }
-            icons.push(Notice { key: s.key, name: s.name, image, side });
+            icons.push(Icon { key: s.key, name: s.name, image, side });
         }
         p.renderer.keep_images(|i| icons.iter().any(|n| n.image == i));
         // La lista puede haber cambiado debajo del puntero.
@@ -606,9 +523,7 @@ impl App {
             // El menú de Tessera ocupa el lugar del panel.
             self.close_panel(false);
         }
-        let mut at = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut at) };
-        notify::tell(&key, what, (at.x, at.y));
+        notify::tell(&key, what, win::pointer());
     }
 
     /// Qué iconos hay, para las pruebas y `tesserac`.
@@ -664,7 +579,7 @@ impl App {
         surface.glass = self.glazier.glass.clone();
         surface.animated = self.pace() > 0.0;
         surface.alpha = 0;
-        self.leave_icons();
+        self.leave_view();
         let view = View::Switcher(Switch { windows, selected, thumbs: Thumbs::default() });
         let (since, back) = (Instant::now(), self.foreground);
         self.panel = Some(Open { surface, renderer, view, since, closing: false, settled: true, back });

@@ -2,7 +2,8 @@
 //! se conserva la anterior y se explica el error.
 
 use crate::anim::Easing;
-use crate::command::{Command, WORKSPACES};
+use crate::center::Tile;
+use crate::command::{Command, Panel, WORKSPACES};
 use crate::keys::{self, Chord};
 use crate::layout::Layout;
 use crate::panels::{self, Look};
@@ -33,6 +34,8 @@ struct Raw {
     performance: Performance,
     taskbar: Taskbar,
     launcher: Launcher,
+    controls: Controls,
+    notices: Notices,
     keyboard: Keyboard,
     tools: Tools,
     system: System,
@@ -211,6 +214,34 @@ pub struct Launcher {
 impl Default for Launcher {
     fn default() -> Self {
         Self { web: "https://www.google.com/search?q={}".into(), files: true }
+    }
+}
+
+/// El centro de control.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Controls {
+    /// Los botones y su orden. Los que este equipo no tiene no salen.
+    pub tiles: Vec<Tile>,
+    /// El brillo, en los monitores que lo dejan cambiar por su cable.
+    pub brightness: bool,
+}
+impl Default for Controls {
+    fn default() -> Self {
+        Self { tiles: Tile::USUAL.into(), brightness: true }
+    }
+}
+
+/// Los avisos de Windows.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Notices {
+    /// Un punto en el botón que los abre, en la barra de serie la hora, cuando hay alguno sin ver.
+    dot: bool,
+}
+impl Default for Notices {
+    fn default() -> Self {
+        Self { dot: true }
     }
 }
 
@@ -506,6 +537,9 @@ pub struct Settings {
     pub performance: Performance,
     pub taskbar: Taskbar,
     pub launcher: Launcher,
+    pub controls: Controls,
+    /// Hay que saber si queda algún aviso sin ver: hay un botón que lo dice con un punto.
+    pub dot: bool,
     pub keyboard: Keyboard,
     pub tools: Tools,
     pub look: Look,
@@ -658,10 +692,63 @@ impl Ctx<'_> {
         }
     }
 
+    /// El calendario estaba en el centro de control, y en la barra de serie la hora va en la misma
+    /// fila que lo abre. Ahora está con los avisos: una fila así se lee como dos, sin mover nada de
+    /// sitio, y la hora los abre. Lo que diga cada uno en un elemento suelto manda.
+    fn split_clock(&self, n: &mut Node) {
+        let row = matches!(n.kind, Kind::Row(_));
+        let (Kind::Row(c) | Kind::Column(c)) = &mut n.kind else { return };
+        if n.on_click.is_none() {
+            return c.iter_mut().for_each(|n| self.split_clock(n));
+        }
+        if n.on_click != Some(Command::Panel(Panel::Controls)) || c.iter().any(Node::clicks) {
+            return;
+        }
+        let is_clock = |n: &Node| {
+            let mut says = BTreeSet::new();
+            n.sources(&mut says, &mut BTreeSet::new());
+            (!says.is_empty()).then(|| says.iter().all(|s| matches!(s, Source::Time(_))))
+        };
+        // Lo que no dice nada, como un icono, va con lo que tiene detrás; si no hay, con lo de delante.
+        let mut clock: Vec<Option<bool>> = c.iter().map(is_clock).collect();
+        for i in (1..clock.len()).rev() {
+            clock[i - 1] = clock[i - 1].or(clock[i]);
+        }
+        for i in 1..clock.len() {
+            clock[i] = clock[i].or(clock[i - 1]);
+        }
+        if !clock.contains(&Some(true)) {
+            return;
+        }
+        if !clock.contains(&Some(false)) {
+            n.on_click = Some(Command::Panel(Panel::Notices));
+            return;
+        }
+        let mut parts: Vec<(Option<bool>, Vec<Node>)> = vec![];
+        for (n, clock) in std::mem::take(c).into_iter().zip(clock) {
+            let clock = clock.filter(|_| !n.is_spacer());
+            match parts.last_mut() {
+                Some((last, all)) if *last == clock => all.push(n),
+                _ => parts.push((clock, vec![n])),
+            }
+        }
+        for (clock, all) in parts {
+            let Some(clock) = clock else {
+                c.extend(all);
+                continue;
+            };
+            let mut part = self.container(if row { Kind::Row(all) } else { Kind::Column(all) }, n.gap);
+            part.on_click = Some(Command::Panel(if clock { Panel::Notices } else { Panel::Controls }));
+            c.push(part);
+        }
+        n.on_click = None;
+    }
+
     fn bar(&mut self, b: &RawBar) -> Res<Bar> {
         let gap = within("gap", b.gap, 0.0, 500.0)?;
         let mut zone = |raw: &[RawNode], name: &str| -> Res<Node> {
-            let c = self.list(raw, 1).map_err(|e| format!("{name}, {e}"))?;
+            let mut c = self.list(raw, 1).map_err(|e| format!("{name}, {e}"))?;
+            c.iter_mut().for_each(|n| self.split_clock(n));
             Ok(self.container(Kind::Row(c), gap))
         };
         let zones = [zone(&b.left, "left")?, zone(&b.center, "center")?, zone(&b.right, "right")?];
@@ -703,11 +790,12 @@ impl Ctx<'_> {
 
 /// Lo que hacen con la tecla Windows el Explorador y su barra, que Tessera esconde. Las
 /// flechas mueven ventanas por la pantalla; en un mosaico, de un hueco a otro.
-const WIN_KEYS: [(&str, &str); 13] = [
+const WIN_KEYS: [(&str, &str); 14] = [
     ("win+tab", "toggle overview"),
     ("win+s", "toggle launcher"),
     ("win+q", "toggle launcher"),
     ("win+a", "toggle controls"),
+    ("win+n", "toggle notices"),
     ("win+b", "toggle tray"),
     ("win+x", "toggle menu"),
     ("win+f1", "toggle keys"),
@@ -745,7 +833,7 @@ impl Settings {
     }
 
     pub fn parse(text: &str) -> Res<Settings> {
-        let raw: Raw = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut raw: Raw = toml::from_str(text).map_err(|e| e.to_string())?;
         let mut ctx = Ctx { theme: &raw.theme, nodes: 0, apps: false };
         within("theme.font_size", raw.theme.font_size, 4.0, 400.0)?;
         within("tiling.main_ratio", raw.tiling.main_ratio, 0.1, 0.9)?;
@@ -801,6 +889,13 @@ impl Settings {
             }
             keys.push((c, Command::parse(cmd).map_err(|e| format!("keys, «{chord}»: {e}"))?));
         }
+        let mut tiles = vec![];
+        for t in std::mem::take(&mut raw.controls.tiles) {
+            if !tiles.contains(&t) {
+                tiles.push(t);
+            }
+        }
+        raw.controls.tiles = tiles;
         let win_keys = if raw.keyboard.win_shortcuts { win_keys(&keys)? } else { vec![] };
         for (i, r) in raw.rule.iter().enumerate() {
             let at = |e: String| format!("rule {}: {e}", i + 1);
@@ -824,9 +919,9 @@ impl Settings {
         }
 
         let (mut sources, mut graphs) = (BTreeSet::new(), BTreeSet::new());
-        bars.iter().flat_map(|b| &b.zones).chain(widgets.iter().map(|w| &w.root)).for_each(|n| {
-            n.sources(&mut sources, &mut graphs);
-        });
+        let nodes = || bars.iter().flat_map(|b| &b.zones).chain(widgets.iter().map(|w| &w.root));
+        nodes().for_each(|n| n.sources(&mut sources, &mut graphs));
+        let dot = raw.notices.dot && nodes().any(|n| n.runs(&Command::Panel(Panel::Notices)));
         for s in &sources {
             if let Source::Custom(n) = s
                 && !raw.source.iter().any(|p| p.name == *n)
@@ -853,6 +948,8 @@ impl Settings {
             performance: raw.performance,
             taskbar: raw.taskbar,
             launcher: raw.launcher,
+            controls: raw.controls,
+            dot,
             keyboard: raw.keyboard,
             tools: raw.tools,
             look,
@@ -875,6 +972,9 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::Panel;
+    use crate::panels::tests::Mono;
+    use crate::ui::{Data, Op, RectF, Scene};
 
     #[test]
     fn la_configuracion_de_serie_es_valida() {
@@ -898,6 +998,7 @@ mod tests {
         assert!(s.glass.enabled && s.keyboard.win_shortcuts && s.keyboard.hold_for_help);
         assert_eq!(s.win_keys.len(), WIN_KEYS.len() + 18);
         assert_eq!(s.shortcut(&Command::App(2)), "Win+3");
+        assert_eq!(s.shortcut(&Command::Panel(Panel::Notices)), "Win+N");
     }
 
     #[test]
@@ -914,6 +1015,114 @@ mod tests {
         assert_eq!(no("calculator"), Tools { calculator: false, ..all.clone() });
         assert_eq!(no("photos"), Tools { photos: false, ..all.clone() });
         assert_eq!(no("notepad"), Tools { notepad: false, ..all });
+    }
+
+    #[test]
+    fn los_botones_del_centro_de_control_se_eligen() {
+        let of = |text: &str| Settings::parse(&format!("[controls]\n{text}"));
+        let usual = Settings::parse("").unwrap().controls;
+        assert_eq!((usual.tiles.first(), usual.brightness), (Some(&Tile::Network), true));
+        let own = of("tiles = ['night', 'wifi']\nbrightness = false").unwrap().controls;
+        assert_eq!(own, Controls { tiles: vec![Tile::Night, Tile::Wifi], brightness: false });
+        assert_eq!(of("brightness = false").unwrap().controls.tiles, usual.tiles);
+        // Repetido no hace falta y ninguno también vale.
+        assert_eq!(of("tiles = ['night', 'wifi', 'night']").unwrap().controls.tiles, own.tiles);
+        assert!(of("tiles = []").unwrap().controls.tiles.is_empty());
+        // Como los escribe Tessera al elegirlos en el menú.
+        assert_eq!(of(&format!("tiles = {}", Tile::written(&Tile::ALL))).unwrap().controls.tiles, Tile::ALL);
+        assert_eq!(Tile::written(&[]), "[]");
+        let e = of("tiles = ['nocturna']").unwrap_err();
+        assert!(e.contains("nocturna") && e.contains("night"), "{e}");
+    }
+
+    #[test]
+    fn el_punto_de_los_avisos_necesita_un_boton() {
+        let dot = |text: &str| Settings::parse(text).unwrap().dot;
+        assert!(dot(DEFAULT) && !dot(&format!("{DEFAULT}\n[notices]\ndot = false")));
+        assert!(!dot(""));
+        // Vale en cualquier sitio.
+        let widget = |click: &str| {
+            let button = format!("{{type='row', children=[{{type='text', text='a', on_click='{click}'}}]}}");
+            format!("[[widget]]\nname = 'uno'\nchildren = [{button}]")
+        };
+        assert!(dot(&widget("toggle notices")) && !dot(&widget("toggle controls")));
+        assert!(Settings::parse("[notices]\npunto = false").is_err());
+    }
+
+    /// Dónde queda cada texto de la barra y qué hace el clic en cada sitio.
+    fn placed(text: &str) -> (Vec<(String, RectF)>, Scene) {
+        let s = Settings::parse(text).unwrap();
+        let (mut out, area) = (Scene::default(), RectF::new(0.0, 0.0, 1900.0, 48.0));
+        crate::ui::bar(&s.bars[0].zones, area, None, &Data::default(), &Mono, &mut out);
+        let text = |o: &Op| if let Op::Text { rect, text, .. } = o { Some((text.clone(), *rect)) } else { None };
+        (out.ops.iter().filter_map(text).collect(), out)
+    }
+
+    /// Qué abre el clic en cada texto de la barra.
+    fn opens(text: &str) -> Vec<Option<Panel>> {
+        let (texts, s) = placed(text);
+        let at = |r: &RectF| s.at(r.x + r.w / 2.0, r.y + r.h / 2.0).map(|i| &s.hits[i].command);
+        let panel = |c: Option<&Command>| if let Some(Command::Panel(p)) = c { Some(*p) } else { None };
+        texts.iter().map(|(_, r)| panel(at(r))).collect()
+    }
+
+    #[test]
+    fn la_hora_de_la_barra_abre_los_avisos() {
+        let click = r#" on_click = "toggle controls","#;
+        assert_eq!(DEFAULT.matches(click).count(), 1);
+        let (texts, s) = placed(DEFAULT);
+        let (before, _) = placed(&DEFAULT.replace(click, ""));
+        // Partir la fila en dos no mueve nada de sitio.
+        assert_eq!(texts, before);
+        let own = |p| s.hits.iter().find(|h| h.command == Command::Panel(p)).unwrap().rect;
+        let (controls, notices) = (own(Panel::Controls), own(Panel::Notices));
+        let [.., icon, volume, date, hour] = &texts[..] else { panic!("{texts:?}") };
+        for (_, r) in [icon, volume] {
+            assert!(controls.common(r) == Some(*r) && notices.common(r).is_none(), "{r:?} {notices:?}");
+        }
+        for (_, r) in [date, hour] {
+            assert!(notices.common(r) == Some(*r) && controls.common(r).is_none(), "{r:?} {controls:?}");
+        }
+    }
+
+    #[test]
+    fn la_fila_de_la_barra_solo_se_parte_si_dice_la_hora() {
+        use Panel::{Controls as C, Notices as N};
+        let row =
+            |c: &str| opens(&format!("[[bar]]\nright = [{{type='row', on_click='toggle controls', children=[{c}]}}]"));
+        let volume = "{type='text', text='{volume}%'}";
+        let clock = "{type='column', children=[{type='text', text='{time:%H:%M}'}, {type='text', text='{time:%d}'}]}";
+        let icon = "{type='icon', icon='clock'}";
+        assert_eq!(row(&format!("{volume}, {clock}")), [C, N, N].map(Some));
+        assert_eq!(row(&format!("{clock}, {volume}")), [N, N, C].map(Some));
+        // Lo que no dice nada va con lo que tiene detrás, y si no hay, con lo de delante.
+        assert_eq!(row(&format!("{icon}, {volume}, {icon}, {clock}, {icon}")), [C, C, N, N, N, N].map(Some));
+        assert_eq!(row(clock), [N, N].map(Some));
+        assert_eq!(row(&format!("{icon}, {volume}")), [C, C].map(Some));
+        assert_eq!(row(icon), [Some(C)]);
+        // Con las dos cosas en el mismo texto se queda como estaba.
+        assert_eq!(row("{type='text', text='{volume} {time:%H}'}"), [Some(C)]);
+        // Lo que diga cada uno manda.
+        let own = "{type='text', text='{time:%H}', on_click='toggle controls'}";
+        assert_eq!(row(&format!("{volume}, {own}")), [C, C].map(Some));
+        assert_eq!(opens(&format!("[[bar]]\nleft = [{own}]")), [Some(C)]);
+        let other = format!("[[bar]]\nleft = [{{type='row', on_click='toggle tray', children=[{volume}, {clock}]}}]");
+        assert_eq!(opens(&other), [Some(Panel::Tray); 3]);
+        // Una columna se parte igual, y lo que ocupa un hueco sigue empujando.
+        let hour = "{type='text', text='{time:%H:%M}'}";
+        for node in ["type='column'", "type='row', width=300, padding=6, gap=3", "type='column', height=46, gap=1"] {
+            let of = |click: &str| {
+                format!("[[bar]]\nright = [{{{node}, {click} children=[{volume}, {{type='spacer'}}, {icon}, {hour}]}}]")
+            };
+            let split = of("on_click='toggle controls',");
+            assert_eq!(placed(&split).0, placed(&of("")).0, "{node}");
+            assert_eq!(opens(&split), [C, N, N].map(Some), "{node}");
+        }
+        // También dentro de otra fila.
+        let deep = format!(
+            "{{type='row', children=[{{type='row', on_click='toggle controls', children=[{volume}, {clock}]}}]}}"
+        );
+        assert_eq!(opens(&format!("[[bar]]\nleft = [{deep}]")), [C, N, N].map(Some));
     }
 
     #[test]

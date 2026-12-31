@@ -440,6 +440,13 @@ impl Surface {
         self.aim(now);
     }
 
+    /// La lista no se va a mover más, aunque nadie haya dicho que ha llegado.
+    pub fn settle(&mut self, now: f64) {
+        if std::mem::take(&mut self.sliding) {
+            self.aim(now);
+        }
+    }
+
     /// Se pulsa o se suelta el botón sobre lo que hay bajo el puntero.
     pub fn press(&mut self, down: bool, now: f64) {
         let seconds = match (self.animated, down) {
@@ -635,7 +642,7 @@ impl Surface {
             }
             let up = (EAVES * self.scale).round() as i32;
             let at = Rect::new(self.rect.x, self.rect.y - up, self.rect.w, self.rect.h + up);
-            return self.pane.as_ref().map_or(Ok(()), |p| p.place(at, 1.0));
+            return self.pane.as_ref().map_or(Ok(()), |p| p.place(at, 0, 1.0));
         }
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -665,7 +672,9 @@ impl Surface {
         let done = unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info) }.ok();
         let _ = (size, dirty);
         if let Some(p) = &self.pane {
-            p.place(Rect { x: at.x, y: at.y, ..self.rect }, self.alpha as f32 / 255.0)?;
+            // La barra que asoma sí va dejando ver lo que tiene detrás en cada momento.
+            let off = if self.floats { self.offset } else { 0 };
+            p.place(Rect { x: at.x, y: at.y, ..self.rect }, off, self.alpha as f32 / 255.0)?;
         }
         done
     }
@@ -689,6 +698,13 @@ impl Surface {
         }
         if let Some(p) = &self.pane {
             p.under(self.hwnd);
+        }
+    }
+
+    /// Se empieza a mover o a estirar con el ratón, o se suelta.
+    pub fn drag(&self, on: bool) {
+        if let Some(p) = &self.pane {
+            p.drag(on);
         }
     }
 

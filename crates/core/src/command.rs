@@ -1,6 +1,8 @@
 use crate::catalog::Group;
+use crate::center::Dial;
 use crate::geom::Dir;
 use crate::layout::Layout;
+use serde::{Deserialize, Serialize};
 
 pub const WORKSPACES: u8 = 9;
 
@@ -59,16 +61,18 @@ pub enum Command {
     Pick(usize),
     /// Pliega o despliega un grupo del inicio. Solo lo generan los clics.
     Fold(Group),
-    /// Control deslizante del volumen. Solo lo generan los clics.
-    VolumeSlider,
     /// Margen por el que se arrastra una lista. Solo lo generan los clics.
     Scrollbar,
+    /// Algo del centro de control. Solo lo generan los clics.
+    Dial(Dial),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     Launcher,
     Controls,
+    /// Los avisos de Windows y el calendario.
+    Notices,
     /// Iconos de notificación de los programas.
     Tray,
     /// Los atajos de teclado.
@@ -84,7 +88,8 @@ pub enum Power {
     SignOut,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Media {
     PlayPause,
     Next,
@@ -103,6 +108,7 @@ impl Command {
                 | Command::App(_)
                 | Command::NewWindow(_)
                 | Command::Pick(_)
+                | Command::Dial(_)
         )
     }
 
@@ -148,6 +154,7 @@ impl Command {
             ["media", "prev"] => Command::Media(Media::Previous),
             ["toggle", "launcher"] => Command::Panel(Panel::Launcher),
             ["toggle", "controls"] => Command::Panel(Panel::Controls),
+            ["toggle", "notices"] => Command::Panel(Panel::Notices),
             ["toggle", "tray"] => Command::Panel(Panel::Tray),
             ["toggle", "taskbar"] => Command::PeekTaskbar,
             ["toggle", "dark"] => Command::DarkMode,
@@ -239,6 +246,7 @@ mod tests {
         assert_eq!(Command::parse("workspace prev"), Ok(Command::WorkspaceStep(-1)));
         assert_eq!(Command::parse("app new 3"), Ok(Command::NewWindow(2)));
         assert_eq!(Command::parse("snap up"), Ok(Command::Snap(Dir::Up)));
+        assert_eq!(Command::parse("toggle notices"), Ok(Command::Panel(Panel::Notices)));
         assert_eq!(
             Command::parse(r#"exec "C:\Program Files\a.exe" --x "a b""#),
             Ok(Command::Exec(vec![r"C:\Program Files\a.exe".into(), "--x".into(), "a b".into()]))

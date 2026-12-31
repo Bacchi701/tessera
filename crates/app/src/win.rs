@@ -23,6 +23,16 @@ pub fn id(h: HWND) -> isize {
     h.0 as isize
 }
 
+/// Un texto que ha dado Windows, y que hay que devolverle.
+pub fn taken(p: PWSTR) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let s = unsafe { p.to_string() }.unwrap_or_default();
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _)) };
+    s
+}
+
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -183,10 +193,22 @@ pub fn pid(h: HWND) -> u32 {
     pid
 }
 
+/// Una ventana de su mismo hilo, o ella, se está moviendo o estirando con el ratón o el teclado.
+pub fn is_held(h: HWND) -> bool {
+    let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    let thread = unsafe { GetWindowThreadProcessId(h, None) };
+    thread != 0 && unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok() && info.flags.contains(GUI_INMOVESIZE)
+}
+
 /// Ruta completa del ejecutable de una ventana.
 pub fn exe_path(h: HWND) -> String {
+    path_of(pid(h))
+}
+
+/// Ruta completa del ejecutable de un proceso.
+pub fn path_of(pid: u32) -> String {
     unsafe {
-        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid(h)) else { return String::new() };
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
@@ -229,8 +251,14 @@ pub fn app_id(h: HWND) -> String {
             return String::from_utf16_lossy(&buf[..n]);
         }
     }
+    store_id(pid(h))
+}
+
+/// Con qué identificador está un proceso en la lista de instalados, si viene en un paquete.
+pub fn store_id(pid: u32) -> String {
+    let mut buf = [0u16; 512];
     unsafe {
-        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid(h)) else { return String::new() };
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
         let mut n = buf.len() as u32;
         let r = windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId(
             p,
@@ -510,31 +538,49 @@ pub struct Screen {
     pub scale: f32,
 }
 
-pub fn screens() -> Vec<Screen> {
+fn monitors() -> Vec<HMONITOR> {
     unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
-        unsafe {
-            if let Some(s) = screen(m) {
-                (*(out.0 as *mut Vec<Screen>)).push(s);
-            }
-        }
+        unsafe { (*(out.0 as *mut Vec<HMONITOR>)).push(m) };
         TRUE
     }
-    let mut out: Vec<Screen> = Vec::new();
+    let mut out: Vec<HMONITOR> = Vec::new();
     let _ = unsafe { EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut _ as isize)) };
-    out.sort_by_key(|s| (s.full.x, s.full.y));
     out
 }
 
-fn screen(m: HMONITOR) -> Option<Screen> {
+pub fn screens() -> Vec<Screen> {
+    let mut all: Vec<Screen> = monitors().into_iter().filter_map(screen).collect();
+    all.sort_by_key(|s| (s.full.x, s.full.y));
+    all
+}
+
+fn info(m: HMONITOR) -> Option<MONITORINFOEXW> {
     let mut mi = MONITORINFOEXW::default();
     mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    unsafe { GetMonitorInfoW(m, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO) }.as_bool().then_some(mi)
+}
+
+/// La salida a la que está conectada una pantalla, como «\\.\DISPLAY1». Con ese nombre la encuentra otro
+/// proceso.
+pub fn output_of(id: isize) -> Option<String> {
+    let m = monitors().into_iter().find(|m| screen(*m).is_some_and(|s| s.id == id))?;
+    output(m)
+}
+
+/// La pantalla conectada a esa salida.
+pub fn monitor_at(name: &str) -> Option<HMONITOR> {
+    monitors().into_iter().find(|m| output(*m).as_deref() == Some(name))
+}
+
+fn output(m: HMONITOR) -> Option<String> {
+    let name = info(m)?.szDevice;
+    Some(String::from_utf16_lossy(name.split(|c| *c == 0).next().unwrap_or_default()))
+}
+
+fn screen(m: HMONITOR) -> Option<Screen> {
+    let mi = info(m)?;
     let (mut dx, mut dy) = (96, 96);
-    unsafe {
-        if !GetMonitorInfoW(m, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
-            return None;
-        }
-        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-    }
+    let _ = unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
     // Se identifica por nombre de salida: el manejador cambia al desconectar y
     // volver a conectar un monitor, y sus escritorios no volverían a él.
     let id = mi.szDevice.iter().take_while(|c| **c != 0).fold(5381i32, |h, c| h.wrapping_mul(33) ^ *c as i32);
@@ -586,6 +632,13 @@ pub fn is_fullscreen(h: HWND) -> bool {
     }
 }
 
+/// Dónde está el puntero.
+pub fn pointer() -> (i32, i32) {
+    let mut at = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut at) };
+    (at.x, at.y)
+}
+
 /// Renglones que avanza la rueda, según la Configuración de Windows.
 pub fn wheel_lines() -> f32 {
     let mut n = 3u32;
@@ -602,6 +655,18 @@ pub fn colorref(c: Color) -> u32 {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    #[test]
+    fn cada_pantalla_se_encuentra_por_su_salida() {
+        let all = screens();
+        assert!(!all.is_empty());
+        for s in all {
+            let name = output_of(s.id).unwrap();
+            assert!(name.starts_with(r"\\.\DISPLAY"), "{name}");
+            assert_eq!(monitor_at(&name).and_then(screen), Some(s));
+        }
+        assert_eq!((output_of(0), monitor_at(r"\\.\DISPLAY99")), (None, None));
+    }
 
     /// Mientras otros programas abren y cierran las suyas, no falta ninguna.
     #[test]

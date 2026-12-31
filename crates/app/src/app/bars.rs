@@ -108,6 +108,11 @@ impl App {
         if moved {
             self.drop_overview();
         }
+        // Un panel no sobrevive a su pantalla.
+        let on = self.panel.as_ref().map(|p| p.surface.monitor);
+        if on.is_some_and(|on| self.screens.iter().all(|s| s.id != on)) {
+            self.close_panel(false);
+        }
         if rebuild {
             self.shadows.clear();
             self.retile_tries = 0;
@@ -247,6 +252,7 @@ impl App {
             }
         }
         if woke {
+            self.glance();
             // Mientras no se veía tampoco se ponía al día.
             if !watched {
                 self.sampler.forget();
@@ -271,14 +277,13 @@ impl App {
     /// Esconde las barras que ya no usa nadie.
     pub(super) fn tuck_bars(&mut self) {
         self.stop_timer(T_TUCK);
-        let mut at = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut at) };
+        let (x, y) = win::pointer();
         let (now, seconds) = (self.now(), if self.pace() > 0.0 { TUCK } else { 0.0 });
         let busy = [self.panel_on(), self.menu_on(), self.preview_on()];
         let mut used = false;
         for p in &mut self.placed {
             let Some(t) = p.tuck.as_mut().filter(|t| t.out.goal() > 0.0) else { continue };
-            if p.bar.contains(at.x, at.y) || busy.contains(&Some(p.surface.monitor)) {
+            if p.bar.contains(x, y) || busy.contains(&Some(p.surface.monitor)) {
                 used = true;
             } else {
                 t.out.go(0.0, now, seconds);
@@ -353,6 +358,13 @@ impl App {
         }
     }
 
+    /// Apunta lo que se lleva usado el procesador, ya que está despierto por otra cosa.
+    pub(super) fn glance(&mut self) {
+        if let Some(now) = sample::counts() {
+            self.past.note(now.ms, now);
+        }
+    }
+
     pub(super) fn sample(&mut self) {
         if !self.watched() {
             return;
@@ -409,6 +421,7 @@ impl App {
             }
             let spaces = self.spaces(self.placed[i].surface.monitor);
             self.placed[i].live.follow(&apps, &spaces, now, pace);
+            self.placed[i].live.dot(self.dot.on(), now, pace);
             self.placed[i].surface.animated = pace > 0.0;
             self.show_placed(i, now);
         }

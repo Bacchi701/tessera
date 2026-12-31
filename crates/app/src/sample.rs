@@ -4,7 +4,8 @@ use crate::audio::Audio;
 use crate::win::wide;
 use std::collections::BTreeSet;
 use std::time::Instant;
-use tessera_core::cpu::Meter;
+use tessera_core::center::Level;
+use tessera_core::cpu::{Counts, Meter, Past};
 use tessera_core::template::{Snapshot, Source, Time};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::NetworkManagement::IpHelper::*;
@@ -45,6 +46,19 @@ fn ticks(f: FILETIME) -> u64 {
     (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
 }
 
+/// Lo que llevan contado los contadores del procesador.
+pub fn counts() -> Option<Counts> {
+    let (mut idle, mut kernel, mut user) = Default::default();
+    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok()?;
+    // El tiempo de núcleo ya incluye el inactivo.
+    Some(Counts { ms: unsafe { GetTickCount64() }, idle: ticks(idle), total: ticks(kernel) + ticks(user) })
+}
+
+/// Un volumen como lo leen la barra y los widgets: negativo si está silenciado.
+pub fn shown(l: Level) -> f32 {
+    if l.muted { -1.0 } else { l.at }
+}
+
 #[derive(Default)]
 pub struct Sampler {
     pub cpu: Meter,
@@ -53,6 +67,12 @@ pub struct Sampler {
 }
 
 impl Sampler {
+    /// El de algo que se abre ahora: lo que cuesta abrirlo no se cuenta.
+    pub fn opening(past: &Past<Counts>) -> Sampler {
+        let cpu = counts().map_or_else(Meter::default, |now| Meter::opening(past, now));
+        Sampler { cpu, ..Sampler::default() }
+    }
+
     /// Tras una pausa las diferencias acumuladas no representan nada.
     pub fn forget(&mut self) {
         self.cpu.forget();
@@ -83,7 +103,7 @@ impl Sampler {
             s.uptime_s = unsafe { GetTickCount64() } / 1000;
         }
         if has(|s| matches!(s, Source::Volume)) {
-            s.volume = self.audio.level();
+            s.volume = self.audio.level().map(shown);
         }
         s.disks.clear();
         for d in wanted.iter() {
@@ -100,13 +120,7 @@ impl Sampler {
     }
 
     fn cpu(&mut self, s: &mut Snapshot) {
-        let (mut idle, mut kernel, mut user) = Default::default();
-        if unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.is_err() {
-            return;
-        }
-        // El tiempo de núcleo ya incluye el inactivo.
-        let (idle, total) = (ticks(idle), ticks(kernel) + ticks(user));
-        if let Some(v) = self.cpu.read(unsafe { GetTickCount64() }, idle, total) {
+        if let Some(v) = counts().and_then(|now| self.cpu.read(now)) {
             s.cpu = v;
         }
     }

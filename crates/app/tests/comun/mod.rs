@@ -2,12 +2,15 @@
 #![allow(dead_code)]
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tessera_app::win::{self, hwnd, id};
+use tessera_core::center::{Ask, Dial, Tell, Watch};
 use tessera_core::config::DEFAULT;
 use tessera_core::geom::Rect;
 use windows::Win32::Foundation::*;
@@ -83,7 +86,8 @@ impl Tessera {
     /// Un elemento de los menús abiertos, por cómo empieza su texto.
     pub fn item(&self, text: &str) -> Option<Value> {
         let s = self.ask("query state");
-        let all = s["menu"].as_array()?.iter().flat_map(|l| l["items"].as_array().cloned().unwrap_or_default());
+        let levels = s["menu"].as_array()?.iter().rev();
+        let all = levels.flat_map(|l| l["items"].as_array().cloned().unwrap_or_default());
         all.into_iter().find(|i| i["text"].as_str().is_some_and(|t| t.starts_with(text)) && i["active"] == true)
     }
     /// Pulsa un elemento de los menús abiertos.
@@ -271,6 +275,10 @@ impl Aparte {
     pub fn calculadora(config: &str) -> Self {
         Self::start("calculadora", CALCULADORA, config, None)
     }
+    /// El Administrador de tareas, sin esperar a que haya leído nada.
+    pub fn tareas(config: &str) -> Self {
+        Self::start("tareas", TAREAS, config, None)
+    }
     /// El bloc de notas. Sin ningún archivo, con lo que hubiera la última vez.
     pub fn notas(config: &str, file: Option<&Path>) -> Self {
         Self::start("notas", NOTAS, config, file)
@@ -388,6 +396,145 @@ pub fn spawn_limited(exe: &str) -> u32 {
         CreateProcessAsUserW(Some(token), None, line, None, None, false, flags, None, None, &si, &mut pi).unwrap();
         pi.dwProcessId
     }
+}
+
+/// El centro de control o los avisos. Lo que Windows les contaría sale de un guion, y lo que le piden se
+/// apunta en lugar de hacerse.
+pub struct Paneles<'a> {
+    t: &'a Tessera,
+    says: Vec<Tell>,
+    read: usize,
+    /// Desde cuándo se ha mirado si queda algún aviso sin ver, cada vez que se ha mirado.
+    pub news: Vec<i64>,
+}
+
+impl<'a> Paneles<'a> {
+    pub fn new(t: &'a Tessera) -> Self {
+        Self { t, says: vec![], read: 0, news: vec![] }
+    }
+
+    /// Lo que Windows cuenta desde ahora de una cosa. Que algo no se pudo hacer lo cuenta una vez.
+    pub fn says(&mut self, t: Tell) {
+        let kind = std::mem::discriminant(&t);
+        self.says.retain(|o| std::mem::discriminant(o) != kind);
+        self.says.push(t);
+        self.tell();
+        self.says.retain(|t| !matches!(t, Tell::Failed(_)));
+    }
+
+    /// Windows no contesta.
+    pub fn hush(&mut self) {
+        self.says.clear();
+        self.tell();
+    }
+
+    fn tell(&self) {
+        let script = serde_json::json!({"says": self.says}).to_string();
+        std::fs::write(self.t.dir.join("centro.json"), script).unwrap();
+    }
+
+    /// Lo que se le ha pedido a Windows desde la última vez que se miró. Lo del punto del reloj, que puede
+    /// llegar en cualquier momento, va aparte.
+    pub fn asked(&mut self) -> Vec<Ask> {
+        let all = std::fs::read_to_string(self.t.dir.join("centro-pedido.txt")).unwrap_or_default();
+        let new: Vec<Ask> = all.lines().skip(self.read).map(|l| serde_json::from_str(l).unwrap()).collect();
+        self.read += new.len();
+        let since = |a: &Ask| if let Ask::Watch(Watch::News(since)) = a { Some(*since) } else { None };
+        self.news.extend(new.iter().filter_map(since));
+        new.into_iter().filter(|a| since(a).is_none()).collect()
+    }
+
+    /// Se le pide justo eso, y nada más. En qué orden se quitan unos avisos da igual.
+    pub fn asks(&mut self, want: &[Ask]) {
+        let (mut all, mut want) = (vec![], want.to_vec());
+        until(&format!("se pide {want:?}"), || {
+            all.extend(self.asked());
+            all.len() >= want.len()
+        });
+        wait(100);
+        all.extend(self.asked());
+        for a in all.iter_mut().chain(&mut want) {
+            if let Ask::Dismiss(ids) = a {
+                ids.sort_unstable();
+            }
+        }
+        assert_eq!(all, want);
+    }
+
+    pub fn state(&self) -> Value {
+        self.t.ask("query state")
+    }
+    pub fn shows(&self) -> Value {
+        self.state()["shows"].clone()
+    }
+    pub fn window(&self) -> Option<isize> {
+        self.state()["panel"].as_i64().map(|p| p as isize)
+    }
+    /// Se lee eso en algún sitio del panel.
+    pub fn reads(&self, text: &str) -> bool {
+        self.shows()["texts"].as_array().is_some_and(|all| all.iter().any(|t| t == text))
+    }
+    /// Lo que tiene marcado el teclado.
+    pub fn on(&self) -> String {
+        self.shows()["on"].as_str().unwrap_or_default().into()
+    }
+    /// El proceso que le pregunta a Windows.
+    pub fn side(&self) -> Option<u32> {
+        self.shows()["side"].as_u64().map(|p| p as u32)
+    }
+    /// Cuántos menús hay abiertos, uno dentro de otro.
+    pub fn menus(&self) -> usize {
+        self.state()["menu"].as_array().map_or(0, Vec::len)
+    }
+
+    /// Espera a que nada se mueva.
+    pub fn still(&self) {
+        until("todo quieto", || self.state()["moving"] == false);
+    }
+    /// Dónde están las cosas cuyo nombre empieza así.
+    pub fn like(&self, name: &str) -> Vec<Rect> {
+        let s = self.state();
+        let all = s["buttons"].as_array().unwrap().iter();
+        all.filter(|b| b["does"].as_str().is_some_and(|d| d.starts_with(name))).map(|b| rect(&b["rect"])).collect()
+    }
+    pub fn has(&self, d: Dial) -> bool {
+        !self.like(&format!("Dial({d:?})")).is_empty()
+    }
+    /// Dónde está algo, cuando todo se ha parado.
+    pub fn place(&self, d: Dial) -> Rect {
+        until(&format!("hay {d:?}"), || self.has(d));
+        self.still();
+        self.like(&format!("Dial({d:?})"))[0]
+    }
+    /// Con el puntero encima de la lista, la rueda hasta que eso se vea.
+    pub fn bring(&self, d: Dial, turns: f32) {
+        for _ in 0..20 {
+            if self.has(d) {
+                return;
+            }
+            wheel(turns);
+            wait(60);
+            self.still();
+        }
+        self.place(d);
+    }
+    pub fn press(&self, d: Dial) {
+        let (x, y) = self.place(d).center();
+        click(x, y);
+    }
+    pub fn menu_of(&self, d: Dial) {
+        let (x, y) = self.place(d).center();
+        right_click(x, y);
+    }
+}
+
+/// Un archivo de la carpeta en el que se haya escrito ese texto, de cualquiera de las dos formas de
+/// guardarlo.
+pub fn written(dir: &Path, text: &str) -> Option<PathBuf> {
+    let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let has = |all: &[u8], what: &[u8]| all.windows(what.len()).any(|w| w == what);
+    let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.is_file());
+    files.into_iter().find(|p| std::fs::read(p).is_ok_and(|all| has(&all, text.as_bytes()) || has(&all, &wide)))
 }
 
 /// Lo que hay a la vista, de delante atrás: al fallar algo, qué tapaba a qué.
@@ -533,6 +680,31 @@ pub fn wait(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
+/// Mientras vive, esta prueba ocupa todos los núcleos.
+pub struct Busy(Arc<AtomicBool>);
+
+impl Busy {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        let on = Arc::new(AtomicBool::new(true));
+        for _ in 0..std::thread::available_parallelism().unwrap().get() {
+            let on = on.clone();
+            std::thread::spawn(move || {
+                while on.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        Self(on)
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 pub fn key(k: VIRTUAL_KEY, down: bool) {
     let flags = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
     let ki = KEYBDINPUT { wVk: k, dwFlags: flags, ..Default::default() };
@@ -601,17 +773,45 @@ pub fn glide(to: (i32, i32)) {
     }
 }
 
+/// Arrastra algo con el botón pulsado, poco a poco.
+pub fn drag(from: (i32, i32), to: (i32, i32)) {
+    let _ = unsafe { SetCursorPos(from.0, from.1) };
+    wait(60);
+    press(MOUSEEVENTF_LEFTDOWN);
+    wait(40);
+    glide(to);
+    wait(40);
+    press(MOUSEEVENTF_LEFTUP);
+    wait(40);
+}
+
 pub fn right_click(x: i32, y: i32) {
     click_with([MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP], x, y);
 }
 
+/// El botón del ratón que va atrás, donde esté el puntero.
+pub fn click_back() {
+    for flags in [MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP] {
+        let mi = MOUSEINPUT { dwFlags: flags, mouseData: XBUTTON1 as u32, ..Default::default() };
+        let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
+        unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
+        wait(40);
+    }
+}
+
 /// La rueda, hacia abajo. Con un respiro después, como la de verdad: si llegan varias muescas en el
-/// mismo instante Windows las junta en un aviso, y a veces se le pierde una.
+/// mismo instante Windows las junta en un aviso, y a veces se le pierde una. Y si la siguiente llega justo
+/// cuando el programa recoge la de antes, se la da dos veces: como el programa y esta espera despiertan con
+/// el mismo reloj, la siguiente sale un poco después de él.
 pub fn wheel(turns: f32) {
     let mi = MOUSEINPUT { dwFlags: MOUSEEVENTF_WHEEL, mouseData: (turns * -120.0) as i32 as u32, ..Default::default() };
     let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
     unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
     wait(15);
+    let woken = Instant::now();
+    while woken.elapsed().as_millis() < 4 {
+        std::hint::spin_loop();
+    }
 }
 
 /// Un atajo: mantiene las primeras y pulsa la última.
@@ -727,7 +927,11 @@ pub fn compositor() -> u32 {
 /// da `GetProcessTimes` va de 15,6 en 15,6 ms, y a quien solo despierta un instante le puede tocar
 /// uno entero.
 pub fn cpu_ms(pid: u32) -> f64 {
-    use windows::Win32::System::Threading::*;
+    try_cpu(pid).unwrap()
+}
+
+/// Lo mismo, o nada si ya no está o no se deja mirar.
+pub fn try_cpu(pid: u32) -> Option<f64> {
     use windows::Win32::System::WindowsProgramming::*;
     /// Los que caben en un milisegundo.
     static RATE: LazyLock<f64> = LazyLock::new(|| {
@@ -745,25 +949,39 @@ pub fn cpu_ms(pid: u32) -> f64 {
         (0..10).map(one).fold(0.0, f64::max)
     });
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap();
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut n = 0;
-        QueryProcessCycleTime(h, &mut n).unwrap();
+        let read = QueryProcessCycleTime(h, &mut n);
         let _ = CloseHandle(h);
-        n as f64 / *RATE
+        read.ok().map(|_| n as f64 / *RATE)
     }
 }
 
 /// Lo que ocupa un proceso y no comparte con otros, en MB.
 pub fn memory(pid: u32) -> f64 {
+    try_memory(pid).unwrap()
+}
+
+/// Lo mismo, o nada si ya no está o no se deja mirar.
+pub fn try_memory(pid: u32) -> Option<f64> {
     use windows::Win32::System::ProcessStatus::*;
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid).unwrap();
+        let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid).ok()?;
         let mut m =
             PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
-        GetProcessMemoryInfo(h, &mut m as *mut _ as _, m.cb).unwrap();
+        let read = GetProcessMemoryInfo(h, &mut m as *mut _ as _, m.cb);
         let _ = CloseHandle(h);
-        m.PrivateWorkingSetSize as f64 / 1_048_576.0
+        read.ok().map(|_| m.PrivateWorkingSetSize as f64 / 1_048_576.0)
     }
+}
+
+/// Lo que ha trabajado cada proceso, en milisegundos, y lo que ocupa, en MB.
+pub fn everyone() -> BTreeMap<u32, (f64, f64)> {
+    use windows::Win32::System::ProcessStatus::*;
+    let (mut all, mut n) = (vec![0u32; 4096], 0);
+    unsafe { EnumProcesses(all.as_mut_ptr(), size_of_val(&all[..]) as u32, &mut n) }.unwrap();
+    all.truncate(n as usize / size_of::<u32>());
+    all.into_iter().filter_map(|p| Some((p, (try_cpu(p)?, try_memory(p)?)))).collect()
 }
 
 /// Por ciento de un núcleo del programa y del compositor de Windows, y MB propios.
@@ -811,6 +1029,20 @@ fn screen_bmp() -> Vec<u8> {
     out.extend(unsafe { std::slice::from_raw_parts(&info as *const _ as *const u8, 40) });
     out.extend(px);
     out
+}
+
+/// Una foto de la pantalla, para ver luego qué ha cambiado.
+pub fn snap() -> Vec<u8> {
+    shot().1
+}
+
+/// Qué parte de ese trozo de la pantalla ha cambiado entre dos fotos, de 0 a 1.
+pub fn changed(a: &[u8], b: &[u8], r: Rect) -> f32 {
+    let full = win::screens()[0].full;
+    let at = |x: i32, y: i32| (((full.h - 1 - y) * full.w + x) * 4) as usize;
+    let differs = |i: usize| (0..3).any(|c| a[i + c].abs_diff(b[i + c]) > 6);
+    let rows = |y: i32| (r.x..r.right()).filter(|x| differs(at(*x, y))).count();
+    (r.y..r.bottom()).map(rows).sum::<usize>() as f32 / (r.w * r.h) as f32
 }
 
 /// Lo que se ve en la pantalla principal, por filas y desde la de abajo.
