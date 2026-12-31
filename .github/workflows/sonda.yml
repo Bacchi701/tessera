@@ -1,0 +1,27 @@
+name: Sonda
+on:
+  push:
+    branches: [claude/sonda-b]
+permissions:
+  contents: read
+concurrency:
+  group: sonda-b
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+jobs:
+  sonda:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; cargo build --locked --release
+          set +e; export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; echo '== pruebas'; cargo test --locked --release -p tessera-app --test arrastrar_en_la_barra -- --nocapture; echo '== fin'
