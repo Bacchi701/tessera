@@ -357,7 +357,10 @@ tiles = ["network", "bluetooth", "dark", "tiling", "energy", "night", "capture",
     drop(busy);
     println!("el procesador, según el centro de control: {seen:?}");
     assert!(seen.iter().all(|(_, v)| v.is_some_and(|v| v < 50.0)), "{seen:?}");
-    assert!(seen.len() > 2, "sigue midiendo: {seen:?}");
+    // Dos medidas seguidas pueden dar lo mismo con el equipo quieto: que sigue midiendo se ve si vuelve a haber trabajo.
+    let busy = Busy::new();
+    until("sigue midiendo", || p.shows()["cpu"].as_f64().is_some_and(|v| v > 50.0));
+    drop(busy);
     p.asks(&[watch()]);
     t.ask("toggle controls");
     until("cerrado otra vez", || p.window().is_none());
