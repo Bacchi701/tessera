@@ -973,14 +973,14 @@ pub fn bar(zones: &[Node; 3], area: RectF, island: Option<Island>, d: &Data, m: 
     }
 }
 
-/// Parte un texto por sus saltos de línea y por las palabras o, si una no cabe entera, por donde toque.
-/// Lo que pase de `most` renglones no se dice, ni se mide.
+/// Parte un texto por sus saltos de línea y por las palabras (una ruta, también por sus carpetas) o, si una no cabe entera,
+/// por donde toque. Lo que pase de `most` renglones no se dice, ni se mide.
 pub fn rows(text: &str, wide: f32, font: &Font, m: &dyn Measure, most: usize) -> Vec<String> {
     let fits = |t: &str| m.text(t, font).0 <= wide;
     let (mut out, mut now) = (vec![], String::new());
     for line in text.lines() {
-        for word in line.split_whitespace() {
-            let gap = if now.is_empty() { "" } else { " " };
+        for (n, word) in line.split_whitespace().flat_map(|word| word.split_inclusive('\\').enumerate()) {
+            let gap = if now.is_empty() || n > 0 { "" } else { " " };
             if fits(&format!("{now}{gap}{word}")) {
                 now = format!("{now}{gap}{word}");
                 continue;
@@ -1424,6 +1424,11 @@ mod tests {
         assert_eq!(rows("uno dos", 3.0, 2), ["uno", "dos"]);
         assert_eq!(rows("  ", 3.0, 2), Vec::<String>::new());
         assert_eq!(rows("ab", 0.0, 9), ["a", "b"]);
+        // De una ruta, por donde acaba cada carpeta.
+        assert_eq!(rows(r"en C:\uno\dos\tres", 8.0, 9), [r"en C:\", r"uno\dos\", "tres"]);
+        assert_eq!(rows(r"C:\uno\dos", 10.0, 9), [r"C:\uno\dos"]);
+        assert_eq!(rows(r"C:\abcdefgh\ij", 5.0, 9), [r"C:\", "abcde", r"fgh\", "ij"]);
+        assert_eq!(rows(r"C:\uno\dos", 5.0, 2), [r"C:\", r"uno\…"]);
     }
 
     #[test]

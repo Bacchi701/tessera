@@ -44,6 +44,11 @@ pub fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || is_over(c)
 }
 
+/// Cuántos bytes tienen iguales dos textos, leyéndolos desde el mismo lado.
+pub(crate) fn alike(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+    a.zip(b).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum()
+}
+
 /// Lo que mide un trozo, en bytes. Al escribir en él puede llegar al doble; entonces se parte.
 const BLOCK: usize = if cfg!(test) { 16 } else { 1 << 14 };
 

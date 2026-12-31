@@ -9,12 +9,13 @@ use crate::ui::{Op, RectF, Scroll, add_zone};
 pub struct Slide {
     pub area: Rect,
     pub up: i32,
-    /// La lista, como queda.
+    /// La lista, como queda, y cuál es de las del dibujo.
     pub list: Scroll,
+    at: usize,
 }
 
-fn first(ops: &[Op]) -> Option<Scroll> {
-    ops.iter().find_map(|o| if let Op::Scroll(s) = o { *s } else { None })
+fn lists(ops: &[Op]) -> impl Iterator<Item = Scroll> + '_ {
+    ops.iter().filter_map(|o| if let Op::Scroll(s) = o { *s } else { None })
 }
 
 /// Pinta lo mismo en todo ese hueco, o nada.
@@ -27,16 +28,20 @@ fn is_even(op: &Op, clip: &RectF) -> bool {
 }
 
 impl Slide {
-    /// Lo que corre la primera lista de un dibujo al otro, si son píxeles justos y queda algo que aprovechar.
+    /// Lo que corre una lista de un dibujo al otro, si son píxeles justos y queda algo que aprovechar. Si se han movido
+    /// varias, la primera.
     pub fn between(old: &[Op], new: &[Op], scale: f32) -> Option<Self> {
-        let (old, list) = (first(old)?, first(new)?);
+        lists(old).zip(lists(new)).enumerate().find_map(|(at, (old, new))| Self::of(at, &old, new, scale))
+    }
+
+    fn of(at: usize, old: &Scroll, list: Scroll, scale: f32) -> Option<Self> {
         let (clip, by) = (list.clip, list.pixels(scale) - old.pixels(scale));
         // Solo los que están enteros dentro del hueco.
         let (x, right) = ((clip.x * scale).ceil() as i32, (clip.right() * scale).floor() as i32);
         let (y, bottom) = ((clip.y * scale).ceil() as i32, (clip.bottom() * scale).floor() as i32);
         let (area, up) = (Rect::new(x, y, right - x, bottom - y), by as i32);
         let fits = old.clip == clip && up != 0 && by.fract() == 0.0 && up.abs() < area.h && area.w > 0;
-        fits.then_some(Self { area, up, list })
+        fits.then_some(Self { area, up, list, at })
     }
 
     /// Lo que hay que pintar después de correrlo, en puntos. `drawn`, que es lo que había en el lienzo, queda como
@@ -56,30 +61,39 @@ impl Slide {
         let mut parts = vec![];
         rows.into_iter().chain(columns).filter(|r| r.area() > 0.0).for_each(|r| add_zone(&mut parts, r));
 
-        let up = up as f32 / scale;
-        let (mut within, mut is_past) = (None, false);
+        let (mut within, mut many, mut others) = (None, 0, vec![]);
         for op in drawn {
             if let Op::Scroll(s) = op {
-                if let Some(s) = s.as_mut().filter(|_| !is_past) {
-                    (s.by, is_past) = (self.list.by, true);
-                    within = Some((*s, true));
-                } else {
-                    within = s.map(|s| (s, false));
-                }
+                within = s.as_mut().map(|s| {
+                    let is_own = many == self.at;
+                    many += 1;
+                    if is_own {
+                        s.by = self.list.by;
+                    }
+                    (*s, is_own)
+                });
                 continue;
             }
-            // Lo que no es de la lista y se veía en su hueco ha corrido con ella, y no debía: falta donde estaba y
-            // sobra donde ha ido a parar.
+            // Lo que no es de la lista y se veía en su hueco.
             let r = op.bounds();
             let seen = match within {
                 Some((_, true)) => None,
                 Some((s, false)) => s.seen(&r),
-                None => (!is_even(op, &clip)).then_some(r),
+                None if !is_even(op, &clip) => Some(r),
+                None => {
+                    // Lo que hay debajo de una tarjeta no se ve.
+                    if matches!(op, Op::Rect { color, .. } if color.a == 255) {
+                        others.clear();
+                    }
+                    None
+                }
             };
-            if let Some(r) = seen.and_then(|r| r.common(&clip)) {
-                let gone = RectF { y: r.y - up, ..r }.common(&clip);
-                [Some(r), gone].into_iter().flatten().for_each(|r| add_zone(&mut parts, r));
-            }
+            others.extend(seen.and_then(|r| r.common(&clip)));
+        }
+        // Ha corrido con ella, y no debía: falta donde estaba y sobra donde ha ido a parar.
+        for r in others {
+            let gone = RectF { y: r.y - up as f32 / scale, ..r }.common(&clip);
+            [Some(r), gone].into_iter().flatten().for_each(|r| add_zone(&mut parts, r));
         }
         parts
     }
@@ -150,8 +164,8 @@ pub(crate) mod tests {
 
     const INK: Color = Color { r: 200, g: 100, b: 50, a: 255 };
 
-    /// Lo que se ve en una ventana inventada: una lista, otra que va por su cuenta al lado o encima y, a veces, más
-    /// cosas encima.
+    /// Lo que se ve en una ventana inventada: una lista, otra que va por su cuenta al lado o encima y, a veces, una
+    /// tarjeta con la suya por encima de todo y más cosas encima.
     #[derive(Clone, Debug)]
     struct Toy {
         clip: RectF,
@@ -159,6 +173,8 @@ pub(crate) mod tests {
         by: f32,
         side_by: f32,
         lit: Option<usize>,
+        /// La tarjeta, y por dónde va su lista.
+        card: Option<(RectF, f32)>,
         /// Una caja encima de las listas.
         note: Option<RectF>,
         /// Una marca que se queda quieta debajo de los renglones.
@@ -173,11 +189,21 @@ pub(crate) mod tests {
                 Op::Text { rect, text, font, color: INK, flow }
             };
             let rect = |rect, radius, a| Op::Rect { rect, radius, color: Color { a, ..INK } };
+            let mark = |r: &RectF, by: f32| rect(RectF::new(r.right() + 2.0, r.y + by / 9.0, 3.0, 20.0), 1.5, 255);
             let mut ops = vec![rect(RectF::new(0.0, 0.0, 300.0, 200.0), 0.0, 90)];
             if self.below {
                 ops.push(rect(RectF::new(self.clip.x + 20.0, self.clip.y + 30.0, 20.0, 9.0), 3.0, 200));
             }
-            for (n, (clip, by)) in [(self.clip, self.by), (self.side, self.side_by)].into_iter().enumerate() {
+            let card = self.card.map(|(r, by)| (r.inset(6.0), by));
+            let all = [(self.clip, self.by), (self.side, self.side_by)].into_iter().chain(card);
+            for (n, (clip, by)) in all.enumerate() {
+                if let Some((r, _)) = self.card.filter(|_| n == 2) {
+                    ops.push(mark(&self.clip, self.by));
+                    ops.push(rect(RectF::new(0.0, 0.0, 300.0, 200.0), 0.0, 160));
+                    ops.push(rect(r, 6.0, 255));
+                    ops.push(Op::Edge { rect: r, radius: 6.0, line: 1.0, light: [Color { a: 80, ..INK }; 4] });
+                    ops.push(text(RectF::new(r.x + 6.0, r.y - 3.0, 40.0, 14.0), "tarjeta".into()));
+                }
                 ops.push(Op::Scroll(Some(Scroll { clip, by, long: 0.0 })));
                 for i in 0..self.many {
                     let own = RectF::new(clip.x, clip.y + 22.0 * i as f32, clip.w, 22.0);
@@ -192,7 +218,8 @@ pub(crate) mod tests {
                 }
                 ops.push(Op::Scroll(None));
             }
-            ops.push(rect(RectF::new(self.clip.right() + 2.0, self.clip.y + self.by / 9.0, 3.0, 20.0), 1.5, 255));
+            let (clip, by) = card.unwrap_or((self.clip, self.by));
+            ops.push(mark(&clip, by));
             if let Some(r) = self.note {
                 ops.push(rect(r, 6.0, 255));
                 ops.push(Op::Edge { rect: r, radius: 6.0, line: 1.0, light: [Color { a: 80, ..INK }; 4] });
@@ -227,23 +254,31 @@ pub(crate) mod tests {
                 let clip = RectF::new(45.0 + part(5), 10.0 + part(10), 70.0 + part(20), 60.0 + part(20));
                 let wide = if part(2) < 0.5 { 70.0 } else { 35.0 };
                 let side = RectF::new(part(5), 10.0 + part(5), wide, 60.0 + part(10));
-                let mut t = Toy { clip, side, by: 0.0, side_by: 0.0, lit: None, note: None, below: false, many: 40 };
+                let card = RectF::new(20.0 + part(5), 15.0 + part(5), 100.0 + part(5), 60.0 + part(9));
+                let (by, side_by, many) = (0.0, 0.0, 40);
+                let mut t = Toy { clip, side, by, side_by, lit: None, card: None, note: None, below: false, many };
                 let mut s = Sheet::new(((150.0 * scale) as i32, (100.0 * scale) as i32), scale);
                 s.show(t.ops(), "al empezar");
                 for n in 0..12 {
                     let was = t.clone();
                     let px = |v: usize| v as f32 / scale;
-                    match d.below(9) {
+                    match d.below(11) {
                         0 => t.side_by = px(d.below(60)),
                         1 => t.lit = Some(d.below(8)),
                         2 => t.note = Some(RectF::new(px(d.below(100)), px(d.below(90)), 45.0, 20.0)),
                         3 => t.note = None,
                         4 => t.below = !t.below,
                         5 => t.many = 5 + d.below(35),
+                        6 => t.card = if t.card.is_some() { None } else { Some((card, px(d.below(90)))) },
                         _ => {}
                     }
+                    // Con la tarjeta, lo que suele moverse es lo suyo.
+                    let by = match &mut t.card {
+                        Some((_, by)) if d.below(4) > 0 => by,
+                        _ => &mut t.by,
+                    };
                     if d.below(4) > 0 {
-                        t.by = (t.by + px(d.below(80)) - px(40)).max(0.0);
+                        *by = (*by + px(d.below(80)) - px(40)).max(0.0);
                     }
                     s.show(t.ops(), &format!("número {seed} a {scale}, vuelta {n}: de {was:?} a {t:?}"));
                 }
@@ -255,16 +290,27 @@ pub(crate) mod tests {
     #[test]
     fn al_correr_una_lista_solo_se_pinta_lo_que_asoma() {
         let (clip, side) = (RectF::new(100.0, 10.0, 150.0, 176.0), RectF::new(0.0, 10.0, 90.0, 180.0));
-        let mut t = Toy { clip, side, by: 0.0, side_by: 30.0, lit: Some(4), note: None, below: false, many: 90 };
-        let mut s = Sheet::new((300, 200), 1.0);
-        s.show(t.ops(), "al empezar");
-        for (n, by) in [5.0, 22.0, 24.0, 47.0, 90.0, 88.0, 66.0, 63.0, 20.0, 0.0].into_iter().enumerate() {
-            let far = (by - t.by).abs();
-            t.by = by;
-            s.show(t.ops(), &format!("vuelta {n}"));
-            // La franja, lo que asoma de la que se va y la marca de por dónde va.
-            let most = (far + 2.0 + 5.0 + 24.0) * 152.0;
-            assert!(s.painted as f32 <= most, "vuelta {n}, {far} píxeles: pintados {} y no {most}", s.painted);
+        let (note, below, many) = (None, false, 90);
+        let own = Toy { clip, side, by: 0.0, side_by: 30.0, lit: Some(4), card: None, note, below, many };
+        // La de una tarjeta tampoco hace pintar lo que tapa, y la de al lado corre igual que la primera.
+        let card = Some((RectF::new(20.0, 10.0, 200.0, 180.0), 0.0));
+        type Move = fn(&mut Toy) -> &mut f32;
+        let all: [(&str, Toy, Move); 3] = [
+            ("la primera", own.clone(), |t| &mut t.by),
+            ("la de al lado", Toy { side_by: 0.0, ..own.clone() }, |t| &mut t.side_by),
+            ("la de la tarjeta", Toy { card, ..own }, |t| &mut t.card.as_mut().unwrap().1),
+        ];
+        for (name, mut t, at) in all {
+            let mut s = Sheet::new((300, 200), 1.0);
+            s.show(t.ops(), name);
+            for (n, by) in [5.0, 22.0, 24.0, 47.0, 90.0, 88.0, 66.0, 63.0, 20.0, 0.0].into_iter().enumerate() {
+                let far = (by - *at(&mut t)).abs();
+                *at(&mut t) = by;
+                s.show(t.ops(), &format!("{name}, vuelta {n}"));
+                // La franja, lo que asoma de la que se va y la marca de por dónde va.
+                let most = (far + 2.0 + 5.0 + 24.0) * 190.0;
+                assert!(s.painted as f32 <= most, "{name}, {n}, {far}: pintados {} y no {most}", s.painted);
+            }
         }
     }
 }

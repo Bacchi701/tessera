@@ -2,10 +2,13 @@
 //! en [`crate::browse`].
 
 use crate::album::What;
-use crate::browse::{Browse, Focus, HINTS, Kit, Picture, Piece, Spot};
+use crate::browse::{Browse, Drive, Focus, HINTS, Kit, Picture, Piece, Spot};
+use crate::browse_facts;
 use crate::browse_menu::{Act, Field, Menu, by_name};
-use crate::browse_prefs::{COLUMNS, Known};
-use crate::brush::{Brush, Face, ROUND, SHORT};
+use crate::browse_name::{Fate, Naming};
+use crate::browse_peek_view;
+use crate::browse_prefs::{COLUMNS, FACTS, Known};
+use crate::brush::{self, Brush, Face, ROUND};
 use crate::dates::Date;
 use crate::disk_view::amount;
 use crate::folder::{AWAY, By};
@@ -22,10 +25,10 @@ pub const MIN: (f32, f32) = (420.0, 300.0);
 pub const SIZE: (f32, f32) = (1000.0, 640.0);
 
 /// Las filas de arriba: las pestañas, a dónde se va y lo que se puede hacer. Y lo que miden sus botones.
-const HEAD: f32 = 40.0;
+pub(crate) const HEAD: f32 = 40.0;
 const WAY: f32 = 40.0;
 const TOOLS: f32 = 40.0;
-const CAP: f32 = 30.0;
+pub(crate) const CAP: f32 = 30.0;
 /// Lo que dejan las pestañas a su derecha: el botón de una nueva y el de verlas todas.
 const ENDS: f32 = 72.0;
 /// Lo que mide una pestaña además de su nombre: su símbolo y la «x».
@@ -45,8 +48,8 @@ pub(crate) const NAME: f32 = 180.0;
 /// Lo más ancho que es el nombre de lo que se lleva con el ratón.
 const NAMED: f32 = 220.0;
 const STATUS: f32 = 28.0;
-const BAR: f32 = 12.0;
-const GAP: f32 = 8.0;
+pub(crate) const BAR: f32 = 12.0;
+pub(crate) const GAP: f32 = 8.0;
 /// El icono de una fila y el de una tarjeta del inicio, y dónde empieza el nombre en cada una.
 const SMALL: f32 = 16.0;
 const LARGE: f32 = 40.0;
@@ -76,9 +79,13 @@ pub struct Parts {
     pub find: RectF,
     pub seek: RectF,
     pub tools: RectF,
-    /// El panel de al lado, y la barra para bajar por él.
+    /// El botón del panel de detalles.
+    pub info: RectF,
+    /// El panel de al lado y el de detalles, y las barras para bajar por ellos.
     pub side: RectF,
     pub side_down: RectF,
+    pub facts: RectF,
+    pub facts_down: RectF,
     pub heads: RectF,
     pub list: RectF,
     pub down: RectF,
@@ -110,12 +117,22 @@ pub fn parts(b: &Browse, kit: &Kit) -> Parts {
         p.side = RectF::new(0.0, top, kit.snap(b.prefs.side_wide.min(w - LEAST)), high);
         p.side_down = RectF::new(p.side.w - BAR, top, BAR, high);
     }
+    let room = w - p.side.w - LEAST;
+    if room >= FACTS.0 && (p.side.w > 0.0 || !b.prefs.side) {
+        p.info = RectF::new(w - GAP - CAP, p.tools.y + (TOOLS - CAP) / 2.0, CAP, CAP);
+        if b.prefs.facts {
+            let wide = kit.snap(b.prefs.facts_wide.min(room));
+            p.facts = RectF::new(w - wide, top, wide, high);
+            p.facts_down = RectF::new(w - BAR, top, BAR, high);
+        }
+    }
+    let end = w - p.facts.w;
     let has_heads = t.form.view == View::Rows && *t.source() != Place::Home && t.trouble.is_none();
     let heads = if has_heads { HEADS.min(high) } else { 0.0 };
     let y = kit.snap(top + heads);
-    p.list = RectF::new(p.side.w + GAP, y, w - p.side.w - GAP - BAR, p.status.y - y);
+    p.list = RectF::new(p.side.w + GAP, y, end - p.side.w - GAP - BAR, p.status.y - y);
     p.heads = RectF { y: top, h: heads, ..p.list };
-    p.down = RectF::new(w - BAR, p.list.y, BAR, p.list.h);
+    p.down = RectF::new(end - BAR, p.list.y, BAR, p.list.h);
     p
 }
 
@@ -149,8 +166,8 @@ pub(crate) fn mark(roll: &Roll, all: &RectF, kit: &Kit) -> RectF {
     if most <= 0.0 {
         return RectF::default();
     }
-    let own = (all.h * all.h / (all.h + most)).max(SHORT).min(all.h);
-    RectF::new(all.x, all.y + (all.h - own) * roll.at(kit.now, kit.scale) / most, all.w, own)
+    let (y, h) = brush::mark(all.h, (roll.at(kit.now, kit.scale) / most, all.h / (all.h + most)));
+    RectF { y: all.y + y, h, ..*all }
 }
 
 // -------------------------------------------------------------------------- lo que hay en la lista
@@ -197,7 +214,7 @@ pub(crate) fn name_place(b: &Browse, i: usize, p: &Parts, kit: &Kit) -> RectF {
 
 /// Dónde se cambia un nombre, contando desde el principio de la lista.
 pub(crate) fn name_spot(b: &Browse, p: &Parts) -> Option<RectF> {
-    let c = cell(b, b.find(&b.naming.as_ref()?.name)?, columns(b, p)[0].1.w);
+    let c = cell(b, b.find(b.naming.as_ref()?.name())?, columns(b, p)[0].1.w);
     if b.tab().form.view == View::Rows {
         return Some(c.name);
     }
@@ -293,7 +310,7 @@ pub fn focused(b: &mut Browse, kit: &Kit) -> RectF {
 // -------------------------------------------------------------------------- lo que se dice
 
 /// Cuándo fue. Lo de hoy y lo de ayer, con palabras.
-fn when(at: i64, b: &Browse, kit: &Kit) -> String {
+pub(crate) fn when(at: i64, b: &Browse, kit: &Kit) -> String {
     if at == 0 {
         return String::new();
     }
@@ -362,11 +379,35 @@ fn nothing(b: &Browse, kit: &Kit) -> Option<(String, Option<(&'static str, Act)>
     }
 }
 
+/// Al cambiar varios nombres a la vez, cuántos cambian y, si el que se escribe no va a quedar así, cómo queda.
+fn changes(b: &Browse, names: &Naming) -> String {
+    let number = |n: usize| grouped(n, b.here.group);
+    let (all, new) = (number(names.many()), number(names.changed));
+    let says = match (names.changed, b.here.spanish) {
+        (0, true) if names.is_same() => format!("{all} nombres a la vez  ·  # pone un número"),
+        (0, false) if names.is_same() => format!("{all} names at once  ·  # adds a number"),
+        (0, _) => b.say("No cambia ningún nombre", "No name will change").into(),
+        (n, true) if n == names.many() => format!("Cambian {all} nombres"),
+        (n, false) if n == names.many() => format!("{all} names will change"),
+        (1, true) => format!("Cambia 1 de {all} nombres"),
+        (_, true) => format!("Cambian {new} de {all} nombres"),
+        (_, false) => format!("{new} of {all} names will change"),
+    };
+    match (names.other(), b.here.spanish) {
+        (None, _) => says,
+        (Some(own), true) => format!("{says}  ·  Este queda «{own}»"),
+        (Some(own), false) => format!("{says}  ·  This one becomes “{own}”"),
+    }
+}
+
 /// Cuántos hay, cuántos están elegidos y lo que ocupan, y cómo va lo que se busca.
 fn counts(b: &Browse, now: f64) -> String {
     let t = b.tab();
     if t.is_blank(now) || t.trouble.is_some() {
         return String::new();
+    }
+    if let Some(names) = b.naming.as_ref().filter(|n| n.many() > 1) {
+        return changes(b, names);
     }
     let is_home = *t.source() == Place::Home;
     let number = |n: usize| grouped(n, b.here.group);
@@ -417,10 +458,12 @@ pub fn draw(b: &mut Browse, kit: &Kit) -> (Scene, Vec<Act>) {
     }
     heads(&mut v, b, &p);
     side(&mut v, b, &p, kit);
+    browse_facts::draw(&mut v, b, &p, kit);
     head(&mut v, b, &p, kit);
     way(&mut v, b, &p, kit);
     tools(&mut v, b, &p, kit.now);
     status(&mut v, b, &p, kit.now);
+    browse_peek_view::draw(&mut v, b, kit);
     note(&mut v, b, &p);
     hints(&mut v, b, &p);
     (v.s, v.acts)
@@ -440,7 +483,7 @@ fn write(v: &mut Brush<Act>, b: &mut Browse, field: Field, p: &Parts, kit: &Kit)
     }
 }
 
-fn bar(v: &mut Brush<Act>, all: RectF, mark: RectF, act: Act) {
+pub(crate) fn bar(v: &mut Brush<Act>, all: RectF, mark: RectF, act: Act) {
     v.bar(all, mark, RectF::new(mark.x + 3.0, mark.y + 2.0, mark.w - 6.0, mark.h - 4.0), act);
 }
 
@@ -460,9 +503,12 @@ fn list(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
             v.line(RectF::new(own.x + wide, own.y + (own.h / 2.0).round(), own.w - wide, 1.0));
         }
         let columns = columns(b, p);
+        // El que se escribe, si se ve entero el hueco en el que se escribe.
+        let own = b.naming.as_ref().filter(|_| name_line(b, p, kit).is_some()).map(Naming::name);
         for i in t.spread.between(by, p.list.h) {
-            let c = cell(b, i, columns[0].1.w);
-            item(v, b, i, &Cell { whole: place(c.whole), icon: place(c.icon), name: place(c.name) }, &columns, kit);
+            let (c, is_named) = (cell(b, i, columns[0].1.w), own == Some(t.name(i)));
+            let c = Cell { whole: place(c.whole), icon: place(c.icon), name: place(c.name) };
+            item(v, b, i, &c, &columns, is_named, kit);
         }
         if let Some(r) = b.swept(p, kit).map(place) {
             v.s.rect(r, 2.0, k.accent.faded(0.16));
@@ -504,27 +550,41 @@ fn what(b: &Browse, i: usize) -> What {
         return What::Kind;
     }
     let path = t.source().path().map_or_else(|| t.name(i).into(), |folder| route::join(folder, t.name(i)));
-    let disk = || b.drives.iter().find(|d| route::is_same(&d.path, &path)).map(|d| What::Disk(d.disk));
-    b.known(&path).map(What::Known).or_else(disk).unwrap_or(What::Folder)
+    folder(b, &path)
 }
 
-/// El icono de uno, el mismo que en la lista, puesto en un hueco.
-fn face(v: &mut Brush<Act>, b: &Browse, i: usize, r: RectF, is_low: bool, faint: f32, kit: &Kit) {
-    let (t, k, side) = (b.tab(), kit.look, cell(b, i, 0.0).icon.w);
+/// Y la de una carpeta.
+pub(crate) fn folder(b: &Browse, path: &str) -> What {
+    let disk = || b.drive(path).map(|d| What::Disk(d.disk));
+    b.known(path).map(What::Known).or_else(disk).unwrap_or(What::Folder)
+}
+
+/// De lo que hace falta la imagen para enseñar uno, con ese lado.
+pub(crate) fn piece(b: &Browse, i: usize, side: f32) -> Piece<'_> {
+    let (t, what) = (b.tab(), what(b, i));
     let n = t.shown.all[i];
-    let (item, kind, is_folder) = (t.list.at(n), t.list.kind(n), t.list.is_folder(n));
-    let own = Piece { folder: t.source().path(), name: t.name(i), what: what(b, i), item, kind, side };
-    if let Some(a) = kit.art.of(&own) {
+    let (item, kind) = (Some(t.list.at(n)), t.list.kind(n));
+    Piece { folder: t.source().path(), name: t.name(i), what, item, kind, side }
+}
+
+/// El icono de uno, puesto en un hueco.
+pub(crate) fn face(v: &mut Brush<Act>, own: &Piece, r: RectF, is_low: bool, faint: f32, kit: &Kit) {
+    if let Some(a) = kit.art.of(own) {
         return picture(v, &r, &a, is_low, faint, kit);
     }
-    let name = match is_folder {
+    let (name, color) = match own.what {
+        What::Kind => ("file", kit.look.dim),
         // Solo las hay en el inicio, con toda su ruta.
-        true if own.folder.is_none() && route::is_root(own.name) => "disk",
-        true => "folder",
-        false => "file",
+        _ if own.folder.is_none() && route::is_root(own.name) => ("disk", kit.look.accent),
+        _ => ("folder", kit.look.accent),
     };
-    let color = if is_folder { k.accent } else { k.dim };
     v.symbol(r, name, (r.w * 0.88).round(), color.faded(faint));
+}
+
+/// La raya que rodea a las fotos, para que se vea dónde acaban, sean del color que sean.
+pub(crate) fn rim(v: &mut Brush<Act>, r: RectF, alpha: f32, kit: &Kit) {
+    let line = kit.scale.floor().max(1.0) / kit.scale;
+    v.s.edge(r, 0.0, line, [kit.look.text.faded(0.16 * alpha); 4]);
 }
 
 /// La imagen de uno, en píxeles enteros para que no se vea borrosa. Las fotos apaisadas van en medio de su hueco o,
@@ -541,9 +601,7 @@ fn picture(v: &mut Brush<Act>, icon: &RectF, a: &Picture, is_low: bool, alpha: f
             RectF::new(rect.x + x, rect.y + y, w, h)
         };
         v.s.ops.push(Op::Image { rect: at(0.0, down, side, side), image: a.image, alpha });
-        // Para que se vea dónde acaba, sea del color que sea.
-        let line = kit.scale.floor().max(1.0) / kit.scale;
-        v.s.edge(at(x, down + y, w, h), 0.0, line, [kit.look.text.faded(0.16 * alpha); 4]);
+        rim(v, at(x, down + y, w, h), alpha, kit);
     } else {
         v.s.ops.push(Op::Image { rect, image: a.image, alpha });
     }
@@ -552,8 +610,8 @@ fn picture(v: &mut Brush<Act>, icon: &RectF, a: &Picture, is_low: bool, alpha: f
     }
 }
 
-/// Uno de la lista.
-fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, RectF)], kit: &Kit) {
+/// Uno de la lista. Con `is_named`, encima se está escribiendo su nombre.
+fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, RectF)], is_named: bool, kit: &Kit) {
     let (t, k) = (b.tab(), kit.look);
     let n = t.shown.all[i];
     let (item, kind, is_folder) = (t.list.at(n), t.list.kind(n), t.list.is_folder(n));
@@ -571,7 +629,7 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
     }
     // Lo cortado y lo oculto, más apagados.
     let faint = if b.is_cut(i) || t.list.is_hidden(n) { 0.5 } else { 1.0 };
-    face(v, b, i, c.icon, c.name.y >= c.icon.bottom(), faint, kit);
+    face(v, &piece(b, i, c.icon.w), c.icon, c.name.y >= c.icon.bottom(), faint, kit);
     let (text, dim) = (k.text.faded(faint), k.dim.faded(faint));
     let mut name = c.name;
     let is_away = item.bits & AWAY != 0;
@@ -582,8 +640,13 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
         v.symbol(RectF::new(x, y, 14.0, high), "cloud", 11.0, dim);
         name.w -= if t.form.view == View::Rows { 20.0 } else { 0.0 };
     }
-    let is_named = b.naming.as_ref().is_some_and(|own| own.name == t.name(i));
     let label = if is_named { "" } else { b.label(i) };
+    // Al cambiar varios a la vez, cuáles cambian y cuáles no pueden.
+    let ink = match b.naming.as_ref().and_then(|own| own.fate(t.name(i))) {
+        Some(Fate::Stays) => dim,
+        Some(Fate::Bad) => k.danger.faded(faint),
+        None => text,
+    };
     if is_home {
         return card(v, b, i, c, label);
     }
@@ -591,7 +654,7 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
     let folder = t.list.folder(n).filter(|_| !is_named);
     if t.form.view != View::Rows {
         let most = if folder.is_some() { 1 } else { 2 };
-        let own = rows(label, name.w, &k.font(12.5, 400), v.measure, most).into_iter().map(|line| (line, text));
+        let own = rows(label, name.w, &k.font(12.5, 400), v.measure, most).into_iter().map(|line| (line, ink));
         for (n, (line, color)) in (0..).zip(own.chain(folder.map(|folder| (folder, dim)))) {
             let r = RectF::new(name.x, name.y + LINE * n as f32, name.w, LINE);
             v.text(r, &line, 12.5, color, Align::Center);
@@ -606,7 +669,7 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
             name.w = own;
         }
     }
-    v.text(name, label, 13.0, text, Align::Left);
+    v.text(name, label, 13.0, ink, Align::Left);
     if let Some((r, folder)) = after {
         v.text(r, &folder, 13.0, dim, Align::Left);
     }
@@ -627,7 +690,7 @@ fn item(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, columns: &[(By, Rect
 /// Lo que se lee en una tarjeta del inicio: de una unidad, lo que queda libre; de lo demás, dónde está.
 fn card(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, label: &str) {
     let (k, path) = (v.look, b.tab().name(i));
-    let drive = b.drives.iter().find(|d| d.total > 0 && route::is_same(&d.path, path));
+    let drive = b.drive(path).filter(|d| d.total > 0);
     let below = |y: f32, h: f32| RectF::new(c.name.x, c.name.y + y, c.name.w, h);
     v.text(
         if drive.is_some() { RectF { y: c.name.y - 3.0, ..c.name } } else { c.name },
@@ -641,14 +704,17 @@ fn card(v: &mut Brush<Act>, b: &Browse, i: usize, c: &Cell, label: &str) {
         return v.text(below(22.0, 18.0), &folder, 12.0, k.dim, Align::Left);
     };
     used(v, below(20.0, 4.0), d.used as f32 / d.total as f32);
-    let (free, all) = (d.total.saturating_sub(d.used), d.total);
-    let (free, all) = (amount(free, b.here.spanish), amount(all, b.here.spanish));
-    let says = if b.here.spanish { format!("{free} libres de {all}") } else { format!("{free} free of {all}") };
-    v.text(below(28.0, 18.0), &says, 12.0, k.dim, Align::Left);
+    v.text(below(28.0, 18.0), &free(b, d), 12.0, k.dim, Align::Left);
+}
+
+/// Lo que le queda libre a una unidad.
+pub(crate) fn free(b: &Browse, d: &Drive) -> String {
+    let [free, all] = [d.total.saturating_sub(d.used), d.total].map(|n| amount(n, b.here.spanish));
+    if b.here.spanish { format!("{free} libres de {all}") } else { format!("{free} free of {all}") }
 }
 
 /// Cuánto hay ocupado de una unidad.
-fn used(v: &mut Brush<Act>, r: RectF, part: f32) {
+pub(crate) fn used(v: &mut Brush<Act>, r: RectF, part: f32) {
     let k = v.look;
     v.s.rect(r, r.h / 2.0, k.text.faded(0.16));
     let color = if part > 0.9 { k.danger } else { k.accent };
@@ -674,13 +740,29 @@ pub fn parcel(b: &Browse, many: usize, kit: &Kit) -> (Scene, (f32, f32)) {
     let whole = RectF::new(0.0, 0.0, badge.map_or(name.right(), |r| r.right()) + GAP, high);
     v.s.rect(whole, ROUND, k.solid());
     v.s.edge(whole, ROUND, 1.0, [k.text.faded(0.16); 4]);
-    face(&mut v, b, i, RectF::new(GAP, (high - side) / 2.0, side, side), false, 1.0, kit);
+    face(&mut v, &piece(b, i, own), RectF::new(GAP, (high - side) / 2.0, side, side), false, 1.0, kit);
     v.text(name, label, 13.0, k.text, Align::Left);
     if let (Some(count), Some(r)) = (count, badge) {
         v.s.rect(r, r.h / 2.0, k.accent.faded(0.28));
         v.text(r, &count, 12.0, k.text, Align::Center);
     }
     (v.s, (whole.w, whole.h))
+}
+
+/// Lo que va junto al puntero mientras se lleva una pestaña a otra ventana: ella misma, sin su «x».
+pub fn ticket(b: &Browse, kit: &Kit) -> (Scene, (f32, f32)) {
+    let k = kit.look;
+    let mut v = Brush { look: k, measure: kit.measure, s: Scene::default(), acts: vec![] };
+    let is_it = |id: u64| Some(id) == b.leaving;
+    let place = b.strip.places(kit.now).into_iter().find(|t| is_it(t.0));
+    let (Some(t), Some((_, _, wide))) = (b.tabs().iter().find(|t| is_it(t.id)), place) else {
+        return (v.s, (0.0, 0.0));
+    };
+    let whole = RectF::new(0.0, 0.0, wide, CAP);
+    v.s.rect(whole, ROUND, k.solid());
+    v.s.edge(whole, ROUND, 1.0, [k.text.faded(0.16); 4]);
+    called(&mut v, b, &t.place, whole, k.ink(), k.text);
+    (v.s, (wide, CAP))
 }
 
 /// Los títulos de las columnas.
@@ -741,6 +823,12 @@ fn side(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
     v.area(RectF::new(p.side.right() - 4.0, p.side.y, 8.0, p.side.h), Act::SideEdge);
 }
 
+/// El dibujo y el nombre de una pestaña.
+fn called(v: &mut Brush<Act>, b: &Browse, place: &Place, r: RectF, sign: Color, text: Color) {
+    v.symbol(RectF::new(r.x + 8.0, r.y, 16.0, r.h), icon(b, place), 13.0, sign);
+    v.text(RectF::new(r.x + 31.0, r.y, r.w - TAB, r.h), &b.called(place), 13.0, text, Align::Left);
+}
+
 /// Las pestañas.
 fn head(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
     let (k, now) = (kit.look, kit.now);
@@ -749,9 +837,14 @@ fn head(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
     let mut places = b.strip.places(now);
     // La que se lleva se pinta la última, encima de las demás.
     places.sort_by_key(|t| Some(t.0) == b.strip.carried());
+    let passer = b.passer().map(|t| t.0);
     for (id, x, w) in places {
-        let Some(t) = b.tabs().iter().find(|t| t.id == id) else { continue };
         let r = RectF::new(p.strip.x + x, p.strip.y, w, p.strip.h);
+        if passer == Some(id) {
+            // El sitio que se le hace.
+            v.s.rect(r, ROUND, k.accent.faded(0.28));
+        }
+        let Some(t) = b.tabs().iter().find(|t| t.id == id) else { continue };
         if b.strip.carried() == Some(id) {
             v.s.rect(r, ROUND, k.solid());
         }
@@ -761,22 +854,20 @@ fn head(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
         }
         aim(v, b, &Act::Tab(id), r);
         v.click(r, Act::Tab(id));
-        let room = r.w - TAB;
         // Mientras se abre o se cierra no cabe nada.
-        if room <= 0.0 {
+        if r.w <= TAB {
             continue;
         }
-        v.symbol(
-            RectF::new(r.x + 8.0, r.y, 16.0, r.h),
-            icon(b, &t.place),
-            13.0,
-            if is_shown { k.ink() } else { k.dim },
-        );
-        let name = RectF::new(r.x + 31.0, r.y, room, r.h);
-        v.text(name, &b.called(&t.place), 13.0, if is_shown { k.text } else { k.dim }, Align::Left);
+        let off = k.dim.faded(0.4);
+        let (sign, text, cross) = match b.leaving == Some(id) {
+            true => (off, off, off),
+            false if is_shown => (k.ink(), k.text, k.dim),
+            false => (k.dim, k.dim, k.dim),
+        };
+        called(v, b, &t.place, r, sign, text);
         let close = RectF::new(r.right() - CROSS - 4.0, r.y + (r.h - CROSS) / 2.0, CROSS, CROSS);
         v.click(close, Act::Close(Some(id)));
-        v.symbol(close, "close", 8.0, k.dim);
+        v.symbol(close, "close", 8.0, cross);
     }
     v.s.end_list(k.dim);
     let x = p.strip.x + b.strip.end(now).clamp(0.0, p.strip.w) + 4.0;
@@ -788,7 +879,7 @@ fn head(v: &mut Brush<Act>, b: &Browse, p: &Parts, kit: &Kit) {
 }
 
 /// Un botón con un símbolo. Si ahora no sirve, se ve apagado y no se puede pulsar.
-fn cap(v: &mut Brush<Act>, b: &Browse, now: f64, r: RectF, name: &str, act: Act) {
+pub(crate) fn cap(v: &mut Brush<Act>, b: &Browse, now: f64, r: RectF, name: &str, act: Act) {
     if b.seems(&act, now) {
         v.cap(r, Face::Symbol(name), act, false);
     } else {
@@ -897,7 +988,8 @@ fn tools(v: &mut Brush<Act>, b: &Browse, p: &Parts, now: f64) {
     let bare = 8.0 + 16.0 + 6.0 + 10.0 + 6.0;
     let texts = menus.each_ref().map(|m| v.wide(m.1, 13.0) + 4.0);
     let rest = 2.0 * GAP + 3.0 * (bare + 4.0) + 6.0 * (CAP + 4.0) + 2.0 * APART;
-    let says = rest + texts.iter().sum::<f32>() <= p.tools.w;
+    let end = if p.info.w > 0.0 { p.info.x } else { p.tools.w };
+    let says = rest + texts.iter().sum::<f32>() <= end;
     let (mut x, y) = (GAP, p.tools.y + (TOOLS - CAP) / 2.0);
     let apart = |v: &mut Brush<Act>, x: &mut f32| {
         v.line(RectF::new(*x + (APART - 5.0) / 2.0, y + 6.0, 1.0, CAP - 12.0));
@@ -927,6 +1019,9 @@ fn tools(v: &mut Brush<Act>, b: &Browse, p: &Parts, now: f64) {
         }
     }
     v.cap(RectF::new(x, y, CAP, CAP), Face::Symbol("more"), Act::Menu(Menu::More), false);
+    if p.info.w > 0.0 {
+        v.cap(p.info, Face::Symbol("info"), Act::Facts, b.prefs.facts);
+    }
     v.line(RectF::new(0.0, p.tools.bottom() - 1.0, p.tools.w, 1.0));
 }
 
@@ -958,7 +1053,7 @@ fn status(v: &mut Brush<Act>, b: &Browse, p: &Parts, now: f64) {
 }
 
 /// Una caja por encima de lo demás.
-fn above(v: &mut Brush<Act>, r: RectF) {
+pub(crate) fn above(v: &mut Brush<Act>, r: RectF) {
     let k = v.look;
     v.s.rect(r, ROUND, k.solid());
     v.s.rect(r, ROUND, k.card);
@@ -1005,11 +1100,11 @@ fn hints(v: &mut Brush<Act>, b: &Browse, p: &Parts) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::album::Disk;
-    use crate::browse::Art;
     use crate::browse::tests::{Desk, Thing, all, at};
+    use crate::browse::{Art, Ask};
     use crate::browse_prefs::Prefs;
     use crate::command::Command;
     use crate::deeds::Deeds;
@@ -1019,13 +1114,13 @@ mod tests {
     use crate::slide::tests::Sheet;
     use crate::ui::{Flow, Hit};
 
-    const ROOMS: [(f32, f32); 6] = [MIN, (519.0, 400.0), (520.0, 900.0), (760.0, 330.0), SIZE, (1920.0, 1040.0)];
+    pub const ROOMS: [(f32, f32); 6] = [MIN, (519.0, 400.0), (520.0, 900.0), (760.0, 330.0), SIZE, (1920.0, 1040.0)];
     const DAY: i64 = 864_000_000_000;
-    const TREE: &str = r"C:\Users\yo\Documents\Trabajo";
+    pub const TREE: &str = r"C:\Users\yo\Documents\Trabajo";
 
     /// Una carpeta con un poco de todo. De cada cosa: cómo se llama, lo que mide, hace cuántos días que se
     /// cambió y sus marcas.
-    fn full() -> Desk {
+    pub fn full() -> Desk {
         let mut d = Desk::new(TREE, "");
         // Con un color distinto en cada cosa.
         d.look = Box::leak(Box::new(Look { danger: Color { r: 250, g: 0, b: 0, a: 255 }, ..paints() }));
@@ -1053,11 +1148,11 @@ mod tests {
 
     /// Un texto que se ve, por dónde y de qué color. Lo que corta una lista, ya cortado.
     #[derive(Clone, Debug)]
-    struct Word {
-        text: String,
-        at: RectF,
-        color: Color,
-        align: Align,
+    pub struct Word {
+        pub text: String,
+        pub at: RectF,
+        pub color: Color,
+        pub align: Align,
     }
 
     /// Por dónde se ve algo. Lo de una lista está contado desde su principio.
@@ -1066,7 +1161,7 @@ mod tests {
     }
 
     /// Lo que se lee, y los símbolos por su nombre.
-    fn read(s: &Scene) -> (Vec<Word>, Vec<Word>) {
+    pub fn read(s: &Scene) -> (Vec<Word>, Vec<Word>) {
         const SIGNS: [&str; 39] = [
             "add", "above", "back", "close", "cloud", "copy", "cut", "delete", "desktop", "details", "disk", "down",
             "download", "file", "folder", "forward", "home", "layout", "left", "more", "music", "network", "paste",
@@ -1111,12 +1206,12 @@ mod tests {
         own.unwrap_or_else(|| panic!("no se lee «{text}» en {:?}", texts(&all))).clone()
     }
 
-    fn texts(all: &[Word]) -> Vec<&str> {
+    pub fn texts(all: &[Word]) -> Vec<&str> {
         all.iter().map(|w| w.text.as_str()).collect()
     }
 
     /// Lo que se lee en un sitio, un renglón por altura.
-    fn lines(d: &mut Desk, r: RectF) -> Vec<String> {
+    pub fn lines(d: &mut Desk, r: RectF) -> Vec<String> {
         let mut out: Vec<(f32, String)> = vec![];
         for w in words(d).into_iter().filter(|w| r.contains(w.at.x + 1.0, w.at.y + w.at.h / 2.0)) {
             let y = w.at.y + w.at.h / 2.0;
@@ -1135,12 +1230,25 @@ mod tests {
     }
 
     /// Los recuadros de un color, por donde se ven.
-    fn boxes(d: &mut Desk, c: Color) -> Vec<RectF> {
+    pub fn boxes(d: &mut Desk, c: Color) -> Vec<RectF> {
         let (s, mut within, mut out) = (d.draw().0, None::<Scroll>, vec![]);
         for o in &s.ops {
             match o {
                 Op::Scroll(l) => within = *l,
                 Op::Rect { rect, color, .. } if *color == c => out.extend(seen(&within, rect)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Las imágenes que se ven, aunque sea en parte, y por dónde.
+    pub fn pictures(d: &mut Desk) -> Vec<(RectF, u64)> {
+        let (s, mut within, mut out) = (d.draw().0, None::<Scroll>, vec![]);
+        for o in &s.ops {
+            match o {
+                Op::Scroll(l) => within = *l,
+                Op::Image { rect, image, .. } => out.extend(seen(&within, rect).map(|at| (at, *image))),
                 _ => {}
             }
         }
@@ -1161,18 +1269,18 @@ mod tests {
     }
 
     /// Si ahí hay una caja que no deja ver lo de debajo, con su borde.
-    fn is_above(d: &mut Desk, r: RectF) -> bool {
+    pub fn is_above(d: &mut Desk, r: RectF) -> bool {
         let k = d.look;
         is_solid(d, r) && boxes(d, k.card).contains(&r) && edges(d, k.text.faded(0.16)) == [r]
     }
 
     /// Sobre vidrio, donde el fondo apenas tapa.
-    fn over_glass(d: &mut Desk) {
+    pub fn over_glass(d: &mut Desk) {
         d.look = Box::leak(Box::new(d.look.over_glass(0.2)));
     }
 
     /// Lo que se puede pulsar en un sitio, sin lo que esté debajo de otra cosa.
-    fn acts(d: &mut Desk, r: RectF) -> Vec<Act> {
+    pub fn acts(d: &mut Desk, r: RectF) -> Vec<Act> {
         let (s, acts) = d.draw();
         let own = |(i, h): (usize, &Hit)| {
             let at = h.seen()?;
@@ -1189,14 +1297,20 @@ mod tests {
     #[test]
     fn todo_cabe() {
         type Ready = fn(&mut Desk);
-        let all: [(&str, Ready); 20] = [
+        let all: [(&str, Ready); 22] = [
             ("filas", |_| {}),
             ("todas las columnas", |d| d.act(Act::Column(By::Made))),
             ("grupos", |d| d.act(Act::Group(Some(By::Changed)))),
             ("iconos pequeños", |d| d.act(Act::View(View::Icons(48)))),
             ("iconos enormes", |d| d.act(Act::View(View::Icons(256)))),
             ("sin panel", |d| d.act(Act::Side)),
-            ("panel ancho", |d| d.b.prefs.wide(480.0)),
+            ("panel ancho", |d| d.b.prefs.side_to(480.0)),
+            ("los detalles", |d| d.b.prefs.facts = true),
+            ("los dos paneles, anchos", |d| {
+                d.b.prefs.facts = true;
+                d.b.prefs.side_to(480.0);
+                d.b.prefs.facts_to(480.0);
+            }),
             ("un nombre", |d| d.keys("end f2")),
             ("el nombre de un icono", |d| {
                 d.act(Act::View(View::Icons(48)));
@@ -1279,7 +1393,7 @@ mod tests {
             for (scale, wide) in [(1.0, 140.0), (1.25, 200.0), (1.5, 333.0), (2.0, 480.0)] {
                 let mut d = full();
                 (d.room, d.scale) = (room, scale);
-                d.b.prefs.wide(wide);
+                d.b.prefs.side_to(wide);
                 let p = whole(&d);
                 let all = [p.strip, p.path, p.find, p.tools, p.side, p.heads, p.list, p.down, p.status];
                 for (i, a) in all.iter().enumerate() {
@@ -1302,6 +1416,78 @@ mod tests {
         // Ni la que no se puede ver.
         d.go(r"C:\no está");
         assert_eq!(whole(&d).heads.h, 0.0);
+    }
+
+    /// Sale si a la lista le queda sitio, y antes va el de al lado.
+    #[test]
+    fn donde_va_el_panel_de_detalles() {
+        for room in ROOMS.into_iter().chain([(499.0, 640.0), (500.0, 640.0), (699.0, 640.0), (700.0, 640.0)]) {
+            for (scale, wide, side) in
+                [(1.0, 200.0, true), (1.25, 260.0, false), (1.5, 333.0, true), (2.0, 480.0, false)]
+            {
+                let mut d = full();
+                (d.room, d.scale, d.b.prefs.side) = (room, scale, side);
+                let bare = whole(&d);
+                assert_eq!((bare.facts.w, bare.facts_down.w, bare.down.right()), (0.0, 0.0, room.0));
+                d.b.prefs.facts = true;
+                d.b.prefs.facts_to(wide);
+                let (p, fits) = (whole(&d), room.0 >= if side { 700.0 } else { 500.0 });
+                // El botón está si cabe, se vea o no.
+                assert_eq!((p.info, p.info.w > 0.0), (bare.info, fits), "{room:?}");
+                if !fits {
+                    assert_eq!(format!("{p:?}"), format!("{bare:?}"));
+                    continue;
+                }
+                let all = [p.strip, p.path, p.find, p.tools, p.side, p.heads, p.list, p.down, p.facts, p.status];
+                for (i, a) in all.iter().enumerate() {
+                    assert!(all[i + 1..].iter().all(|b| !a.inset(0.01).meets(b)), "{i} en {room:?}: {p:?}");
+                }
+                assert_eq!((p.facts.y, p.facts.bottom()), (p.tools.bottom(), p.status.y), "{room:?}");
+                for (at, then) in [(p.facts.right(), room.0), (p.down.right(), p.facts.x)] {
+                    assert!((at - then).abs() < 0.01, "{room:?}: {p:?}");
+                }
+                assert_eq!(p.facts_down, RectF::new(room.0 - BAR, p.facts.y, BAR, p.facts.h));
+                assert!((p.facts.w - wide.min(room.0 - p.side.w - LEAST)).abs() < 1.0, "{room:?}: {p:?}");
+                assert!(p.list.w > LEAST - GAP - BAR - 1.0, "{room:?}: {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn el_boton_de_los_detalles() {
+        let mut d = full();
+        let is_lit = |d: &mut Desk| {
+            let r = d.find(&Act::Facts).unwrap();
+            assert_eq!((r.right(), signs(d, r)), (d.room.0 - GAP, vec!["info".into()]));
+            let color = d.look.accent.faded(0.28);
+            boxes(d, color).contains(&r)
+        };
+        assert!(!is_lit(&mut d));
+        d.click(Act::Facts);
+        assert_eq!((is_lit(&mut d), whole(&d).facts.w, d.asks()), (true, 260.0, vec![Ask::Prefs]));
+        // Donde no cabe el panel, tampoco.
+        d.room.0 = 699.0;
+        assert_eq!(d.find(&Act::Facts), None);
+        d.room.0 = 700.0;
+        d.click(Act::Facts);
+        assert_eq!((is_lit(&mut d), whole(&d).facts.w, d.asks()), (false, 0.0, vec![Ask::Prefs]));
+        // En el inicio, igual.
+        d.go("");
+        d.click(Act::Facts);
+        assert_eq!((is_lit(&mut d), whole(&d).facts.w, d.note()), (true, 200.0, ""));
+    }
+
+    /// Con las teclas se puede poner en una ventana en la que no cabe, y se dice.
+    #[test]
+    fn los_detalles_que_no_caben() {
+        let mut d = full();
+        d.room.0 = 600.0;
+        for (key, note) in [("alt+p", true), ("alt+shift+p", false)] {
+            d.key(key);
+            assert_eq!((d.b.prefs.facts, d.asks()), (note, vec![Ask::Prefs]));
+            assert_eq!(d.note().contains("no cabe"), note, "{:?}", d.note());
+            d.wait(7.0);
+        }
     }
 
     // ---------------------------------------------------------------- las columnas
@@ -1619,7 +1805,7 @@ mod tests {
 
     /// Todo tiene la suya. En el número va por quién se ha preguntado: lo que es, si se sabe su carpeta, lo que
     /// mide y lo largo de su nombre. Los accesos directos llevan la flecha encima, y las fotos son apaisadas.
-    struct All;
+    pub struct All;
 
     impl Art for All {
         fn of(&self, p: &Piece) -> Option<Picture> {
@@ -2058,13 +2244,70 @@ mod tests {
         assert_eq!(last(&mut d), "c");
     }
 
+    /// La que se lleva a otra ventana se queda apagada en su sitio, y con el puntero va otra igual.
+    #[test]
+    fn la_pestana_que_se_va() {
+        let mut d = full();
+        d.act(Act::New);
+        d.wait(1.0);
+        let (strip, k, id) = (whole(&d).strip, d.look, d.id(0));
+        let own = d.find(&Act::Tab(id)).unwrap();
+        let colors = |d: &mut Desk, r: RectF| {
+            let (words, signs) = read(&d.draw().0);
+            let is_in = |w: &Word| r.contains(w.at.x, w.at.y + 1.0);
+            let color = |all: Vec<Word>| all.into_iter().filter(is_in).map(|w| w.color).collect::<Vec<_>>();
+            (color(words), color(signs))
+        };
+        d.down((own.x + 50.0, own.y + 7.0), false, false);
+        assert_eq!(colors(&mut d, own), (vec![k.text], vec![k.ink(), k.dim]));
+        d.to((500.0, 400.0));
+        assert!(matches!(d.asks()[..], [Ask::Tear { .. }]));
+        let off = k.dim.faded(0.4);
+        assert_eq!(colors(&mut d, own), (vec![off], vec![off, off]));
+        // Las demás, como estaban.
+        let next = RectF { x: own.right(), ..strip };
+        assert_eq!(colors(&mut d, next), (vec![k.dim], vec![k.dim, k.dim, k.text]));
+
+        for is_glass in [false, true] {
+            if is_glass {
+                over_glass(&mut d);
+            }
+            let (s, size) = ticket(&d.b, &d.kit());
+            let r = RectF::new(0.0, 0.0, own.w, own.h);
+            assert_eq!(size, (own.w, own.h));
+            // Encima de cualquier cosa se tiene que leer, y no se puede pulsar.
+            let ground =
+                |o: &Op| matches!(o, Op::Rect { rect, color, .. } if *rect == r && *color == paints().background);
+            assert!(ground(&s.ops[0]) && s.hits.is_empty());
+            assert!(s.ops.iter().any(|o| matches!(o, Op::Edge { rect, .. } if *rect == r)));
+            let (words, signs) = read(&s);
+            assert_eq!((texts(&words), texts(&signs)), (vec!["Trabajo"], vec!["folder"]));
+            assert_eq!((words[0].color, signs[0].color), (d.look.text, d.look.ink()));
+            // En el mismo sitio que en la pestaña.
+            let at = |d: &mut Desk| {
+                let (words, signs) = read(&d.draw().0);
+                let find = |all: Vec<Word>, text| {
+                    all.into_iter().find(|w| w.text == text && strip.contains(w.at.x, w.at.y + 1.0))
+                };
+                (find(words, "Trabajo").unwrap().at, find(signs, "folder").unwrap().at)
+            };
+            let moved = |r: RectF| RectF { x: r.x + own.x, y: r.y + own.y, ..r };
+            assert_eq!((moved(words[0].at), moved(signs[0].at)), at(&mut d));
+        }
+        // Ya no se va ninguna.
+        d.b.torn(false, &d.kit());
+        assert_eq!(ticket(&d.b, &d.kit()).0.ops.len(), 0);
+        d.look = k;
+        assert_eq!(colors(&mut d, own), (vec![k.text], vec![k.ink(), k.dim]));
+    }
+
     #[test]
     fn los_botones_que_ahora_no_sirven() {
         let mut d = full();
         let tools = |d: &mut Desk| {
             let p = whole(d);
             let way = RectF::new(0.0, p.path.y, p.path.x, p.path.h);
-            (acts(d, way), acts(d, p.tools))
+            (acts(d, way), acts(d, RectF { w: p.info.x, ..p.tools }))
         };
         let menus = [Act::Menu(Menu::New), Act::Menu(Menu::Sort), Act::Menu(Menu::View), Act::Menu(Menu::More)];
         assert_eq!(tools(&mut d), (vec![Act::Up, Act::Again], menus.to_vec()));
@@ -2082,7 +2325,7 @@ mod tests {
         let own = signs(&mut d, p.tools);
         #[rustfmt::skip]
         let all = [
-            "add", "down", "cut", "copy", "paste", "rename", "delete", "swap", "down", "layout", "down", "more",
+            "add", "down", "cut", "copy", "paste", "rename", "delete", "swap", "down", "layout", "down", "more", "info",
         ];
         assert_eq!(own, all);
         assert_eq!(lines(&mut d, p.tools), ["Nuevo | Ordenar | Ver"]);
@@ -2098,10 +2341,10 @@ mod tests {
         let [first, second] = rules[..] else { panic!("{rules:?}") };
         assert!(word(&mut d, "Nuevo").at.right() < first && first < at(&mut d, "cut"), "{rules:?}");
         assert!(at(&mut d, "delete") < second && second < at(&mut d, "swap"), "{rules:?}");
-        // Si no cabe lo que dicen, queda el dibujo.
+        // Si no cabe lo que dicen, queda el dibujo. El de los detalles no, porque tampoco caben ellos.
         d.room.0 = 420.0;
         let p = whole(&d);
-        assert_eq!((lines(&mut d, p.tools), signs(&mut d, p.tools).len()), (vec![], all.len()));
+        assert_eq!((lines(&mut d, p.tools), signs(&mut d, p.tools).join(" ")), (vec![], all[..12].join(" ")));
     }
 
     #[test]
@@ -2161,6 +2404,53 @@ mod tests {
     }
 
     // ---------------------------------------------------------------- lo que se dice
+
+    /// Al cambiar varios nombres, cuántos cambian y, si el que se escribe no va a quedar así, cómo queda.
+    #[test]
+    fn abajo_con_varios_nombres() {
+        let mut d = Desk::new(r"C:\uno", "IMG_1.txt IMG_2 VID_3 z");
+        let status = |d: &mut Desk| {
+            let r = whole(d).status;
+            lines(d, r).join("")
+        };
+        let (all, own) = ("Cambian 4 nombres", "4 names will change");
+        for (keys, text, spanish, english) in [
+            ("end", "", "4 nombres a la vez  ·  # pone un número", "4 names at once  ·  # adds a number"),
+            (
+                "ctrl+a",
+                "Mar",
+                &format!("{all}  ·  Este queda «Mar (1).txt»"),
+                &format!("{own}  ·  This one becomes “Mar (1).txt”"),
+            ),
+            (
+                "ctrl+a",
+                " Mar # ",
+                &format!("{all}  ·  Este queda «Mar 1.txt»"),
+                &format!("{own}  ·  This one becomes “Mar 1.txt”"),
+            ),
+            ("home delete delete delete", "Foto", "Cambian 2 de 4 nombres", "2 of 4 names will change"),
+            ("end", "x", "Cambia 1 de 4 nombres", "1 of 4 names will change"),
+            ("ctrl+a delete", "", "No cambia ningún nombre", "No name will change"),
+        ] {
+            d.keys("end shift+home f2");
+            d.keys(keys);
+            d.write(text);
+            assert_eq!(status(&mut d), spanish);
+            d.b.here.spanish = false;
+            assert_eq!(status(&mut d), english);
+            d.b.here.spanish = true;
+            d.key("esc");
+        }
+        // Sin su extensión, si no se enseña.
+        d.act(Act::Exts);
+        d.keys("end shift+home f2");
+        d.write("Mar");
+        assert_eq!(status(&mut d), "Cambian 4 nombres  ·  Este queda «Mar (1)»");
+        // De uno solo no se dice nada.
+        d.keys("esc home f2");
+        d.write("Mar");
+        assert_eq!(status(&mut d), "4 elementos  ·  1 elegido  ·  0 KB");
+    }
 
     #[test]
     fn lo_que_hay_abajo() {
@@ -2247,7 +2537,7 @@ mod tests {
         d.wait(0.1);
         let (tools, status) = (whole(&d).tools, whole(&d).status);
         // Lo que no es de ella, sí.
-        let own = vec![Act::Menu(Menu::View), Act::Menu(Menu::More)];
+        let own = vec![Act::Menu(Menu::View), Act::Menu(Menu::More), Act::Facts];
         assert_eq!((acts(&mut d, tools), lines(&mut d, status)), (own, vec![]));
     }
 
@@ -2433,6 +2723,57 @@ mod tests {
         assert_eq!(lines(&mut d, list)[2], "Hoy, 8:00 | Archivo DOCX | 48 KB | nuevo.docx");
     }
 
+    /// Al cambiar varios a la vez, los que se quedan como están van más apagados, y los que no valen, de otro color.
+    #[test]
+    fn los_demas_nombres_que_se_cambian() {
+        let mut d = Desk::new(r"C:\uno", "IMG_1 IMG_2 VID_3 z");
+        d.look = full().look;
+        let k = d.look;
+        let of = |d: &mut Desk, all: [&str; 3]| all.map(|name| word(d, name).color);
+        for view in [View::Rows, View::Icons(48)] {
+            d.act(Act::View(view));
+            d.keys("end shift+home f2");
+            assert_eq!(of(&mut d, ["IMG_2", "VID_3", "z"]), [k.text; 3]);
+            d.keys("home delete delete delete");
+            d.write("Foto");
+            assert_eq!(of(&mut d, ["Foto_2", "VID_3", "z"]), [k.text, k.dim, k.dim]);
+            d.key("esc");
+            assert_eq!(of(&mut d, ["IMG_2", "VID_3", "z"]), [k.text; 3]);
+        }
+        let mut d = Desk::new(r"C:\uno", "a.md a.txt b");
+        d.look = k;
+        d.keys("home shift+down f2");
+        d.write("con");
+        assert_eq!([word(&mut d, "con.md").color, word(&mut d, "b").color], [k.danger, k.text]);
+        // Con que cambie uno, ya se ve que los demás no.
+        let mut two = Desk::new(r"C:\uno", "IMG_1 VID_3");
+        two.look = k;
+        two.keys("end shift+home f2 home delete delete delete");
+        two.write("Foto");
+        assert_eq!(word(&mut two, "VID_3").color, k.dim);
+        // Uno solo no se marca.
+        d.keys("esc home f2");
+        assert_eq!([word(&mut d, "a.txt").color, word(&mut d, "b").color], [k.text; 2]);
+    }
+
+    /// Al mirar los demás, el que se escribe puede no verse entero. Entonces se lee como los otros.
+    #[test]
+    fn el_que_se_escribe_si_no_se_ve_el_campo() {
+        let mut d = Desk::new(r"C:\uno", "");
+        (10..90).for_each(|i| d.put(&format!(r"C:\uno\a{i}"), Thing::default()));
+        d.arrive();
+        d.keys("end shift+home f2");
+        d.write("x#");
+        let p = whole(&d);
+        let field = |d: &Desk| name_line(&d.b, &whole(d), &d.kit());
+        assert!(field(&d).is_some());
+        word(&mut d, "x#");
+        d.b.wheel(-0.1, 3.0, false, (p.list.x + 10.0, p.list.y + 10.0), &d.kit());
+        d.step();
+        assert_eq!(field(&d), None);
+        word(&mut d, "x1");
+    }
+
     /// Mientras se escribe un nombre, se ve lo que se escribe.
     #[test]
     fn el_campo_del_nombre_no_se_esconde() {
@@ -2563,7 +2904,7 @@ mod tests {
         d.arrive();
         let down = whole(&d).down;
         // Por muchos que haya, se puede coger.
-        assert_eq!((mark(&d).h, mark(&d).y), (SHORT, down.y));
+        assert_eq!((mark(&d).h, mark(&d).y), (brush::SHORT, down.y));
         d.key("end");
         d.wait(1.0);
         // La lista corre por píxeles enteros.

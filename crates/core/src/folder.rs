@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet};
 /// Lo que apunta Windows de cada archivo.
 pub const HIDDEN: u32 = 0x2;
 pub const SYSTEM: u32 = 0x4;
-/// Está solo en la nube.
-pub const AWAY: u32 = 0x40_0000;
+/// Está solo en la nube: lo que lleva dentro un archivo, y lo que hay en una carpeta.
+pub const AWAY: u32 = 0x40_0000 | 0x4_0000;
 /// Se ha pedido tenerlo siempre en el equipo.
 pub const KEPT: u32 = 0x8_0000;
 
@@ -76,6 +76,13 @@ pub struct Kind {
     /// Por lo que se ordena su nombre, y qué puesto tiene entre los demás.
     key: Vec<u8>,
     rank: u32,
+}
+
+impl Kind {
+    /// El de una extensión, sin que haya ningún archivo con ella.
+    pub fn of(ext: &str, name: &str) -> Self {
+        Self { ext: ext.into(), name: name.into(), ..Self::default() }
+    }
 }
 
 /// Lo que hay en una carpeta, por orden de nombre. Detrás puede llevar lo que se ha encontrado en las de dentro, en el

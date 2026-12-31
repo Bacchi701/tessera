@@ -2,14 +2,25 @@
 //! archivos no salen del equipo ni quedan en el registro, y mirar una carpeta no hace nada con lo que hay en ella.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod apart;
+#[cfg(windows)]
+mod apps;
 #[cfg(all(windows, test))]
 mod bag;
+#[cfg(all(windows, test))]
+#[path = "../tests/documentos/mod.rs"]
+mod documentos;
 #[cfg(windows)]
 mod doer;
 #[cfg(windows)]
 mod drives;
 #[cfg(windows)]
 mod errands;
+#[cfg(windows)]
+mod facts;
+#[cfg(windows)]
+mod fresh;
 #[cfg(windows)]
 mod here;
 #[cfg(windows)]
@@ -20,6 +31,10 @@ mod links;
 mod loose;
 #[cfg(windows)]
 mod names;
+#[cfg(windows)]
+mod pdf;
+#[cfg(windows)]
+mod peek;
 #[cfg(windows)]
 mod pictures;
 #[cfg(all(windows, test))]
@@ -40,6 +55,8 @@ mod shell;
 mod watch;
 #[cfg(windows)]
 mod window;
+#[cfg(windows)]
+mod zips;
 
 #[cfg(windows)]
 fn main() {
@@ -66,21 +83,27 @@ fn main() {
         return;
     }
     win::nothing_of_others();
-    let fresh = args.first().is_some_and(|a| a == copies::NEW);
     let here = std::env::current_dir().unwrap_or_default();
-    let long = |path: String| copies::long(PathBuf::from(path)).to_string_lossy().into_owned();
-    let (paths, windows) = visit::asked(&args[usize::from(fresh)..], &here.to_string_lossy(), long);
     // Mientras fuera la carpeta de trabajo, Windows no dejaría borrarla ni sacar el USB en el que está.
     let _ = std::env::set_current_dir(win::windows_dir());
-    for what in &windows {
-        if let Err(e) = errands::spawn(programs::explorer(what)) {
-            log::line(&format!("explorador: no se pudo abrir el de Windows: {e}"));
+    let (desk, spot) = if args.first().is_some_and(|a| a == apart::ORDER) {
+        let apart::Order { all, spot } = apart::order();
+        (window::Desk::carried(all), spot)
+    } else {
+        let fresh = args.first().is_some_and(|a| a == copies::NEW);
+        let long = |path: String| copies::long(PathBuf::from(path)).to_string_lossy().into_owned();
+        let (paths, windows) = visit::asked(&args[usize::from(fresh)..], &here.to_string_lossy(), long);
+        for what in &windows {
+            if let Err(e) = errands::spawn(programs::explorer(what)) {
+                log::line(&format!("explorador: no se pudo abrir el de Windows: {e}"));
+            }
         }
-    }
-    if paths.is_empty() && !windows.is_empty() {
-        return;
-    }
-    let Some(desk) = window::Desk::new(paths, fresh) else { return };
+        if paths.is_empty() && !windows.is_empty() {
+            return;
+        }
+        let Some(desk) = window::Desk::new(paths, fresh) else { return };
+        (desk, None)
+    };
     let options = frame::Options {
         class: window::CLASS,
         title: ("Explorador de archivos", "File Explorer"),
@@ -93,7 +116,7 @@ fn main() {
         many: true,
         drops: false,
     };
-    std::process::exit(frame::run(options, |waker, _| Box::new(desk.begin(waker))));
+    std::process::exit(frame::run_at(options, spot, |waker, _| Box::new(desk.begin(waker))));
 }
 
 #[cfg(not(windows))]

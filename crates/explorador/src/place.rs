@@ -1,5 +1,6 @@
 //! Una carpeta de pruebas, que se borra al acabar.
 
+use crate::names::lock;
 use crate::recents;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -9,7 +10,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
-use windows::Win32::UI::Shell::{IShellLinkW, SHARD_PATHW, SHAddToRecentDocs, ShellLink};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::core::{HSTRING, Interface};
 
 pub struct Place(pub PathBuf);
@@ -105,8 +106,12 @@ pub static OPTIONS: Mutex<()> = Mutex::new(());
 /// cuando acaba el último, Windows suelta sus bibliotecas aunque las esté usando otro.
 pub struct Com;
 
+/// Windows no deja que empiece uno mientras acaba el último: el que empieza puede quedarse sin su ventana.
+static TURN: Mutex<()> = Mutex::new(());
+
 impl Com {
     pub fn new() -> Self {
+        let _turn = lock(&TURN);
         unsafe { OleInitialize(None) }.unwrap();
         Self
     }
@@ -114,6 +119,7 @@ impl Com {
 
 impl Drop for Com {
     fn drop(&mut self) {
+        let _turn = lock(&TURN);
         unsafe { OleUninitialize() };
     }
 }
@@ -129,7 +135,7 @@ pub fn link(at: &str, to: &str) {
 
 /// Le dice a Windows que se ha usado un archivo, como cuando se abre.
 pub fn used(path: &str) {
-    unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(HSTRING::from(path).as_ptr().cast())) };
+    recents::add(path);
     // Que no caigan dos en el mismo instante.
     std::thread::sleep(Duration::from_millis(30));
 }

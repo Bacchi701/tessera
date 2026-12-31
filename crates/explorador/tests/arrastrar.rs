@@ -16,12 +16,9 @@ use tessera_core::browse_menu::Act;
 use tessera_core::config::DEFAULT;
 use tessera_core::geom::Rect;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Lo que hay en la carpeta de la prueba.
 const ALL: [&str; 5] = ["alfa", "beta", "a.txt", "b.txt", "c.txt"];
-const LEFT: [MOUSE_EVENT_FLAGS; 2] = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP];
-const RIGHT: [MOUSE_EVENT_FLAGS; 2] = [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP];
 /// Dónde se ponen las dos ventanas, una al lado de la otra.
 const OURS: Rect = Rect { x: 0, y: 0, w: 510, h: 700 };
 const THEIRS: Rect = Rect { x: 516, y: 0, w: 504, h: 700 };
@@ -65,31 +62,6 @@ fn se_llevan_archivos_con_el_raton() {
     close(there);
     dir.is_silent(&["cosas", "alfa", "beta", "suyas", ".txt", "muchos", "explorador-arrastrar"]);
     std::fs::remove_dir_all(&dir.0).unwrap();
-}
-
-/// Lo que se está llevando con un botón apretado. Se suelta al acabar, también si la prueba falla.
-struct Drag([MOUSE_EVENT_FLAGS; 2]);
-
-impl Drag {
-    fn new(button: [MOUSE_EVENT_FLAGS; 2], from: (i32, i32)) -> Self {
-        glide(from);
-        wait(60);
-        press(button[0]);
-        wait(40);
-        Self(button)
-    }
-    fn to(self, at: (i32, i32)) -> Self {
-        glide(at);
-        self
-    }
-    fn let_go(self) {}
-}
-
-impl Drop for Drag {
-    fn drop(&mut self) {
-        press(self.0[1]);
-        wait(40);
-    }
 }
 
 fn place(e: &Aparte, name: &str) -> Rect {
@@ -267,11 +239,6 @@ fn con_el_derecho(e: &Aparte, own: &Place) {
     tap(VK_ESCAPE);
     e.when("sin menú", |v| v["menu"].is_null());
     assert_eq!(list(&e.view(), "picked"), ["b.txt"]);
-}
-
-fn set(h: isize, r: Rect) {
-    unsafe { SetWindowPos(hwnd(h), Some(HWND_TOP), r.x, r.y, r.w, r.h, SWP_SHOWWINDOW) }.unwrap();
-    wait(500);
 }
 
 fn find(what: &str, is_it: impl Fn(windows::Win32::Foundation::HWND) -> bool) -> isize {

@@ -90,8 +90,10 @@ permite.
 El **Administrador de tareas** tiene procesos, rendimiento, historial de aplicaciones,
 programas de inicio, usuarios, detalles y servicios. Un clic en una columna ordena por ella,
 escribir filtra y el botón derecho da lo que se puede hacer con cada fila: finalizar,
-prioridad, procesadores, arrancar o parar un servicio, cerrar una sesión… `Ctrl` + `1`…`7` y
-`Ctrl` + `Tab` cambian de página, `Supr` finaliza lo elegido y `F12` abre el de Windows.
+prioridad, procesadores, arrancar o parar un servicio, cerrar una sesión… En «Procesos», el botón
+derecho en los títulos elige qué columnas se ven: también la red y la tarjeta gráfica que usa cada
+programa, su editor, su PID o su línea de comandos. `Ctrl` + `1`…`7` y `Ctrl` + `Tab` cambian de
+página, `Supr` finaliza lo elegido y `F12` abre el de Windows.
 
 El **explorador de archivos** (`Windows` + `E`) tiene pestañas, una lista o iconos con miniaturas, grupos y
 columnas, y se maneja con las teclas del de Windows. En la barra de direcciones se escribe (`Ctrl` + `L`) y
@@ -102,8 +104,14 @@ deshace, y lo que borras va a la Papelera. Con el botón derecho sale lo corrien
 
 Al escribir en «Buscar aquí» (`Ctrl` + `F`) se filtra lo que se ve, y debajo va saliendo lo que hay con ese
 nombre en las carpetas de dentro. Cada carpeta recuerda cómo la dejaste. La Papelera, «Este equipo», los
-zip y los móviles se abren con el de Windows. Le faltan, de momento, la vista previa y cambiar el nombre a
-varios a la vez.
+móviles y, con dos clics, los zip se abren con el de Windows.
+
+`Espacio` enseña en grande lo que está elegido, sin abrir ningún programa: fotos, documentos PDF, textos, un
+cuadro de los vídeos o lo que lleva dentro una carpeta. Con las flechas se pasa al siguiente. `Alt` + `P` pone
+a la derecha un panel con sus datos: lo que mide una foto, lo que dura un vídeo, de quién es una canción.
+`F2` con varios elegidos les cambia el nombre a todos, y donde se escriba `#` va un número. El botón derecho
+también extrae y comprime en un zip, y en «Abrir con» están los programas que valen para ese archivo. Una
+pestaña se puede arrastrar fuera para que salga en otra ventana, o a las pestañas de otra que ya esté abierta.
 
 El **visor de fotos** abre lo que Windows sepa leer: JPEG, PNG, GIF, WebP, HEIC, AVIF, TIFF y las
 de muchas cámaras. La rueda amplía hacia el puntero, arrastrar la mueve, dos clics la ponen a su

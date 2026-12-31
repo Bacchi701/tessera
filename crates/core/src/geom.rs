@@ -85,6 +85,28 @@ impl Rect {
     }
 }
 
+/// Dónde se pide que salga una ventana: con el puntero encima de lo que traía cogido.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Spot {
+    /// El puntero, en la pantalla.
+    pub at: (i32, i32),
+    /// A cuánto de la esquina de la ventana tiene que quedar, en puntos.
+    pub hold: (f32, f32),
+    /// Lo que mide la ventana, en puntos.
+    pub size: (f32, f32),
+}
+
+impl Spot {
+    /// La ventana, sin marco. Cabe entera en `work`, también la barra de título, que va por encima y mide `bar`.
+    pub fn place(&self, work: Rect, scale: f32, bar: i32) -> Rect {
+        let px = |v: f32| (v * scale).round() as i32;
+        let (w, h) = (px(self.size.0).min(work.w), px(self.size.1).min(work.h - bar));
+        let x = (self.at.0 - px(self.hold.0)).min(work.right() - w).max(work.x);
+        let y = (self.at.1 - px(self.hold.1)).min(work.bottom() - h).max(work.y + bar);
+        Rect::new(x, y, w, h)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dir {
     Left,
@@ -141,6 +163,24 @@ mod tests {
         assert_eq!(a.join(&b), Rect::new(-5, 20, 45, 60));
         assert_eq!(b.join(&a), a.join(&b));
         assert_eq!(a.join(&Rect::new(12, 22, 3, 3)), a);
+    }
+
+    #[test]
+    fn una_ventana_donde_la_sueltan() {
+        let work = Rect::new(0, 0, 1000, 700);
+        let spot = |at| Spot { at, hold: (50.0, 20.0), size: (400.0, 300.0) };
+        // El puntero queda encima de lo mismo que se traía cogido.
+        assert_eq!(spot((300, 200)).place(work, 1.0, 31), Rect::new(250, 180, 400, 300));
+        assert_eq!(spot((300, 200)).place(work, 1.5, 46), Rect::new(225, 170, 600, 450));
+        // Entera en la pantalla, con su barra de título, que va por encima.
+        assert_eq!(spot((10, 5)).place(work, 1.0, 31), Rect::new(0, 31, 400, 300));
+        assert_eq!(spot((990, 695)).place(work, 1.0, 31), Rect::new(600, 400, 400, 300));
+        // En otra pantalla, que puede estar a la izquierda de la principal y tener una barra arriba.
+        let left = Rect::new(-1280, 40, 1280, 984);
+        assert_eq!(spot((-1275, 50)).place(left, 1.0, 31), Rect::new(-1280, 71, 400, 300));
+        // Si no cabe, lo que quepa.
+        let wide = Spot { size: (2000.0, 1500.0), ..spot((300, 200)) };
+        assert_eq!(wide.place(work, 1.0, 31), Rect::new(0, 31, 1000, 669));
     }
 
     #[test]

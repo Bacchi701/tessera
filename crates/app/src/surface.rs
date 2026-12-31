@@ -53,7 +53,7 @@ impl Renderer {
 
     /// Guarda una imagen en BGRA, con el color multiplicado por la opacidad.
     pub fn add_image(&self, id: u64, mut p: Pixels) {
-        if p.side == 0 || p.data.len() != (p.side * p.side * 4) as usize {
+        if p.data.is_empty() || p.data.len() != (p.side * p.high() * 4) as usize {
             return;
         }
         // Al mezclar se da por hecho que ningún punto tiene más color que opacidad.
@@ -115,6 +115,13 @@ pub fn give_back() {
     let what = HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, Flags: 0 };
     let size = size_of_val(&what);
     let _ = unsafe { HeapSetInformation(None, HeapOptimizeResources, Some(&what as *const _ as _), size) };
+}
+
+/// Lo que ocupa, con su marco y su barra de título, una ventana corriente que por dentro es así.
+pub fn with_frame(inside: Rect, scale: f32) -> Rect {
+    let (mut r, dpi) = (win::to_rect(inside), (scale * 96.0).round() as u32);
+    let _ = unsafe { AdjustWindowRectExForDpi(&mut r, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi) };
+    win::from_rect(r)
 }
 
 /// Imagen en la que se pinta la superficie, o un trozo de ella.
@@ -275,15 +282,11 @@ impl Surface {
     /// Ventana corriente, con el marco de Windows. `at` es su zona de dibujo en la
     /// pantalla. Se crea oculta. Con `bare` no guarda dibujo propio: es para [`Surface::host`].
     pub fn framed(class: PCWSTR, title: &str, at: Rect, scale: f32, bare: bool) -> Result<Self> {
-        let title = wide(title);
-        let mut all = win::to_rect(at);
+        let (title, r) = (wide(title), with_frame(at, scale));
         let hwnd = unsafe {
-            let (style, dpi) = (WS_OVERLAPPEDWINDOW, (scale * 96.0).round() as u32);
-            AdjustWindowRectExForDpi(&mut all, style, false, WINDOW_EX_STYLE(0), dpi)?;
-            let r = win::from_rect(all);
             let (title, me) = (PCWSTR(title.as_ptr()), Some(win::instance()));
             let ex = if bare { WS_EX_NOREDIRECTIONBITMAP } else { WINDOW_EX_STYLE(0) };
-            CreateWindowExW(ex, class, title, style, r.x, r.y, r.w, r.h, None, None, me, None)?
+            CreateWindowExW(ex, class, title, WS_OVERLAPPEDWINDOW, r.x, r.y, r.w, r.h, None, None, me, None)?
         };
         let mut s = Self::around(hwnd, win::monitor_of(hwnd), scale);
         (s.lasting, s.framed, s.rect) = (true, true, at);

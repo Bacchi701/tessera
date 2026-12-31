@@ -3,17 +3,18 @@
 
 use crate::items::{self, Items};
 use crate::loose::{self, Haul, Nest};
-use crate::{errands, quick, shell};
+use crate::{errands, quick, shell, zips};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::path::Path;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tessera_app::progress::{self, Follow};
 use tessera_app::{log, side, trash, win};
-use tessera_core::deeds::{End, Job, Outcome, Tally, is_binned};
+use tessera_core::deeds::{End, Job, Outcome, Seed, Tally, is_binned};
 use tessera_core::route;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
@@ -100,12 +101,18 @@ fn obey(order: Order, taken: &dyn Fn()) -> Result<Outcome> {
         Job::Put(all) => b.put(all),
         Job::Bin(paths) => b.bin(paths),
         Job::Erase(paths) => b.erase(paths),
-        Job::Make { path, is_folder } => b.make(&path, is_folder),
+        Job::Make { path, seed } => b.make(&path, &seed),
         Job::Take { to, moves, clip } => b.take(loose::open(gift.as_deref(), clip)?, &to, moves, taken),
+        Job::Link(to) => b.link(&to),
+        Job::Unpack(paths) => b.unpack(paths),
+        Job::Pack(paths) => b.pack(paths),
     }?;
     quick::leave_bin(&b.out.steps);
     Ok(b.out)
 }
+
+/// Lo que mide un zip sin nada dentro.
+const EMPTY: u64 = 22;
 
 /// Para copiar y mover. Las carpetas que hagan falta se hacen, y las que ya están se juntan.
 const SENDS: FILEOPERATION_FLAGS = FILEOPERATION_FLAGS(FOF_ALLOWUNDO.0 | FOF_NOCONFIRMMKDIR.0);
@@ -147,6 +154,28 @@ fn called(item: &IShellItem) -> String {
 /// Hay algo en esa ruta, aunque no se deje mirar.
 fn is_there(path: &str) -> bool {
     items::bits(path).is_some() || ![ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND].contains(&unsafe { GetLastError() })
+}
+
+/// Ahí no hay nada, o solo carpetas vacías, que entonces se quitan.
+fn is_bare(path: &str) -> bool {
+    let root = PathBuf::from(route::long(path));
+    match fs::symlink_metadata(&root) {
+        Err(_) => return true,
+        Ok(m) if !m.is_dir() => return false,
+        Ok(_) => {}
+    }
+    let (mut folders, mut next) = (vec![root], 0);
+    while let Some(all) = folders.get(next).map(fs::read_dir) {
+        next += 1;
+        for e in all.into_iter().flatten().flatten() {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                return false;
+            }
+            folders.push(e.path());
+        }
+    }
+    folders.iter().rev().for_each(|f| _ = fs::remove_dir(f));
+    true
 }
 
 impl Boss {
@@ -331,7 +360,7 @@ impl Boss {
                 // Si no hace falta permiso, basta con esto, que hace también las de encima.
                 match fs::create_dir_all(route::long(&to)) {
                     Ok(()) => self.out.steps.push((from, to)),
-                    Err(_) => self.make(&to, true)?,
+                    Err(_) => self.make(&to, &Seed::Folder)?,
                 }
             } else if to.is_empty() {
                 if fs::remove_dir(route::long(&from)).is_ok() {
@@ -356,14 +385,157 @@ impl Boss {
         Ok(())
     }
 
-    /// Una carpeta o un archivo vacío.
-    fn make(&mut self, path: &str, is_folder: bool) -> Result<()> {
+    /// Algo nuevo.
+    fn make(&mut self, path: &str, seed: &Seed) -> Result<()> {
         let Some(folder) = route::parent(path).and_then(|up| self.folder(up)) else { return Ok(()) };
+        let name = route::name(path);
+        let what = match seed {
+            Seed::Folder => FILE_ATTRIBUTE_DIRECTORY,
+            Seed::Empty => FILE_ATTRIBUTE_NORMAL,
+            Seed::Bytes(_) | Seed::Like(_) => return self.plant(&folder, name, seed),
+        };
         let mut b = Batch::new(SENDS)?;
-        let what = if is_folder { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
-        unsafe { b.op.NewItem(&folder, what.0, &HSTRING::from(route::name(path)), PCWSTR::null(), None) }?;
+        unsafe { b.op.NewItem(&folder, what.0, &HSTRING::from(name), PCWSTR::null(), None) }?;
         b.asked.push(String::new());
         self.perform(b)?;
+        Ok(())
+    }
+
+    /// Un archivo con algo dentro. Windows no los crea: se hace en otra carpeta, y de ella va a la suya.
+    fn plant(&mut self, folder: &IShellItem, name: &str, seed: &Seed) -> Result<()> {
+        let nest = Nest::new().map_err(Error::from)?;
+        let own = route::join(&nest.path(), name);
+        quick::sow(&own, seed)?;
+        self.adopt(folder, own)
+    }
+
+    /// Un acceso directo. El asistente le cambia el nombre a lo que se le da y escribe en ello, y lo borra si se cancela.
+    /// Con la carpeta de la persona haría lo mismo: lo que se le da es un archivo vacío en una de paso.
+    fn link(&mut self, to: &str) -> Result<()> {
+        let nest = Nest::new().map_err(Error::from)?;
+        let seed = route::join(&nest.path(), "Nuevo.lnk");
+        quick::sow(&seed, &Seed::Empty)?;
+        let mut wizard = Command::new(win::windows_dir().join(r"System32\rundll32.exe"));
+        wizard.raw_arg(format!("appwiz.cpl,NewLinkHere {seed}"));
+        errands::spawn(wizard)?.wait()?;
+        // Queda el que ha hecho, que de una página de internet no es un «.lnk».
+        let mut all = fs::read_dir(route::long(&nest.path()))?.flatten();
+        let Some(made) = all.find(|e| e.metadata().is_ok_and(|m| m.len() > 0)) else { return Ok(()) };
+        let name = made.file_name().to_string_lossy().into_owned();
+        let own = route::join(&nest.path(), &route::free(&name, false, |n| is_there(&route::join(to, n))));
+        fs::rename(made.path(), route::long(&own))?;
+        self.folder(to).map_or(Ok(()), |folder| self.adopt(&folder, own))
+    }
+
+    /// Lleva a su sitio lo que se ha hecho en una carpeta de paso. Si ya hay uno con ese nombre, con otro.
+    fn adopt(&mut self, folder: &IShellItem, own: String) -> Result<()> {
+        let mut b = Batch { copies: true, ..Batch::new(SENDS | FOF_RENAMEONCOLLISION)? };
+        self.add(&mut b, own.clone(), |op, item| unsafe { op.CopyItem(item, folder, None, None) });
+        self.perform(b)?;
+        // Para quien lo ha pedido no viene de ninguna parte.
+        let from = self.out.steps.iter_mut().map(|s| &mut s.0).chain(&mut self.out.left);
+        from.filter(|path| **path == own).for_each(String::clear);
+        Ok(())
+    }
+
+    /// Lo que llevan dentro unos comprimidos, cada uno a su lado.
+    fn unpack(&mut self, paths: Vec<String>) -> Result<()> {
+        let mut lacks = false;
+        for zip in paths {
+            if self.out.stopped {
+                self.out.left.push(zip);
+            } else if !is_there(&zip) {
+                self.out.gone.push(zip);
+            } else if !trash::is_exact(Path::new(&zip)) {
+                self.out.odd.push(zip);
+            } else {
+                let mut b = Self { items: Items::new()?, out: Outcome::default(), ..*self };
+                let made = b.draw(&zip)?;
+                self.out.stopped = b.out.stopped;
+                lacks |= made.is_some() && !b.out.left.is_empty();
+                match made {
+                    Some(own) => self.out.steps.push((zip, own)),
+                    None => self.out.left.push(zip),
+                }
+            }
+        }
+        self.out.stopped |= lacks;
+        Ok(())
+    }
+
+    /// Lo de uno, en una carpeta nueva o, si es una cosa sola, tal cual. Devuelve dónde está, si ha salido algo, y deja
+    /// apuntado si falta algo.
+    fn draw(&mut self, zip: &str) -> Result<Option<String>> {
+        let up = route::parent(zip).unwrap_or_default();
+        let items = zips::inside(zip).unwrap_or_default();
+        // A los nombres que no valen, Windows les pone otro sin decir cuál.
+        let alone = match &items[..] {
+            [] => return Ok(None),
+            [item] => zips::name(item).ok().filter(|(n, _)| route::tidy(n) == n && route::wrong(n).is_none()),
+            _ => None,
+        };
+        // Hay nombres que Windows se guarda, como «con».
+        let is_taken = |n: &str| route::wrong(n).is_some() || is_there(&route::join(up, n));
+        // Siempre con uno que no esté cogido: aunque se le diga que lo cambie él, Windows puede preguntar.
+        let name = match &alone {
+            Some((name, is_folder)) => route::free(name, *is_folder, is_taken),
+            None => route::free(route::unpacked(route::name(zip)), true, is_taken),
+        };
+        let own = route::join(up, &name);
+        if alone.is_none() && fs::create_dir(route::long(&own)).is_err() {
+            // Hará falta permiso.
+            self.make(&own, &Seed::Folder)?;
+        }
+        let Some(folder) = self.folder(if alone.is_some() { up } else { &own }) else { return Ok(None) };
+        let name = HSTRING::from(name);
+        let name = if alone.is_some() { PCWSTR(name.as_ptr()) } else { PCWSTR::null() };
+        let mut b = Batch { copies: true, ..Batch::new(SENDS)? };
+        for item in &items {
+            unsafe { b.op.CopyItem(item, &folder, name, None) }?;
+            let own = called(item);
+            b.names.insert(route::key(&own), own.clone());
+            b.asked.push(own);
+        }
+        let op = b.op.clone();
+        self.perform(b)?;
+        // De lo de dentro de una carpeta que no haya podido salir no dice nada más.
+        if self.out.left.is_empty() && unsafe { op.GetAnyOperationsAborted() }.is_ok_and(|b| b.as_bool()) {
+            self.out.left.push(zip.into());
+        }
+        let lacks = self.out.stopped || !self.out.left.is_empty();
+        Ok(if lacks && is_bare(&own) { None } else { Some(own) })
+    }
+
+    /// Un comprimido con todo eso, que está en la misma carpeta, y en ella. Lo hace Windows, que no dice cuál es.
+    fn pack(&mut self, paths: Vec<String>) -> Result<()> {
+        let (paths, gone): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_there(p));
+        let (paths, odd): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| trash::is_exact(Path::new(p)));
+        (self.out.gone, self.out.odd) = (gone, odd);
+        let Some(first) = paths.first() else { return Ok(()) };
+        let (up, name) = (route::parent(first).unwrap_or_default(), route::name(first));
+        let all = || -> HashSet<String> {
+            let all = fs::read_dir(route::long(up)).into_iter().flatten().flatten();
+            let names = all.map(|e| e.file_name().to_string_lossy().into_owned());
+            names.filter(|n| route::is_pack_of(n, name)).collect()
+        };
+        let was = all();
+        match zips::pack(&paths) {
+            Err(e) if is_stop(e.code()) => return Ok(()),
+            done => done?,
+        }
+        let Some(made) = all().into_iter().find(|n| !was.contains(n)) else { return Ok(()) };
+        let made = route::join(up, &made);
+        if fs::metadata(route::long(&made)).is_ok_and(|m| m.len() <= EMPTY) {
+            // No ha podido leer nada de lo que se le ha dado, o se le ha dicho que se lo salte todo.
+            let _ = fs::remove_file(route::long(&made));
+            return Ok(());
+        }
+        // Windows toma por una extensión lo que haya detrás del último punto, también el de una carpeta.
+        let is_folder = items::bits(first).is_some_and(|b| b.contains(FILE_ATTRIBUTE_DIRECTORY));
+        let is_taken = |n: &str| Some(n) != made.rsplit('\\').next() && is_there(&route::join(up, n));
+        let good = route::join(up, &route::free(&route::packed(name, is_folder), false, is_taken));
+        let own = if quick::shift(&made, &good).is_ok() { good } else { made };
+        self.out.steps.push((String::new(), own));
         Ok(())
     }
 
@@ -494,6 +666,7 @@ impl Follow for Story {
 mod tests {
     use super::*;
     use crate::bag::{Bag, How, Thing};
+    use crate::documentos::zip;
     use crate::place::{Com, Place, mark};
     use std::cell::Cell;
     use std::sync::atomic::Ordering::Relaxed;
@@ -519,8 +692,20 @@ mod tests {
     /// Lo que se puede hacer de las dos maneras acaba igual, y se cuenta igual.
     #[test]
     fn da_igual_quien_lo_haga() {
-        let jobs: [fn(&Place) -> Job; 7] = [
+        let jobs: [fn(&Place) -> Job; 10] = [
             |p| Job::Put(p.pairs(&[("a.txt", "ñandú 日本.txt")])),
+            // Varios nombres a la vez. Dos se quedan con el del otro, y lo de dentro va antes que su carpeta.
+            |p| {
+                Job::Put(p.pairs(&[
+                    (r"d\x\uno.txt", r"d\x\1.txt"),
+                    (r"d\dos.txt", r"d\dos (2).txt"),
+                    (r"d\tres.txt", r"d\dos.txt"),
+                    (r"d\dos (2).txt", r"d\tres.txt"),
+                    (r"d\x", r"d\y"),
+                    ("a.txt", "b.txt"),
+                    ("d", "a.txt"),
+                ]))
+            },
             |p| Job::Put(p.pairs(&[("a.txt", "A.TXT")])),
             |p| Job::Put(p.pairs(&[("d", "car")])),
             |p| Job::Move { paths: p.all(&["a.txt", "nada", "d"]), to: p.at("e") },
@@ -538,8 +723,10 @@ mod tests {
                     ("más", ""),
                 ]))
             },
-            |p| Job::Make { path: p.at("nueva"), is_folder: true },
-            |p| Job::Make { path: p.at("nuevo.txt"), is_folder: false },
+            |p| Job::Make { path: p.at("nueva"), seed: Seed::Folder },
+            |p| Job::Make { path: p.at("nuevo.txt"), seed: Seed::Empty },
+            |p| Job::Make { path: p.at("ñandú 日本.dat"), seed: Seed::Bytes(b"algo".to_vec()) },
+            |p| Job::Make { path: p.at("como el otro.dat"), seed: Seed::Like(p.at(r"d\x\uno.txt")) },
         ];
         for (i, job) in jobs.into_iter().enumerate() {
             let [(own, a), (windows, b)] = ["a mano", "con windows"].map(|name| {
@@ -892,6 +1079,132 @@ mod tests {
         let tree = p.tree();
         let is_left = |i: &IShellItem| called(i) == p.at(r"cosas.zip\sub") && inside(i).is_empty();
         assert!(tree.ends_with(&there("e")) && inside(&own).iter().all(is_left), "{tree}");
+    }
+
+    /// Todo lo que hay menos los comprimidos.
+    fn others(p: &Place) -> String {
+        let tree = p.tree();
+        tree.split(" | ").filter(|own| !own.contains(".zip=")).collect::<Vec<_>>().join(" | ")
+    }
+
+    /// Lo de cada comprimido queda a su lado: en una carpeta que se llama como él o, si es una cosa sola, tal cual.
+    #[test]
+    fn se_extrae() {
+        let p = Place::new("extraer");
+        p.file("uno.zip", zip(&[("ñandú 日本.txt", "1")]));
+        p.file("fotos.zip", zip(&[("Las mías/", ""), ("Las mías/más/b.txt", "b"), ("Las mías/a.txt", "a")]));
+        p.file(r"d\varios.zip", zip(&[("a.txt", "a"), ("c/d.txt", "d")]));
+        p.file("hueco.zip", zip(&[("nada/", "")]));
+        // Este nombre se lo guarda Windows.
+        p.file("raro.zip", zip(&[("CON", "r")]));
+        let zips = ["uno.zip", "fotos.zip", r"d\varios.zip", "hueco.zip", "raro.zip"];
+        let mut before = others(&p);
+        for number in ["", " (2)"] {
+            let start = Instant::now();
+            let out = run(Job::Unpack(p.all(&zips)));
+            println!("{:?}: {}", start.elapsed(), others(&p));
+            let own = |name: &str| name.replace('#', number);
+            let made = ["ñandú 日本#.txt", "Las mías#", r"d\varios#", "nada#", "raro#"].map(own);
+            let steps: Vec<_> = zips.into_iter().zip(made.each_ref().map(String::as_str)).collect();
+            assert_eq!(out, Outcome { steps: p.pairs(&steps), ..Outcome::default() });
+            let news = [
+                "ñandú 日本#.txt=1",
+                r"Las mías#\ | Las mías#\a.txt=a | Las mías#\más\ | Las mías#\más\b.txt=b",
+                r"d\varios#\ | d\varios#\a.txt=a | d\varios#\c\ | d\varios#\c\d.txt=d",
+                r"nada#\",
+                r"raro#\ | raro#\CON=r",
+            ];
+            let after = others(&p);
+            let has = |all: &str, one: &str| all.split(" | ").any(|own| own == one);
+            for one in news.map(own).iter().flat_map(|n| n.split(" | ")) {
+                assert!(has(&after, one) && !has(&before, one), "{one}: {after}");
+            }
+            before = after;
+        }
+
+        // Lo que no se puede abrir, lo que no lleva nada, o nada que vea Windows, y lo que ya no está. Lo demás sale.
+        p.file("roto.zip", "esto no es un zip");
+        p.file("vacío.zip", zip(&[]));
+        p.file("oculto.zip", zip(&[("punto.", "1")]));
+        p.file("con.zip", zip(&[("a.txt", "a"), ("b.txt", "b")]));
+        fs::write(route::long(&p.at("punto.zip.")), zip(&[("a.txt", "a")])).unwrap();
+        let paths = p.all(&["roto.zip", "nada.zip", "vacío.zip", "oculto.zip", "uno.zip", "punto.zip.", "con.zip"]);
+        let left = p.all(&["roto.zip", "vacío.zip", "oculto.zip"]);
+        let (gone, odd) = (p.all(&["nada.zip"]), p.all(&["punto.zip."]));
+        let steps = p.pairs(&[("uno.zip", "ñandú 日本 (3).txt"), ("con.zip", "con (2)")]);
+        assert_eq!(run(Job::Unpack(paths)), Outcome { steps, left, gone, odd, ..Outcome::default() });
+    }
+
+    /// Los demás que sabe abrir Windows.
+    #[test]
+    fn se_extrae_lo_que_no_es_un_zip() {
+        let p = Place::new("extraer otros");
+        p.file(r"o\a.txt", "a");
+        p.file(r"o\c\d.txt", "d");
+        for ext in ["tar", "7z", "tgz", "tar.gz", "tar.zst"] {
+            let (path, from) = (p.at(&format!("cosas.{ext}")), p.at("o"));
+            let args = ["-a", "-cf", &path, "-C", &from, "a.txt", "c"];
+            assert!(Command::new(r"C:\Windows\System32\tar.exe").args(args).status().unwrap().success());
+            let out = run(Job::Unpack(vec![path.clone()]));
+            assert_eq!(out, Outcome { steps: vec![(path.clone(), p.at("cosas"))], ..Outcome::default() });
+            fs::remove_file(path).unwrap();
+            let own = r"cosas\ | cosas\a.txt=a | cosas\c\ | cosas\c\d.txt=d";
+            assert_eq!(p.tree(), format!("{own} | {}", own.replace("cosas", "o")), "{ext}");
+            fs::remove_dir_all(p.at("cosas")).unwrap();
+        }
+    }
+
+    /// Se llama como lo primero que lleva, y al extraerlo sale lo mismo. Todo en una: Windows dice que ha acabado por
+    /// un solo sitio para todo el proceso.
+    #[test]
+    fn se_comprime() {
+        let p = Place::new("comprimir");
+        p.file(r"v1.2\ñandú 日本.txt", "1");
+        p.file(r"v1.2\más\b.txt", "b");
+        p.folder(r"v1.2\más\nada");
+        for name in ["a.txt", "a (7).txt", ".con punto", "LEEME", "doble.tar.gz"] {
+            p.file(name, name);
+        }
+        fs::write(route::long(&p.at("raro.")), "r").unwrap();
+        let before = p.tree();
+        for (paths, name) in [
+            (&["v1.2"][..], "v1.2.zip"),
+            (&["v1.2"], "v1.2 (2).zip"),
+            (&["a.txt", "v1.2", "LEEME"], "a.zip"),
+            (&["a.txt"], "a (2).zip"),
+            (&["a.zip"], "a (3).zip"),
+            (&["a (7).txt"], "a (7).zip"),
+            (&[".con punto"], ".con punto.zip"),
+            (&["LEEME"], "LEEME.zip"),
+            (&["doble.tar.gz"], "doble.tar.zip"),
+        ] {
+            let start = Instant::now();
+            let out = run(Job::Pack(p.all(paths)));
+            println!("{name}: {:?}", start.elapsed());
+            assert_eq!(out, Outcome { steps: p.pairs(&[("", name)]), ..Outcome::default() });
+        }
+        assert_eq!(others(&p), before);
+
+        let out = run(Job::Unpack(p.all(&["v1.2 (2).zip", "a.zip"])));
+        let steps = p.pairs(&[("v1.2 (2).zip", "v1.2 (2)"), ("a.zip", "a")]);
+        assert_eq!(out, Outcome { steps, ..Outcome::default() });
+        let of = |folder: &str| -> Vec<String> {
+            let (tree, root) = (p.tree(), format!(r"{folder}\"));
+            let inside = tree.split(" | ").filter_map(|own| own.strip_prefix(&root));
+            inside.filter(|own| !own.is_empty()).map(String::from).collect()
+        };
+        assert_eq!((of("v1.2 (2)"), of(r"a\v1.2")), (of("v1.2"), of("v1.2")));
+        assert_eq!(
+            of("a").iter().filter(|own| !own.contains('\\')).collect::<Vec<_>>(),
+            ["a.txt=a.txt", "LEEME=LEEME"]
+        );
+
+        // Los que ya no están y los que Windows no entiende no estorban a los demás.
+        let out = run(Job::Pack(p.all(&["nada", "raro.", "LEEME"])));
+        let steps = p.pairs(&[("", "LEEME (2).zip")]);
+        let own = Outcome { steps, gone: p.all(&["nada"]), odd: p.all(&["raro."]), ..Outcome::default() };
+        assert_eq!(out, own);
+        assert_eq!(run(Job::Pack(p.all(&["nada"]))), Outcome { gone: p.all(&["nada"]), ..Outcome::default() });
     }
 
     /// Lo que se saca de la Papelera de Windows recupera su nombre, y al deshacerlo vuelve a ella.

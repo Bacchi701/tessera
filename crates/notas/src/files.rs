@@ -1,7 +1,6 @@
 //! Lee y escribe los archivos. Lo que había en uno no se quita hasta que lo nuevo está entero en el
 //! disco, salvo que no haya otra manera.
 
-use crate::pages::Windows;
 use std::borrow::Cow;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
@@ -9,6 +8,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tessera_app::pages::Windows;
 use tessera_core::codec::{self, Code, Contents, Kind};
 use tessera_core::docs::{Mark, Trouble, Was};
 use tessera_core::text::Text;

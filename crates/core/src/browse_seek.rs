@@ -3,12 +3,9 @@
 //! contando lo que encuentra.
 
 use crate::browse::{Ask, Browse, Kit};
-use crate::browse_work::Renamed;
 use crate::deeds::{Job, Outcome, Trail};
 use crate::folder::{Listing, Wanted};
-use crate::tab::{Sought, Stage, is_deep};
-use std::borrow::Cow;
-use std::cell::LazyCell;
+use crate::tab::{Sought, Stage};
 
 /// Lo que se espera a que se siga escribiendo antes de empezar a buscar, en segundos.
 const TYPED: f64 = 0.2;
@@ -35,7 +32,7 @@ pub(crate) enum Late {
     /// Se ha encontrado algo.
     Found(u64, Listing, Stage),
     /// Ha acabado un encargo.
-    Done(Job, Outcome),
+    Done(u64, Job, Outcome),
 }
 
 impl Browse {
@@ -110,33 +107,16 @@ impl Browse {
     }
 
     /// Lo que ha hecho un encargo, en lo que se ha encontrado en las carpetas de dentro.
-    pub(crate) fn trace(&mut self, job: &Job, out: &Outcome, kit: &Kit) {
+    pub(crate) fn trace(&mut self, id: u64, job: &Job, out: &Outcome, kit: &Kit) {
         if self.is_held() {
-            return self.late.push(Late::Done(job.clone(), out.clone()));
+            return self.late.push(Late::Done(id, job.clone(), out.clone()));
         }
         let sight = self.sight(kit);
         for t in &mut self.tabs {
             t.follow(|folder| Trail::new(folder, job, out), &sight, kit.now);
         }
-        self.rename_deep(job, out);
+        self.rename_deep(id, job, out);
         self.arrived(kit);
-    }
-
-    /// Los nombres que se están cambiando, o que Windows está poniendo, siguen a su carpeta. Los que ya están puestos se
-    /// ven en la lista.
-    fn rename_deep(&mut self, job: &Job, out: &Outcome) {
-        let shown = self.tab().id;
-        for t in &self.tabs {
-            let Some(folder) = t.source().path() else { continue };
-            // Casi nunca hay ninguno.
-            let trail = LazyCell::new(|| Trail::new(folder, job, out));
-            let follow = |name: &mut String| trail.of(name).map(Cow::into_owned).map(|new| *name = new).is_some();
-            if let Some(n) = self.naming.as_mut().filter(|n| t.id == shown && is_deep(&n.name)) {
-                _ = follow(&mut n.name) && follow(&mut n.old);
-            }
-            let is_other = |r: &Renamed| r.tab != t.id || !is_deep(&r.old);
-            self.renamed.retain_mut(|r| is_other(r) || follow(&mut r.old) && follow(&mut r.new) && r.old != r.new);
-        }
     }
 
     /// Lo que ha pasado mientras la lista no podía cambiar.
@@ -144,7 +124,7 @@ impl Browse {
         for late in std::mem::take(&mut self.late) {
             match late {
                 Late::Found(turn, got, stage) => self.found(turn, got, stage, kit),
-                Late::Done(job, out) => self.trace(&job, &out, kit),
+                Late::Done(id, job, out) => self.trace(id, &job, &out, kit),
             }
         }
         if let Some((turn, got)) = self.held.take() {
@@ -164,7 +144,7 @@ impl Browse {
 mod tests {
     use super::*;
     use crate::browse::Focus;
-    use crate::browse::tests::{Desk, Thing, all, at, binned, renamed};
+    use crate::browse::tests::{Desk, Thing, all, at, binned, put, renamed};
     use crate::browse_menu::{Act, Field};
     use crate::browse_prefs::Prefs;
     use crate::browse_work::No;
@@ -497,7 +477,7 @@ mod tests {
         d.slow = true;
         d.finish();
         assert_eq!((d.says(), d.b.label(1)), (r"nota.txt [dos\nota5.txt*] dos\tres\notas".into(), "nota5.txt"));
-        assert_eq!((d.hunts(), d.b.renamed.len(), d.note()), (vec![], 0, ""));
+        assert_eq!((d.hunts(), d.b.tab().renamed.len(), d.note()), (vec![], 0, ""));
         d.slow = false;
         d.key("ctrl+z");
         d.finish();
@@ -513,6 +493,67 @@ mod tests {
         d.keys(keys);
         d.write(name);
         d.key("enter");
+    }
+
+    /// Varios, cada uno en su carpeta. Siguen elegidos los que se vean.
+    #[test]
+    fn cambiar_el_nombre_de_varios() {
+        let mut d = sought("no");
+        d.keys("enter home shift+end f2 home");
+        d.write("mi ");
+        d.key("enter");
+        let own = r"dos\tres\notas>dos\tres\mi notas, dos\nota2.txt>dos\mi nota2.txt, nota.txt>mi nota.txt";
+        assert_eq!(d.asks(), [put(r"C:\uno", own)]);
+        let list = r"[mi nota.txt] [dos\mi nota2.txt] [dos\tres\mi notas*]";
+        assert_eq!((d.says().as_str(), d.hunts()), (list, vec![]));
+        d.key("ctrl+z");
+        assert_eq!((d.says().as_str(), d.hunts()), (r"[nota.txt*] [dos\nota2.txt] [dos\tres\notas]", vec![]));
+        // Dos dejan de llevar lo que se busca.
+        d.keys("ctrl+down f2 home shift+right shift+right shift+right shift+right");
+        assert_eq!(d.field(Field::Name), "[nota]2.txt");
+        d.write("casa");
+        d.key("enter");
+        assert_eq!(d.asks().pop(), Some(put(r"C:\uno", r"dos\nota2.txt>dos\casa2.txt, nota.txt>casa.txt")));
+        assert_eq!((d.says().as_str(), d.hunts()), (r"[dos\tres\notas*]", vec![]));
+        d.key("ctrl+z");
+        assert_eq!((d.says().as_str(), d.hunts()), (r"[nota.txt*] [dos\nota2.txt] dos\tres\notas", vec![]));
+        d.key("ctrl+y");
+        assert_eq!((d.says().as_str(), d.hunts()), (r"dos\tres\notas*", vec![]));
+    }
+
+    /// Una carpeta y lo que tiene dentro, a la vez: primero lo de dentro, que después está en otra ruta.
+    #[test]
+    fn cambiar_el_nombre_de_una_carpeta_y_de_lo_de_dentro() {
+        let mut d = sought("o");
+        d.keys("enter end shift+home f2 home");
+        d.write("x");
+        d.frozen = true;
+        d.key("enter");
+        let own = [
+            r"dos\tres\notas>dos\tres\xnotas, dos\nota2.txt>dos\xnota2.txt, dos\otra>dos\xotra",
+            "dos>xdos, nota.txt>xnota.txt",
+        ];
+        assert_eq!(d.asks(), [put(r"C:\uno", &own.join(", "))]);
+        // Mientras tanto se le empieza a cambiar otra vez a uno de los de dentro.
+        d.keys("end f2");
+        assert_eq!(d.field(Field::Name), "[xnotas]");
+        d.write("nota9");
+        d.finish();
+        let list = r"xdos xnota.txt xdos\xnota2.txt xdos\xotra [xdos\tres\xnotas*]";
+        assert_eq!((d.says().as_str(), d.field(Field::Name), d.hunts()), (list, "nota9".into(), vec![]));
+        d.key("enter");
+        assert_eq!(d.asks(), [put(r"C:\uno", r"xdos\tres\xnotas>xdos\tres\nota9")]);
+        d.finish();
+        d.keys("ctrl+z");
+        d.finish();
+        d.keys("ctrl+z");
+        d.finish();
+        let list = r"[dos*] [nota.txt] [dos\nota2.txt] [dos\otra] [dos\tres\notas]";
+        assert_eq!((d.says().as_str(), d.hunts()), (list, vec![]));
+        d.keys("ctrl+y");
+        d.finish();
+        let list = r"[xdos*] [xnota.txt] [xdos\xnota2.txt] [xdos\xotra] [xdos\tres\xnotas]";
+        assert_eq!((d.says().as_str(), d.hunts()), (list, vec![]));
     }
 
     /// Lo que no se puede poner sigue como estaba.
@@ -532,7 +573,7 @@ mod tests {
         call(&mut d, "f2", "pan");
         d.refuse(No::There);
         let list = r"dos nota.txt dos\nota2.txt dos\otra [dos\tres\nota2.txt*]";
-        assert_eq!((d.says().as_str(), d.b.label(4), d.b.renamed.len()), (list, "nota2.txt", 0));
+        assert_eq!((d.says().as_str(), d.b.label(4), d.b.tab().renamed.len()), (list, "nota2.txt", 0));
         assert_eq!(d.note(), taken("pan"));
         d.b.note = None;
         call(&mut d, "f2 ctrl+a", "con");
@@ -557,7 +598,7 @@ mod tests {
         d.write("nuevo");
         d.finish();
         assert_eq!((d.b.label(1), d.b.path(1).unwrap()), ("nota4.txt", r"C:\uno\mas\nota4.txt".into()));
-        assert_eq!((d.field(Field::Name), d.b.renamed.len()), ("nuevo".into(), 1));
+        assert_eq!((d.field(Field::Name), d.b.tab().renamed.len()), ("nuevo".into(), 1));
         d.asks();
         d.key("enter");
         assert_eq!(d.asks(), [renamed(r"C:\uno\mas\tres\notas", "nuevo")]);
@@ -566,13 +607,35 @@ mod tests {
         assert_eq!((d.b.label(1), d.b.path(1).unwrap()), ("nota2.txt", r"C:\uno\mas\nota2.txt".into()));
         d.finish();
         assert_eq!((d.says(), d.hunts()), (r"nota.txt mas\nota2.txt mas\otra [mas\tres\nuevo*]".into(), vec![]));
-        assert_eq!(d.b.renamed.len(), 0);
+        assert_eq!(d.b.tab().renamed.len(), 0);
         // Si se borra, se deja de escribir.
         d.key("f2");
         d.b.throw(all(&[r"C:\uno\mas\tres"]), false, d.now);
         d.serve();
         d.finish();
         assert_eq!((d.says(), d.b.focus), (r"nota.txt mas\nota2.txt mas\otra*".into(), Focus::List));
+    }
+
+    /// Lo de dentro que aún no lleva su nombre nuevo cuando ya ha cambiado el de su carpeta.
+    #[test]
+    fn uno_que_no_ha_cambiado_y_su_carpeta_si() {
+        for again in [false, true] {
+            let mut d = sought("o");
+            d.frozen = true;
+            call(&mut d, "enter f2", "mas");
+            call(&mut d, "down down f2", "nota4");
+            if again {
+                d.key("f2");
+            }
+            d.finish();
+            assert_eq!((d.b.label(1), d.b.path(1).unwrap()), ("nota4.txt", r"C:\uno\mas\nota4.txt".into()));
+            // Ya se llama así: no hay nada que cambiar.
+            d.asks();
+            if again {
+                d.key("enter");
+            }
+            assert_eq!(d.asks(), []);
+        }
     }
 
     /// Lo que pasa en la carpeta de otra pestaña no es de la que se ve, aunque dentro se llamen igual.

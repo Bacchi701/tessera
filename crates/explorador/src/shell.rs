@@ -1,14 +1,15 @@
 //! Lo que enseña Windows: su menú entero, las propiedades, con qué abrir un archivo y con quién compartirlo. Ahí entra
 //! el código de todos los programas que se han apuntado a esos menús, y por eso va en un proceso que acaba con ello.
 
-use crate::{items, recents};
+use crate::{apps, items, recents};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 use tessera_app::{log, programs, side, win};
-use tessera_core::browse_menu::Verb;
+use tessera_core::browse_menu::{App, Verb};
 use tessera_core::route;
 use windows::ApplicationModel::DataTransfer::{DataPackageOperation, DataRequestedEventArgs, DataTransferManager};
 use windows::Foundation::TypedEventHandler;
@@ -26,10 +27,11 @@ use windows::core::{HSTRING, IUnknown, Interface, Owned, PCSTR, PCWSTR, PSTR, Re
 
 /// Lo que se le dice al programa para que solo haga esto.
 pub const ORDER: &str = "--windows";
-/// Cómo llama Windows en su menú a las propiedades, y a quitar algo de los recientes y de los favoritos.
+/// Cómo llama Windows en su menú a las propiedades, a quitar algo de los recientes y de los favoritos, y a expulsar.
 const SHEET: &str = "properties";
 const FORGET: &str = "remove";
 const UNSTAR: &str = "unpinfromhomefile";
+const EJECT: &str = "eject";
 /// El inicio de su explorador.
 const HOME: PCWSTR = w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}");
 /// Los números que puede dar a lo que hay en él.
@@ -55,8 +57,13 @@ pub struct Order {
 
 #[derive(Serialize, Deserialize)]
 pub enum Task {
-    /// Con qué se abre un archivo.
-    With(String),
+    /// Con qué se pueden abrir los archivos que acaban así.
+    Apps(String),
+    /// Que se abran con ese programa. Si no se dice cuál, Windows pregunta con qué abrir uno.
+    With {
+        paths: Vec<String>,
+        app: Option<App>,
+    },
     Properties(Vec<String>),
     /// El menú de esos archivos o, si no hay ninguno, el de la carpeta.
     Menu {
@@ -79,6 +86,10 @@ pub enum Task {
         paths: Vec<String>,
         stars: bool,
     },
+    /// Que se vacíe la Papelera, si se le dice que sí a Windows.
+    Empty,
+    /// Que esa unidad se pueda quitar del equipo.
+    Eject(String),
 }
 
 /// En qué ha quedado.
@@ -93,8 +104,17 @@ pub enum Said {
 
 /// Se lo encarga a ese proceso, y no espera más que a que conteste. Si se cae antes, es que no ha podido.
 pub fn ask(o: &Order) -> Said {
+    answer(o).unwrap_or(Said::Failed)
+}
+
+/// Con qué se pueden abrir los que acaban así, si se puede saber.
+pub fn apps(ext: String) -> Option<Vec<App>> {
+    answer(&Order { from: 0, task: Task::Apps(ext) })
+}
+
+fn answer<T: DeserializeOwned>(o: &Order) -> Option<T> {
     let said = programs::question(&[ORDER.as_ref()], |to| Ok(serde_json::to_writer(to, o)?));
-    serde_json::from_slice(&said).unwrap_or(Said::Failed)
+    serde_json::from_slice(&said).ok()
 }
 
 // ------------------------------------------------------------------ el proceso
@@ -102,13 +122,14 @@ pub fn ask(o: &Order) -> Said {
 /// Hace lo que le pidan.
 pub fn serve() {
     let Ok(Order { from, task }) = serde_json::from_reader(std::io::stdin().lock()) else { return };
-    follow_theme();
     if matches!(task, Task::Share { .. }) {
         // Si ya va como los demás, no cambia nada.
         let _ = lower();
     }
     let done = unsafe { OleInitialize(None) }.and_then(|()| match task {
+        Task::Apps(ext) => apps::all(&ext).map(|all| _ = side::tell(&all)),
         Task::Forget { paths, stars } => forget(&paths, stars).map(|()| say(Said::Done)),
+        Task::Empty => empty(win::hwnd(from)).map(|()| say(Said::Done)),
         task => show(win::hwnd(from), task),
     });
     if let Err(e) = done {
@@ -121,10 +142,11 @@ pub fn serve() {
 
 /// Lo que enseña alguna ventana.
 fn show(from: HWND, task: Task) -> Result<()> {
+    follow_theme();
     let owner = programs::owner()?;
     let s = Stage::new(owner, from);
     match task {
-        Task::With(path) => s.leaves(Shows::There, || with(owner, path)),
+        Task::With { paths, app } => s.leaves(Shows::There, || with(owner, &paths, app.as_ref())),
         Task::Properties(paths) => {
             let menu = Open::new(owner, "", &paths, CMF_NORMAL)?;
             s.leaves(Shows::Here, || menu.run(SHEET, None, None, [false; 2]))
@@ -135,7 +157,11 @@ fn show(from: HWND, task: Task) -> Result<()> {
             Open::new(owner, &folder, &paths, how)?.choose(&s, at)
         }
         Task::Share { paths, title } => share(&s, &paths, title.into()),
-        Task::Forget { .. } => Ok(()),
+        Task::Eject(path) => {
+            let menu = Open::new(owner, "", &[path], CMF_NORMAL)?;
+            s.leaves(Shows::Maybe, || menu.run(EJECT, None, None, [false; 2]))
+        }
+        Task::Apps(_) | Task::Forget { .. } | Task::Empty => Ok(()),
     }
 }
 
@@ -187,13 +213,13 @@ impl Shows {
 }
 
 /// Lo que tienen en la mano, mientras trabajan, los hilos que empieza Windows en este proceso.
-struct Held {
+pub struct Held {
     count: *const i32,
     own: Option<IUnknown>,
 }
 
 impl Held {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         // Alguno podría soltarlo después de que se haya ido este.
         let count: *mut i32 = Box::leak(Box::new(0));
         let mut own = None;
@@ -204,7 +230,7 @@ impl Held {
         Ok(Self { count, own })
     }
 
-    fn is_busy(&self) -> bool {
+    pub fn is_busy(&self) -> bool {
         let own = i32::from(self.own.is_some());
         unsafe { self.count.read_volatile() > own }
     }
@@ -292,16 +318,32 @@ fn may_cancel(done: Result<()>) -> Result<()> {
     if done.as_ref().is_err_and(is_no) { Ok(()) } else { done }
 }
 
-/// Pregunta con qué abrir un archivo.
-fn with(owner: HWND, path: String) -> Result<()> {
-    let file = HSTRING::from(&path);
-    let done = Open::new(owner, "", &[path], CMF_NORMAL)?.run("openas", None, None, [false; 2]);
+/// Abre unos archivos con un programa o, si no se dice cuál, pregunta con qué abrir uno.
+fn with(owner: HWND, paths: &[String], app: Option<&App>) -> Result<()> {
+    let first = paths.first().ok_or(E_INVALIDARG)?;
+    if let Some(app) = app {
+        // Lo que se abra puede ponerse delante.
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        return may_cancel(apps::open(owner, paths, app, || Ids::new(paths)?.together()));
+    }
+    let file = HSTRING::from(first);
+    let done = Open::new(owner, "", paths, CMF_NORMAL)?.run("openas", None, None, [false; 2]);
     if done.as_ref().is_err_and(|e| e.code() == ERROR_NO_ASSOCIATION.to_hresult()) {
         // Para un programa o un acceso directo Windows no lo ofrece. Se deja, pero solo por esta vez.
         let what = OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), oaifInFlags: OAIF_EXEC, ..Default::default() };
         return may_cancel(unsafe { SHOpenWithDialog(Some(owner), &what) });
     }
     done
+}
+
+/// Vacía la Papelera de todas las unidades y espera a que lo haya hecho. Windows lo pregunta delante de la ventana que lo
+/// ha pedido.
+fn empty(from: HWND) -> Result<()> {
+    follow_theme();
+    let from = Some(from).filter(|h| unsafe { IsWindow(Some(*h)) }.as_bool());
+    let done = may_cancel(unsafe { SHEmptyRecycleBinW(from, None, 0) });
+    // Es lo que contesta si no hay nada en ella.
+    if done.as_ref().is_err_and(|e| e.code() == E_UNEXPECTED) { Ok(()) } else { done }
 }
 
 /// Hace algo que tiene que acabar pronto. Si no, se acaba con todo, y quien espera sabe que no ha podido ser.
@@ -423,10 +465,10 @@ fn share(s: &Stage, paths: &[String], title: HSTRING) -> Result<()> {
 
 // ------------------------------------------------------------------ lo que hay en el disco, como lo llama Windows
 
-struct Ids(Vec<*const ITEMIDLIST>);
+pub struct Ids(pub Vec<*const ITEMIDLIST>);
 
 impl Ids {
-    fn new(paths: &[String]) -> Result<Self> {
+    pub fn new(paths: &[String]) -> Result<Self> {
         let (mut all, mut items) = (Self(vec![]), items::Items::new()?);
         for p in paths {
             let (item, _) = items.of(p)?;
@@ -436,7 +478,7 @@ impl Ids {
     }
 
     /// Todo ello junto, para dárselo a otro.
-    fn together(&self) -> Result<IDataObject> {
+    pub fn together(&self) -> Result<IDataObject> {
         unsafe { SHCreateShellItemArrayFromIDLists(&self.0)?.BindToHandler(None, &BHID_DataObject) }
     }
 }
@@ -621,7 +663,9 @@ fn context(owner: HWND, folder: &str, paths: &[String]) -> Result<(IContextMenu,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drives::Drives;
     use crate::place::{Com, OPTIONS, Place, used};
+    use std::sync::Arc;
     use std::time::Instant;
 
     /// Lo que hay en un menú: cómo lo llama Windows, y si lo haría el explorador.
@@ -669,6 +713,19 @@ mod tests {
         assert!(all.iter().any(|v| v.0 == "properties"));
         // De lo que ya no está no hay ninguno.
         assert!(Open::new(HWND::default(), &dir.at("uno"), &dir.all(&["no está"]), CMF_NORMAL).is_err());
+    }
+
+    /// «Expulsar» sale en las unidades en las que lo ofrece Windows, y en ninguna más.
+    #[test]
+    fn las_que_se_pueden_expulsar() {
+        let _com = Com::new();
+        let (to, heard) = channel();
+        Arc::new(Drives::default()).look(false, move |all| _ = to.send(all));
+        for d in heard.recv_timeout(Duration::from_secs(5)).unwrap() {
+            let menu = Open::new(HWND::default(), "", std::slice::from_ref(&d.path), CMF_NORMAL).unwrap();
+            println!("se puede expulsar {} ({:?}): {}", d.path, d.disk, d.ejects);
+            assert_eq!(d.ejects, menu.has(EJECT), "{d:?}");
+        }
     }
 
     #[test]

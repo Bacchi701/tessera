@@ -23,7 +23,7 @@ use tessera_core::anim::Track;
 use tessera_core::command::Command;
 use tessera_core::config::{DEFAULT, Settings};
 use tessera_core::drag::{Fate, Held, Load};
-use tessera_core::geom::Rect;
+use tessera_core::geom::{Rect, Spot};
 use tessera_core::menu::{self, Does, Item};
 use tessera_core::panels::Look;
 use tessera_core::ui::{Color, Op, RectF, Scene, Scroll};
@@ -87,6 +87,8 @@ const GLIDE: f32 = 0.24;
 const BUSY: Duration = Duration::from_secs(2);
 /// Cada cuánto se mira si ya se puede acabar, en milisegundos, si no llega ningún aviso: [`stay_while`].
 const CHECK: u32 = 250;
+/// Lo que lleva una tecla que ya estaba apretada.
+const HELD: isize = 1 << 30;
 
 /// La otra copia abierta no contesta.
 pub const STUCK: i32 = 2;
@@ -127,7 +129,7 @@ pub enum Pointer {
 }
 
 impl Pointer {
-    fn show(self) {
+    pub(crate) fn show(self) {
         let load = |shape| unsafe { LoadCursorW(None, shape) }.ok();
         let shape = match self {
             Pointer::Arrow => load(IDC_ARROW),
@@ -257,6 +259,15 @@ pub trait Program {
     }
     /// Lo que se soltó sigue sin estar en su sitio, y quien lo trajo no puede borrarlo todavía.
     fn is_landing(&self, _n: u64) -> bool {
+        false
+    }
+    /// También con [`drag::receive`], algo de otra ventana igual, o de esta, pasa por encima: por dónde, en píxeles, o
+    /// nada si se va. Devuelve si ahí se lo quedaría.
+    fn pass(&mut self, _at: Option<(i32, i32)>, _w: &mut Window) -> bool {
+        false
+    }
+    /// Se suelta. Devuelve si se lo queda.
+    fn adopt(&mut self, _all: &[u8], _at: (i32, i32), _w: &mut Window) -> bool {
         false
     }
     /// Lo que quiere recordar para la próxima vez.
@@ -447,30 +458,40 @@ impl Window {
         self.open_level(items, 0, screen, place);
     }
 
-    /// Cambia lo que lleva el menú abierto. Sigue marcado lo mismo, si aún está.
+    /// Cambia lo que lleva el menú abierto, con el submenú que tenga desplegado. Sigue marcado lo mismo, si aún está.
     pub fn change_menu(&mut self, items: Vec<Item<usize>>) {
-        self.menu.truncate(1);
-        let Some(l) = self.menu.first_mut() else { return };
-        let items = menu::tidy(items);
-        let was = l.selected.map(|n| &l.items[n].text);
-        l.selected = was.and_then(|t| items.iter().position(|i| i.text == *t));
-        l.items = items;
-        self.draw_level(0);
+        self.set_menu(items, menu::follow);
     }
 
-    /// Al atender [`Input::Chosen`]: el menú no se cierra, y enseña cómo queda ahora.
+    /// Al atender [`Input::Chosen`]: el menú no se cierra, y enseña cómo queda ahora. Lo elegido puede decir ya otra
+    /// cosa, y lo que se sigue es su puesto.
     pub fn keep_menu(&mut self, items: Vec<Item<usize>>) {
         self.menu = std::mem::take(&mut self.chosen);
+        self.set_menu(items, |_, now, n| (n < now.len()).then_some(n));
+    }
+
+    /// `follow` dice en qué puesto está ahora lo que estaba en otro.
+    fn set_menu(
+        &mut self,
+        items: Vec<Item<usize>>,
+        follow: impl Fn(&[Item<usize>], &[Item<usize>], usize) -> Option<usize>,
+    ) {
         let mut items = menu::tidy(items);
         for i in 0..self.menu.len() {
-            let next = self.menu.get(i + 1).map(|l| l.from);
-            let inner = next.and_then(|n| match items.get(n).map(|x| &x.does) {
-                Some(Does::More(v)) => Some(menu::tidy(v.clone())),
+            let deeper = self.menu.get(i + 1).and_then(|l| follow(&self.menu[i].items, &items, l.from));
+            let inner = deeper.and_then(|n| match &items[n].does {
+                Does::More(v) => Some((n, menu::tidy(v.clone()))),
                 _ => None,
             });
-            self.menu[i].items = items;
-            self.draw_level(i);
-            let Some(inner) = inner else { return self.menu.truncate(i + 1) };
+            let l = &mut self.menu[i];
+            let selected = l.selected.and_then(|n| follow(&l.items, &items, n));
+            let is_same = l.selected == selected && l.items == items;
+            (l.items, l.selected) = (items, selected);
+            if !is_same {
+                self.draw_level(i);
+            }
+            let Some((from, inner)) = inner else { return self.menu.truncate(i + 1) };
+            self.menu[i + 1].from = from;
             items = inner;
         }
     }
@@ -550,6 +571,11 @@ impl Window {
     /// Lo que mide el hueco, en píxeles, y cuántos hay por punto.
     pub fn size(&self) -> (i32, i32) {
         (self.surface.rect.w, self.surface.rect.h)
+    }
+
+    /// Lo que mide cuando no ocupa toda la pantalla, en puntos.
+    pub fn usual(&self) -> (f32, f32) {
+        (self.normal.w as f32 / self.surface.scale, self.normal.h as f32 / self.surface.scale)
     }
 
     pub fn scale(&self) -> f32 {
@@ -660,6 +686,10 @@ impl Window {
         self.surface.hwnd
     }
 
+    pub fn waker(&self) -> Waker {
+        Waker(self.surface.hwnd.0 as isize)
+    }
+
     /// Siempre encima de las demás ventanas, o como una más.
     pub fn stay_on_top(&self, on: bool) {
         let place = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
@@ -697,6 +727,20 @@ impl Window {
     /// Dónde está en la pantalla lo que da una orden, si se ve.
     pub fn place_of(&self, c: &Command) -> Option<Rect> {
         self.surface.place_of(c)
+    }
+
+    /// Para las pruebas: lo que se lee en un trozo de la pantalla, según se ha dibujado.
+    pub fn reads(&self, zone: Rect) -> Vec<&str> {
+        let mut all = vec![];
+        for op in &self.surface.scene.ops {
+            if let Op::Text { rect, text, .. } = op
+                && let at = self.surface.on_screen(*rect)
+                && zone.contains(at.x, at.y)
+            {
+                all.push(text.as_str());
+            }
+        }
+        all
     }
 
     pub fn has_menu(&self) -> bool {
@@ -1240,7 +1284,7 @@ impl Window {
                         let on = if let Does::Switch(on, _) = i.does { Some(on) } else { None };
                         items.push(serde_json::json!({
                             "text": i.text, "level": level, "active": i.active(), "on": on,
-                            "picked": l.selected == Some(n),
+                            "picked": l.selected == Some(n), "image": i.image.is_some(), "keys": i.keys,
                             "rect": l.surface.place_of(&Command::Pick(n)),
                         }));
                     }
@@ -1456,10 +1500,8 @@ fn come() -> u32 {
 
 fn set_min(o: &Options, scale: f32) {
     let px = |v: f32| (v * scale).round() as i32;
-    let mut r = RECT { left: 0, top: 0, right: px(o.min.0), bottom: px(o.min.1) };
-    let dpi = (scale * 96.0).round() as u32;
-    let _ = unsafe { AdjustWindowRectExForDpi(&mut r, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi) };
-    MIN.set((r.right - r.left, r.bottom - r.top));
+    let r = surface::with_frame(Rect::new(0, 0, px(o.min.0), px(o.min.1)), scale);
+    MIN.set((r.w, r.h));
 }
 
 /// Algo con la ventana, si no se está ya con ella.
@@ -1656,6 +1698,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 QUEUE.with(|q| q.borrow_mut().push_back((h.0 as isize, WM_HANDED, 0, 0)));
                 return LRESULT(1);
             }
+            // La barra espaciadora hace una sola cosa aunque se deje apretada. Lo que se escribe sí se repite.
+            WM_KEYDOWN if wp.0 as u16 == VK_SPACE.0 && lp.0 & HELD != 0 => return out,
             // Alt con una tecla lo atiende el programa: que Windows no pite. Con el espacio saca el menú
             // de la ventana.
             WM_SYSCHAR if wp.0 as u16 != VK_SPACE.0 => {}
@@ -1749,20 +1793,24 @@ fn handed(lp: LPARAM) -> Option<Vec<PathBuf>> {
     (mark == FILES).then(|| files.into_iter().map(PathBuf::from).collect())
 }
 
-/// Dónde abrirla: donde estaba, si sigue siendo una pantalla, o en el centro de la que
+/// Dónde abrirla: donde se pida; si no, donde estaba, si sigue siendo una pantalla, o en el centro de la que
 /// tiene el puntero.
-fn place(o: &Options, kept: Option<&Memory>) -> Option<(Rect, f32)> {
+fn place(o: &Options, kept: Option<&Memory>, spot: Option<Spot>) -> Option<(Rect, f32)> {
     let screens = win::screens();
     let inside = |r: Rect| screens.iter().find(|s| s.work.contains(r.center().0, r.center().1));
-    if let Some(m) = kept
+    if let Some(m) = kept.filter(|_| spot.is_none())
         && m.rect.w > 0
         && m.rect.h > 0
         && let Some(s) = inside(m.rect)
     {
         return Some((m.rect, s.scale));
     }
-    let (x, y) = win::pointer();
+    let (x, y) = spot.map_or_else(win::pointer, |s| s.at);
     let s = screens.iter().find(|s| s.full.contains(x, y)).or(screens.iter().find(|s| s.primary))?;
+    if let Some(spot) = spot {
+        let bar = -surface::with_frame(Rect::default(), s.scale).y;
+        return Some((spot.place(s.work, s.scale, bar), s.scale));
+    }
     let px = |v: f32, most: i32| ((v * s.scale).round() as i32).min(most - most / 10);
     let (w, h) = (px(o.size.0, s.work.w), px(o.size.1, s.work.h));
     let (x, y) = s.work.center();
@@ -1783,6 +1831,11 @@ fn siblings(class: PCWSTR) -> Vec<Rect> {
 /// Abre la ventana y no vuelve hasta que se cierra. Solo hay una de cada clase, salvo con
 /// [`Options::many`]: si ya estaba abierta, la trae delante; devuelve [`STUCK`] si no contesta.
 pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i32 {
+    run_at(o, None, make)
+}
+
+/// Lo mismo, en el sitio que se pida.
+pub fn run_at(o: Options, spot: Option<Spot>, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i32 {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mut only = None;
@@ -1813,8 +1866,9 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
         }
         let kept: Option<Memory> = paths::load(o.memory);
         let (stamp, settings) = (stamp(), settings());
-        let Some((mut at, scale)) = place(&o, kept.as_ref()) else { return 1 };
+        let Some((mut at, scale)) = place(&o, kept.as_ref(), spot) else { return 1 };
         if o.many
+            && spot.is_none()
             && let Some(area) = win::screen_at(at)
         {
             at = at.apart(&siblings(o.class), (CASCADE * scale).round() as i32, area);
@@ -1886,7 +1940,7 @@ pub fn run(o: Options, make: impl FnOnce(Waker, Value) -> Box<dyn Program>) -> i
             glances: 0,
         };
         window.theme();
-        let (own, zoomed) = kept.map_or((Value::Null, false), |m| (m.own, m.zoomed));
+        let (own, zoomed) = kept.map_or((Value::Null, false), |m| (m.own, m.zoomed && spot.is_none()));
         let mut program = make(Waker(hwnd.0 as isize), own);
         program.on(Input::Seen(true), &mut window);
         if window.options.ask != 0 {

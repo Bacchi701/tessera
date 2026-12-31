@@ -3,14 +3,15 @@
 //! Las carpetas las lee otro hilo. Aquí se recoge lo que haya leído, y lo que se estaba mirando no se mueve
 //! de su sitio.
 
+use crate::browse_prefs;
 use crate::deeds::Trail;
 use crate::folder::{self, Clock, Group, Listing, Order, Show, Shown, Wanted};
 use crate::pick::Pick;
 use crate::roll::Roll;
-use crate::route;
+use crate::route::{self, Typed};
 use crate::spread::Spread;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Lo que miden una fila, el título de un grupo y una tarjeta del inicio, en puntos.
 pub const ROW: f32 = 30.0;
@@ -28,7 +29,7 @@ const PAST: usize = 100;
 const PICKED: usize = 1000;
 
 /// Lo que enseña.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Place {
     /// Las carpetas ancladas, las unidades y lo último que se ha usado.
     #[default]
@@ -49,6 +50,15 @@ impl Place {
         match (self, other) {
             (Place::Folder(a), Place::Folder(b)) => route::is_same(a, b),
             _ => self == other,
+        }
+    }
+
+    /// El mismo, escrito como toca, si dice entero dónde está.
+    fn whole(self) -> Option<Place> {
+        let Place::Folder(path) = &self else { return Some(self) };
+        match route::typed(path, None, |_| None)? {
+            Typed::Path(path) => Some(Place::Folder(path)),
+            _ => None,
         }
     }
 
@@ -179,7 +189,7 @@ struct Kept {
 }
 
 /// Cómo estaba un sitio al irse de él, que es como hay que dejarlo al volver.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Stay {
     place: Place,
     /// Lo que había subido la lista. Si no se sabe, lo justo para que se vea lo elegido.
@@ -187,6 +197,25 @@ struct Stay {
     focus: Option<String>,
     picked: Vec<String>,
     filter: String,
+}
+
+/// Lo que se lleva una pestaña a otra ventana, que es otro programa: cómo está, cómo se ve y su historia.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Luggage {
+    form: Form,
+    stay: Stay,
+    back: Vec<Stay>,
+    on: Vec<Stay>,
+}
+
+/// Un nombre que se ha cambiado, mientras no se vuelva a leer la carpeta.
+pub(crate) struct Renamed {
+    /// El que tiene ya, o va a tener. De uno de las carpetas de dentro, por dónde se va hasta él.
+    pub new: String,
+    /// Su ruta al pedirlo, qué encargo se lo pone y si ha acabado.
+    pub from: String,
+    pub id: Option<u64>,
+    pub is_done: bool,
 }
 
 /// Un sitio al que se está yendo.
@@ -219,9 +248,13 @@ pub struct Tab {
     /// Lo que se está buscando o se ha buscado en las carpetas de dentro.
     deep: Option<Deep>,
     kept: Option<Kept>,
-    /// Los que hay que elegir en cuanto estén todos o, con `any`, los que haya en lo próximo que se lea.
+    /// Los que hay que elegir en cuanto estén todos o, con `any`, los que haya en lo próximo que se lea. Con `led`, el
+    /// borde es para el primero de ellos, y si no, para el primero que se vea.
     wants: Vec<String>,
     any: bool,
+    led: bool,
+    /// Los nombres que se han cambiado, por el que llevan en la lista.
+    pub(crate) renamed: HashMap<String, Renamed>,
     /// Las veces que se ha elegido algo, o que se ha dicho lo que hay que elegir.
     pub picks: u64,
     back: Vec<Stay>,
@@ -257,6 +290,8 @@ impl Tab {
             kept: None,
             wants: vec![],
             any: false,
+            led: false,
+            renamed: HashMap::new(),
             picks: 0,
             back: vec![],
             on: vec![],
@@ -264,6 +299,25 @@ impl Tab {
         };
         t.arrive(Stay { place, by: Some(0.0), ..Stay::default() }, form, now, false);
         t
+    }
+
+    /// Una que llega de otra ventana, y que se va a ver como en ella. Lo que no valga de lo que dice se lo deja.
+    pub fn unload(id: u64, all: Luggage, now: f64) -> Option<Self> {
+        let whole = |s: Stay| Some(Stay { place: s.place.whole()?, ..s });
+        let past = |all: Vec<Stay>| {
+            let mut all: Vec<_> = all.into_iter().filter_map(whole).collect();
+            all.split_off(all.len().saturating_sub(PAST))
+        };
+        let form = browse_prefs::tidy(all.form);
+        let mut t = Self::new(id, Place::Home, form, now);
+        t.arrive(whole(all.stay)?, form, now, false);
+        (t.back, t.on) = (past(all.back), past(all.on));
+        Some(t)
+    }
+
+    /// Lo que se lleva a otra ventana.
+    pub fn luggage(&self) -> Luggage {
+        Luggage { form: self.form, stay: self.stay(), back: self.back.clone(), on: self.on.clone() }
     }
 
     // ------------------------------------------------------------------- ir y venir
@@ -349,6 +403,7 @@ impl Tab {
         let stay = self.stay();
         self.arrive(stay, self.form, now, false);
         (self.seen, self.kept) = (None, None);
+        self.renamed.clear();
         self.fill(Contents::default(), Shown::default());
     }
 
@@ -364,6 +419,14 @@ impl Tab {
     /// Lo que se ve no es de donde se está: aún se está leyendo.
     pub fn is_stale(&self) -> bool {
         self.coming.is_some()
+    }
+
+    /// Se están cambiando nombres, y alguno se queda con el de otro: en lo que se lea a la mitad no se sabría quién es
+    /// quién.
+    pub(crate) fn is_tangled(&self) -> bool {
+        let is_other = |(name, r): (&String, &Renamed)| !r.is_done && r.new != *name;
+        !self.is_stale()
+            && self.renamed.iter().any(|(name, r)| is_other((name, r)) && self.renamed.contains_key(&r.new))
     }
 
     /// De dónde es lo que se ve.
@@ -393,18 +456,31 @@ impl Tab {
     /// Ha llegado lo que se había pedido leer, sea la primera vez o porque ha cambiado algo.
     pub fn read(&mut self, got: Result<Contents, Trouble>, sight: &Sight, now: f64) -> Next {
         let is_new = self.coming.is_some() || self.trouble.is_some();
+        // Lo que se lea ahora ya lleva los nombres nuevos, salvo los que Windows aún esté poniendo.
+        let mut renamed = std::mem::take(&mut self.renamed);
         let mut got = match got {
             Ok(got) => got,
             Err(why) => return self.fail(why),
         };
         self.trouble = None;
         if !is_new {
+            if !renamed.is_empty() {
+                let there: HashSet<&str> = (0..got.list.len() as u32).map(|n| got.list.name(n)).collect();
+                let is_there = |name: &str| is_deep(name) || there.contains(name);
+                self.renamed = renamed.extract_if(|name, r| !r.is_done && is_there(name)).collect();
+            }
             got.list.append(&self.list, &mut HashMap::new());
             let shown = arranged(&got.list, &got.parts, &self.form, &self.filter, sight);
             let new: HashMap<_, usize> = shown.all.iter().zip(0..).map(|(i, n)| (got.key(*i), n)).collect();
             let (list, parts) = (std::mem::take(&mut self.list), std::mem::take(&mut self.parts));
             let old = Contents { list, parts, ..Contents::default() };
-            let to: Vec<_> = self.shown.all.iter().map(|i| new.get(&old.key(*i)).copied()).collect();
+            // Lo elegido es el archivo, aunque ahora se llame de otra manera. Lo que se mira no se va con él.
+            let place = |i: &u32| {
+                let (part, name) = old.key(*i);
+                let now = renamed.get(name).map(|r| r.new.as_str());
+                (new.get(&(part, now.unwrap_or(name))).copied(), now.is_none_or(|now| now == name))
+            };
+            let to: Vec<_> = self.shown.all.iter().map(place).collect();
             (self.list, self.parts) = (got.list, got.parts);
             self.change(shown, &to, now);
         } else {
@@ -547,7 +623,7 @@ impl Tab {
         let mut new = vec![None; self.list.len()];
         shown.all.iter().enumerate().for_each(|(n, i)| new[*i as usize] = Some(n));
         let place = |i: &u32| to.map_or(Some(*i), |to| to[*i as usize]).and_then(|i| new[i as usize]);
-        let to: Vec<_> = self.shown.all.iter().map(place).collect();
+        let to: Vec<_> = self.shown.all.iter().map(|i| (place(i), true)).collect();
         self.change(shown, &to, now);
         // Lo que se espera de lo próximo que se lea es de la propia carpeta.
         if !self.any {
@@ -583,10 +659,11 @@ impl Tab {
         }
     }
 
-    /// Enseña otra cosa en la que `to` dice dónde está cada uno de los de ahora, si sigue.
-    fn change(&mut self, shown: Shown, to: &[Option<usize>], now: f64) {
-        let top = self.top().and_then(|(i, off)| Some((to[i..].iter().find_map(|to| *to)?, off)));
-        self.pick = self.pick.follow(shown.all.len(), |i| to[i]);
+    /// Enseña otra cosa en la que `to` dice dónde está cada uno de los de ahora, si sigue, y si vale para no perder de
+    /// vista lo que se mira.
+    fn change(&mut self, shown: Shown, to: &[(Option<usize>, bool)], now: f64) {
+        let top = self.top().and_then(|(i, off)| Some((to[i..].iter().find_map(|to| to.0.filter(|_| to.1))?, off)));
+        self.pick = self.pick.follow(shown.all.len(), |i| to[i].0);
         self.shown = shown;
         self.lay();
         self.back_to(top, now);
@@ -669,12 +746,18 @@ impl Tab {
     /// Los de las carpetas de dentro, cuando se encuentren.
     pub fn expect(&mut self, names: Vec<String>) {
         self.any = !names.iter().any(|name| is_deep(name));
-        self.wants = names;
+        (self.wants, self.led) = (names, false);
     }
 
-    /// Elige estos en cuanto estén todos, y los enseña.
+    /// Lo mismo, y el borde es para el primero que haya de estos.
+    pub fn expect_led(&mut self, names: Vec<String>) {
+        self.expect(names);
+        self.led = true;
+    }
+
+    /// Elige estos en cuanto estén todos, y los enseña. El borde es para el primero.
     pub fn want(&mut self, names: Vec<String>, now: f64) {
-        (self.wants, self.any) = (names, false);
+        (self.wants, self.any, self.led) = (names, false, true);
         self.picks += 1;
         if self.coming.is_none() {
             self.meet(now);
@@ -689,8 +772,7 @@ impl Tab {
             return;
         }
         let mut all: Vec<usize> = found.into_iter().flatten().collect();
-        if self.any {
-            // Vienen en cualquier orden.
+        if !self.led {
             all.sort_unstable();
         }
         let Some(&first) = all.first() else { return };
@@ -1217,6 +1299,37 @@ pub(crate) mod tests {
         assert_eq!(says(&t), "A a0 a1 a2 [a4*] a5");
     }
 
+    /// Lo elegido es el archivo, aunque cambie de nombre y con él de sitio. Lo que se mira sigue siendo lo mismo.
+    #[test]
+    fn a_los_que_cambian_de_nombre_se_les_sigue() {
+        let rename = |t: &mut Tab, name: &str, new: &str, is_done| {
+            t.renamed.insert(name.into(), Renamed { new: new.into(), from: String::new(), id: None, is_done });
+        };
+        let mut t = open(r"C:\uno", TEN);
+        t.choose().go(3, false, false);
+        t.pick.add(5);
+        t.roll.go(100.0, 0.0, 0.0);
+        // El de arriba, que está elegido, se va al final. A uno de los demás Windows aún no se lo ha cambiado.
+        rename(&mut t, "a3", "z", false);
+        rename(&mut t, "a5", "y", false);
+        read(&mut t, "a0 a1 a2 a4 a5 a6 a7 a8 a9 z");
+        assert_eq!((says(&t).as_str(), top(&t)), ("a0 a1 a2 a4 [a5] a6 a7 a8 a9 [z*]", 100.0));
+        assert_eq!(t.renamed.keys().collect::<Vec<_>>(), ["a5"]);
+        // Si al final se queda como estaba, no pasa nada.
+        rename(&mut t, "a4", "a4", true);
+        rename(&mut t, "a5", "a5", true);
+        read(&mut t, "a0 a1 a2 a4 a5 a6 a7 a8 a9 z");
+        assert_eq!((says(&t).as_str(), top(&t)), ("a0 a1 a2 a4 [a5] a6 a7 a8 a9 [z*]", 100.0));
+        assert!(t.renamed.is_empty());
+        // En otra carpeta no son nadie, ni si no se puede leer.
+        rename(&mut t, "a5", "y", false);
+        go(&mut t, r"C:\dos", "a5 b");
+        assert!(t.renamed.is_empty());
+        rename(&mut t, "a5", "y", false);
+        t.read(Err(Trouble::Denied), &sight(), 0.0);
+        assert!(t.renamed.is_empty());
+    }
+
     #[test]
     fn mientras_se_lee() {
         let mut t = Tab::new(1, at(r"C:\uno"), Form::default(), 5.0);
@@ -1597,6 +1710,72 @@ pub(crate) mod tests {
         assert_eq!((t.list.len(), t.shown.all.len(), t.is_stale()), (0, 0, true));
         read(&mut t, TEN);
         assert_eq!((says(&t).as_str(), top(&t)), ("a0 a1 a2 a3 a4 a5 [a6*] a7 a8 a9", 100.0));
+    }
+
+    /// Lo que se lleva, escrito y vuelto a leer, como llega a la otra ventana.
+    fn travels(t: &Tab) -> Luggage {
+        toml::from_str(&toml::to_string(&t.luggage()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn se_va_a_otra_ventana_como_estaba() {
+        let mut t = open(r"C:\uno", TEN);
+        t.choose().go(5, false, false);
+        t.choose().turn(7);
+        t.roll.go(100.0, 0.0, 0.0);
+        go(&mut t, r"C:\dos", "pan queso vino");
+        go(&mut t, r"C:\tres", "x");
+        assert!(t.back(false, |_| Form::default(), 0.0));
+        read(&mut t, "pan queso vino");
+        t.sift("n", &sight(), 0.0);
+        t.choose().go(1, false, false);
+        t.form.view = View::Icons(96);
+
+        let mut u = Tab::unload(7, travels(&t), 5.0).unwrap();
+        assert_eq!((u.id, &u.place, u.form, u.is_stale()), (7, &at(r"C:\dos"), t.form, true));
+        // Se empieza a leer entonces, y no cuando se leyó la otra.
+        assert!(!u.is_slow(5.1) && u.is_slow(5.5));
+        u.fit(ROOM, 5.0);
+        read(&mut u, "pan queso vino");
+        assert_eq!((says(&u).as_str(), u.filter.as_str()), ("pan [vino*]", "n"));
+        let past = |t: &Tab, on| t.past(on).cloned().collect::<Vec<_>>();
+        assert_eq!((past(&u, false), past(&u, true)), (vec![at(r"C:\uno")], vec![at(r"C:\tres")]));
+        assert!(u.back(false, |_| Form::default(), 5.0));
+        read(&mut u, TEN);
+        assert_eq!((says(&u).as_str(), top(&u)), ("a0 a1 a2 a3 a4 [a5] a6 [a7*] a8 a9", 100.0));
+        // La otra sigue como estaba.
+        assert_eq!((says(&t).as_str(), past(&t, false).len()), ("pan [vino*]", 1));
+
+        // Si aún se estaba leyendo, como iba a quedar.
+        let mut t = Tab::new(1, at(r"C:\uno"), Form::default(), 0.0);
+        t.want(vec!["a3".into()], 0.0);
+        let mut u = Tab::unload(2, travels(&t), 0.0).unwrap();
+        read(&mut u, TEN);
+        assert_eq!((&u.place, u.can(false)), (&at(r"C:\uno"), false));
+        // Y el inicio también se puede llevar.
+        let t = Tab::new(1, Place::Home, Form::default(), 0.0);
+        assert_eq!(Tab::unload(2, travels(&t), 0.0).unwrap().place, Place::Home);
+    }
+
+    /// Llega de otro programa: no hay que fiarse.
+    #[test]
+    fn no_vale_cualquier_cosa_que_llegue() {
+        let stay = |path: &str| Stay { place: at(path), ..Stay::default() };
+        let one = |path: &str| Luggage { stay: stay(path), ..Luggage::default() };
+        for path in ["", "uno", r"\uno", r"..\uno", "%TEMP%", "~", "cmd", r"\\red", "shell:Desktop", "http://a"] {
+            assert!(Tab::unload(1, one(path), 0.0).is_none(), "{path}");
+        }
+        let same = [r"C:\", r"C:\uno", r"\\red\cosas\uno"].map(|path| (path, path));
+        for (path, own) in same.into_iter().chain([("c:uno", r"C:\uno"), (r"C:\uno\..\dos/..\", r"C:\")]) {
+            assert_eq!(Tab::unload(1, one(path), 0.0).map(|t| t.place), Some(at(own)));
+        }
+        // De la historia se quita lo que no valga, y lo que sobre.
+        let past = |n: usize| (0..n).map(|i| stay(&format!(r"C:\{i}"))).collect::<Vec<_>>();
+        let mut l = Luggage { back: past(250), on: vec![stay("uno"), stay(r"C:\dos")], ..one(r"C:\uno") };
+        l.form.view = View::Icons(9);
+        let t = Tab::unload(1, l, 0.0).unwrap();
+        assert_eq!((t.past(false).count(), t.past(false).next()), (100, Some(&at(r"C:\249"))));
+        assert_eq!((t.past(true).collect::<Vec<_>>(), t.form.view), (vec![&at(r"C:\dos")], View::Icons(48)));
     }
 
     /// Al azar, al lado de una lista de nombres. Aquí todos llevan lo que se busca, salvo los que empiezan por «x».

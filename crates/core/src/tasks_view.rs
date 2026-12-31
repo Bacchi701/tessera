@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use crate::columns::Columns;
 use crate::command::Command;
 use crate::panels::{Look, glyph};
 use crate::table::{Column, Key, List, Row, Sheet, Sort, View};
@@ -42,16 +43,20 @@ impl Tab {
         Tab::ALL.into_iter().find(|t| t.name() == name)
     }
 
-    /// Las columnas de las que son una lista.
-    pub fn sheet(self) -> Option<&'static Sheet> {
+    /// Las columnas de las que son una lista. En las de programas, las que se hayan elegido.
+    pub fn sheet(self, own: &Columns) -> Option<Sheet<'_>> {
         match self {
-            Tab::Processes => Some(&tasks::PROCESSES),
-            Tab::History => Some(&usage::SHEET),
-            Tab::Users => Some(&tasks::USERS),
-            Tab::Details => Some(&tasks::DETAILS),
-            Tab::Services => Some(&services::SHEET),
+            Tab::Processes => Some(own.sheet(("Nombre", "Name"))),
+            Tab::History => Some(usage::SHEET),
+            Tab::Users => Some(own.sheet(("Usuario", "User"))),
+            Tab::Details => Some(tasks::DETAILS),
+            Tab::Services => Some(services::SHEET),
             Tab::Performance | Tab::Startup => None,
         }
+    }
+
+    pub fn is_list(self) -> bool {
+        !matches!(self, Tab::Performance | Tab::Startup)
     }
 
     /// Su símbolo, y cómo se llama en español y en inglés.
@@ -94,7 +99,7 @@ pub struct Button {
 /// Una página que es una lista con columnas.
 pub struct Table<'a> {
     pub tab: Tab,
-    pub sheet: &'a Sheet,
+    pub sheet: Sheet<'a>,
     pub list: &'a List,
     pub view: &'a View,
     pub selected: Option<&'a Key>,
@@ -123,6 +128,13 @@ const WIDE: f32 = 720.0;
 /// Lo que ocupa la columna de páginas.
 fn side(w: f32) -> f32 {
     if w < WIDE { 48.0 } else { 176.0 }
+}
+
+/// La ventana que hace falta para que la lista mida tanto, y desde la que ya no mide menos: al ensancharla, la columna
+/// de páginas crece de golpe.
+pub fn window_for(wide: f32) -> f32 {
+    let around = |w: f32| side(w) + PAD + MARGIN;
+    if wide + around(WIDE) <= WIDE { wide + around(0.0) } else { wide + around(WIDE) }
 }
 
 /// El hueco de la lista.
@@ -487,12 +499,18 @@ pub fn startup(all: &[Entry], note: &str, room: (f32, f32), by: f32, spanish: bo
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::columns::tests::every;
     use crate::panels::tests::{Mono, inside, look, paints};
     use crate::table::Cell;
     use crate::tasks::Id;
     use crate::ui::{Color, Op};
+
+    /// Lo que mide la lista en una ventana de ese ancho.
+    pub fn room_for(wide: f32) -> f32 {
+        clip((wide, 600.0)).w
+    }
 
     fn a_row(n: u32, depth: u8, cells: usize) -> Row {
         let id = Id { pid: n, born: 1 };
@@ -510,20 +528,31 @@ mod tests {
 
     fn many(n: u32) -> List {
         List {
-            rows: (0..n).map(|i| a_row(i, (i % 4 == 1) as u8, 8)).collect(),
+            rows: (0..n).map(|i| a_row(i, (i % 4 == 1) as u8, 11)).collect(),
             titles: vec![(0, "Aplicaciones".into()), (n as usize / 10, "Lo demás".into())],
-            totals: vec!["100,0 %".into(); 8],
+            totals: vec!["100,0 %".into(); 11],
         }
     }
 
     const LISTS: [Tab; 5] = [Tab::Processes, Tab::History, Tab::Users, Tab::Details, Tab::Services];
 
     fn draw(tab: Tab, l: &List, v: &View, chosen: Option<&Key>, room: (f32, f32), by: f32) -> (Scene, Vec<Act>) {
+        draw_with(&Columns::default(), tab, l, v, chosen, room, by)
+    }
+
+    fn draw_with(
+        own: &Columns,
+        tab: Tab,
+        l: &List,
+        v: &View,
+        chosen: Option<&Key>,
+        room: (f32, f32),
+        by: f32,
+    ) -> (Scene, Vec<Act>) {
         let button = Button { icon: "stop", text: "Finalizar tarea", danger: true, on: chosen.is_some() };
-        let sheet = tab.sheet().unwrap();
         let t = Table {
             tab,
-            sheet,
+            sheet: tab.sheet(own).unwrap(),
             list: l,
             view: v,
             selected: chosen,
@@ -538,11 +567,11 @@ mod tests {
     #[test]
     fn en_un_hueco_estrecho_no_se_pisa_nada() {
         let (l, view) = (many(300), View { filter: "un filtro que no termina nunca".repeat(9), ..View::default() });
-        let key = &l.rows[0].key;
+        let (key, every) = (&l.rows[0].key, every());
         for tab in LISTS {
             for w in [360.0, 419.0, 560.0, 719.0, 720.0, 980.0, 1200.0, 1900.0] {
                 for l in [&l, &List::default()] {
-                    let (s, acts) = draw(tab, l, &view, Some(key), (w, 500.0), 0.0);
+                    let (s, acts) = draw_with(&every, tab, l, &view, Some(key), (w, 500.0), 0.0);
                     inside((w, 500.0), &s);
                     // Ningún hueco negativo, y cada pulsación tiene su respuesta.
                     for o in &s.ops {
@@ -558,8 +587,9 @@ mod tests {
     #[test]
     fn el_nombre_se_lee_con_cualquier_ancho() {
         // Lo que dejan las columnas basta para saber qué es cada fila.
+        let every = every();
         for tab in LISTS {
-            let sheet = tab.sheet().unwrap();
+            let sheet = tab.sheet(&every).unwrap();
             for w in (360..2000).step_by(10).map(|w| w as f32) {
                 let columns: f32 = sheet.shown(w).iter().map(|(_, c)| c.wide).sum();
                 let name = clip((w, 500.0)).w - columns;

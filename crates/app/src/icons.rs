@@ -118,24 +118,32 @@ fn from_icon(icon: HICON, side: u32) -> Option<Pixels> {
 
 /// Convierte un mapa de bits de Windows y lo destruye.
 pub fn from_bitmap(bmp: HBITMAP, side: u32) -> Option<Pixels> {
-    let out = unsafe {
-        let mut b = BITMAP::default();
-        GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut b as *mut _ as _));
-        let (w, h) = (b.bmWidth, b.bmHeight.abs());
-        if !(1..=1024).contains(&w) || !(1..=1024).contains(&h) {
-            None
-        } else {
-            let mut info = header(w as u32);
-            info.bmiHeader.biHeight = -h;
-            let mut px = vec![0u8; (w * h * 4) as usize];
-            let dc = CreateCompatibleDC(None);
-            let n = GetDIBits(dc, bmp, 0, h as u32, Some(px.as_mut_ptr() as _), &mut info, DIB_RGB_COLORS);
-            let _ = DeleteDC(dc);
-            (n == h).then_some((px, w as u32, h as u32))
-        }
-    };
+    let got = dots(bmp, 1024);
     let _ = unsafe { DeleteObject(bmp.into()) };
-    let (mut px, w, h) = out?;
+    let (px, size) = got?;
+    Some(Pixels::framed(&px, size, side))
+}
+
+/// Los puntos de un mapa de bits de Windows y lo que mide, si no pasa de `most` por ningún lado.
+pub fn dots(bmp: HBITMAP, most: i32) -> Option<(Vec<u8>, (u32, u32))> {
+    let mut b = BITMAP::default();
+    unsafe { GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut b as *mut _ as _)) };
+    let (w, h) = (b.bmWidth, b.bmHeight.abs());
+    if [w, h].iter().any(|long| !(1..=most).contains(long)) {
+        return None;
+    }
+    let mut info = header(w as u32);
+    info.bmiHeader.biHeight = -h;
+    let mut px = vec![0u8; w as usize * h as usize * 4];
+    let read = unsafe {
+        let dc = CreateCompatibleDC(None);
+        let read = GetDIBits(dc, bmp, 0, h as u32, Some(px.as_mut_ptr() as _), &mut info, DIB_RGB_COLORS);
+        let _ = DeleteDC(dc);
+        read
+    };
+    if read != h {
+        return None;
+    }
     if px.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
         px.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
     } else if px.as_chunks::<4>().0.iter().any(|p| p[..3].iter().any(|c| *c > p[3])) {
@@ -144,7 +152,7 @@ pub fn from_bitmap(bmp: HBITMAP, side: u32) -> Option<Pixels> {
             p[..3].iter_mut().for_each(|c| *c = (*c as u32 * a / 255) as u8);
         }
     }
-    Some(Pixels::framed(&px, (w, h), side))
+    Some((px, (w as u32, h as u32)))
 }
 
 /// Una imagen guardada en un archivo, estirada o encogida hasta llenar el cuadro. Hace

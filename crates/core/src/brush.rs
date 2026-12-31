@@ -8,6 +8,13 @@ use crate::ui::{Align, Color, Measure, RectF, Scene};
 pub const ROUND: f32 = 6.0;
 pub const SHORT: f32 = 30.0;
 
+/// En una barra que mide eso, dónde empieza la marca y cuánto mide: `at` es por dónde va, y `seen`, cuánto se ve de todo,
+/// de 0 a 1.
+pub(crate) fn mark(long: f32, (at, seen): (f32, f32)) -> (f32, f32) {
+    let own = (long * seen).max(SHORT).min(long);
+    ((long - own) * at, own)
+}
+
 /// Lo que dice un botón: un texto o el nombre de un símbolo.
 #[derive(Clone, Copy)]
 pub enum Face<'a> {

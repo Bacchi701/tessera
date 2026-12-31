@@ -4,7 +4,7 @@
 use crate::command::Command;
 use crate::geom::Rect;
 use crate::panels::{Look, glyph};
-use crate::ui::{Align, Color, Measure, RectF, Scene};
+use crate::ui::{Align, Color, Measure, Op, RectF, Scene};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Does<A> {
@@ -26,6 +26,8 @@ pub struct Item<A> {
     pub text: String,
     /// Muestra de un color, en lugar del símbolo.
     pub swatch: Option<Color>,
+    /// Su dibujo, en lugar del símbolo: el número de su imagen, si ya se tiene.
+    pub image: Option<u64>,
     /// Atajo de teclado que hace lo mismo.
     pub keys: String,
     pub danger: bool,
@@ -34,7 +36,7 @@ pub struct Item<A> {
 
 impl<A> Item<A> {
     fn with(icon: &'static str, text: impl Into<String>, does: Does<A>) -> Self {
-        Self { icon, text: text.into(), swatch: None, keys: String::new(), danger: false, does }
+        Self { icon, text: text.into(), swatch: None, image: None, keys: String::new(), danger: false, does }
     }
     pub fn new(icon: &'static str, text: impl Into<String>, act: A) -> Self {
         Self::with(icon, text, Does::Act(act))
@@ -56,6 +58,9 @@ impl<A> Item<A> {
     }
     pub fn swatch(self, color: Color) -> Self {
         Self { swatch: Some(color), ..self }
+    }
+    pub fn image(self, image: Option<u64>) -> Self {
+        Self { image, ..self }
     }
     pub fn danger(self) -> Self {
         Self { danger: true, ..self }
@@ -143,6 +148,9 @@ pub fn draw<A>(items: &[Item<A>], selected: Option<usize>, k: &Look, m: &dyn Mea
         };
         if let Some(c) = i.swatch {
             s.rect(RectF::new(row.x + 12.0, row.y + (row.h - 14.0) / 2.0, 14.0, 14.0), 7.0, c);
+        } else if let Some(image) = i.image {
+            let rect = RectF::new(row.x + 11.0, row.y + (row.h - 16.0) / 2.0, 16.0, 16.0);
+            s.ops.push(Op::Image { rect, image, alpha: 1.0 });
         } else if !i.icon.is_empty() {
             s.text(RectF::new(row.x + 8.0, row.y, 22.0, row.h), glyph(i.icon), &k.symbols(14.0), color, Align::Center);
         }
@@ -171,7 +179,7 @@ pub fn draw<A>(items: &[Item<A>], selected: Option<usize>, k: &Look, m: &dyn Mea
 /// El mismo menú con otra forma de decir lo que hace cada elemento, también los de los submenús.
 pub fn map<A, B>(items: Vec<Item<A>>, to: &mut impl FnMut(A) -> B) -> Vec<Item<B>> {
     let mut out = Vec::with_capacity(items.len());
-    for Item { icon, text, swatch, keys, danger, does } in items {
+    for Item { icon, text, swatch, image, keys, danger, does } in items {
         let does = match does {
             Does::Act(a) => Does::Act(to(a)),
             Does::Switch(on, a) => Does::Switch(on, to(a)),
@@ -180,7 +188,7 @@ pub fn map<A, B>(items: Vec<Item<A>>, to: &mut impl FnMut(A) -> B) -> Vec<Item<B
             Does::Title => Does::Title,
             Does::Line => Does::Line,
         };
-        out.push(Item { icon, text, swatch, keys, danger, does });
+        out.push(Item { icon, text, swatch, image, keys, danger, does });
     }
     out
 }
@@ -193,6 +201,14 @@ pub fn numbered<A>(items: Vec<Item<A>>) -> (Vec<Item<usize>>, Vec<A>) {
         acts.len() - 1
     });
     (items, acts)
+}
+
+/// Dónde está ahora lo que había en un puesto, si sigue en el menú. Se le conoce por lo que dice y, si lo dicen varios,
+/// por cuántos lo decían antes que él.
+pub fn follow<A>(was: &[Item<A>], now: &[Item<A>], n: usize) -> Option<usize> {
+    let is_it = |i: &Item<A>| i.text == was[n].text;
+    let before = was[..n].iter().filter(|i| is_it(i)).count();
+    now.iter().enumerate().filter(|(_, i)| is_it(i)).nth(before).map(|(i, _)| i)
 }
 
 /// Dicen lo mismo, aunque haya cambiado cómo está algo o lo que hace: se puede poner uno en lugar del
@@ -260,7 +276,7 @@ fn plain(c: char) -> char {
 mod tests {
     use super::*;
     use crate::panels::tests::{Mono, inside, look};
-    use crate::ui::{Flow, Op};
+    use crate::ui::Flow;
 
     fn sample() -> Vec<Item<u8>> {
         vec![
@@ -309,6 +325,47 @@ mod tests {
         assert!(text.1 <= keys.0 && keys.1 <= w, "{text:?} {keys:?}");
     }
 
+    /// En un menú abierto se sigue en lo mismo aunque cambie lo que lleva. Hay dos tipos de archivo que se llaman igual.
+    #[test]
+    fn se_sigue_en_lo_mismo() {
+        let of = |texts: &str| texts.split(' ').map(|t| Item::new("", t, ())).collect::<Vec<_>>();
+        let was = of("a b c b");
+        for (now, want) in [
+            ("a b c b", [Some(0), Some(1), Some(2), Some(3)]),
+            ("x a b b c", [Some(1), Some(2), Some(4), Some(3)]),
+            ("b c", [None, Some(0), Some(1), None]),
+        ] {
+            assert_eq!([0, 1, 2, 3].map(|n| follow(&was, &of(now), n)), want, "{now}");
+        }
+    }
+
+    /// Lo que tiene su propio dibujo lo enseña donde iría el símbolo, y el símbolo mientras no se tenga.
+    #[test]
+    fn con_un_dibujo_en_lugar_del_simbolo() {
+        let of =
+            |image| draw(&[Item::new("file", "Uno", 1).image(image), Item::new("", "Dos", 2)], None, &look(), &Mono);
+        let (size, s) = of(Some(7));
+        inside(size, &s);
+        let symbols =
+            |s: &Scene| s.ops.iter().filter(|o| matches!(o, Op::Text { text, .. } if *text == glyph("file"))).count();
+        let images = |s: &Scene| -> Vec<_> {
+            s.ops
+                .iter()
+                .filter_map(
+                    |o| if let Op::Image { rect, image, alpha } = o { Some((*rect, *image, *alpha)) } else { None },
+                )
+                .collect()
+        };
+        let y = top_of(&sample()[..0], 0) + (ROW - 16.0) / 2.0;
+        assert_eq!((symbols(&s), images(&s)), (0, vec![(RectF::new(PAD + 11.0, y, 16.0, 16.0), 7, 1.0)]));
+        let (without, s) = of(None);
+        assert_eq!(
+            (symbols(&s), images(&s), without),
+            (1, vec![], size),
+            "sin él, el símbolo, y todo en el mismo sitio"
+        );
+    }
+
     #[test]
     fn el_teclado_salta_lo_que_no_se_puede_elegir() {
         let m = sample();
@@ -336,6 +393,7 @@ mod tests {
         let (items, acts) = numbered(sample());
         assert_eq!(acts, [1, 2, 4, 5]);
         let same = |a: &Item<usize>, b: &Item<u8>| (&a.text, a.icon, a.danger) == (&b.text, b.icon, b.danger);
+        assert_eq!(numbered(vec![Item::new("", "Uno", 1).image(Some(7))]).0[0].image, Some(7));
         assert!(items.len() == 7 && items.iter().zip(&sample()).all(|(a, b)| same(a, b)));
         assert_eq!((&items[1].does, &items[3].does), (&Does::Act(0), &Does::Switch(true, 1)));
         // Lo apagado sigue apagado, y los del submenú siguen la cuenta.

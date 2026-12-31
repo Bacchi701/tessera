@@ -3,8 +3,10 @@
 
 use crate::browse::{Ask, Browse, Kit};
 use crate::browse_menu::Act;
-use crate::deeds::{Ended, Job, Outcome};
+use crate::deeds::{Ended, Job, Outcome, ends, nearest};
+use crate::folder::Wanted;
 use crate::route;
+use crate::tab::is_deep;
 use std::collections::HashSet;
 
 /// Por qué no se le ha podido poner un nombre a algo.
@@ -26,18 +28,10 @@ pub(crate) struct Work {
     /// Lo que se lleva de donde está, y lo que crea.
     away: HashSet<String>,
     makes: Option<String>,
+    /// Los que cambian de nombre, y los elegidos con ellos: dónde estaban. El primero es el que se ha escrito.
+    pub names: Vec<String>,
     /// Si es de algo que se ha soltado, el número que se le ha dado.
     pub land: Option<u64>,
-}
-
-/// Un nombre que se ha cambiado, mientras no se vuelva a leer la carpeta.
-pub(crate) struct Renamed {
-    pub tab: u64,
-    /// El que lleva en la lista, y el que tiene ahora. De uno de las carpetas de dentro, por dónde se va hasta él.
-    pub old: String,
-    pub new: String,
-    /// El encargo que se lo está poniendo, si no ha acabado.
-    pub work: Option<u64>,
 }
 
 impl Browse {
@@ -51,13 +45,14 @@ impl Browse {
 
     fn run(&mut self, id: u64, job: Job) {
         let t = self.tab();
-        let mut work = Work { id, tab: t.id, picks: t.picks, away: HashSet::new(), makes: None, land: None };
+        let (away, names) = (HashSet::new(), vec![]);
+        let mut work = Work { id, tab: t.id, picks: t.picks, away, makes: None, names, land: None };
         match &job {
             Job::Bin(paths) | Job::Erase(paths) | Job::Move { paths, .. } => {
                 work.away = paths.iter().map(|p| route::key(p)).collect();
             }
             Job::Make { path, .. } => work.makes = Some(path.clone()),
-            Job::Copy { .. } | Job::Put(_) | Job::Take { .. } => {}
+            _ => {}
         }
         self.works.push(work);
         self.asks.push(Ask::Do(id, job));
@@ -99,7 +94,8 @@ impl Browse {
         self.receive(Job::Take { to, moves, clip }, is_here, kit)
     }
 
-    fn receive(&mut self, job: Job, is_here: bool, kit: &Kit) -> Option<u64> {
+    /// Empieza algo que va a dejar algo en una carpeta. `is_here` es que es la que se ve.
+    pub(crate) fn receive(&mut self, job: Job, is_here: bool, kit: &Kit) -> Option<u64> {
         let id = self.start(job, kit.now)?;
         if is_here && !self.tab().sought().is_empty() {
             // Con lo que se busca puede que no se viera.
@@ -118,6 +114,11 @@ impl Browse {
         self.tab().place.path().is_some_and(|here| route::is_same(here, folder))
     }
 
+    /// Está en la carpeta que se ve.
+    pub(crate) fn is_seen_in(&self, path: &str) -> bool {
+        route::parent(path).is_some_and(|folder| self.is_here(folder))
+    }
+
     /// Un encargo ha acabado. `why` es por qué no se ha podido poner un nombre, si se sabe. Después hay que volver a
     /// leer lo que se ve.
     pub fn ended(&mut self, id: u64, out: &Outcome, why: Option<No>, kit: &Kit) {
@@ -125,12 +126,8 @@ impl Browse {
         let Some(Ended { deed, way, is_kept }) = self.deeds.end(id, out) else { return };
         // Lo que se haya leído antes ya no vale.
         self.held = None;
-        if let Job::Put(all) = &deed.job {
-            // Se llama como haya quedado, que puede ser como antes.
-            let now = out.steps.first().map(|s| &s.1).or(all.first().map(|a| &a.0));
-            for r in self.renamed.iter_mut().filter(|r| r.work == Some(id)) {
-                (r.new, r.work) = (route::beside(&r.new, now.map_or("", |p| route::name(p))), None);
-            }
+        if let Job::Put(_) = &deed.job {
+            self.names_put(id, out);
         }
         if let Some(i) = self.works.iter().position(|w| w.id == id) {
             let w = self.works.remove(i);
@@ -139,18 +136,32 @@ impl Browse {
                 // Puede que Windows le haya puesto otro nombre.
                 self.born = out.steps.first().map(|s| route::name(&s.1).into());
             }
+            if let (Job::Pack(_), [(_, zip)]) = (&deed.job, &out.steps[..])
+                && self.is_seen_in(zip)
+                && (w.tab, w.picks) == (self.tab().id, self.tab().picks)
+            {
+                // Su nombre es el de lo primero que lleva. Si se sigue con ello, se puede escribir otro.
+                self.born = Some(route::name(zip).into());
+            }
             // Si entretanto no se ha elegido otra cosa, queda elegido lo que haya dejado.
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == w.tab && t.picks == w.picks) {
                 let folder = t.place.path().unwrap_or_default();
-                let mut names = out.landed(folder);
-                if let (Job::Put(_), true) = (&deed.job, names.is_empty()) {
-                    // Lo que se ha cambiado, o ha vuelto a donde estaba, en las carpetas de dentro.
-                    names.extend(out.steps.iter().filter_map(|s| Some(route::below(&s.1, folder)?.into())));
-                }
-                t.expect(names);
+                let (ends, own) = (ends(&out.steps), |path: &String| route::below(path, folder).map(String::from));
+                let now = |path: &String| nearest(path, |key| ends.get(key)).unwrap_or_else(|| Some(path.clone()));
+                let mut names: Vec<_> = match &deed.job {
+                    Job::Put(_) if w.names.is_empty() => {
+                        ends.values().flatten().chain(&out.over).filter_map(own).collect()
+                    }
+                    Job::Put(_) => w.names.iter().filter_map(now).filter_map(|path| own(&path)).collect(),
+                    _ => out.landed(folder),
+                };
+                // Los que se vean. De las carpetas de dentro solo se ve lo que se busca.
+                let sought = Wanted::new(t.sought());
+                names.retain(|name| if sought.is_nothing() { !is_deep(name) } else { sought.fits(route::last(name)) });
+                if w.names.is_empty() { t.expect(names) } else { t.expect_led(names) }
             }
         }
-        self.trace(&deed.job, out, kit);
+        self.trace(id, &deed.job, out, kit);
         // Un botón de antes haría ahora otra cosa.
         let was = self.note.as_ref().and_then(|n| n.act.as_ref()).map(|a| a.1.clone());
         if let Some(a @ (Act::Undo | Act::Redo)) = was
@@ -158,12 +169,15 @@ impl Browse {
         {
             self.note = None;
         }
-        let is_whole = out.gone.is_empty() && out.odd.is_empty();
+        // Lo que se dice es de los que no se ha podido, y no de los que se podrían deshacer.
+        let fails = matches!(deed.job, Job::Unpack(_)) && !out.left.is_empty() && !out.stopped;
+        let is_whole = out.gone.is_empty() && out.odd.is_empty() && !fails;
         let is_seen = way.is_none() && is_whole && !out.stopped;
         let text = match (&deed.job, why) {
             (job, Some(no)) => job.new_name().map(|name| self.why_not(no, name)),
             // Ya se ve.
             (Job::Copy { to, .. } | Job::Move { to, .. }, _) if is_seen && self.is_here(to) => None,
+            (Job::Unpack(_) | Job::Pack(_), _) if is_seen && out.steps.iter().all(|s| self.is_seen_in(&s.1)) => None,
             _ => deed.told(way, out, self.here.spanish),
         };
         if let Some(text) = text {
@@ -206,7 +220,9 @@ mod tests {
     use crate::browse::Focus;
     use crate::browse::tests::{Desk, Thing, all, at, binned, made, renamed};
     use crate::browse_menu::{Act, Field, Menu};
+    use crate::browse_prefs::Prefs;
     use crate::folder::HIDDEN;
+    use crate::tab::{Luggage, Trouble};
 
     /// Lo que se ve y lo que se dice.
     fn now(d: &Desk) -> (String, String) {
@@ -263,7 +279,7 @@ mod tests {
         assert_eq!(now(&d), is("[a.txt*] b.txt", "Deshecho: cambiar el nombre de «a.txt» | Rehacer"));
         d.key("ctrl+y");
         assert_eq!(now(&d), is("b.txt [z.txt*]", "Hecho otra vez: cambiar el nombre de «a.txt» | Deshacer"));
-        assert_eq!(d.b.menu(&Menu::Folder).iter().filter(|i| i.text.contains("«a.txt»")).count(), 1);
+        assert_eq!(d.menu(&Menu::Folder).iter().filter(|i| i.text.contains("«a.txt»")).count(), 1);
     }
 
     #[test]
@@ -276,6 +292,193 @@ mod tests {
         d.key("ctrl+y");
         assert_eq!(d.says(), "[Nueva carpeta*] a");
         assert_eq!((d.b.focus, d.field(Field::Name)), (Focus::List, "-".into()), "ya tiene nombre");
+    }
+
+    /// Cómo se llama se dice en el asistente de Windows, y hasta que acaba no se sabe.
+    #[test]
+    fn un_acceso_directo() {
+        let mut d = Desk::new(r"C:\uno", "a.txt z.txt");
+        d.frozen = true;
+        d.keys("end");
+        d.act(Act::Link);
+        let link = || Ask::Do(0, Job::Link(r"C:\uno".into()));
+        assert_eq!((d.asks(), now(&d)), (vec![link()], is("a.txt [z.txt*]", "")));
+        d.finish();
+        assert_eq!((now(&d), d.b.focus), (is("a.txt [Acceso.lnk*] z.txt", ""), Focus::List), "ya tiene nombre");
+        d.frozen = false;
+        d.key("ctrl+z");
+        assert_eq!(now(&d), is("a.txt z.txt*", "Deshecho: crear «Acceso.lnk» | Rehacer"));
+        d.key("ctrl+y");
+        assert_eq!(now(&d), is("a.txt [Acceso.lnk*] z.txt", "Hecho otra vez: crear «Acceso.lnk» | Deshacer"));
+        // Si se cancela, todo sigue como estaba.
+        d.wait(10.0);
+        d.keys("end");
+        d.refuses = true;
+        d.act(Act::Link);
+        assert_eq!(now(&d), is("a.txt Acceso.lnk [z.txt*]", ""));
+        assert_eq!(d.b.deeds.name(false), Some("crear «Acceso.lnk»"));
+        // Y si entretanto se ha elegido otra cosa, se queda elegida.
+        d.frozen = true;
+        d.act(Act::Link);
+        d.keys("home");
+        d.finish();
+        assert_eq!(d.says(), "[a.txt*] Acceso (2).lnk Acceso.lnk z.txt");
+        // Con lo que se busca puede que no se viera.
+        d.frozen = false;
+        d.key("ctrl+f");
+        d.write("z");
+        assert_eq!(d.says(), "z.txt*");
+        d.act(Act::Link);
+        assert_eq!(d.says(), "a.txt Acceso (2).lnk [Acceso (3).lnk*] Acceso.lnk z.txt");
+    }
+
+    /// Lo que sale de un comprimido queda a su lado, y él sigue como estaba.
+    #[test]
+    fn extraer_y_deshacerlo() {
+        let mut d = Desk::new(r"C:\uno", "a.txt b.zip c.7z");
+        d.keys("home down");
+        d.act(Act::Unpack);
+        assert_eq!(d.asks(), [Ask::Do(0, Job::Unpack(all(&[r"C:\uno\b.zip"])))]);
+        // Aquí ya se ve, y no hace falta decirlo.
+        assert_eq!(now(&d), is("[b*] a.txt b.zip c.7z", ""));
+        d.key("ctrl+z");
+        assert_eq!(now(&d), is("a.txt* b.zip c.7z", "Deshecho: extraer «b.zip» | Rehacer"));
+        // Varios de una vez.
+        d.keys("end shift+up");
+        d.act(Act::Unpack);
+        assert_eq!(d.says(), "[b*] [c] a.txt b.zip c.7z");
+        assert_eq!(d.b.deeds.name(false), Some("extraer 2 elementos"));
+        // De alguno no ha salido nada: eso es lo que se dice, y con «Deshacer» al lado se entendería otra cosa.
+        d.wait(10.0);
+        d.keys("end shift+up");
+        d.broken.insert(r"C:\uno\b.zip".into(), Trouble::Missing);
+        d.act(Act::Unpack);
+        assert_eq!(now(&d), is("b c [c (2)*] a.txt b.zip c.7z", "No se ha podido sacar nada de «b.zip»"));
+        assert_eq!(d.b.deeds.name(false), Some("extraer «c.7z»"));
+        // Si se para antes de acabar, se puede deshacer lo que haya.
+        d.stops = true;
+        d.keys("end");
+        d.act(Act::Unpack);
+        assert_eq!(d.told(), "Se ha quedado a medias: extraer «c.7z» | Deshacer");
+        // Y si no llega a sacar nada, ya lo sabe quien lo ha parado.
+        d.wait(10.0);
+        d.keys("end");
+        (d.stops, d.refuses) = (true, true);
+        d.act(Act::Unpack);
+        assert_eq!(now(&d), is("b c c (2) c (3) a.txt b.zip [c.7z*]", ""));
+    }
+
+    /// Lo que no queda en la carpeta que se ve se dice dónde está.
+    #[test]
+    fn extraer_lo_que_esta_en_otra_carpeta() {
+        let files = [(r"C:\uno", "dos/ b.zip"), (r"C:\uno\dos", "b.zip")];
+        let mut d = Desk::with(Prefs::default(), &files, &[r"C:\uno"]);
+        d.key("ctrl+f");
+        d.write("b");
+        d.wait(0.5);
+        assert_eq!(d.says(), r"b.zip dos\b.zip");
+        d.keys("enter end");
+        d.act(Act::Unpack);
+        // Se sigue buscando.
+        assert_eq!(d.told(), "Se ha extraído «b.zip» en «dos» | Deshacer");
+        assert_eq!(d.b.tab().sought(), "b");
+        d.wait(0.5);
+        assert_eq!(d.says(), r"b.zip [dos\b.zip*] dos\b");
+        // Los dos: cada uno, a su lado.
+        d.keys("home shift+down");
+        d.act(Act::Unpack);
+        assert_eq!(d.told(), "Se han extraído 2 elementos, cada uno en su carpeta | Deshacer");
+        // Si es de la carpeta que se ve, se deja de buscar: así se ve.
+        d.wait(10.0);
+        d.keys("home down");
+        d.act(Act::Unpack);
+        assert_eq!(now(&d), is("b [b (2)*] dos b.zip", ""));
+        // Desde el inicio.
+        let mut d = Desk::home();
+        d.add(r"C:\uno", "b.zip");
+        d.recent = vec![r"C:\uno\b.zip".into()];
+        d.act(Act::Again);
+        d.key("end");
+        d.act(Act::Unpack);
+        assert_eq!(d.told(), "Se ha extraído «b.zip» en «uno» | Deshacer");
+    }
+
+    /// Un comprimido nuevo queda listo para escribirle otro nombre, como una carpeta nueva.
+    #[test]
+    fn comprimir_y_deshacerlo() {
+        let mut d = Desk::new(r"C:\uno", "dos/ a.txt b.txt");
+        d.keys("home shift+end");
+        d.act(Act::Pack);
+        // El nombre lo pone el que tiene el borde, que es en el que se abre el menú.
+        assert_eq!(d.asks(), [Ask::Do(0, Job::Pack(all(&[r"C:\uno\b.txt", r"C:\uno\dos", r"C:\uno\a.txt"])))]);
+        assert_eq!(now(&d), is("dos a.txt b.txt [b.zip*]", ""));
+        assert_eq!((d.b.focus, d.field(Field::Name)), (Focus::Field(Field::Name), "[b].zip".into()));
+        d.write("todo");
+        d.key("enter");
+        assert_eq!(now(&d), is("dos a.txt b.txt [todo.zip*]", ""));
+        d.keys("ctrl+z ctrl+z");
+        assert_eq!(now(&d), is("dos a.txt b.txt*", "Deshecho: comprimir 3 elementos | Rehacer"));
+        // De una carpeta, el suyo entero.
+        d.keys("home");
+        d.act(Act::Pack);
+        assert_eq!((d.says(), d.field(Field::Name)), ("dos a.txt b.txt [dos.zip*]".into(), "[dos].zip".into()));
+        d.key("esc");
+        // Con lo que se busca puede que no se viera.
+        d.key("ctrl+f");
+        d.write("a");
+        d.key("down");
+        assert_eq!(d.says(), "[a.txt*]");
+        d.act(Act::Pack);
+        assert_eq!(d.says(), "dos a.txt [a.zip*] b.txt dos.zip");
+        d.key("esc");
+        // Si se cancela, todo sigue como estaba.
+        d.key("home");
+        (d.stops, d.refuses) = (true, true);
+        d.act(Act::Pack);
+        assert_eq!(now(&d), is("[dos*] a.txt a.zip b.txt dos.zip", ""));
+        assert_eq!(d.b.focus, Focus::List);
+        // El borde puede estar en uno que ya no está elegido.
+        let mut d = Desk::new(r"C:\uno", "a b.zip c");
+        d.keys("home shift+end ctrl+space");
+        assert_eq!(d.says(), "[a] [b.zip] c*");
+        d.act(Act::Pack);
+        assert_eq!(d.asks(), [Ask::Do(0, Job::Pack(all(&[r"C:\uno\a", r"C:\uno\b.zip"])))]);
+        // Sin nada elegido no hay nada que comprimir ni que extraer.
+        let d = Desk::new(r"C:\uno", "a.zip");
+        assert!(![Act::Pack, Act::Unpack].iter().any(|a| d.b.can(a)));
+    }
+
+    /// Uno grande tarda, y mientras se hace otra cosa.
+    #[test]
+    fn comprimir_y_no_esperar() {
+        let start = || {
+            let mut d =
+                Desk::with(Prefs::default(), &[(r"C:\uno", "dos/ a.txt b.txt"), (r"C:\uno\dos", "")], &[r"C:\uno"]);
+            d.frozen = true;
+            d.key("end");
+            d.act(Act::Pack);
+            d
+        };
+        let state = |d: &Desk| (d.says(), d.told(), d.b.focus);
+        // Se ha elegido otro.
+        let mut d = start();
+        d.keys("home");
+        d.finish();
+        assert_eq!(state(&d), ("[dos*] a.txt b.txt b.zip".into(), "".into(), Focus::List));
+        // Se ha ido a otra carpeta, o a otra pestaña.
+        for (keys, list) in [("alt+up", "uno"), ("ctrl+t", "Inicio")] {
+            let mut d = start();
+            d.keys(keys);
+            d.finish();
+            let (says, told, focus) = state(&d);
+            assert!(!says.contains("b.zip"), "{list}: {says}");
+            assert_eq!((told, focus), ("Se ha creado «b.zip» en «uno» | Deshacer".into(), Focus::List));
+        }
+        // Se está escribiendo en otra parte: no se le quita el teclado.
+        let mut d = start();
+        d.keys("ctrl+l");
+        d.finish();
+        assert_eq!(state(&d), ("dos a.txt b.txt [b.zip*]".into(), "".into(), Focus::Field(Field::Address)));
     }
 
     #[test]
@@ -507,7 +710,7 @@ mod tests {
         assert_eq!((labels(&d), d.says().as_str()), (all(&["0", "z", "b"]), "0 [a*] b"));
         d.finish();
         assert_eq!((labels(&d), d.says().as_str()), (all(&["0", "b", "z"]), "0 b [z*]"));
-        assert!(d.b.renamed.is_empty() && d.b.works.is_empty());
+        assert!(d.b.tab().renamed.is_empty() && d.b.works.is_empty());
         // Si lo ha hecho y aún no lo ha dicho, el que sale ahora con el nombre de antes es otro.
         call(&mut d, "home", "y");
         d.take(r"C:\uno\0");
@@ -603,6 +806,37 @@ mod tests {
         assert_eq!(d.field(Field::Name), "-", "se espera a la última");
         d.finish();
         assert_eq!(d.field(Field::Name), "[Nueva carpeta (2)]");
+    }
+
+    /// Llega mientras se elige con el ratón, y antes de soltarlo se pide otra cosa.
+    #[test]
+    fn el_nombre_de_lo_nuevo_no_se_mete_en_medio() {
+        let tree = [(r"C:\uno", "a"), (r"C:\dos", "b")];
+        let start = || {
+            let mut d = Desk::with(Prefs::default(), &tree, &[r"C:\uno"]);
+            d.frozen = true;
+            d.key("ctrl+shift+n");
+            let r = d.find(&Act::Item(0)).unwrap();
+            d.down((r.x + 200.0, r.bottom() + 100.0), false, true);
+            d.finish();
+            assert_eq!((d.says().as_str(), d.b.naming.is_some()), ("a", false));
+            d
+        };
+        let sees = |d: &Desk| (d.b.naming.is_some(), d.b.focus, d.names());
+        let mut d = start();
+        d.up();
+        assert_eq!(sees(&d), (true, Focus::Field(Field::Name), "[uno]".into()));
+        for (act, field) in [(Act::Address, Field::Address), (Act::Seek, Field::Seek)] {
+            let mut d = start();
+            d.act(act);
+            assert_eq!(sees(&d), (false, Focus::Field(field), "[uno]".into()));
+        }
+        let mut d = start();
+        d.b.open(at(r"C:\dos"), vec![], &d.kit());
+        assert_eq!(sees(&d), (false, Focus::List, "uno [dos]".into()));
+        let mut d = start();
+        d.b.adopt(Luggage::default(), (0.0, 20.0), &d.kit());
+        assert_eq!(sees(&d), (false, Focus::List, "[Inicio] uno".into()));
     }
 
     /// Ya había una que no se había visto, y Windows le pone otro nombre.

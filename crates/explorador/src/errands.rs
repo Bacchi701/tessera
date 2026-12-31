@@ -4,7 +4,7 @@ use crate::doer::{self, Doing};
 use crate::shell::{self, Order, Said, Task};
 use crate::{links, quick};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use tessera_app::frame::Waker;
@@ -136,8 +136,13 @@ impl Errands {
                     say(Done::Failed(es, en, String::new()));
                 }
             }
-            (Said::Failed, _) => {
-                let (es, en) = ("Windows no ha podido abrirlo", "Windows could not open it");
+            (Said::Failed, task) => {
+                let (es, en) = match task {
+                    Task::Empty => ("No se ha podido vaciar la Papelera", "The Recycle Bin could not be emptied"),
+                    Task::Eject(_) => ("No se ha podido expulsar", "It could not be ejected"),
+                    _ => ("Windows no ha podido abrirlo", "Windows could not open it"),
+                };
+                revive(win::hwnd(order.from));
                 say(Done::Failed(es, en, String::new()));
             }
             _ => {}
@@ -183,11 +188,7 @@ fn carry(id: u64, mut order: doer::Order, cloud: Option<&str>, begun: Sender<()>
         Ok(next) => say(Done::Did(id, out.then(next), None)),
         Err(e) => {
             log::line(&format!("explorador: no se sabe cómo ha acabado un encargo: {e}"));
-            // Si se ha caído preguntando algo, la ventana se ha quedado apagada y detrás de otras.
-            let owner = win::hwnd(order.owner);
-            if unsafe { EnableWindow(owner, true) }.as_bool() {
-                win::to_front(owner);
-            }
+            revive(win::hwnd(order.owner));
             let (es, en) = ("Windows no ha acabado lo que se le ha pedido", "Windows did not finish what it was asked");
             say(Done::Did(id, out.then(nothing), None));
             say(Done::Failed(es, en, String::new()));
@@ -195,10 +196,18 @@ fn carry(id: u64, mut order: doer::Order, cloud: Option<&str>, begun: Sender<()>
     }
 }
 
+/// Si lo que preguntaba algo delante de una ventana se ha caído, la ha dejado apagada y detrás de otras.
+fn revive(owner: HWND) {
+    if unsafe { EnableWindow(owner, true) }.as_bool() {
+        win::to_front(owner);
+    }
+}
+
 /// Empieza un programa que no tiene que contestar nada.
-pub fn spawn(mut c: Command) -> std::io::Result<()> {
-    yields(c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?.id());
-    Ok(())
+pub fn spawn(mut c: Command) -> std::io::Result<Child> {
+    let child = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    yields(child.id());
+    Ok(child)
 }
 
 /// Quien ha recibido el clic es este, y así lo que se abre puede ponerse delante.
@@ -241,7 +250,7 @@ fn start(exe: &Path, args: &str, folder: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::place;
-    use tessera_core::deeds::Job;
+    use tessera_core::deeds::{Job, Seed};
 
     fn order(job: Job) -> doer::Order {
         doer::Order { job, gift: None, owner: 0, spanish: true }
@@ -278,7 +287,7 @@ mod tests {
         for (job, out, why) in [
             (rename("b"), left(&["a"]), No::There),
             (rename("b?"), left(&["a"]), No::Name),
-            (Job::Make { path: p.at("a"), is_folder: true }, left(&[]), No::There),
+            (Job::Make { path: p.at("a"), seed: Seed::Folder }, left(&[]), No::There),
         ] {
             e.carry(1, order(job), None);
             assert_eq!(wait(&e), Done::Did(1, out, Some(why)));

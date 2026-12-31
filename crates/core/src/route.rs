@@ -307,6 +307,40 @@ pub fn wrong(name: &str) -> Option<Wrong> {
     }
 }
 
+/// De los comprimidos que Windows sabe abrir, los que llevan varias cosas y los que solo son otra cosa más pequeña.
+const PACKS: [&str; 8] = ["zip", "7z", "rar", "tar", "tgz", "tbz2", "txz", "tzst"];
+const SMALL: [&str; 4] = ["gz", "bz2", "xz", "zst"];
+
+pub fn is_packed(name: &str) -> bool {
+    let ext = ext(name);
+    PACKS.iter().chain(&SMALL).any(|e| *e == ext)
+}
+
+/// Cómo se llama la carpeta para lo que lleva un comprimido.
+pub fn unpacked(name: &str) -> &str {
+    let mut own = &name[..stem(name)];
+    if SMALL.contains(&&ext(name)[..]) && ext(own) == "tar" {
+        own = &own[..stem(own)];
+    }
+    // Un nombre que solo son puntos no le vale a nadie.
+    Some(bare(own)).filter(|own| !own.is_empty()).unwrap_or(name)
+}
+
+/// Cómo se llama un comprimido que lleva eso.
+pub fn packed(name: &str, folder: bool) -> String {
+    let own = if folder { name.len() } else { stem(name) };
+    format!("{}.zip", &name[..own])
+}
+
+/// Así puede haber llamado Windows a un comprimido que lleva eso: con su nombre, entero o hasta el último punto, y un
+/// número detrás si ya había otro.
+pub fn is_pack_of(zip: &str, name: &str) -> bool {
+    let Some(own) = zip.strip_suffix(".zip") else { return false };
+    let number = own.strip_suffix(')').and_then(|t| t.rsplit_once(" (")).filter(|(_, n)| n.parse::<u32>().is_ok());
+    let cut = name.rsplit_once('.').map_or(name, |(own, _)| own);
+    [own, number.map_or(own, |(own, _)| own)].iter().any(|own| *own == name || *own == cut)
+}
+
 /// Ese nombre u otro parecido que no esté cogido: «Nueva carpeta (2)».
 pub fn free(name: &str, folder: bool, is_taken: impl Fn(&str) -> bool) -> String {
     let (own, ext) = name.split_at(if folder { name.len() } else { stem(name) });
@@ -611,5 +645,59 @@ mod tests {
         assert_eq!(free("texto.txt", false, taken(&["texto.txt"])), "texto (2).txt");
         assert_eq!(free("LEEME", false, taken(&["LEEME"])), "LEEME (2)");
         assert_eq!(free(".env", false, taken(&[".env"])), ".env (2)");
+    }
+
+    /// Lo que sale de un comprimido se llama como él, y un comprimido nuevo, como lo primero que lleva.
+    #[test]
+    fn los_comprimidos() {
+        for (name, own) in [
+            ("fotos.zip", "fotos"),
+            ("Fotos.ZIP", "Fotos"),
+            ("v1.2.7z", "v1.2"),
+            ("a b.rar", "a b"),
+            ("cosas.tar", "cosas"),
+            ("cosas.tgz", "cosas"),
+            ("cosas.tbz2", "cosas"),
+            ("cosas.txz", "cosas"),
+            ("cosas.tzst", "cosas"),
+            // De dos en dos.
+            ("cosas.tar.gz", "cosas"),
+            ("v2.0.TAR.bz2", "v2.0"),
+            ("cosas.tar.xz", "cosas"),
+            ("cosas.tar.zst", "cosas"),
+            ("nota.txt.gz", "nota.txt"),
+            ("cosas.tar.zip", "cosas.tar"),
+            // Windows no dejaría que una carpeta acabara así.
+            ("puntos...zip", "puntos"),
+            ("espacio .tar.gz", "espacio"),
+            // Si no queda nada, como él.
+            (".zip", ".zip"),
+            (".tar.gz", ".tar"),
+            ("....zip", "....zip"),
+        ] {
+            assert_eq!((is_packed(name), unpacked(name)), (true, own), "{name}");
+        }
+        for name in ["zip", "a.txt", "a.zip.txt", "a. zip", "a.iso", "a.jar", "a.docx", "", "a.gz "] {
+            assert!(!is_packed(name), "{name}");
+        }
+        for (name, folder, own) in [
+            ("nota.txt", false, "nota.zip"),
+            ("fotos", true, "fotos.zip"),
+            ("v1.2", true, "v1.2.zip"),
+            ("LEEME", false, "LEEME.zip"),
+            (".gitignore", false, ".gitignore.zip"),
+            (".git", true, ".git.zip"),
+            ("a.tar", false, "a.zip"),
+        ] {
+            assert_eq!(packed(name, folder), own);
+            assert!(is_pack_of(own, name) && is_pack_of(&free(own, false, |n| n == own), name), "{own}");
+        }
+        // Los que hace Windows, que no los llama siempre igual.
+        for (own, name) in [("v1.zip", "v1.2"), (".zip", ".git"), ("a (2).zip", "a (2).txt"), ("a (3).zip", "a.zip")] {
+            assert!(is_pack_of(own, name), "{own}");
+        }
+        for own in ["b.zip", "a", "a.7z", "ab.zip", "a (b).zip", "a (2)b.zip", ".zip", " (2).zip", "a.txt"] {
+            assert!(!is_pack_of(own, "a.txt"), "{own}");
+        }
     }
 }

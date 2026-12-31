@@ -1,5 +1,5 @@
-//! Lo que se elige una vez en el explorador y se recuerda: cómo se ve cada carpeta, las columnas, el panel
-//! de al lado y las carpetas ancladas.
+//! Lo que se elige una vez en el explorador y se recuerda: cómo se ve cada carpeta, las columnas, los paneles y las
+//! carpetas ancladas.
 
 use crate::folder::{By, Order, Show};
 use crate::route;
@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 pub const SIZES: [u16; 6] = [48, 64, 96, 128, 192, 256];
 /// Las columnas que puede haber además del nombre, en su orden.
 pub const COLUMNS: [By; 4] = [By::Changed, By::Kind, By::Size, By::Made];
-/// Lo que puede medir una de ellas, y el panel de al lado.
+/// Lo que puede medir una de ellas, el panel de al lado y el de detalles.
 pub const WIDE: (f32, f32) = (60.0, 800.0);
 const SIDE: (f32, f32) = (140.0, 480.0);
+pub(crate) const FACTS: (f32, f32) = (200.0, 480.0);
 /// Las carpetas de las que se recuerda cómo se ven.
 const OWN: usize = 300;
 
@@ -104,9 +105,11 @@ pub struct Prefs {
     /// Cómo se ven todas las demás, si se ha pedido que sean iguales.
     form: Option<Form>,
     pub columns: Columns,
-    /// El panel de al lado.
+    /// El panel de al lado, y el de detalles.
     pub side: bool,
     pub side_wide: f32,
+    pub facts: bool,
+    pub facts_wide: f32,
     /// Las ancladas. Mientras no se toquen, las que haya en el explorador de Windows.
     pins: Option<Vec<String>>,
     /// Lo que se enseña, y si en el inicio salen los archivos recientes. Mientras no se toque, como esté puesto en
@@ -124,6 +127,8 @@ impl Default for Prefs {
             columns: Columns::default(),
             side: true,
             side_wide: 200.0,
+            facts: false,
+            facts_wide: 260.0,
             pins: None,
             hidden: None,
             exts: None,
@@ -141,7 +146,8 @@ impl Prefs {
     /// Con todo en su sitio: el archivo del que sale lo puede cambiar cualquiera.
     pub fn tidy(mut self) -> Self {
         COLUMNS.iter().for_each(|by| self.columns.change(*by, |_| {}));
-        self.wide(self.side_wide);
+        self.side_to(self.side_wide);
+        self.facts_to(self.facts_wide);
         for own in std::mem::take(&mut self.forms) {
             self.remember(own.path, tidy(own.form));
         }
@@ -153,8 +159,12 @@ impl Prefs {
         self
     }
 
-    pub fn wide(&mut self, wide: f32) {
+    pub fn side_to(&mut self, wide: f32) {
         self.side_wide = within(wide, SIDE, Self::default().side_wide);
+    }
+
+    pub fn facts_to(&mut self, wide: f32) {
+        self.facts_wide = within(wide, FACTS, Self::default().facts_wide);
     }
 
     // ---------------------------------------------------------------- cómo se ve una carpeta
@@ -265,7 +275,8 @@ impl Prefs {
     }
 }
 
-fn tidy(form: Form) -> Form {
+/// Una forma de las que hay.
+pub(crate) fn tidy(form: Form) -> Form {
     let view = match form.view {
         View::Rows => View::Rows,
         View::Icons(side) => View::Icons(SIZES.into_iter().min_by_key(|s| s.abs_diff(side)).unwrap_or(side)),
@@ -441,6 +452,7 @@ pub(crate) mod tests {
             forms: vec![own(r"C:\a", odd), own(r"C:\b", ICONS), own(r"C:\A", Form::default())],
             form: Some(Form { view: View::Icons(1000), ..ICONS }),
             side_wide: 1e30,
+            facts_wide: -3.0,
             pins: Some(["C:\\a", "", "c:\\A", "C:\\b"].map(String::from).to_vec()),
             ..Prefs::default()
         };
@@ -449,9 +461,11 @@ pub(crate) mod tests {
         let p = p.tidy();
         assert_eq!(p.forms, [own(r"C:\b", ICONS), own(r"C:\A", Form::default())]);
         assert_eq!(p.form, Some(Form { view: View::Icons(256), ..ICONS }));
-        assert_eq!((p.side_wide, p.columns.size.wide, p.columns.made.wide), (SIDE.1, 90.0, WIDE.0));
+        assert_eq!((p.side_wide, p.facts_wide), (SIDE.1, FACTS.0));
+        assert_eq!((p.columns.size.wide, p.columns.made.wide), (90.0, WIDE.0));
         assert_eq!(p.pins(&[]), [r"C:\a", r"C:\b"]);
-        assert_eq!(Prefs { side_wide: f32::NAN, ..Prefs::default() }.tidy(), Prefs::default());
+        let odd_wide = Prefs { side_wide: f32::NAN, facts_wide: f32::NAN, ..Prefs::default() };
+        assert_eq!(odd_wide.tidy(), Prefs::default());
         let one = Prefs { forms: vec![own(r"C:\a", odd)], ..Prefs::default() }.tidy();
         assert_eq!(one.forms, [own(r"C:\a", Form { view: View::Icons(48), ..ICONS })]);
         assert_eq!(Prefs::default().tidy(), Prefs::default());

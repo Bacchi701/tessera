@@ -5,7 +5,11 @@
 #[cfg(windows)]
 mod act;
 #[cfg(windows)]
+mod engines;
+#[cfg(windows)]
 mod history;
+#[cfg(windows)]
+mod more;
 #[cfg(windows)]
 mod owners;
 #[cfg(windows)]

@@ -17,7 +17,7 @@ const SLANT: (f32, f32) = (0.42, 0.9);
 /// Hasta dónde llega un punto desde su centro.
 const CORNER: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
-/// Imagen cuadrada.
+/// Una imagen: lo que mide a lo ancho y sus puntos, por filas. Casi todas son cuadradas.
 pub struct Pixels {
     pub side: u32,
     pub data: Vec<u8>,
@@ -32,26 +32,70 @@ impl Pixels {
         }
         let big = w.max(h).max(side);
         let [tw, th] = [w, h].map(|long| (long * side / big).max(1));
-        // Los de la imagen que tapa uno, y cuánto de cada uno.
-        let under = |n: u32, long: u32, to: u32| {
-            let (from, end) = (n * long, (n + 1) * long);
-            (from / to..end.div_ceil(to)).map(move |s| (s, end.min((s + 1) * to) - from.max(s * to)))
-        };
         let mut data = vec![0; (side * side * 4) as usize];
-        for y in 0..th {
-            for x in 0..tw {
-                let mut sum = [w * h / 2; 4];
-                for (sy, high) in under(y, h, th) {
-                    for (sx, wide) in under(x, w, tw) {
-                        let dot = &from[((sy * w + sx) * 4) as usize..][..4];
-                        sum.iter_mut().zip(dot).for_each(|(sum, v)| *sum += u32::from(*v) * wide * high);
-                    }
-                }
-                let at = (y + (side - th) / 2) * side + x + (side - tw) / 2;
-                data[(at * 4) as usize..][..4].copy_from_slice(&sum.map(|v| (v / (w * h)) as u8));
-            }
-        }
+        shrink(from, (w, h), (tw, th), |x, y, dot| {
+            let at = (y + (side - th) / 2) * side + x + (side - tw) / 2;
+            data[(at * 4) as usize..][..4].copy_from_slice(&dot);
+        });
         Self { side, data }
+    }
+
+    /// Una imagen de cualquier forma, encogida hasta que quepa en un hueco. Si ya cabe, tal cual.
+    pub fn fitted(from: Vec<u8>, (w, h): (u32, u32), (wide, high): (u32, u32)) -> Self {
+        if w <= wide && h <= high {
+            return Self { side: w, data: from };
+        }
+        let part = |long: u32, to: u32, of: u32| ((long * to + of / 2) / of).max(1);
+        let (tw, th) = if w * high >= h * wide { (wide, part(h, wide, w)) } else { (part(w, high, h), high) };
+        let mut data = Vec::with_capacity((tw * th * 4) as usize);
+        shrink(&from, (w, h), (tw, th), |_, _, dot| data.extend(dot));
+        Self { side: tw, data }
+    }
+
+    /// Lo que mide a lo alto.
+    pub fn high(&self) -> u32 {
+        (self.data.len() / 4) as u32 / self.side.max(1)
+    }
+
+    /// Un dibujo todo blanco o todo negro está hecho para un fondo del otro color. En gris se ve en los dos.
+    pub fn on_any(mut self) -> Self {
+        const NEAR: u8 = 40;
+        let dots = self.data.as_chunks_mut::<4>().0;
+        let is_all = |white: bool| {
+            let is_near = |[b, g, r, a]: &[u8; 4]| [b, g, r].iter().all(|v| v.abs_diff(a * u8::from(white)) <= NEAR);
+            dots.iter().all(is_near)
+        };
+        if is_all(true) || is_all(false) {
+            dots.iter_mut().for_each(|d| *d = [d[3].div_ceil(2), d[3].div_ceil(2), d[3].div_ceil(2), d[3]]);
+        }
+        self
+    }
+}
+
+/// Da los puntos de una imagen con otras medidas, que no pasan de las suyas. Cada uno es la media de lo que tapa.
+fn shrink(from: &[u8], (w, h): (u32, u32), (tw, th): (u32, u32), mut put: impl FnMut(u32, u32, [u8; 4])) {
+    /// Los de la imagen que tapa uno, y qué parte de él es cada uno.
+    fn under(n: u32, long: u32, to: u32) -> impl Iterator<Item = (usize, f32)> {
+        let (from, end) = (n * long, (n + 1) * long);
+        let part = move |s| (end.min((s + 1) * to) - from.max(s * to)) as f32 / long as f32;
+        (from / to..end.div_ceil(to)).map(move |s| (s as usize, part(s)))
+    }
+    let add = |to: &mut [f32; 4], v: [f32; 4], part: f32| to.iter_mut().zip(v).for_each(|(to, v)| *to += v * part);
+    let columns: Vec<_> = (0..tw).flat_map(|x| under(x, w, tw).map(move |(sx, part)| (x as usize, sx, part))).collect();
+    let (dots, none) = (from.as_chunks::<4>().0, vec![[0.0; 4]; tw as usize]);
+    // Cada fila se encoge primero a lo ancho.
+    let (mut at, mut row) = (usize::MAX, none.clone());
+    for y in 0..th {
+        let mut sums = none.clone();
+        for (sy, part) in under(y, h, th) {
+            if sy != at {
+                (at, row) = (sy, none.clone());
+                let own = &dots[sy * w as usize..][..w as usize];
+                columns.iter().for_each(|(x, sx, part)| add(&mut row[*x], own[*sx].map(f32::from), *part));
+            }
+            sums.iter_mut().zip(&row).for_each(|(sum, v)| add(sum, *v, part));
+        }
+        (0..).zip(sums).for_each(|(x, sum)| put(x, y, sum.map(|v| (v + 0.5) as u8)));
     }
 }
 
@@ -323,15 +367,15 @@ impl Brush<'_, '_> {
     fn image(&mut self, rect: &RectF, p: &Pixels, alpha: f32) {
         let s = self.shape(rect, 0.0);
         let Some(all) = s.span().overlap(&self.clip) else { return };
-        let (dots, side) = (p.data.as_chunks::<4>().0, p.side as usize);
-        if side == 0 || dots.len() < side * side {
+        let (dots, side, high) = (p.data.as_chunks::<4>().0, p.side as usize, p.high() as usize);
+        if high == 0 {
             return;
         }
         let alpha = part(alpha);
-        let exact = s.x0.fract() == 0.0 && s.y0.fract() == 0.0;
-        if exact && s.x1 - s.x0 == side as f32 && s.y1 - s.y0 == side as f32 {
+        if let Some((left, top)) = s.sits(side, high) {
+            let all = Rect::new(left, top, side as i32, high as i32).overlap(&self.clip).unwrap_or_default();
             for y in all.y..all.bottom() {
-                let start = (y - s.y0 as i32) as usize * side + (all.x - s.x0 as i32) as usize;
+                let start = (y - top) as usize * side + (all.x - left) as usize;
                 for (to, dot) in self.on.row(y, all.x, all.right()).iter_mut().zip(&dots[start..]) {
                     put(to, *dot, alpha);
                 }
@@ -339,22 +383,37 @@ impl Brush<'_, '_> {
             return;
         }
         // Entre qué dos puntos de la imagen cae el centro de cada uno, y a cuánto del primero.
-        let between = |at: i32, from: f32, to: f32| {
-            let v = (at as f32 + 0.5 - from) / (to - from) * side as f32 - 0.5;
-            let v = v.clamp(0.0, side as f32 - 1.0);
-            (v as usize, (v as usize + 1).min(side - 1), v.fract())
+        let between = |at: i32, from: f32, to: f32, many: usize| {
+            let v = (at as f32 + 0.5 - from) / (to - from) * many as f32 - 0.5;
+            let v = v.clamp(0.0, many as f32 - 1.0);
+            (v as usize, (v as usize + 1).min(many - 1), v.fract())
         };
+        // Cada fila de la imagen se mezcla a lo ancho una sola vez, y valen para varias de la ventana.
+        let columns: Vec<_> = (all.x..all.right()).map(|x| between(x, s.x0, s.x1, side)).collect();
+        let mix = |row: usize, to: &mut Vec<[f32; 4]>| {
+            let own = &dots[row * side..][..side];
+            to.clear();
+            to.extend(columns.iter().map(|(left, right, u)| -> [f32; 4] {
+                let (a, b) = (own[*left], own[*right]);
+                std::array::from_fn(|i| a[i] as f32 + (b[i] as f32 - a[i] as f32) * u)
+            }));
+        };
+        let mut rows = [(usize::MAX, vec![]), (usize::MAX, vec![])];
         for y in all.y..all.bottom() {
-            let (up, down, v) = between(y, s.y0, s.y1);
+            let (up, down, v) = between(y, s.y0, s.y1, high);
+            if rows[0].0 != up {
+                rows.swap(0, 1);
+            }
+            for (own, row) in rows.iter_mut().zip([up, down]) {
+                if own.0 != row {
+                    own.0 = row;
+                    mix(row, &mut own.1);
+                }
+            }
+            let [above, below] = &rows;
             let row = self.on.row(y, all.x, all.right());
-            for (x, to) in (all.x..).zip(row) {
-                let (left, right, u) = between(x, s.x0, s.x1);
-                let mix = |a: Dot, b: Dot, t: f32| -> [f32; 4] {
-                    std::array::from_fn(|i| a[i] as f32 + (b[i] as f32 - a[i] as f32) * t)
-                };
-                let above = mix(dots[up * side + left], dots[up * side + right], u);
-                let below = mix(dots[down * side + left], dots[down * side + right], u);
-                let dot = std::array::from_fn(|i| (above[i] + (below[i] - above[i]) * v + 0.5) as u8);
+            for ((x, to), (a, b)) in (all.x..).zip(row).zip(above.1.iter().zip(&below.1)) {
+                let dot = std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * v + 0.5) as u8);
                 put(to, dot, times(alpha, part(s.cover(x, y))));
             }
         }
@@ -476,6 +535,14 @@ impl Shape {
     fn new(x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> Self {
         let r = r.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
         Self { x0, y0, x1, y1, r, disc: Disc::new(r) }
+    }
+
+    /// Su esquina, si cae en píxeles enteros y mide justo eso. Al pasar de puntos a píxeles siempre falta un poco.
+    fn sits(&self, wide: usize, high: usize) -> Option<(i32, i32)> {
+        let is = |a: f32, b: f32| (a - b).abs() < 0.01;
+        let (x, y) = (self.x0.round(), self.y0.round());
+        let is_first = is(self.x0, x) && is(self.y0, y);
+        (is_first && is(self.x1, x + wide as f32) && is(self.y1, y + high as f32)).then_some((x as i32, y as i32))
     }
 
     /// Los puntos que toca, aunque sea en parte.
@@ -733,14 +800,19 @@ pub(crate) mod tests {
     const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 };
     const HALF: Color = Color { r: 200, g: 100, b: 50, a: 128 };
 
-    /// Letras de mentira: cada una es una caja de 6 x 8, y la primera imagen, un tablero.
+    /// Letras de mentira: cada una es una caja de 6 x 8. La primera imagen es un tablero, y la tercera mide 4 x 2 y va de
+    /// menos a más.
     pub struct Toys;
 
     impl Source for Toys {
         fn image(&self, id: u64) -> Option<Rc<Pixels>> {
             let dot = |x: u32, y: u32| if (x + y).is_multiple_of(2) { [10, 20, 30, 255] } else { [100, 50, 0, 100] };
-            let data = (0..16).flat_map(|i| dot(i % 4, i / 4)).collect();
-            (id == 1).then(|| Rc::new(Pixels { side: 4, data }))
+            let data = match id {
+                1 => (0..16).flat_map(|i| dot(i % 4, i / 4)).collect(),
+                3 => (0..8).flat_map(|i| [i * 10, 0, 0, 255]).collect(),
+                _ => return None,
+            };
+            Some(Rc::new(Pixels { side: 4, data }))
         }
         fn letters(&self, t: &Written, put: &mut dyn FnMut(&Stain, i32, i32)) {
             let (x, y) = ((t.rect.x * t.scale) as i32, (t.rect.y * t.scale - t.by) as i32);
@@ -1034,6 +1106,43 @@ pub(crate) mod tests {
         }
     }
 
+    /// Copiarla cuesta mucho menos que mezclar sus puntos, y en las grandes se nota.
+    #[test]
+    fn una_grande_casi_en_su_sitio_no_se_mezcla() {
+        let mut d = crate::text::tests::Dice::new(3);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.25, 3.0] {
+            for _ in 0..500 {
+                let [x, y] = [0; 2].map(|_| d.below(900) as i32);
+                let [w, h] = [0; 2].map(|_| 200 + d.below(1800));
+                let put = |far: f32| {
+                    let r = RectF::new((x as f32 + far) / scale, y as f32 / scale, w as f32 / scale, h as f32 / scale);
+                    let shape = Shape::new(r.x * scale, r.y * scale, r.right() * scale, r.bottom() * scale, 0.0);
+                    (shape.sits(w, h), shape.sits(w + 1, h), shape.sits(w, h - 1))
+                };
+                assert_eq!(put(0.0), (Some((x, y)), None, None), "{w}×{h} a {scale}");
+                assert_eq!(put(0.1).0, None, "{w}×{h} a {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn una_imagen_que_no_es_cuadrada() {
+        let draw = |w, h| {
+            let got = one(Op::Image { rect: RectF::new(1.0, 1.0, w, h), image: 3, alpha: 1.0 }, (10, 6));
+            // El azul de cada fila, donde haya algo.
+            let row = |row: &[Dot]| row.iter().filter(|d| d[3] > 0).map(|d| d[0]).collect::<Vec<_>>();
+            got.chunks(10).map(row).filter(|row| !row.is_empty()).collect::<Vec<_>>()
+        };
+        let (up, down) = (vec![0, 10, 20, 30], vec![40, 50, 60, 70]);
+        assert_eq!(draw(4.0, 2.0), [up.clone(), down.clone()]);
+        // Estirada, los de las orillas siguen siendo los suyos.
+        let tall = draw(4.0, 4.0);
+        assert_eq!((tall.len(), &tall[0], &tall[3]), (4, &up, &down));
+        let wide = draw(8.0, 2.0);
+        assert_eq!((wide.len(), wide[0].len(), wide[0][0], wide[1][7]), (2, 8, 0, 70));
+        assert!(wide.iter().all(|row| row.is_sorted()), "{wide:?}");
+    }
+
     #[test]
     fn lo_que_no_cabe_se_encoge_sin_perder_nada() {
         // Tres en dos: cada uno es uno entero y medio del de en medio.
@@ -1064,7 +1173,7 @@ pub(crate) mod tests {
             let from: Vec<u8> = (0..w * h * 4).map(|_| d.below(256) as u8).collect();
             let big = w.max(h).max(side);
             let [tw, th] = [w, h].map(|long| (long * side / big).max(1));
-            let mut want = vec![0; (side * side * 4) as usize];
+            let mut want = vec![0.0; (side * side * 4) as usize];
             for i in 0..tw * th * 4 {
                 let (x, y, c) = (i / 4 % tw, i / 4 / tw, i % 4);
                 let part = |n: u32| {
@@ -1072,10 +1181,56 @@ pub(crate) mod tests {
                     u32::from(from[((sy * w + sx) * 4 + c) as usize])
                 };
                 let mean = f64::from((0..w * h).map(part).sum::<u32>()) / f64::from(w * h);
-                want[((((side - th) / 2 + y) * side + (side - tw) / 2 + x) * 4 + c) as usize] = mean.round() as u8;
+                want[((((side - th) / 2 + y) * side + (side - tw) / 2 + x) * 4 + c) as usize] = mean;
             }
-            assert_eq!(Pixels::framed(&from, (w, h), side).data, want, "{w}×{h} en {side}");
+            let got = Pixels::framed(&from, (w, h), side).data;
+            let is_near = |(got, want): (&u8, &f64)| (f64::from(*got) - want).abs() <= 0.501;
+            assert!(got.len() == want.len() && got.iter().zip(&want).all(is_near), "{w}×{h} en {side}");
         }
+    }
+
+    /// Para verla entera en un hueco: con su forma, y sin agrandarla.
+    #[test]
+    fn encogida_hasta_que_cabe() {
+        let mut d = crate::text::tests::Dice::new(8);
+        for _ in 0..300 {
+            let [w, h, wide, high] = [40, 40, 30, 30].map(|most| 1 + d.below(most) as u32);
+            let from: Vec<u8> = (0..w * h * 4).map(|_| d.below(256) as u8).collect();
+            let got = Pixels::fitted(from.clone(), (w, h), (wide, high));
+            let (tw, th) = (got.side, got.high());
+            assert_eq!(got.data.len() as u32, tw * th * 4);
+            if w <= wide && h <= high {
+                assert!((tw, th) == (w, h) && got.data == from);
+                continue;
+            }
+            // Llega justo a una de las dos orillas, y en la otra se redondea.
+            assert!(tw <= wide && th <= high && (tw == wide || th == high), "{w}×{h} en {wide}×{high}: {tw}×{th}");
+            let gap = (h * tw).abs_diff(th * w) * 2;
+            let is_like = tw == wide && gap <= w || th == high && gap <= h;
+            assert!(is_like || tw == 1 || th == 1, "{w}×{h} en {wide}×{high}: {tw}×{th}");
+            // Los mismos puntos que en un cuadro, si sale igual de grande.
+            if tw == th && w == h {
+                assert_eq!(got.data, Pixels::framed(&from, (w, h), tw).data);
+            }
+            let mean = |all: &[u8]| all.iter().map(|v| f64::from(*v)).sum::<f64>() / all.len() as f64;
+            assert!((mean(&got.data) - mean(&from)).abs() < 1.0, "{w}×{h} en {wide}×{high}");
+        }
+    }
+
+    #[test]
+    fn lo_blanco_o_negro_se_ve_en_cualquier_fondo() {
+        let seen = |dots: &[[u8; 4]]| Pixels { side: 2, data: dots.concat() }.on_any().data;
+        let grey = [[128, 128, 128, 255], [64, 64, 64, 128], [0; 4], [128, 128, 128, 255]].concat();
+        // Cada uno con su borde suave, y casi blanco o casi negro.
+        assert_eq!(seen(&[[255; 4], [128; 4], [0; 4], [240, 240, 235, 255]]), grey);
+        assert_eq!(seen(&[[0, 0, 0, 255], [0, 0, 0, 128], [0; 4], [32, 28, 28, 255]]), grey);
+        // Lo que lleva algún color, o los dos, ya se ve.
+        for other in [[200, 90, 0, 255], [0, 0, 0, 255], [60, 60, 60, 255]] {
+            let dots = [[255; 4], [128; 4], [0; 4], other];
+            assert_eq!(seen(&dots), dots.concat(), "{other:?}");
+        }
+        let yellow = [[0, 255, 255, 255], [0, 128, 128, 128], [0; 4], [0, 255, 255, 255]];
+        assert_eq!(seen(&yellow), yellow.concat());
     }
 
     #[test]
@@ -1089,6 +1244,39 @@ pub(crate) mod tests {
         assert_eq!(draw(2.0, 2.0)[8 + 2], [55, 35, 15, 178]);
         // Al doble, los de los extremos se quedan como estaban.
         assert_eq!(draw(0.0, 8.0)[8], [10, 20, 30, 255]);
+    }
+
+    /// Cada punto, de los cuatro de la imagen que tiene más cerca. Se mida lo que se mida y se pinte la parte que se
+    /// pinte.
+    #[test]
+    fn estirada_al_azar_es_la_mezcla_de_cuatro() {
+        let mut d = crate::text::tests::Dice::new(9);
+        let from: Vec<Dot> = (0..8).map(|i| [i * 10, 0, 0, 255]).collect();
+        for n in 0..300 {
+            let (w, h) = (1 + d.below(12) as i32, 1 + d.below(9) as i32);
+            let (x, y) = (d.below(12) as i32 - 4, d.below(12) as i32 - 4);
+            let rect = RectF::new(x as f32, y as f32, w as f32, h as f32);
+            let zone = Rect::new(d.below(5) as i32, d.below(5) as i32, 1 + d.below(5) as i32, 1 + d.below(5) as i32);
+            let mut dots = vec![[0; 4]; 100];
+            let mut on = Paper { dots: &mut dots, area: Rect::new(0, 0, 10, 10) };
+            paint(&mut on, &[Op::Image { rect, image: 3, alpha: 1.0 }], 1.0, zone, &Toys);
+            for (i, got) in dots.iter().enumerate() {
+                let (at_x, at_y) = (i as i32 % 10, i as i32 / 10);
+                if !zone.contains(at_x, at_y) || !Rect::new(x, y, w, h).contains(at_x, at_y) {
+                    assert_eq!(got[3], 0, "{n}: {at_x}, {at_y}");
+                    continue;
+                }
+                let near = |at: i32, long: i32, many: usize| {
+                    let v = ((at as f32 + 0.5) / long as f32 * many as f32 - 0.5).clamp(0.0, many as f32 - 1.0);
+                    (v as usize, (v as usize + 1).min(many - 1), v.fract())
+                };
+                let ((left, right, u), (up, down, v)) = (near(at_x - x, w, 4), near(at_y - y, h, 2));
+                let blue = |x: usize, y: usize| from[y * 4 + x][0] as f32;
+                let row = |y: usize| blue(left, y) * (1.0 - u) + blue(right, y) * u;
+                let want = row(up) * (1.0 - v) + row(down) * v;
+                assert!((got[0] as f32 - want).abs() <= 0.51 && got[3] == 255, "{n}: {got:?} y no {want}");
+            }
+        }
     }
 
     #[test]

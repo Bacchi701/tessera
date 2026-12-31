@@ -46,8 +46,8 @@ termina:
 | Bloc de notas | Mientras su ventana esté abierta, uno por ventana. Es otro ejecutable, `tessera-notas.exe` |
 | Preguntas del bloc de notas | Lo que dure la ventana de Windows que las hace: abrir, guardar, elegir la letra, configurar la página o imprimir |
 | Explorador de archivos | Mientras su ventana esté abierta, uno por ventana. Es otro ejecutable, `tessera-explorador.exe` |
-| Iconos y miniaturas del explorador | Mientras falten y unos segundos más |
-| Encargos del explorador | Lo que dure copiar, mandar a la Papelera o abrir un archivo. Acaba aunque se cierre la ventana |
+| Iconos, miniaturas, vista rápida y datos del explorador | Mientras falten y unos segundos más |
+| Encargos del explorador | Lo que dure copiar, comprimir, extraer, mandar a la Papelera o abrir un archivo. Acaba aunque se cierre la ventana |
 | Menús de Windows en el explorador | Mientras estén a la vista ellos, las propiedades o «Compartir», y tres segundos más |
 | Puente a las herramientas de Windows | Opcional. Un instante, al abrir una. Con una carpeta, dos segundos, por si quien la abre quiere enseñar algo de ella |
 | Ayudante de administrador | Opcional. Lo que tarda en colocar una ventana de administrador, o mientras tenga alguna oculta |
@@ -236,6 +236,12 @@ de Tessera solo con el reemplazo puesto.
   Windows. En la tarjeta gráfica cuenta su motor más ocupado. La lista sale enseguida, con
   una raya en lo que aún no se ha medido: lo que se lee en el primer medio segundo no se
   usa, porque contaría lo que cuesta abrir la ventana.
+- **Columnas** (`core/columns.rs`). Solo se lee lo que está puesto. La red de cada proceso se le
+  pregunta a Windows, que sin permisos de administrador no contesta de sus servicios: ahí sale una
+  raya. Cuenta también lo que un programa se manda por dentro del equipo. La tarjeta gráfica sale
+  de los contadores de Windows (`engines.rs`), leídos sin la biblioteca de siempre, que costaba
+  9 MB y un cuarto de segundo. La línea de comandos no se apunta en ningún sitio. El consumo de
+  energía no está, porque Windows no dice cómo lo calcula.
 - **Nombres.** Cómo se llama un programa lo dice su archivo, y abrir uno por uno los de todos
   los procesos era la cuarta parte de lo que costaba abrir la ventana. Se recuerdan de una
   vez para otra en `nombres.json`, con el tamaño y la fecha de cada archivo: si algo de eso
@@ -387,15 +393,27 @@ con lo suyo.
   los dibujan otros programas. Solo se piden los que se ven. Los que valen para muchos se guardan para la
   próxima vez. El de un programa se lee de su propio archivo: sale el que enseña Windows, y preguntárselo
   a él cuesta unas diez veces más.
+- **La vista rápida y los datos** (`core/browse_peek.rs`, `core/browse_facts.rs`). Las fotos, las páginas de
+  los PDF (`pdf.rs`) y los datos de cada archivo los saca Windows en ese mismo proceso. Si uno lo tumba o lo
+  deja colgado, se da por imposible y la ventana arranca otro. Tiene la memoria contada: a un PDF de 2 KB
+  hecho con mala idea le caben cien millones de páginas. De un texto se lee como mucho el primer MB. Una
+  foto grande no se guarda en ningún sitio.
 - **Copiar, mover y borrar** (`quick.rs`, `doer.rs`). Lo que cabe hacer al momento se hace al momento:
   crear, cambiar un nombre y mover dentro de la misma unidad. Lo demás lo hace Windows, con sus preguntas,
   en un proceso que lo termina aunque se cierre la ventana. Borrar es mandar a la Papelera, y lo que no
   puede ir se pregunta antes. `Ctrl`+`Z` deshace lo que de verdad pasó, y lo que sobra al deshacer va
   también a la Papelera: nunca se borra nada. Lo que se copia encima de otro archivo no se puede deshacer.
+- **Comprimir y extraer** (`zips.rs`). Con lo que trae Windows, en ese proceso. Un comprimido se abre por su
+  clase, y así da igual a qué programa se le haya dado su tipo. Lo que sale lleva siempre un nombre libre: no
+  pisa nada, y se deshace como lo demás. Uno hecho con mala idea no puede dejar nada fuera de su carpeta.
 - **Arrastrar** (`crates/app/src/drag.rs`). Es el de Windows y vale con cualquier programa. Diga lo que
   diga quien reciba algo, aquí no se borra nada por habérselo llevado. Lo que otro programa trae y aún no
   es un archivo, como la imagen de una página o algo de un zip, se guarda antes en una carpeta aparte
   (`loose.rs`), con un nombre que no pueda hacer daño.
+- **Una pestaña que cambia de ventana** (`apart.rs`, `core/browse_apart.rs`). Cada ventana es un programa, así
+  que viaja con su sitio y su historia: con el arrastre de Windows a la que ya está abierta, y por su entrada
+  a la que sale nueva. Quien la recibe no se cree lo que llega: escribe las rutas como toca y recorta lo que
+  sobra. La de antes no la suelta hasta que la otra dice que se la ha quedado.
 - **Los menús de Windows** (`shell.rs`), las propiedades y «Compartir» van en otro proceso. Ahí entra el
   código de todos los programas que se han apuntado a ellos.
 - **Buscar** (`search.rs`). Primero se filtra lo que ya se ve. A la vez un hilo con poca prioridad mira los
@@ -519,8 +537,8 @@ Tessera (`Roll`, en `crates/core/src/notify.rs`).
   ella: no baja archivos de la nube, no hace caso a lo que diga un `desktop.ini` de fuera de Windows ni sale
   a la red a por un icono. Un programa que se hace pasar por otra cosa, como `foto.jpg.exe`, enseña siempre
   el nombre entero. En tu equipo se guardan cómo quieres ver cada carpeta (`explorador-ajustes.json`) y los
-  iconos de cada tipo de archivo. Al proceso que copia o borra le llegan las rutas por su entrada y no por la
-  línea de órdenes, que puede leer cualquier programa.
+  iconos de cada tipo de archivo. Al proceso que copia o borra, y a la ventana que sale con una pestaña de
+  otra, les llegan las rutas por su entrada y no por la línea de órdenes, que puede leer cualquier programa.
 - **Lo que dicen las notificaciones y lo que suena.** No se escribe en ningún archivo ni en el registro, y
   `tesserac` no lo cuenta. Las que quedaban al cerrar el panel se recuerdan en la memoria de Tessera, para
   enseñarlas al abrirlo otra vez. Tessera no se da permiso para leerlas: se da y se quita en la

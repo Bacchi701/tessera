@@ -17,8 +17,8 @@ use tessera_core::anim::Track;
 use tessera_core::command::Command;
 use tessera_core::panels::Look;
 use tessera_core::photo::{Album, Camera, Go, Piece, Pose, Size, View, Want, matrix, need, other, wheel};
-use tessera_core::photo_view::{self, Act, Shown, Trouble};
-use tessera_core::ui::{Color, RectF, Scene};
+use tessera_core::photo_view::{self, Act, SHEER, Shown, Trouble};
+use tessera_core::ui::{RectF, Scene};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::core::Result;
 
@@ -45,8 +45,6 @@ const SOON: f32 = 0.05;
 const STEP: f32 = 2.0;
 /// Lo que se ve una foto mientras se borra.
 const DIM: f32 = 0.35;
-/// Detrás de lo transparente: se distinguen en él tanto lo blanco como lo negro.
-const SHEER: Color = Color { r: 0x76, g: 0x76, b: 0x76, a: 255 };
 const LAYER: u8 = 100;
 
 /// Una foto puesta en el tablero.

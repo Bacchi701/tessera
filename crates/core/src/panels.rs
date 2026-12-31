@@ -156,6 +156,9 @@ pub fn symbol(name: &str) -> Option<char> {
         "headset" => '\u{E95B}',
         "battery" => '\u{E83F}',
         "enter" => '\u{E751}',
+        "zip" => '\u{F012}',
+        "link" => '\u{E71B}',
+        "eject" => '\u{F847}',
         _ => return None,
     })
 }

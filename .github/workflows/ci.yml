@@ -49,18 +49,22 @@ jobs:
           if [ "$BORRADOR" = true ] && cambios=$(git diff --name-only "$ANTES" "$AHORA"); then
             codigo=$(grep -vE '^(docs/|README\.md$|LICENCIAS\.txt$)' <<< "$cambios" || true)
             solo() { ! grep -qvE "^crates/($1)" <<< "$codigo"; }
+            notas='notas/|core/src/(notes\w*|find|docs|paper|spell)\.rs$'
+            explorador='explorador/|core/src/(browse\w*|book|tab|folder|pick|spread|dive|jumps|loose|renames)\.rs$'
+            letras='core/src/(pad|text|writer|seek|strip|codec)\.rs$'
             if [ -z "$codigo" ]; then tocan=
             elif solo 'tareas/|core/src/(tasks|tasks_view|table|services|usage|startup)\.rs$'; then tocan=tareas
-            elif solo 'fotos/|core/src/(photo|photo_view)\.rs$'; then tocan=fotos
+            elif solo 'fotos/(src/|tests/[^/]+$)|core/src/photo\.rs$'; then tocan=fotos
+            # Las imágenes de muestra y lo que se ve detrás de una transparente son también de la vista rápida.
+            elif solo 'fotos/|core/src/(photo|photo_view)\.rs$'; then tocan='fotos explorador'
             elif solo 'disco/|core/src/(disk|disk_view|treemap)\.rs$'; then tocan=disco
             # Las cuentas en sí (`calc.rs` y lo que usa) las hace también el inicio.
             elif solo 'calculadora/|core/src/(calculator|calc_view|almanac|units|graph)\.rs$'; then tocan=calculadora
-            # `page.rs` y `shelf.rs` los usan las letras de todos.
-            elif solo 'notas/|core/src/(notes\w*|pad|text|writer|find|seek|strip|docs|codec|paper|spell)\.rs$'; then
-              tocan=notas
-            # `route.rs`, `deeds.rs`, `visit.rs` y `album.rs` los usan más programas.
-            elif solo 'explorador/|core/src/(browse\w*|tab|folder|pick|spread|dive|jumps|loose)\.rs$'; then
-              tocan=explorador
+            # `page.rs` y `shelf.rs` los usan las letras de todos, y `route.rs`, `deeds.rs`, `visit.rs` y `album.rs`, más
+            # programas. Los de `letras` son del bloc de notas y de los campos y la vista rápida del explorador.
+            elif solo "$notas"; then tocan=notas
+            elif solo "$explorador"; then tocan=explorador
+            elif solo "$notas|$explorador|$letras"; then tocan='notas explorador'
             fi
           fi
           for parte in $partes; do

@@ -1,11 +1,12 @@
 //! Lee los procesos y los servicios en un hilo aparte, una vez por segundo y solo mientras se
 //! ven.
 
+use crate::more::Extras;
 use crate::owners::Owners;
 use crate::performance::{Meters, Moment};
 use crate::services::Manager;
 use crate::sessions;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -15,10 +16,11 @@ use tessera_app::programs::{description, plain};
 use tessera_app::surface::Pixels;
 use tessera_app::win::{self, hwnd, wide};
 use tessera_app::{icons, log, paths, programs, recovery};
+use tessera_core::columns::Columns;
 use tessera_core::cpu::{Past, SETTLES_MS};
 use tessera_core::labels::{Labels, Stamp};
 use tessera_core::services::Service;
-use tessera_core::tasks::{Id, Load, Named, Owner, Process, Reading, Session, Win, loads};
+use tessera_core::tasks::{Id, Load, More, Named, Owner, Process, Reading, Session, Win, loads};
 use tessera_core::usage::dos_path;
 use windows::Wdk::System::SystemInformation::*;
 use windows::Win32::Foundation::*;
@@ -46,6 +48,8 @@ pub struct Snapshot {
     pub loads: Arc<HashMap<Id, Load>>,
     pub wins: Vec<Win>,
     pub names: HashMap<Id, Named>,
+    /// Lo de las columnas que se ven.
+    pub more: More,
     /// Solo para Detalles.
     pub owners: Option<HashMap<Id, Owner>>,
     /// Solo para Usuarios.
@@ -53,7 +57,7 @@ pub struct Snapshot {
 }
 
 pub enum News {
-    Processes(Snapshot),
+    Processes(Box<Snapshot>),
     Meters(Moment),
     /// Solo cuando cambia alguno.
     Services(Vec<Service>),
@@ -62,6 +66,8 @@ pub enum News {
 #[derive(Default)]
 struct Order {
     what: What,
+    /// Las que se ven en Procesos y en Usuarios.
+    columns: Columns,
     now: bool,
     quit: bool,
     /// Programas cuyos iconos hacen falta, y de qué lado.
@@ -90,7 +96,7 @@ const FIRST: Duration = Duration::from_millis(500);
 const OPENS: Duration = Duration::from_millis(SETTLES_MS);
 /// De hace cuánto puede ser lo que se compara con lo de ahora: entre dos lecturas seguidas casi todo es azar, y
 /// tras un rato sin leer lo de antes no dice nada.
-const NEAR: std::ops::RangeInclusive<u64> = 400..=5000;
+pub const NEAR: std::ops::RangeInclusive<u64> = 400..=5000;
 /// Que alguien abra o cierre su sesión no pasa cada segundo.
 const SESSIONS: Duration = Duration::from_secs(5);
 /// Donde se recuerdan los nombres de los programas, y lo que se espera para volver a guardar los nuevos.
@@ -98,8 +104,9 @@ const LABELS: &str = "nombres.json";
 const SAVES: Duration = Duration::from_secs(60);
 
 impl Reader {
-    pub fn new(wake: Waker, window: isize, cores: u32) -> Reader {
-        let shared = Arc::new(Shared::default());
+    pub fn new(wake: Waker, window: isize, cores: u32, columns: Columns) -> Reader {
+        let order = Mutex::new(Order { columns, ..Order::default() });
+        let shared = Arc::new(Shared { order, ..Shared::default() });
         let own = shared.clone();
         std::thread::Builder::new()
             .name("lector".into())
@@ -117,6 +124,11 @@ impl Reader {
     /// Qué leer a partir de ahora. Con nada, el hilo duerme sin reloj.
     pub fn watch(&self, what: What) {
         self.tell(|o| (o.what, o.now) = (what, true));
+    }
+
+    /// Las columnas que se ven a partir de ahora: solo se lee lo que llevan.
+    pub fn show(&self, columns: Columns) {
+        self.tell(|o| (o.columns, o.now) = (columns, true));
     }
 
     /// Una lectura fuera de turno.
@@ -152,12 +164,13 @@ fn read_for(s: &Shared, wake: Waker, window: isize, cores: u32) {
     let (mut names, mut owners) = (Names::default(), Owners::default());
     // Lo que solo hace falta en una página se suelta al salir de ella.
     let (mut meters, mut services, mut asked) = (None, None, None);
+    let (mut own, mut extras) = (Columns::default(), Extras::default());
     // Los procesos como estaban las últimas veces, y lo que gastaban.
     let mut past = Past::new(SETTLES_MS, NEAR);
     let mut spent = Arc::new(HashMap::new());
     let mut checked = false;
     loop {
-        let (what, now, wanted, side) = {
+        let (what, columns, now, wanted, side) = {
             let mut o = lock(&s.order);
             loop {
                 if o.quit {
@@ -176,9 +189,9 @@ fn read_for(s: &Shared, wake: Waker, window: isize, cores: u32) {
                 }
             }
             if !o.wanted.is_empty() {
-                (What::Nothing, false, std::mem::take(&mut o.wanted), o.side)
+                (What::Nothing, Columns::default(), false, std::mem::take(&mut o.wanted), o.side)
             } else {
-                (o.what, std::mem::take(&mut o.now), vec![], 0)
+                (o.what, o.columns.clone(), std::mem::take(&mut o.now), vec![], 0)
             }
         };
         if !wanted.is_empty() {
@@ -195,6 +208,16 @@ fn read_for(s: &Shared, wake: Waker, window: isize, cores: u32) {
             before = what;
             (meters, services, asked) = (None, None, None);
         }
+        // Para las demás páginas no hay que leer nada más.
+        let columns = if matches!(what, What::Processes | What::Users) { columns } else { Columns::default() };
+        if columns != own {
+            // Lo de una recién puesta no se puede comparar con lo de antes, que no lo llevaba.
+            past = Past::new(SETTLES_MS, NEAR);
+            if columns.is_usual() {
+                extras = Extras::default();
+            }
+            own = columns;
+        }
         let start = Instant::now();
         due = start + EVERY;
         if resting(window) {
@@ -202,6 +225,7 @@ fn read_for(s: &Shared, wake: Waker, window: isize, cores: u32) {
         }
         let at = (start - began).as_millis() as u64;
         let soon = if start < began + OPENS { began + OPENS } else { start + FIRST };
+        let mut unknown = HashSet::new();
         let news = match what {
             What::Meters => {
                 let is_new = meters.is_none();
@@ -221,11 +245,12 @@ fn read_for(s: &Shared, wake: Waker, window: isize, cores: u32) {
                 None => continue,
             },
             _ => match read_checked(&mut checked) {
-                Ok(reading) => {
-                    let reading = Arc::new(reading);
-                    let base: Option<&Arc<Reading>> = past.base(at);
+                Ok(mut reading) => {
+                    let base = past.base(at).map(|r: &Arc<Reading>| &**r);
                     let is_ready = base.is_some();
-                    spent = Arc::new(loads(base.map(|r| &**r), &spent, &reading, cores));
+                    let more = extras.read(&own, &mut reading, base, at);
+                    let reading = Arc::new(reading);
+                    spent = Arc::new(loads(base, &spent, &reading, cores));
                     past.note(at, reading.clone());
                     if !is_ready {
                         due = soon;
@@ -236,18 +261,20 @@ fn read_for(s: &Shared, wake: Waker, window: isize, cores: u32) {
                     }
                     let found: HashMap<Id, Named> = reading.all.iter().map(|p| (p.id, names.of(p))).collect();
                     names.keep(&reading);
+                    unknown = extras.unknown(&own, &found);
                     let ask = what == What::Users && asked.is_none_or(|t: Instant| t.elapsed() >= SESSIONS);
                     if ask {
                         asked = Some(start);
                     }
-                    Ok(News::Processes(Snapshot {
+                    Ok(News::Processes(Box::new(Snapshot {
                         loads: spent.clone(),
                         wins: windows(window),
                         owners: (what == What::Details).then(|| owners.of(&reading, &found)),
                         sessions: ask.then(sessions::all),
                         names: found,
+                        more,
                         reading,
-                    }))
+                    })))
                 }
                 Err(e) => Err(e),
             },
@@ -255,6 +282,8 @@ fn read_for(s: &Shared, wake: Waker, window: isize, cores: u32) {
         *lock(&s.news) = Some(news);
         wake.wake();
         names.save();
+        // Se verán en la siguiente.
+        extras.find_makers(unknown);
     }
 }
 
@@ -374,7 +403,7 @@ fn read_with(size: usize) -> Result<Reading, String> {
             return Err(format!("Windows no da la lista de procesos ({:#x})", r.0));
         }
         let at_ms = unsafe { GetTickCount64() };
-        return Ok(Reading { at_ms, all: parse(&buf, (need as usize).min(buf.len() * 8)) });
+        return Ok(Reading { at_ms, all: parse(&buf, (need as usize).min(buf.len() * 8)), net: None });
     }
     Err("la lista de procesos no deja de crecer".into())
 }
@@ -402,6 +431,7 @@ fn parse(buf: &[u64], len: usize) -> Vec<Process> {
             cpu: n(r.user) + n(r.kernel),
             memory: n(r.private),
             io: n(r.read) + n(r.written),
+            net: None,
             session: r.session,
             asleep: is_asleep(buf, at + THREADS, len, r.threads as usize),
         });
@@ -573,7 +603,7 @@ impl Names {
 
     fn keep(&mut self, r: &Reading) {
         if self.known.len() > r.all.len() + 200 {
-            let alive: std::collections::HashSet<Id> = r.all.iter().map(|p| p.id).collect();
+            let alive: HashSet<Id> = r.all.iter().map(|p| p.id).collect();
             self.known.retain(|id, _| alive.contains(id));
         }
     }

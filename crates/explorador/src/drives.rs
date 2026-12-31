@@ -5,6 +5,7 @@
 
 use crate::names::lock;
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tessera_app::win;
@@ -13,8 +14,10 @@ use tessera_core::browse::Drive;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Ioctl::*;
 use windows::Win32::System::WindowsProgramming::*;
-use windows::core::HSTRING;
+use windows::core::{HSTRING, Owned};
 
 /// Lo que se espera a que contesten todas antes de contar las que haya.
 const FIRST: Duration = Duration::from_millis(150);
@@ -122,7 +125,32 @@ fn plain(letter: char, kind: u32, spanish: bool) -> Drive {
         _ if is_windows() => Disk::Windows,
         _ => Disk::Fixed,
     };
-    Drive { path: root(letter), name: format!("{name} ({letter}:)"), disk, used: 0, total: 0 }
+    let ejects = [DRIVE_REMOVABLE, DRIVE_CDROM].contains(&kind);
+    Drive { path: root(letter), name: format!("{name} ({letter}:)"), disk, used: 0, total: 0, ejects }
+}
+
+/// Un disco de los que no se cambian, pero que se puede quitar con el equipo encendido: el que va en su caja, por USB, o
+/// el que es un archivo.
+fn is_loose(letter: char) -> bool {
+    let name = HSTRING::from(format!(r"\\.\{letter}:"));
+    let (share, how) = (FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAGS_AND_ATTRIBUTES(0));
+    // Sin pedir que se pueda leer no hacen falta permisos.
+    let Ok(disk) = (unsafe { CreateFileW(&name, 0, share, None, OPEN_EXISTING, how, None) }) else { return false };
+    let disk = unsafe { Owned::new(disk) };
+    let ask = |code, from: &[STORAGE_PROPERTY_QUERY], to: *mut c_void, room: usize| {
+        let (from, long, mut got) = (Some(from.as_ptr().cast()), size_of_val(from) as u32, 0);
+        unsafe { DeviceIoControl(*disk, code, from, long, Some(to), room as u32, Some(&mut got), None) }.is_ok()
+    };
+    let mut own = STORAGE_HOTPLUG_INFO::default();
+    if ask(IOCTL_STORAGE_GET_HOTPLUG_INFO, &[], (&raw mut own).cast(), size_of_val(&own)) && own.DeviceHotplug != 0 {
+        return true;
+    }
+    // De uno por USB lo niega si se ha elegido que vaya más deprisa, y se expulsa igual. Detrás de lo que se mira viene
+    // lo que cada disco dice de sí mismo.
+    let what = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceProperty, ..Default::default() };
+    let mut own = [STORAGE_DEVICE_DESCRIPTOR::default(); 16];
+    ask(IOCTL_STORAGE_QUERY_PROPERTY, &[what], own.as_mut_ptr().cast(), size_of_val(&own))
+        && [BusTypeUsb, BusType1394, BusTypeFileBackedVirtual].contains(&own[0].BusType)
 }
 
 /// De una carpeta de la red puesta en una letra: «fotos (\\servidor)». Se le pregunta a Windows de qué está
@@ -165,6 +193,7 @@ fn one(letter: char, kind: u32, spanish: bool) -> Option<Drive> {
             let _ = GetVolumeInformationW(&root, Some(&mut name), None, None, None, None);
         }
     }
+    drive.ejects |= drive.disk == Disk::Fixed && is_loose(letter);
     let long = name.iter().position(|c| *c == 0).unwrap_or(0);
     if long > 0 {
         drive.name = format!("{} ({letter}:)", String::from_utf16_lossy(&name[..long]));

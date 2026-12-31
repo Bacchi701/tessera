@@ -186,16 +186,7 @@ fn is_as_it_was(e: &Aparte, own: &Place) {
     wait(1000);
     let v = are(e, own, "", &ALL);
     assert!(v["note"].is_null(), "{}", v["note"]);
-    // Las de las pruebas llevan una palabra detrás, y las del explorador el número de quien las hace.
-    let is_nest = |n: &str| n.strip_prefix("tessera-").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
-    let all = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|f| f.file_name());
-    let nests: Vec<_> = all.filter(|n| is_nest(&n.to_string_lossy())).collect();
-    assert!(nests.is_empty(), "{nests:?}");
-}
-
-fn set(h: isize, r: Rect) {
-    unsafe { SetWindowPos(hwnd(h), Some(HWND_TOP), r.x, r.y, r.w, r.h, SWP_SHOWWINDOW) }.unwrap();
-    wait(500);
+    no_nests();
 }
 
 /// El Explorador de Windows, al lado de la nuestra y con algo dentro.

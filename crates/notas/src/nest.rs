@@ -6,7 +6,6 @@
 //! por pestaña.
 
 use crate::files;
-use crate::pages::Windows;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
@@ -15,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use tessera_app::copies::{self, Door};
 use tessera_app::log;
+use tessera_app::pages::Windows;
 use tessera_core::codec::{self, Code};
 use tessera_core::docs::{Keep, Session, Tab};
 use windows::Win32::Foundation::*;

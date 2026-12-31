@@ -1,7 +1,9 @@
 //! Lo que hace el ratón en el explorador de archivos.
 
-use crate::browse::{Ask, Browse, Focus, Kit, SLIDE};
+use crate::browse::{Ask, BIN, Browse, Focus, Kit, SLIDE};
+use crate::browse_apart;
 use crate::browse_menu::{Act, Field, Menu};
+use crate::browse_peek_view;
 use crate::browse_prefs::WIDE;
 use crate::browse_view::{self, NAME, Parts};
 use crate::folder::By;
@@ -47,9 +49,10 @@ pub(crate) enum Grip {
         since: Option<f64>,
     },
     /// La marca de una barra, y a cuánto de su principio.
-    Down(f32),
-    SideDown(f32),
-    Tab,
+    Down(Act, f32),
+    PeekDown(f32),
+    /// Una pestaña: a cuánto de su borde de arriba, y en qué puesto estaba.
+    Tab(f32, usize),
     /// La raya que hay a la izquierda de una columna: dónde estaba, y lo que medían ella y la de ese lado.
     Edge {
         by: By,
@@ -57,8 +60,9 @@ pub(crate) enum Grip {
         own: f32,
         left: (By, f32),
     },
-    /// La del panel, y a cuánto de ella.
+    /// La de un panel, y a cuánto de ella.
     SideEdge(f32),
+    FactsEdge(f32),
     Field(Field),
 }
 
@@ -91,6 +95,16 @@ fn within(r: &RectF, at: (f32, f32)) -> (f32, f32) {
     (at.0 - r.x, at.1 - r.y)
 }
 
+/// Por dónde se coge la marca de una barra. Si se ha pulsado fuera de ella, por el medio.
+fn held(mark: &RectF, at: (f32, f32)) -> f32 {
+    if mark.contains(mark.x, at.1) { at.1 - mark.y } else { mark.h / 2.0 }
+}
+
+/// Por dónde va una barra si su marca empieza ahí, de 0 a 1.
+fn along(all: &RectF, mark: &RectF, y: f32) -> f32 {
+    (y - all.y) / (all.h - mark.h).max(1.0)
+}
+
 impl Browse {
     /// Cuántos clics van seguidos.
     fn tap(&mut self, on: &Act, at: (f32, f32), now: f64) -> u8 {
@@ -117,6 +131,7 @@ impl Browse {
         match on {
             Act::Field(field) if self.focus == Focus::Field(*field) => {}
             Act::Hint(_) => {}
+            Act::Bar | Act::SideBar | Act::FactsBar if self.look_away() => {}
             // Pulsar en otra parte es dejar de escribir.
             _ => self.leave(kit),
         }
@@ -139,17 +154,19 @@ impl Browse {
                 self.grip = Grip::Field(field);
             }
             Act::Blank => self.write_address(kit),
-            Act::Bar | Act::SideBar => {
-                let (all, roll) = self.bar(*on == Act::SideBar, &p);
-                let mark = browse_view::mark(roll, &all, kit);
-                let hold = if mark.contains(mark.x, at.1) { at.1 - mark.y } else { mark.h / 2.0 };
-                self.grip = if *on == Act::Bar { Grip::Down(hold) } else { Grip::SideDown(hold) };
+            Act::Bar | Act::SideBar | Act::FactsBar => {
+                let (all, roll) = self.bar(on, &p);
+                self.grip = Grip::Down(on.clone(), held(&browse_view::mark(roll, &all, kit), at));
+                self.moved(at, kit);
+            }
+            Act::PeekBar => {
+                self.grip = Grip::PeekDown(held(&browse_peek_view::mark(self, kit), at));
                 self.moved(at, kit);
             }
             Act::Tab(id) => {
                 self.act(Act::Tab(id), kit);
                 self.strip.grab(id, at.0 - p.strip.x, kit.now);
-                self.grip = Grip::Tab;
+                self.grip = Grip::Tab(at.1 - p.strip.y, self.at);
             }
             Act::Strip => {
                 if many == 2 {
@@ -164,13 +181,19 @@ impl Browse {
                 }
             }
             Act::SideEdge => self.grip = Grip::SideEdge(at.0 - p.side.right()),
+            Act::FactsEdge => self.grip = Grip::FactsEdge(at.0 - p.facts.x),
             _ => return false,
         }
         true
     }
 
-    fn bar(&mut self, side: bool, p: &Parts) -> (RectF, &mut Roll) {
-        if side { (p.side_down, &mut self.side_roll) } else { (p.down, &mut self.tab_mut().roll) }
+    /// Dónde va una barra, y lo que corre con ella.
+    fn bar(&mut self, on: &Act, p: &Parts) -> (RectF, &mut Roll) {
+        match on {
+            Act::SideBar => (p.side_down, &mut self.side_roll),
+            Act::FactsBar => (p.facts_down, &mut self.facts.roll),
+            _ => (p.down, &mut self.tab_mut().roll),
+        }
     }
 
     /// Se aprieta en uno de la lista.
@@ -231,13 +254,17 @@ impl Browse {
                 self.grip = Grip::Sweep { from, start, ctrl, to: at, since };
                 self.sweep(&p, kit);
             }
-            Grip::Down(hold) | Grip::SideDown(hold) => {
-                let (all, roll) = self.bar(matches!(self.grip, Grip::SideDown(_)), &p);
-                let mark = browse_view::mark(roll, &all, kit);
-                let part = (at.1 - hold - all.y) / (all.h - mark.h).max(1.0);
+            Grip::Down(on, hold) => {
+                let (all, roll) = self.bar(&on, &p);
+                let part = along(&all, &browse_view::mark(roll, &all, kit), at.1 - hold);
                 roll.go(part * roll.most(), kit.now, 0.0);
             }
-            Grip::Tab => {
+            Grip::PeekDown(hold) => {
+                let part = along(&browse_peek_view::sheet(kit).1, &browse_peek_view::mark(self, kit), at.1 - hold);
+                self.jump_peek(part, kit);
+            }
+            Grip::Tab(high, was) if browse_apart::is_far(at, &p, kit) => self.tear(high, was, kit),
+            Grip::Tab(..) => {
                 if let Some((from, to)) = self.strip.drag(at.0 - p.strip.x, kit.now) {
                     self.bring_tab(from, to);
                     self.lay_tabs(&p, kit);
@@ -250,7 +277,8 @@ impl Browse {
                 self.prefs.columns.change(by, |c| c.wide = own - by_so);
                 self.prefs.columns.change(left, |c| c.wide = wide + by_so);
             }
-            Grip::SideEdge(hold) => self.prefs.wide(at.0 - hold),
+            Grip::SideEdge(hold) => self.prefs.side_to(at.0 - hold),
+            Grip::FactsEdge(hold) => self.prefs.facts_to(p.status.right() - at.0 + hold),
             Grip::Field(field) => {
                 let r = browse_view::line(self, field, &p, kit);
                 self.edit(kit, |pad, t| pad.drag(within(&r, at), t));
@@ -296,7 +324,7 @@ impl Browse {
                 let pick = self.choose();
                 if ctrl { pick.turn(i) } else { pick.go(i, false, false) }
             }
-            Grip::Edge { .. } | Grip::SideEdge(_) => self.asks.push(Ask::Prefs),
+            Grip::Edge { .. } | Grip::SideEdge(_) | Grip::FactsEdge(_) => self.asks.push(Ask::Prefs),
             Grip::Field(_) => self.edit(kit, |pad, t| _ = pad.release(copy, t)),
             _ => {}
         }
@@ -306,7 +334,7 @@ impl Browse {
     /// Suelta lo que se tuviera cogido, sin hacer nada con ello.
     pub(crate) fn let_go(&mut self, kit: &Kit) {
         match std::mem::take(&mut self.grip) {
-            Grip::Tab => self.strip.release(kit.now, kit.seconds(SLIDE)),
+            Grip::Tab(..) => self.strip.release(kit.now, kit.seconds(SLIDE)),
             Grip::Field(field) => {
                 if let Some(pad) = self.pad_mut(field) {
                     pad.let_go();
@@ -369,8 +397,9 @@ impl Browse {
             Act::Item(i) => {
                 let p = self.fit(kit);
                 let drags = self.is_held_by_name(*i, at, &p, kit);
-                if !self.tab().pick.has(*i) {
-                    self.choose().go(*i, false, false);
+                match self.tab().pick.has(*i) {
+                    true => self.choose().look(*i),
+                    false => self.choose().go(*i, false, false),
                 }
                 if drags {
                     self.grip = Grip::Right(at);
@@ -383,6 +412,7 @@ impl Browse {
             }
             Act::Tab(id) | Act::Close(Some(id)) => Menu::Tab(*id),
             Act::To(place) => Menu::Place(place.clone()),
+            Act::Windows(what) if what == BIN => Menu::Bin,
             Act::Blank => Menu::Place(self.tab().place.clone()),
             Act::Sort(_) | Act::Edge(_) => Menu::Columns,
             Act::Back | Act::Forth => Menu::Past(*on == Act::Forth),
@@ -397,9 +427,11 @@ impl Browse {
             // Puede que se haya ido una unidad, y que ya no haya tantos.
             Focus::Side(at) => match self.spots().into_iter().nth(at)?.act {
                 Act::To(place) => Some(Menu::Place(place)),
+                Act::Windows(what) if what == BIN => Some(Menu::Bin),
                 _ => None,
             },
-            Focus::List if self.tab().is_stale() => None,
+            // Con la vista rápida, lo de la lista está debajo.
+            Focus::List if self.peek.is_some() || self.tab().is_stale() => None,
             Focus::List if self.tab().pick.many() > 0 => Some(Menu::Items),
             Focus::List => Some(Menu::Folder),
         }
@@ -407,6 +439,12 @@ impl Browse {
 
     /// La rueda, hacia delante en positivo. `lines` son los renglones que mueve cada muesca.
     pub fn wheel(&mut self, turns: f32, lines: f32, ctrl: bool, at: (f32, f32), kit: &Kit) {
+        if self.peek.is_some() {
+            if !ctrl {
+                self.wheel_peek(turns, lines, kit);
+            }
+            return;
+        }
         if ctrl {
             self.turned += turns;
             let steps = self.turned.trunc();
@@ -422,19 +460,24 @@ impl Browse {
             return self.strip.roll(-turns * NOTCH, kit.now, seconds);
         }
         // El hueco en el que se escribe un nombre no va con la lista.
-        self.settle(false, kit);
-        let is_side = p.side.contains(at.0, at.1);
-        let roll = if is_side { &mut self.side_roll } else { &mut self.tab_mut().roll };
-        roll.wheel(turns, lines, kit.now, kit.moves);
+        if !self.look_away() {
+            self.settle(false, kit);
+        }
+        let on = match at.0 {
+            x if p.side.contains(x, at.1) => Act::SideBar,
+            x if p.facts.contains(x, at.1) => Act::FactsBar,
+            _ => Act::Bar,
+        };
+        self.bar(&on, &p).1.wheel(turns, lines, kit.now, kit.moves);
         self.sweep(&p, kit);
     }
 
     /// Qué puntero toca encima de algo, o con algo cogido.
     pub fn hover(&mut self, on: Option<&Act>, at: (f32, f32), kit: &Kit) -> Hover {
         let field = match (&self.grip, on) {
-            (Grip::Edge { .. } | Grip::SideEdge(_), _) => return Hover::Sides,
+            (Grip::Edge { .. } | Grip::SideEdge(_) | Grip::FactsEdge(_), _) => return Hover::Sides,
             (Grip::Field(field), _) => *field,
-            (Grip::None, Some(Act::Edge(_) | Act::SideEdge)) => return Hover::Sides,
+            (Grip::None, Some(Act::Edge(_) | Act::SideEdge | Act::FactsEdge)) => return Hover::Sides,
             (Grip::None, Some(Act::Field(field))) => *field,
             _ => return Hover::Arrow,
         };
@@ -653,7 +696,7 @@ mod tests {
         let on = rest(&mut d, 0);
         aim(&mut d, 0, on);
         d.to((on.0 - 5.0, on.1));
-        assert_eq!((d.asks(), d.says()), (vec![drag(&[r"C:\uno\a", r"C:\uno\b"])], "[a] [b*] c".into()));
+        assert_eq!((d.asks(), d.says()), (vec![drag(&[r"C:\uno\a", r"C:\uno\b"])], "[a*] [b] c".into()));
         // De lo que sobra de la fila de otro no se lleva nada, y tampoco sale un recuadro.
         let on = rest(&mut d, 2);
         assert_eq!(aim(&mut d, 2, on), Some(Menu::Items));
@@ -979,6 +1022,52 @@ mod tests {
         }
     }
 
+    /// Con varios nombres a la vez se puede mirar cómo quedarían los demás sin dejar de escribir.
+    #[test]
+    fn la_rueda_con_varios_nombres_a_medias() {
+        let mut d = many(60);
+        d.keys("home shift+end f2");
+        d.write("con");
+        let is_seen = |d: &Desk| browse_view::name_line(&d.b, &parts(&d.b, &d.kit()), &d.kit()).is_some();
+        let own = |d: &Desk| (d.field(Field::Name), d.b.focus);
+        let writing = ("con".to_string(), Focus::Field(Field::Name));
+        let p = parts(&d.b, &d.kit());
+        let (list, side) = ((500.0, 300.0), (p.side.x + 20.0, p.side.y + 20.0));
+        let bar = (p.down.x + 6.0, p.down.y + 5.0);
+        assert!(is_seen(&d));
+        for by in [list, bar] {
+            d.asks();
+            if by == bar {
+                press(&mut d, bar)
+            } else {
+                d.b.wheel(50.0, 3.0, false, by, &d.kit())
+            }
+            d.serve();
+            d.step();
+            assert_eq!((own(&d), d.asks(), d.b.tab().roll.goal()), (writing.clone(), vec![], 0.0));
+            d.up();
+            assert!(!is_seen(&d));
+            assert_eq!((d.b.label(0), d.b.label(59)), ("con (1)", "con (60)"));
+            // Al volver a escribir se ve lo que se escribe, y donde se estaba.
+            d.key("shift+left");
+            assert!(is_seen(&d) && d.b.tab().roll.goal() > 0.0);
+            assert_eq!(d.field(Field::Name), "co[n]");
+            d.key("end");
+        }
+        // Lo del panel no tiene que ver con la lista.
+        d.b.wheel(-1.0, 3.0, false, side, &d.kit());
+        assert!(own(&d) == writing && is_seen(&d));
+        // Pulsar en otra parte sí es dejarlo.
+        let on = name(&mut d, 58);
+        press(&mut d, on);
+        d.up();
+        assert_eq!(own(&d), ("-".into(), Focus::List));
+        // Con dos ya son varios.
+        d.keys("home shift+down f2");
+        d.b.wheel(-1.0, 3.0, false, list, &d.kit());
+        assert_eq!(d.b.focus, Focus::Field(Field::Name));
+    }
+
     /// Girarla con algo cogido no lo suelta.
     #[test]
     fn la_rueda_con_algo_cogido() {
@@ -1019,7 +1108,7 @@ mod tests {
         assert_eq!(d.names(), "Inicio [uno] Datos (D:)");
         d.to((on.0 + 300.0, on.1));
         assert_eq!(d.names(), "Inicio Datos (D:) [uno]");
-        d.to((0.0, 300.0));
+        d.to((0.0, 20.0));
         assert_eq!(d.names(), "[uno] Inicio Datos (D:)");
         // Pueden llegar varios movimientos antes de volver a colocar nada.
         for x in [300.0, 300.0, 0.0, 0.0] {
@@ -1054,7 +1143,7 @@ mod tests {
             d.b.middle(&on, &d.kit());
             d.serve();
         }
-        assert_eq!((d.names(), d.asks(), d.says()), ("[uno] Datos (D:) dos".into(), vec![], "dos rara. a.txt".into()));
+        assert_eq!((d.names(), d.asks(), d.says()), ("[uno] dos Datos (D:)".into(), vec![], "dos rara. a.txt".into()));
         // En la que Windows no entiende, nada: abriría otra.
         d.b.middle(&Act::Item(1), &d.kit());
         assert_eq!((d.b.tabs().len(), d.note().is_empty()), (3, false));
@@ -1139,6 +1228,30 @@ mod tests {
         assert_eq!(d.path(), r"D:\");
     }
 
+    #[test]
+    fn el_ancho_del_panel_de_detalles() {
+        let mut d = Desk::new(r"C:\uno", "a");
+        d.room.0 = 1400.0;
+        d.act(Act::Facts);
+        d.asks();
+        for (by, then) in [(-30.0, 290.0), (500.0, 200.0), (-900.0, 480.0)] {
+            pull(&mut d, Act::FactsEdge, by);
+            assert_eq!((d.b.prefs.facts_wide, d.asks()), (then, vec![Ask::Prefs]), "{by}");
+        }
+        assert_eq!(parts(&d.b, &d.kit()).facts.w, 480.0);
+        // Se coja por donde se coja, va con el ratón.
+        let on = d.place(&Act::FactsEdge);
+        press(&mut d, (on.0 + 2.0, on.1));
+        assert_eq!(d.b.prefs.facts_wide, 480.0);
+        d.to((on.0 + 82.0, on.1));
+        assert_eq!(d.b.prefs.facts_wide, 400.0);
+        d.to((on.0 + 2.0, on.1));
+        d.up();
+        // A la lista siempre le queda algo.
+        d.room.0 = 800.0;
+        assert_eq!(parts(&d.b, &d.kit()).facts.w, 300.0);
+    }
+
     // ---------------------------------------------------------------- los campos
 
     #[test]
@@ -1209,7 +1322,7 @@ mod tests {
         assert_eq!(hover(&mut d, Some(&field), address), Hover::Arrow);
         d.key("end");
         assert_eq!(hover(&mut d, Some(&field), address), Hover::Text);
-        for on in [&edge, &Act::SideEdge] {
+        for on in [&edge, &Act::SideEdge, &Act::FactsEdge] {
             assert_eq!(hover(&mut d, Some(on), address), Hover::Sides);
         }
         for on in [None, Some(&Act::Item(0)), Some(&Act::Blank), Some(&Act::New)] {
@@ -1239,18 +1352,20 @@ mod tests {
             let at = d.place(&on);
             d.b.aim(&on, at, &d.kit())
         };
-        // Lo que hay debajo queda elegido, si no lo estaba.
+        // Lo que hay debajo queda elegido, si no lo estaba. Siempre se lleva el borde: el nombre es el suyo.
         assert_eq!((aim(&mut d, Act::Item(1)), d.says()), (Some(Menu::Items), "a [b*] c".into()));
         d.key("ctrl+a");
-        assert_eq!((aim(&mut d, Act::Item(2)), d.says()), (Some(Menu::Items), "[a] [b*] [c]".into()));
-        assert_eq!((aim(&mut d, Act::List), d.says()), (Some(Menu::Folder), "a b* c".into()));
+        assert_eq!((aim(&mut d, Act::Item(2)), d.says()), (Some(Menu::Items), "[a] [b] [c*]".into()));
+        assert_eq!((aim(&mut d, Act::List), d.says()), (Some(Menu::Folder), "a b c*".into()));
         assert_eq!(aim(&mut d, Act::Tab(id)), Some(Menu::Tab(id)));
         assert_eq!(aim(&mut d, Act::Close(Some(id))), Some(Menu::Tab(id)));
         assert_eq!(aim(&mut d, Act::To(at(r"D:\"))), Some(Menu::Place(at(r"D:\"))));
         assert_eq!(aim(&mut d, Act::Blank), Some(Menu::Place(at(r"C:\uno"))));
         assert_eq!(aim(&mut d, Act::Sort(By::Name)), Some(Menu::Columns));
         assert_eq!(aim(&mut d, Act::Edge(By::Size)), Some(Menu::Columns));
-        for on in [Act::New, Act::Up, Act::Strip, Act::Menu(Menu::More)] {
+        assert_eq!(aim(&mut d, Act::Windows("shell:RecycleBinFolder".into())), Some(Menu::Bin));
+        let net = Act::Windows("shell:NetworkPlacesFolder".into());
+        for on in [Act::New, Act::Up, Act::Strip, Act::Menu(Menu::More), net] {
             assert_eq!(aim(&mut d, on), None);
         }
         d.go(r"D:\");

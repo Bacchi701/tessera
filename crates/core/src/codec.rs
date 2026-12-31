@@ -92,8 +92,12 @@ fn unmarked(b: &[u8]) -> Option<(String, Kind)> {
         Ordering::Equal => return None,
     };
     let (text, is_damaged) = utf16(b, kind);
-    let is_odd = |c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\x0C' | '\x1B');
     (!is_damaged && !text.contains(is_odd)).then_some((text, kind))
+}
+
+/// Un signo que no sale en ningún texto corriente.
+fn is_odd(c: char) -> bool {
+    c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\x0C' | '\x1B')
 }
 
 /// La marca que dice que un archivo está escrito así.
@@ -128,7 +132,24 @@ pub fn read(from: Vec<u8>, pages: &dyn Pages) -> Contents {
     }
 }
 
-/// Lo mismo, diciendo cómo está escrito.
+/// El principio de un archivo, si es un texto: no lleva ningún cero, y casi todo se puede leer. Si está cortado se queda
+/// sin su última letra, si es que está a medias.
+pub fn start(mut from: Vec<u8>, is_cut: bool, pages: &dyn Pages) -> Option<String> {
+    if is_cut && !from.contains(&0) {
+        let page = pages.own();
+        from.truncate(match std::str::from_utf8(&from) {
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            // En las lenguas de Asia una letra puede ser de dos bytes.
+            Err(_) if page != WESTERN && pages.read(page, &from).is_none() => from.len() - 1,
+            _ => from.len(),
+        });
+    }
+    let text = read(from, pages).text;
+    let odd = text.chars().filter(|c| is_odd(*c) || *c == char::REPLACEMENT_CHARACTER).count();
+    (!text.contains('\0') && odd * 100 <= text.chars().count()).then_some(text)
+}
+
+/// Lo mismo que [`read`], diciendo cómo está escrito.
 pub fn read_as(from: Vec<u8>, kind: Kind, pages: &dyn Pages) -> Contents {
     match kind {
         Kind::Utf8 => match String::from_utf8(from) {
@@ -317,6 +338,69 @@ mod tests {
         // Y se avisa de lo que no se puede leer así.
         assert_eq!(read(b"a\xF1o", Kind::Utf8, &Here), is("a\u{fffd}o", Kind::Utf8, false, true));
         assert_eq!(read(b"abc", Kind::Utf16Le, &Here), is("\u{6261}", Kind::Utf16Le, false, true));
+    }
+
+    /// Un equipo japonés: las letras de allí ocupan dos bytes.
+    struct Japanese;
+
+    impl Pages for Japanese {
+        fn own(&self) -> u16 {
+            932
+        }
+
+        fn read(&self, page: u16, from: &[u8]) -> Option<String> {
+            assert_eq!(page, 932);
+            let (mut all, mut from) = (String::new(), from.iter());
+            while let Some(b) = from.next() {
+                all.push(match b {
+                    0..0x80 => *b as char,
+                    _ => char::from_u32(0x3000 + *from.next()? as u32)?,
+                });
+            }
+            Some(all)
+        }
+
+        fn write(&self, _: u16, _: &str) -> Option<Vec<u8>> {
+            unreachable!()
+        }
+    }
+
+    /// Lo que se lee del principio de un archivo llega hasta la última letra entera.
+    #[test]
+    fn el_principio_acaba_en_una_letra_entera() {
+        let t = "a ñu € 😀\nfin";
+        for n in 0..=t.len() {
+            let good = (0..=n).rev().find(|n| t.is_char_boundary(*n)).unwrap();
+            assert_eq!(start(t.as_bytes()[..n].to_vec(), true, &Here).as_deref(), Some(&t[..good]), "{n}");
+            let marked = [&[0xEF, 0xBB, 0xBF], &t.as_bytes()[..n]].concat();
+            assert_eq!(start(marked, true, &Here).as_deref(), Some(&t[..good]), "{n}");
+        }
+        assert_eq!(start(b"ab\x93\x41c\x93\x42".to_vec(), true, &Japanese).as_deref(), Some("ab\u{3041}c\u{3042}"));
+        assert_eq!(start(b"ab\x93\x41c\x93".to_vec(), true, &Japanese).as_deref(), Some("ab\u{3041}c"));
+        // De dos en dos bytes, que es como se corta.
+        assert_eq!(start(utf16("añada", false)[..8].to_vec(), true, &Here).as_deref(), Some("añad"));
+        // Los de antes de Unicode, y el que no está cortado, como siempre.
+        assert_eq!(start(b"a\xF1o\xF1".to_vec(), true, &Here).as_deref(), Some("añoñ"));
+        assert_eq!(start(b"a\xF1".to_vec(), false, &Here).as_deref(), Some("añ"));
+    }
+
+    #[test]
+    fn el_principio_de_lo_que_no_es_texto() {
+        let is_text = |from: &[u8]| start(from.to_vec(), true, &Here).is_some();
+        assert!(is_text(b"") && is_text(b"hola\r\n\tyo") && is_text(b"\x1B[1mhola\x0C"));
+        assert!(!is_text(b"MZ\x90\0\x03\0\0\0\x04\0\0\0\xFF\xFF\0\0") && !is_text(b"hola\0"));
+        assert!(!is_text(b"\x01\x02\x03"));
+        // Algún signo suelto no quita que lo sea.
+        let with = |odd: &str, many: usize| [odd, &"a".repeat(many)].concat();
+        for odd in ["\x01", "\x7F", "\u{85}", "\u{FFFD}"] {
+            assert!(is_text(with(odd, 99).as_bytes()) && !is_text(with(odd, 98).as_bytes()), "{odd:?}");
+        }
+        // Empieza como un UTF-16 y no lo es.
+        let mut d = Dice::new(7);
+        let noise: Vec<_> = [0xFF, 0xFE].into_iter().chain((0..4000).map(|_| 1 + d.below(255) as u8)).collect();
+        assert!(!is_text(&noise));
+        // Lo comprimido puede no llevar ningún cero.
+        assert!(!is_text(&noise[2..300]));
     }
 
     #[test]
