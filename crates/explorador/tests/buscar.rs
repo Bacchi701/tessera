@@ -211,12 +211,11 @@ fn de_varias_carpetas(e: &Aparte) {
     is_over(e);
 
     menu_of(e, AFTER[2], "Más opciones");
-    sheet("el menú de Windows", |h| win::class(win::hwnd(h)) == "#32768");
+    let menu = sheet("el menú de Windows", |h| win::class(win::hwnd(h)) == "#32768");
     wait(500);
     capture("b-mas-opciones");
-    // Las propiedades son lo último.
-    tap(VK_UP);
-    tap(VK_RETURN);
+    // Con el ratón: sale debajo del puntero, y las flechas partirían de lo que hubiera ahí.
+    Question::of(menu).press("Properties");
     shows("b-propiedades-suyas");
     e.when("los dos elegidos", |v| list(v, "picked") == AFTER[2..]);
 }
