@@ -1,10 +1,11 @@
 //! Lo que se le puede pedir al explorador: con qué teclas y en qué menús sale.
 
 use crate::album::What;
-use crate::browse::{Art, Browse, Piece};
+use crate::browse::{Art, BIN, Browse, Piece};
 use crate::browse_prefs::COLUMNS;
 use crate::browse_view::icon;
 use crate::deeds::Seed;
+use crate::disk_view::amount;
 use crate::folder::{By, Kind, turns};
 use crate::keys::{Chord, MOD_ALT, MOD_CTRL, MOD_SHIFT, parse};
 use crate::menu::{Does, Item};
@@ -61,6 +62,8 @@ pub enum Act {
     Text,
     /// Crear uno de los de [`Fresh`], por su extensión.
     Fresh(String),
+    /// Un acceso directo. A qué, lo pregunta Windows.
+    Link,
     Cut,
     Copy,
     Paste,
@@ -86,6 +89,10 @@ pub enum Act {
     Console(Option<String>),
     Weigh(Option<String>),
     Pin(String, bool),
+    /// Dejar una unidad lista para quitarla.
+    Eject(String),
+    /// Vaciar la Papelera.
+    Empty,
     /// Que no salga más entre los recientes, o entre los favoritos.
     Forget,
     /// Ver lo que hay dentro sin abrirlo, o dejar de verlo. Y pasar al siguiente o al anterior.
@@ -200,6 +207,8 @@ pub enum Menu {
     Tabs,
     /// Un sitio del panel de al lado, del inicio o de la dirección.
     Place(Place),
+    /// La Papelera.
+    Bin,
     /// Lo elegido, o la carpeta.
     Items,
     Folder,
@@ -372,6 +381,9 @@ pub fn chord(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Chord {
 /// Las pestañas y los sitios que se enseñan de una vez en un menú: con más no cabría.
 const MANY: usize = 20;
 
+/// El dibujo que le pone Windows al acceso directo en su menú.
+const LINK: &str = "shell32.dll,-16769";
+
 pub(crate) fn by_name(by: By, spanish: bool) -> &'static str {
     let (es, en) = match by {
         By::Name => ("Nombre", "Name"),
@@ -478,6 +490,15 @@ impl Browse {
                 all.extend(place.path().into_iter().flat_map(|path| self.folder(path)));
                 all
             }
+            Menu::Bin => {
+                let bytes = self.bin.filter(|(many, _)| *many > 0).map(|(_, bytes)| amount(bytes, self.here.spanish));
+                let empty = self.item("delete", self.say("Vaciar la Papelera…", "Empty Recycle Bin…"), Act::Empty);
+                vec![
+                    self.item("", self.say("Abrir", "Open"), Act::Windows(BIN.into())),
+                    line(),
+                    empty.keys(bytes.unwrap_or_default()),
+                ]
+            }
             Menu::Items => self.items(art),
             // En el inicio no se crea nada, y cada cosa es de un sitio.
             Menu::Folder if self.is_home() => vec![
@@ -526,9 +547,10 @@ impl Browse {
         all.all(|ext| ext == first).then(|| first.into())
     }
 
-    /// Lo que se puede crear o con qué se abre lo elegido, y sus dibujos, pueden llegar con un menú ya abierto.
+    /// Lo que se puede crear, con qué se abre lo elegido, sus dibujos y lo que ocupa la Papelera pueden llegar con un menú
+    /// ya abierto.
     pub fn awaits(&self, m: &Menu) -> bool {
-        self.offers(m) || self.ext_of(m).is_some()
+        self.offers(m) || self.ext_of(m).is_some() || *m == Menu::Bin
     }
 
     /// Con qué se abre lo elegido.
@@ -562,9 +584,11 @@ impl Browse {
         let is_text = |f: &&Fresh| f.kind.ext == "txt";
         let text = self.fresh.iter().find(is_text).and_then(|f| image(What::Kind, &f.kind));
         let folder = image(What::Folder, &Kind::default());
+        let link = self::image(art, What::App, LINK, &Kind::default());
         let mut all = vec![
             self.item("newfolder", self.say("Carpeta", "Folder"), Act::Folder).image(folder),
             self.item("file", self.say("Documento de texto", "Text document"), Act::Text).image(text),
+            self.item("link", self.say("Acceso directo…", "Shortcut…"), Act::Link).image(link),
             Item::line(),
         ];
         let rest = self.fresh.iter().filter(|f| !is_text(f)).take(MANY);
@@ -656,7 +680,9 @@ impl Browse {
             true => ("unpin", "Quitar del panel", "Unpin"),
             false => ("pin", "Poner en el panel", "Pin to the side panel"),
         };
-        vec![
+        let ejects = self.drive(path).is_some_and(|d| d.ejects);
+        let first = ejects.then(|| self.item("eject", self.say("Expulsar", "Eject"), Act::Eject(path.into())));
+        let rest = [
             self.item(sign, self.say(es, en), Act::Pin(path.into(), !is_pinned)),
             self.item("copy", self.say("Copiar su ruta", "Copy its path"), Act::Paths(vec![path.into()])),
             self.item("terminal", self.say("Abrir una consola en ella", "Open a console in it"), Act::Console(own())),
@@ -667,7 +693,8 @@ impl Browse {
                 Act::Windows(path.into()),
             ),
             self.item("info", self.say("Propiedades", "Properties"), Act::Properties(own())),
-        ]
+        ];
+        first.into_iter().chain(rest).collect()
     }
 
     /// Lo que se puede hacer con lo elegido.
@@ -761,10 +788,11 @@ impl Browse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::album::Disk;
     use crate::browse::tests::{Desk, Thing, all, app, at, fresh};
-    use crate::browse::{Ask, Picture};
+    use crate::browse::{Ask, Drive, Picture};
     use crate::browse_prefs::Prefs;
-    use crate::deeds::Deeds;
+    use crate::deeds::{Deeds, Job};
     use crate::menu::tidy;
 
     /// Un menú: lo apagado entre paréntesis, lo marcado con «✓» y lo que abre otro con «>». Detrás de cada
@@ -1066,7 +1094,7 @@ mod tests {
         let own = "Ver >; Ordenar >; Actualizar [F5]; -; Nuevo >; (Pegar) [Ctrl+V]; (Deshacer) [Ctrl+Z]; \
                    (Rehacer) [Ctrl+Y]; -; Abrir una consola aquí; -; Propiedades [Alt+Intro]; Más opciones [Mayús+F10]";
         assert_eq!(menu(&d, Menu::Folder), own);
-        assert_eq!(menu(&d, Menu::New), "Carpeta [Ctrl+Mayús+N]; Documento de texto");
+        assert_eq!(menu(&d, Menu::New), "Carpeta [Ctrl+Mayús+N]; Documento de texto; Acceso directo…");
         assert_eq!(inside(d.menu(&Menu::Folder), "Nuevo"), menu(&d, Menu::New));
         assert_eq!(inside(d.menu(&Menu::Folder), "Ver"), menu(&d, Menu::View));
         assert_eq!(inside(d.menu(&Menu::Folder), "Ordenar"), menu(&d, Menu::Sort));
@@ -1107,8 +1135,10 @@ mod tests {
     #[test]
     fn el_de_crear_algo() {
         let mut d = Desk::new(r"C:\uno", "a.txt");
-        let own = "Carpeta [Ctrl+Mayús+N]; Documento de texto";
+        let own = "Carpeta [Ctrl+Mayús+N]; Documento de texto; Acceso directo…";
         assert_eq!(menu(&d, Menu::New), own);
+        choose(&mut d, Menu::New, "Acceso directo…");
+        assert_eq!(d.asks(), [Ask::Do(0, Job::Link(r"C:\uno".into()))]);
         let text = || fresh("txt", "Archivo de texto", "Nuevo.txt");
         d.b.offer(vec![fresh("bmp", "Imagen", "Nueva.bmp"), text(), fresh("xlsx", "Hoja de cálculo", "Hoja.xlsx")]);
         assert_eq!(menu(&d, Menu::New), format!("{own}; -; Imagen; Hoja de cálculo"));
@@ -1150,7 +1180,7 @@ mod tests {
     fn que_menus_pueden_cambiar_solos() {
         let mut d = Desk::new(r"C:\uno", "dos/ a.txt");
         d.key("end");
-        for m in [Menu::New, Menu::Folder, Menu::Items] {
+        for m in [Menu::New, Menu::Folder, Menu::Items, Menu::Bin] {
             assert!(d.b.awaits(&m), "{m:?}");
         }
         for m in [Menu::View, Menu::Sort, Menu::More, Menu::Tab(d.id(0)), Menu::Place(at(r"D:\"))] {
@@ -1193,19 +1223,20 @@ mod tests {
                     (What::Folder, ..) => 100,
                     (What::Kind, "txt", "Archivo de texto") => 200,
                     (What::Kind, "bmp", "Imagen") => 300,
+                    (What::App, ..) if p.name == LINK => 400,
                     _ => return None,
                 };
-                assert!(p.item.is_none() && p.folder.is_none() && p.name.is_empty());
+                assert!(p.item.is_none() && p.folder.is_none() && (p.name.is_empty() || p.what == What::App));
                 Some(Picture { image: image + p.side as u64, photo: None, over: None })
             }
         }
         let mut d = Desk::new(r"C:\uno", "");
         d.art = &Own;
         let images = |d: &Desk, m: Menu| tidy(d.menu(&m)).iter().map(|i| i.image).collect::<Vec<_>>();
-        assert_eq!(images(&d, Menu::New), [Some(116), None]);
+        assert_eq!(images(&d, Menu::New), [Some(116), None, Some(416)]);
         let text = fresh("txt", "Archivo de texto", "Nuevo.txt");
         d.b.offer(vec![fresh("bmp", "Imagen", "Nueva.bmp"), text, fresh("xlsx", "Hoja de cálculo", "Hoja.xlsx")]);
-        assert_eq!(images(&d, Menu::New), [Some(116), Some(216), None, Some(316), None]);
+        assert_eq!(images(&d, Menu::New), [Some(116), Some(216), Some(416), None, Some(316), None]);
         // Mientras no se tiene, y también si no llega nunca, su símbolo.
         assert!(d.menu(&Menu::New).iter().all(|i| i.does == Does::Line || !i.icon.is_empty()));
         // Los demás son como eran.
@@ -1339,6 +1370,61 @@ mod tests {
         assert!(acts.iter().map(|a| &a.1).eq(&own), "{acts:?}");
     }
 
+    /// Solo lo llevan las que se pueden quitar, y está lo primero.
+    #[test]
+    fn expulsar_una_unidad() {
+        let mut d = Desk::home();
+        let drive = |name: &str, ejects| Drive {
+            path: format!(r"{name}:\"),
+            name: name.into(),
+            disk: Disk::Removable,
+            used: 1,
+            total: 2,
+            ejects,
+        };
+        d.b.set_drives(vec![drive("C", false), drive("E", true)]);
+        d.add(r"E:\", "fotos/");
+        d.arrive();
+        let ejects = |d: &Desk, m: Menu| menu(d, m).split("; ").position(|t| t == "Expulsar");
+        let place = |path| Menu::Place(at(path));
+        assert_eq!([r"C:\", r"E:\", r"E:\fotos", ""].map(|p| ejects(&d, place(p))), [None, Some(4), None, None]);
+        assert!(menu(&d, place(r"E:\")).contains("; -; Expulsar; Poner en el panel; "));
+        choose(&mut d, place(r"E:\"), "Expulsar");
+        assert_eq!(d.asks(), [Ask::Eject(r"E:\".into())]);
+        // La del inicio.
+        d.b.choose().go(2, false, false);
+        assert_eq!((d.b.tab().picked(), ejects(&d, Menu::Items)), (all(&[r"C:\"]), None));
+        d.b.choose().go(3, false, false);
+        assert_eq!(d.b.tab().picked(), [r"E:\"]);
+        assert!(menu(&d, Menu::Items).contains("; Expulsar; Poner en el panel; "));
+        choose(&mut d, Menu::Items, "Expulsar");
+        assert_eq!(d.asks(), [Ask::Eject(r"E:\".into())]);
+        // Y si se está en ella.
+        assert_eq!(ejects(&d, Menu::More), None);
+        d.go(r"E:\");
+        choose(&mut d, Menu::More, "Expulsar");
+        assert_eq!(d.asks(), [Ask::Eject(r"E:\".into())]);
+        d.go(r"E:\fotos");
+        assert_eq!(ejects(&d, Menu::More), None);
+    }
+
+    /// Hasta que se sabe lo que hay en ella se puede vaciar: ya pregunta Windows.
+    #[test]
+    fn el_de_la_papelera() {
+        let mut d = Desk::new(r"C:\uno", "a.txt");
+        assert_eq!(menu(&d, Menu::Bin), "Abrir; -; Vaciar la Papelera…");
+        d.b.set_bin(3, 5 << 20);
+        assert_eq!(menu(&d, Menu::Bin), "Abrir; -; Vaciar la Papelera… [5,0 MB]");
+        choose(&mut d, Menu::Bin, "Vaciar la Papelera…");
+        choose(&mut d, Menu::Bin, "Abrir");
+        assert_eq!(d.asks(), [Ask::Empty, Ask::Windows("shell:RecycleBinFolder".into())]);
+        // Lo que hay puede no ocupar nada.
+        d.b.set_bin(1, 0);
+        assert_eq!(menu(&d, Menu::Bin), "Abrir; -; Vaciar la Papelera… [0 KB]");
+        d.b.set_bin(0, 0);
+        assert_eq!(menu(&d, Menu::Bin), "Abrir; -; (Vaciar la Papelera…)");
+    }
+
     #[test]
     fn los_de_las_pestanas() {
         let mut d = Desk::new(r"C:\uno", "");
@@ -1400,9 +1486,9 @@ mod tests {
         d.key("ctrl+f");
         d.write("d");
         d.keys("tab home");
-        let place = Menu::Place(at(r"C:\uno"));
-        let field = Menu::Field(Field::Seek);
-        let all = [Menu::New, Menu::Sort, Menu::View, Menu::More, Menu::Tab(d.id(0)), place, Menu::Items];
+        let (place, field) = (Menu::Place(at(r"C:\")), Menu::Field(Field::Seek));
+        d.b.drives.iter_mut().for_each(|own| own.ejects = true);
+        let all = [Menu::New, Menu::Sort, Menu::View, Menu::More, Menu::Tab(d.id(0)), place, Menu::Items, Menu::Bin];
         let rest = [Menu::Folder, Menu::Columns, field, Menu::Tabs, Menu::Past(false), Menu::Path];
         all.into_iter().chain(rest).map(|m| (m.clone(), tidy(d.menu(&m)))).collect()
     }

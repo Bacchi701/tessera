@@ -1,5 +1,6 @@
 //! Una carpeta de pruebas, que se borra al acabar.
 
+use crate::names::lock;
 use crate::recents;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -105,8 +106,12 @@ pub static OPTIONS: Mutex<()> = Mutex::new(());
 /// cuando acaba el último, Windows suelta sus bibliotecas aunque las esté usando otro.
 pub struct Com;
 
+/// Windows no deja que empiece uno mientras acaba el último: el que empieza puede quedarse sin su ventana.
+static TURN: Mutex<()> = Mutex::new(());
+
 impl Com {
     pub fn new() -> Self {
+        let _turn = lock(&TURN);
         unsafe { OleInitialize(None) }.unwrap();
         Self
     }
@@ -114,6 +119,7 @@ impl Com {
 
 impl Drop for Com {
     fn drop(&mut self) {
+        let _turn = lock(&TURN);
         unsafe { OleUninitialize() };
     }
 }

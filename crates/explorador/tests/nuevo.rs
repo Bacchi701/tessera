@@ -9,18 +9,21 @@ mod comun;
 use ayudas::*;
 use comun::*;
 use serde_json::Value;
+use std::path::Path;
 use std::time::Instant;
 use tessera_core::browse_menu::{Act, Menu};
 use tessera_core::config::DEFAULT;
+use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::core::HSTRING;
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::core::{HSTRING, Interface};
 
 /// Los tipos de la prueba y cómo se llaman. El último se instala con la ventana abierta.
 const KINDS: [(&str, &str); 3] =
     [("tessera1", "Con sus datos"), ("tessera2", "Como un modelo"), ("tessera3", "Recién llegado")];
 /// Lo primero del menú, y debajo de la línea los dos nuestros entre los que trae Windows.
-const FIRST: [&str; 3] = ["Carpeta", "Documento de texto", ""];
+const FIRST: [&str; 4] = ["Carpeta", "Documento de texto", "Acceso directo…", ""];
 const THEN: [&str; 4] = ["Bitmap image", KINDS[0].1, KINDS[1].1, "Compressed (zipped) Folder"];
 
 #[test]
@@ -38,6 +41,7 @@ fn se_crea_lo_que_apuntan_los_programas() {
 
     en_la_carpeta(&e, &own);
     con_su_boton(&e, &own);
+    un_acceso_directo(&e, &own);
 
     dir.is_silent(&["cosas", "a.txt", "tessera1", "Con sus", "modelo", "explorador-nuevo"]);
     std::fs::remove_dir_all(&dir.0).unwrap();
@@ -150,4 +154,76 @@ fn con_su_boton(e: &Aparte, own: &Place) {
     back(e, VK_Z, &format!("Deshecho: cambiar el nombre de «{name}.{ext}»"));
     back(e, VK_Z, &format!("Deshecho: crear «{name}.{ext}»"));
     are(e, own, "", &["a.txt"]);
+}
+
+/// Lo hace el asistente de Windows en otra parte, y al acabar llega a la carpeta.
+fn un_acceso_directo(e: &Aparte, own: &Place) {
+    const TO: &str = r"C:\Windows\notepad.exe";
+    let ask = || {
+        e.press(&act(Act::Menu(Menu::New)));
+        e.choose(FIRST[2]);
+        let start = Instant::now();
+        let q = Question::new("Create Shortcut");
+        println!("el asistente, en {:?}: {:?}", start.elapsed(), q.reads());
+        wait(300);
+        q
+    };
+    let next = |q: &Question| {
+        write(TO);
+        q.press("Next");
+        until("el nombre", || q.reads().iter().any(|t| t == "Finish"));
+        wait(300);
+    };
+    let end = |q: &Question, button: &str| {
+        q.press(button);
+        let start = Instant::now();
+        q.is_gone();
+        e.when("delante otra vez", |v| v["front"] == true);
+        start
+    };
+    // Con el nombre que propone, y después con el del archivo que se le da para que lo escriba.
+    for (name, file) in [(None, "notepad.lnk"), (Some("Nuevo"), "Nuevo.lnk")] {
+        let q = ask();
+        next(&q);
+        if let Some(name) = name {
+            chord(&[VK_CONTROL, VK_A]);
+            write(name);
+        }
+        are(e, own, "", &["a.txt"]);
+        capture("n-asistente");
+        let start = end(&q, "Finish");
+        let v = e.when(file, |v| list(v, "picked") == [file]);
+        println!("en su carpeta a los {:?}: {:?}", start.elapsed(), names(&v));
+        let v = are(e, own, "", if name.is_some() { &["a.txt", "Nuevo.lnk"] } else { &["a.txt", "notepad.lnk"] });
+        assert_eq!(v["focus"], "List", "ya tiene nombre");
+        assert_eq!(leads(&own.at(file)), TO);
+        back(e, VK_Z, &format!("Deshecho: crear «{file}»"));
+        are(e, own, "", &["a.txt"]);
+    }
+    // Si se deja a medias, no queda nada.
+    for is_late in [false, true] {
+        let q = ask();
+        if is_late {
+            next(&q);
+        }
+        end(&q, "Cancel");
+        wait(500);
+        let v = are(e, own, "", &["a.txt"]);
+        // Puede leerse aún lo último que se ha deshecho.
+        let told = v["note"].as_str().unwrap_or_default();
+        assert!(told.is_empty() || told.starts_with("Deshecho: "), "{told}");
+    }
+    no_nests();
+}
+
+/// A dónde lleva un acceso directo.
+fn leads(path: &Path) -> String {
+    let mut to = [0u16; 300];
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+        l.cast::<IPersistFile>().unwrap().Load(&HSTRING::from(path), STGM_READ).unwrap();
+        l.GetPath(&mut to, std::ptr::null_mut(), 0).unwrap();
+    }
+    String::from_utf16_lossy(to.split(|u| *u == 0).next().unwrap())
 }

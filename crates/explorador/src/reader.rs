@@ -30,6 +30,7 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, WaitForMultipleObjects,
 };
 use windows::Win32::System::WindowsProgramming::{DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, DRIVE_UNKNOWN};
+use windows::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
 use windows::core::{Error, HSTRING};
 
 /// Lo que se espera desde que algo cambia: lo normal es que cambien varias cosas seguidas.
@@ -64,6 +65,8 @@ pub enum News {
     Apps(String, Vec<App>),
     /// Lo que hay dentro de lo que se ve en la vista rápida, con el número con el que se pidió mirarlo.
     Peek(u64, Inside),
+    /// Cuántas cosas hay en la Papelera, y lo que ocupan.
+    Bin(u64, u64),
 }
 
 pub struct Reader {
@@ -79,6 +82,7 @@ pub struct Reader {
     files: Arc<Errand<()>>,
     fresh: Arc<Errand<()>>,
     apps: Arc<Errand<String>>,
+    bin: Arc<Errand<()>>,
 }
 
 struct Shared {
@@ -102,9 +106,9 @@ impl Reader {
     pub fn new() -> Self {
         let (to, heard) = channel();
         let shared = Shared { to, changes: AtomicU64::new(0), names: Names::default(), wake: OnceLock::new() };
-        let (finder, drives, files, fresh, apps) = Default::default();
+        let (finder, drives, files, fresh, apps, bin) = Default::default();
         let (now, hunt, peek) = (None, None, None);
-        Self { shared: Arc::new(shared), heard, now, hunt, peek, finder, drives, files, fresh, apps }
+        Self { shared: Arc::new(shared), heard, now, hunt, peek, finder, drives, files, fresh, apps, bin }
     }
 
     /// A quién se despierta cuando llega algo. Hasta entonces no se pierde nada.
@@ -249,6 +253,17 @@ impl Reader {
         });
     }
 
+    /// Pregunta cuánto hay en la Papelera, y lo cuenta.
+    pub fn bin(&self) {
+        let shared = self.shared.clone();
+        self.bin.ask((), move |()| {
+            let mut all = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+            if unsafe { SHQueryRecycleBinW(None, &mut all) }.is_ok() {
+                shared.say(0, News::Bin(all.i64NumItems as u64, all.i64Size as u64));
+            }
+        });
+    }
+
     /// Lo que ha llegado, esperando como mucho `most` a que haya algo.
     pub fn news(&self, most: Duration) -> Vec<News> {
         let first = if most.is_zero() { None } else { self.heard.recv_timeout(most).ok() };
@@ -259,7 +274,7 @@ impl Reader {
             News::Read(t, _) => *own == changes && Some(*t) == turn,
             News::Files(_) => *own == changes,
             News::Found(..) | News::Deep(..) | News::Drives(_) => true,
-            News::Fresh(_) | News::Apps(..) | News::Peek(..) => true,
+            News::Fresh(_) | News::Apps(..) | News::Peek(..) | News::Bin(..) => true,
         };
         let last = all.iter().rposition(|n| good(n) && matches!(n.1, News::Read(..)));
         let all = all.into_iter().enumerate();

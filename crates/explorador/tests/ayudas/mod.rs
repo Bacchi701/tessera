@@ -101,6 +101,15 @@ pub fn back(e: &Aparte, k: VIRTUAL_KEY, text: &str) {
     says(e, text);
 }
 
+/// No ha quedado ninguna carpeta de paso. Las de las pruebas llevan una palabra detrás, y las del explorador el número
+/// de quien las hace.
+pub fn no_nests() {
+    let is_nest = |n: &str| n.strip_prefix("tessera-").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
+    let all = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|f| f.file_name());
+    let nests: Vec<_> = all.filter(|n| is_nest(&n.to_string_lossy())).collect();
+    assert!(nests.is_empty(), "{nests:?}");
+}
+
 /// Los Windows de servidor vienen de fábrica sin miniaturas.
 pub fn with_photos() {
     let advanced = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
@@ -198,7 +207,7 @@ impl Place {
     }
 }
 
-/// Una pregunta de Windows. Se contesta con el ratón, y lo que hay que pulsar se busca por lo que se lee.
+/// Una pregunta de Windows, o un asistente. Se contesta con el ratón, y lo que hay que pulsar se busca por lo que se lee.
 pub struct Question {
     pub window: isize,
     uia: IUIAutomation,
@@ -207,7 +216,7 @@ pub struct Question {
 impl Question {
     /// Espera a que Windows pregunte algo, y a que se pueda contestar sin buscar la ventana.
     pub fn new(title: &str) -> Self {
-        let kinds = ["OperationStatusWindow", "#32770"];
+        let kinds = ["OperationStatusWindow", "#32770", "NativeHWNDHost"];
         let mut found = None;
         until_ms(20_000, title, || {
             let mut all = win::top_level().into_iter().filter(|h| visible(id(*h)));

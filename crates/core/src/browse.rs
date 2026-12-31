@@ -191,6 +191,8 @@ pub struct Drive {
     pub disk: Disk,
     pub used: u64,
     pub total: u64,
+    /// Se puede quitar del equipo.
+    pub ejects: bool,
 }
 
 /// Lo que hay que pedirle a Windows.
@@ -249,6 +251,10 @@ pub enum Ask {
     },
     /// Ver qué ocupa una carpeta.
     Weigh(String),
+    /// Preguntar si se vacía la Papelera, y vaciarla.
+    Empty,
+    /// Dejar una unidad lista para quitarla.
+    Eject(String),
     /// Quitar unos archivos de la lista de los recientes, o de la de los favoritos, que son de Windows.
     Forget {
         paths: Vec<String>,
@@ -341,6 +347,8 @@ pub struct Browse {
     /// El último número que se ha dado.
     last: u64,
     pub(crate) drives: Vec<Drive>,
+    /// Cuántas cosas hay en la Papelera y lo que ocupan, si ya se sabe.
+    pub(crate) bin: Option<(u64, u64)>,
     /// Los tipos de archivo que se pueden crear, y con qué se abren los de cada extensión.
     pub(crate) fresh: Vec<Fresh>,
     pub(crate) apps: HashMap<String, Vec<App>>,
@@ -485,6 +493,7 @@ impl Browse {
             turned: 0.0,
             last: 0,
             drives: vec![],
+            bin: None,
             fresh: vec![],
             apps: HashMap::new(),
             cut: HashSet::new(),
@@ -570,6 +579,11 @@ impl Browse {
     pub fn set_copied(&mut self, cut: &[String], pastes: bool) {
         self.cut = cut.iter().map(|p| route::key(p)).collect();
         self.pastes = pastes;
+    }
+
+    /// Cuántas cosas hay en la Papelera, y lo que ocupan.
+    pub fn set_bin(&mut self, many: u64, bytes: u64) {
+        self.bin = Some((many, bytes));
     }
 
     /// Unos ajustes nuevos: los que ha dejado otra ventana.
@@ -949,7 +963,9 @@ impl Browse {
             // Una unidad entera no se copia de aquí a otro sitio. Solo las hay en el inicio, con toda su ruta.
             Copy => many > 0 && (is_folder || !self.these().any(|i| route::is_root(t.name(i)))),
             Cut | Rename | Bin | Erase => inside && many > 0,
-            Folder | Text | Fresh(_) => inside,
+            Folder | Text | Fresh(_) | Link => inside,
+            // Mientras no se sabe lo que hay, sí: ya lo dirá Windows.
+            Empty => self.bin.is_none_or(|(many, _)| many > 0),
             Paste => inside && self.pastes,
             PasteIn => self.pastes && one() == Some(true),
             Undo | Redo => self.deeds.has(*a == Redo),
@@ -1119,6 +1135,9 @@ impl Browse {
                 self.asks.extend(path.or_else(folder).map(|folder| Ask::Console { kind: None, folder }));
             }
             Act::Weigh(path) => self.asks.extend(path.or_else(folder).map(Ask::Weigh)),
+            Act::Link => _ = folder().and_then(|to| self.receive(Job::Link(to), true, kit)),
+            Act::Empty => self.asks.push(Ask::Empty),
+            Act::Eject(path) => self.asks.push(Ask::Eject(path)),
             Act::Forget => {
                 let stars = self.has_stars();
                 self.with_picked(|paths| Ask::Forget { paths, stars }, kit);
@@ -1681,6 +1700,9 @@ impl Browse {
     /// Se pulsa una tecla. Las letras llegan después, en [`Browse::write`].
     pub fn key(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool, kit: &Kit) {
         self.forget();
+        if vk == F6 && !ctrl && !alt && self.peek.is_none() {
+            return self.turn_zone(!shift, kit);
+        }
         let is_own = !alt
             && match self.focus {
                 Focus::Field(field) => self.key_in_field(field, vk, ctrl, shift, kit),
@@ -1701,6 +1723,33 @@ impl Browse {
         if !is_away {
             self.act(act, kit);
         }
+    }
+
+    /// Pasa a la zona siguiente o a la de antes: la lista, la dirección y el panel de al lado, si se ve.
+    fn turn_zone(&mut self, on: bool, kit: &Kit) {
+        let many = if self.fit(kit).side.w > 0.0 { 3 } else { 2 };
+        let at = match self.focus {
+            Focus::List | Focus::Field(Field::Name) => 0,
+            Focus::Field(_) => 1,
+            Focus::Side(_) => 2,
+        };
+        match (at + if on { 1 } else { many - 1 }) % many {
+            0 if self.focus == Focus::Field(Field::Seek) => self.enter_list(kit),
+            0 => self.leave(kit),
+            1 => self.act(Act::Address, kit),
+            _ => {
+                self.leave(kit);
+                self.enter_side(kit);
+            }
+        }
+    }
+
+    /// Del panel de al lado, el sitio en el que se está.
+    fn enter_side(&mut self, kit: &Kit) {
+        let place = Act::To(self.tab().place.clone());
+        let at = self.spots().iter().position(|s| s.act == place).unwrap_or(0);
+        self.focus = Focus::Side(at);
+        browse_view::reveal_spot(self, at, kit);
     }
 
     /// Falso si no es para el campo.
@@ -1748,7 +1797,7 @@ impl Browse {
                 return true;
             }
             TAB if ctrl => return false,
-            TAB | F6 | ESC => {
+            TAB | ESC => {
                 self.focus = Focus::List;
                 return true;
             }
@@ -1790,12 +1839,9 @@ impl Browse {
                 self.escape(kit);
                 return true;
             }
-            TAB | F6 if !ctrl => {
+            TAB if !ctrl => {
                 if self.fit(kit).side.w > 0.0 {
-                    let place = Act::To(self.tab().place.clone());
-                    let at = self.spots().iter().position(|s| s.act == place).unwrap_or(0);
-                    self.focus = Focus::Side(at);
-                    browse_view::reveal_spot(self, at, kit);
+                    self.enter_side(kit);
                 }
                 return true;
             }
@@ -2009,6 +2055,7 @@ pub(crate) mod tests {
                 disk: if path.starts_with('C') { Disk::Windows } else { Disk::Fixed },
                 used: used << 30,
                 total: 100 << 30,
+                ejects: false,
             };
             d.b.set_drives(vec![drive(r"C:\", "Windows (C:)", 60), drive(r"D:\", "Datos (D:)", 95)]);
             d.b.front = true;
@@ -2253,14 +2300,18 @@ pub(crate) mod tests {
             let mut out = Outcome::default();
             let into = |p: &String, to: &str| (p.clone(), route::join(to, route::name(p)));
             let all: Vec<(String, String)> = match job {
-                Job::Make { path, seed } => {
-                    let is_folder = *seed == Seed::Folder;
-                    let folder = route::parent(path).unwrap().to_string();
+                Job::Make { .. } | Job::Link(_) => {
+                    let (path, is_folder) = match job {
+                        Job::Make { path, seed } => (path.clone(), *seed == Seed::Folder),
+                        Job::Link(to) => (route::join(to, "Acceso.lnk"), false),
+                        _ => unreachable!(),
+                    };
+                    let folder = route::parent(&path).unwrap().to_string();
                     if !self.is_folder(&folder) {
                         return job.nothing();
                     }
                     let is_taken = |n: &str| self.get(&route::join(&folder, n)).is_some();
-                    let new = route::join(&folder, &route::free(route::name(path), is_folder, is_taken));
+                    let new = route::join(&folder, &route::free(route::name(&path), is_folder, is_taken));
                     self.put(&new, Thing { is_folder, ..Thing::default() });
                     out.steps.push((String::new(), new));
                     return out;
@@ -3963,12 +4014,10 @@ pub(crate) mod tests {
         let want = "Inicio Descargas Documentos OneDrive Windows_(C:) Datos_(D:) Red Papelera";
         assert_eq!(names.iter().map(|n| n.replace(' ', "_")).collect::<Vec<_>>().join(" "), want);
         // Se empieza por el sitio en el que se está.
-        for key in ["tab", "f6"] {
-            d.key(key);
-            assert_eq!(spot(&d), "Documentos", "{key}");
-            d.key(key);
-            assert_eq!(spot(&d), "-", "{key}");
-        }
+        d.key("tab");
+        assert_eq!(spot(&d), "Documentos");
+        d.key("tab");
+        assert_eq!(spot(&d), "-");
         d.key("tab");
         let moves = [
             ("down", "OneDrive"),
@@ -3993,7 +4042,9 @@ pub(crate) mod tests {
         assert_eq!(d.b.aim_here(), Some(Menu::Place(at(r"C:\Users\yo\Downloads"))));
         d.keys("end space");
         assert_eq!((d.asks(), spot(&d)), (vec![Ask::Windows("shell:RecycleBinFolder".into())], "Papelera".into()));
-        assert_eq!(d.b.aim_here(), None);
+        assert_eq!(d.b.aim_here(), Some(Menu::Bin));
+        d.key("up");
+        assert_eq!((spot(&d), d.b.aim_here()), ("Red".into(), None));
         d.key("esc");
         assert_eq!(spot(&d), "-");
         // Con Ctrl, en otra pestaña; con Mayús, en otra ventana.
@@ -4012,6 +4063,61 @@ pub(crate) mod tests {
         d.room.0 = 500.0;
         d.step();
         assert_eq!(spot(&d), "-");
+    }
+
+    /// Con F6, de la lista a la dirección y de ella al panel de al lado. Con Mayús, al revés.
+    #[test]
+    fn de_una_zona_a_otra() {
+        fn turn(d: &mut Desk, key: &str) -> String {
+            d.key(key);
+            match d.b.focus {
+                Focus::List => format!("lista {}", d.says()),
+                Focus::Side(at) => format!("panel {}", d.b.spots()[at].name),
+                Focus::Field(Field::Name) => format!("nombre {}", d.field(Field::Name)),
+                Focus::Field(field) => format!("campo {}", d.field(field)),
+            }
+        }
+        let mut d = Desk::new(r"C:\Users\yo\Documents", "a b");
+        let (list, way) = ("lista a b", r"campo [C:\Users\yo\Documents]");
+        for key in ["f6", "f6"] {
+            assert_eq!([key; 3].map(|k| turn(&mut d, k)), [way, "panel Documentos", list]);
+        }
+        assert_eq!(["shift+f6"; 3].map(|k| turn(&mut d, k)), ["panel Documentos", way, list]);
+        // Lo que se haya escrito en la dirección se deja, como con Esc.
+        d.key("f6");
+        d.write(r"D:\");
+        assert_eq!((turn(&mut d, "shift+f6").as_str(), d.path().as_str()), (list, r"C:\Users\yo\Documents"));
+        assert_eq!(turn(&mut d, "f6"), way);
+        d.key("esc");
+        // De buscar, como de la dirección. Al ir a la lista se elige el primero que haya.
+        d.key("ctrl+f");
+        d.write("b");
+        assert_eq!(turn(&mut d, "f6"), "panel Documentos");
+        d.key("ctrl+f");
+        assert_eq!(turn(&mut d, "shift+f6"), "lista [b*]");
+        d.key("esc");
+        // Un nombre a medio cambiar se da por bueno.
+        d.asks();
+        for (key, then) in [("f6", way), ("shift+f6", "panel Documentos")] {
+            d.key("esc");
+            d.b.choose().go(0, false, false);
+            d.key("f2");
+            d.write(key.split('+').next().unwrap());
+            assert_eq!(turn(&mut d, key), then);
+        }
+        assert!(matches!(d.asks()[..], [Ask::Do(..), Ask::Do(..)]));
+        // Sin el panel, o si no cabe, solo están las otras dos.
+        let mut d = Desk::new(r"C:\uno", "a b");
+        let two = [r"campo [C:\uno]", list, r"campo [C:\uno]", list];
+        d.key("ctrl+shift+b");
+        assert_eq!(["f6", "f6", "shift+f6", "shift+f6"].map(|k| turn(&mut d, k)), two);
+        d.key("ctrl+shift+b");
+        d.room.0 = 500.0;
+        assert_eq!(["f6", "f6", "shift+f6", "shift+f6"].map(|k| turn(&mut d, k)), two);
+        // Con la vista rápida abierta no se ve ninguna.
+        d.room.0 = 1000.0;
+        d.keys("home space");
+        assert_eq!((turn(&mut d, "f6"), d.b.seen()), ("lista [a*] b".into(), Some(0)));
     }
 
     #[test]
@@ -4066,7 +4172,8 @@ pub(crate) mod tests {
     #[test]
     fn una_unidad_que_no_mide_nada() {
         let mut d = Desk::home();
-        let drive = |total| Drive { path: r"E:\".into(), name: "E".into(), disk: Disk::Disc, used: 0, total };
+        let (path, disk) = (r"E:\", Disk::Disc);
+        let drive = |total| Drive { path: path.into(), name: "E".into(), disk, used: 0, total, ejects: true };
         d.b.set_drives(vec![drive(0), drive(1)]);
         let used: Vec<_> = d.b.spots().iter().filter(|s| s.name == "E").map(|s| s.used).collect();
         assert_eq!(used, [None, Some(0.0)]);
@@ -4114,7 +4221,7 @@ pub(crate) mod tests {
         let no = "delete shift+delete ctrl+d f2 ctrl+x ctrl+c ctrl+v ctrl+shift+n ctrl+plus ctrl+shift+1 shift+f10";
         d.keys(no);
         let acts = [Act::Sort(By::Size), Act::Group(None), Act::Same, Act::Column(By::Size), Act::Console(None)];
-        acts.into_iter().for_each(|a| d.act(a));
+        acts.into_iter().chain([Act::Link]).for_each(|a| d.act(a));
         assert_eq!((d.asks(), d.b.tab().form, d.field(Field::Name)), (vec![], form, "-".into()));
         // Copiar vale, pero no una unidad entera.
         d.keys("end ctrl+c");
@@ -4763,7 +4870,7 @@ pub(crate) mod tests {
         }
 
         fn one(&mut self) {
-            const KEYS: [&str; 71] = [
+            const KEYS: [&str; 73] = [
                 "up",
                 "down",
                 "left",
@@ -4798,6 +4905,8 @@ pub(crate) mod tests {
                 "f4",
                 "f5",
                 "f6",
+                "f6",
+                "shift+f6",
                 "f10",
                 "f11",
                 "alt+left",
@@ -4910,7 +5019,7 @@ pub(crate) mod tests {
                         Some(i) => _ = all.remove(i),
                         None => {
                             let (path, name) = (r"E:\".into(), "USB (E:)".into());
-                            all.push(Drive { path, name, disk: Disk::Removable, used: 1, total: 2 });
+                            all.push(Drive { path, name, disk: Disk::Removable, used: 1, total: 2, ejects: true });
                         }
                     }
                     self.d.b.set_drives(all);

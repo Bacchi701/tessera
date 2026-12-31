@@ -386,6 +386,10 @@ impl Desk {
                     self.is_late = true;
                 }
                 News::Peek(turn, got) => self.b.peeked(turn, got),
+                News::Bin(many, bytes) => {
+                    self.b.set_bin(many, bytes);
+                    self.is_late = true;
+                }
             }
         }
         while let Some(done) = self.errands.done() {
@@ -553,6 +557,8 @@ impl Desk {
             Ask::Console { kind, folder } => self.errands.console(kind, folder),
             Ask::Windows(what) => self.errands.windows(&what),
             Ask::Weigh(folder) => self.errands.weigh(folder),
+            Ask::Empty => self.errands.shell(Task::Empty, w.hwnd()),
+            Ask::Eject(path) => self.errands.shell(Task::Eject(path), w.hwnd()),
             Ask::Do(id, job) => {
                 let is_gift = matches!(job, Job::Take { clip: None, .. });
                 let gift = if is_gift { self.gift.take().and_then(|g| g.pack()) } else { None };
@@ -649,11 +655,14 @@ impl Desk {
         self.list(m, w)
     }
 
-    /// Pregunta lo que lleva un menú y depende de los programas instalados: qué se puede crear, que se mira siempre, o con
-    /// qué se abre lo elegido, que cuesta más.
+    /// Pregunta lo que lleva un menú y no se sabe aquí: qué se puede crear y lo que hay en la Papelera, que se miran
+    /// siempre, y con qué se abre lo elegido, que cuesta más.
     fn prepare(&self, m: &Menu) {
         if self.b.offers(m) {
             self.reader.fresh();
+        }
+        if *m == Menu::Bin {
+            self.reader.bin();
         }
         if let Some(ext) = self.b.ext_of(m).filter(|ext| !self.known.contains(ext)) {
             self.reader.apps(ext);

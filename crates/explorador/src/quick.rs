@@ -38,7 +38,7 @@ pub fn run(job: Job, cloud: Option<&str>) -> Quick {
             Job::Put(all).tidy()
         }
         Job::Make { path, seed } => (!hand.make(&path, &seed)).then_some(Job::Make { path, seed }),
-        Job::Copy { .. } | Job::Bin(_) | Job::Erase(_) | Job::Take { .. } => Some(job),
+        Job::Copy { .. } | Job::Bin(_) | Job::Erase(_) | Job::Take { .. } | Job::Link(_) => Some(job),
     };
     leave_bin(&hand.out.steps);
     Quick { out: hand.out, rest, why: hand.why }

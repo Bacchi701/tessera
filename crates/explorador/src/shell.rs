@@ -27,10 +27,11 @@ use windows::core::{HSTRING, IUnknown, Interface, Owned, PCSTR, PCWSTR, PSTR, Re
 
 /// Lo que se le dice al programa para que solo haga esto.
 pub const ORDER: &str = "--windows";
-/// Cómo llama Windows en su menú a las propiedades, y a quitar algo de los recientes y de los favoritos.
+/// Cómo llama Windows en su menú a las propiedades, a quitar algo de los recientes y de los favoritos, y a expulsar.
 const SHEET: &str = "properties";
 const FORGET: &str = "remove";
 const UNSTAR: &str = "unpinfromhomefile";
+const EJECT: &str = "eject";
 /// El inicio de su explorador.
 const HOME: PCWSTR = w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}");
 /// Los números que puede dar a lo que hay en él.
@@ -85,6 +86,10 @@ pub enum Task {
         paths: Vec<String>,
         stars: bool,
     },
+    /// Que se vacíe la Papelera, si se le dice que sí a Windows.
+    Empty,
+    /// Que esa unidad se pueda quitar del equipo.
+    Eject(String),
 }
 
 /// En qué ha quedado.
@@ -124,6 +129,7 @@ pub fn serve() {
     let done = unsafe { OleInitialize(None) }.and_then(|()| match task {
         Task::Apps(ext) => apps::all(&ext).map(|all| _ = side::tell(&all)),
         Task::Forget { paths, stars } => forget(&paths, stars).map(|()| say(Said::Done)),
+        Task::Empty => empty(win::hwnd(from)).map(|()| say(Said::Done)),
         task => show(win::hwnd(from), task),
     });
     if let Err(e) = done {
@@ -151,7 +157,11 @@ fn show(from: HWND, task: Task) -> Result<()> {
             Open::new(owner, &folder, &paths, how)?.choose(&s, at)
         }
         Task::Share { paths, title } => share(&s, &paths, title.into()),
-        Task::Apps(_) | Task::Forget { .. } => Ok(()),
+        Task::Eject(path) => {
+            let menu = Open::new(owner, "", &[path], CMF_NORMAL)?;
+            s.leaves(Shows::Maybe, || menu.run(EJECT, None, None, [false; 2]))
+        }
+        Task::Apps(_) | Task::Forget { .. } | Task::Empty => Ok(()),
     }
 }
 
@@ -324,6 +334,16 @@ fn with(owner: HWND, paths: &[String], app: Option<&App>) -> Result<()> {
         return may_cancel(unsafe { SHOpenWithDialog(Some(owner), &what) });
     }
     done
+}
+
+/// Vacía la Papelera de todas las unidades y espera a que lo haya hecho. Windows lo pregunta delante de la ventana que lo
+/// ha pedido.
+fn empty(from: HWND) -> Result<()> {
+    follow_theme();
+    let from = Some(from).filter(|h| unsafe { IsWindow(Some(*h)) }.as_bool());
+    let done = may_cancel(unsafe { SHEmptyRecycleBinW(from, None, 0) });
+    // Es lo que contesta si no hay nada en ella.
+    if done.as_ref().is_err_and(|e| e.code() == E_UNEXPECTED) { Ok(()) } else { done }
 }
 
 /// Hace algo que tiene que acabar pronto. Si no, se acaba con todo, y quien espera sabe que no ha podido ser.
@@ -643,7 +663,9 @@ fn context(owner: HWND, folder: &str, paths: &[String]) -> Result<(IContextMenu,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drives::Drives;
     use crate::place::{Com, OPTIONS, Place, used};
+    use std::sync::Arc;
     use std::time::Instant;
 
     /// Lo que hay en un menú: cómo lo llama Windows, y si lo haría el explorador.
@@ -691,6 +713,19 @@ mod tests {
         assert!(all.iter().any(|v| v.0 == "properties"));
         // De lo que ya no está no hay ninguno.
         assert!(Open::new(HWND::default(), &dir.at("uno"), &dir.all(&["no está"]), CMF_NORMAL).is_err());
+    }
+
+    /// «Expulsar» sale en las unidades en las que lo ofrece Windows, y en ninguna más.
+    #[test]
+    fn las_que_se_pueden_expulsar() {
+        let _com = Com::new();
+        let (to, heard) = channel();
+        Arc::new(Drives::default()).look(false, move |all| _ = to.send(all));
+        for d in heard.recv_timeout(Duration::from_secs(5)).unwrap() {
+            let menu = Open::new(HWND::default(), "", std::slice::from_ref(&d.path), CMF_NORMAL).unwrap();
+            println!("se puede expulsar {} ({:?}): {}", d.path, d.disk, d.ejects);
+            assert_eq!(d.ejects, menu.has(EJECT), "{d:?}");
+        }
     }
 
     #[test]

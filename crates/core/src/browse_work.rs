@@ -52,7 +52,7 @@ impl Browse {
                 work.away = paths.iter().map(|p| route::key(p)).collect();
             }
             Job::Make { path, .. } => work.makes = Some(path.clone()),
-            Job::Copy { .. } | Job::Put(_) | Job::Take { .. } => {}
+            Job::Copy { .. } | Job::Put(_) | Job::Take { .. } | Job::Link(_) => {}
         }
         self.works.push(work);
         self.asks.push(Ask::Do(id, job));
@@ -94,7 +94,8 @@ impl Browse {
         self.receive(Job::Take { to, moves, clip }, is_here, kit)
     }
 
-    fn receive(&mut self, job: Job, is_here: bool, kit: &Kit) -> Option<u64> {
+    /// Empieza algo que va a dejar algo en una carpeta. `is_here` es que es la que se ve.
+    pub(crate) fn receive(&mut self, job: Job, is_here: bool, kit: &Kit) -> Option<u64> {
         let id = self.start(job, kit.now)?;
         if is_here && !self.tab().sought().is_empty() {
             // Con lo que se busca puede que no se viera.
@@ -274,6 +275,44 @@ mod tests {
         d.key("ctrl+y");
         assert_eq!(d.says(), "[Nueva carpeta*] a");
         assert_eq!((d.b.focus, d.field(Field::Name)), (Focus::List, "-".into()), "ya tiene nombre");
+    }
+
+    /// Cómo se llama se dice en el asistente de Windows, y hasta que acaba no se sabe.
+    #[test]
+    fn un_acceso_directo() {
+        let mut d = Desk::new(r"C:\uno", "a.txt z.txt");
+        d.frozen = true;
+        d.keys("end");
+        d.act(Act::Link);
+        let link = || Ask::Do(0, Job::Link(r"C:\uno".into()));
+        assert_eq!((d.asks(), now(&d)), (vec![link()], is("a.txt [z.txt*]", "")));
+        d.finish();
+        assert_eq!((now(&d), d.b.focus), (is("a.txt [Acceso.lnk*] z.txt", ""), Focus::List), "ya tiene nombre");
+        d.frozen = false;
+        d.key("ctrl+z");
+        assert_eq!(now(&d), is("a.txt z.txt*", "Deshecho: crear «Acceso.lnk» | Rehacer"));
+        d.key("ctrl+y");
+        assert_eq!(now(&d), is("a.txt [Acceso.lnk*] z.txt", "Hecho otra vez: crear «Acceso.lnk» | Deshacer"));
+        // Si se cancela, todo sigue como estaba.
+        d.wait(10.0);
+        d.keys("end");
+        d.refuses = true;
+        d.act(Act::Link);
+        assert_eq!(now(&d), is("a.txt Acceso.lnk [z.txt*]", ""));
+        assert_eq!(d.b.deeds.name(false), Some("crear «Acceso.lnk»"));
+        // Y si entretanto se ha elegido otra cosa, se queda elegida.
+        d.frozen = true;
+        d.act(Act::Link);
+        d.keys("home");
+        d.finish();
+        assert_eq!(d.says(), "[a.txt*] Acceso (2).lnk Acceso.lnk z.txt");
+        // Con lo que se busca puede que no se viera.
+        d.frozen = false;
+        d.key("ctrl+f");
+        d.write("z");
+        assert_eq!(d.says(), "z.txt*");
+        d.act(Act::Link);
+        assert_eq!(d.says(), "a.txt Acceso (2).lnk [Acceso (3).lnk*] Acceso.lnk z.txt");
     }
 
     #[test]

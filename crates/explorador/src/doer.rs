@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -102,6 +103,7 @@ fn obey(order: Order, taken: &dyn Fn()) -> Result<Outcome> {
         Job::Erase(paths) => b.erase(paths),
         Job::Make { path, seed } => b.make(&path, &seed),
         Job::Take { to, moves, clip } => b.take(loose::open(gift.as_deref(), clip)?, &to, moves, taken),
+        Job::Link(to) => b.link(&to),
     }?;
     quick::leave_bin(&b.out.steps);
     Ok(b.out)
@@ -372,12 +374,34 @@ impl Boss {
         Ok(())
     }
 
-    /// Un archivo con algo dentro. Windows no los crea: se hace en otra carpeta, y de ella se copia a la suya.
+    /// Un archivo con algo dentro. Windows no los crea: se hace en otra carpeta, y de ella va a la suya.
     fn plant(&mut self, folder: &IShellItem, name: &str, seed: &Seed) -> Result<()> {
         let nest = Nest::new().map_err(Error::from)?;
         let own = route::join(&nest.path(), name);
         quick::sow(&own, seed)?;
-        // Si ya hay uno con ese nombre, con otro, como con los vacíos.
+        self.adopt(folder, own)
+    }
+
+    /// Un acceso directo. El asistente le cambia el nombre a lo que se le da y escribe en ello, y lo borra si se cancela.
+    /// Con la carpeta de la persona haría lo mismo: lo que se le da es un archivo vacío en una de paso.
+    fn link(&mut self, to: &str) -> Result<()> {
+        let nest = Nest::new().map_err(Error::from)?;
+        let seed = route::join(&nest.path(), "Nuevo.lnk");
+        quick::sow(&seed, &Seed::Empty)?;
+        let mut wizard = Command::new(win::windows_dir().join(r"System32\rundll32.exe"));
+        wizard.raw_arg(format!("appwiz.cpl,NewLinkHere {seed}"));
+        errands::spawn(wizard)?.wait()?;
+        // Queda el que ha hecho, que de una página de internet no es un «.lnk».
+        let mut all = fs::read_dir(route::long(&nest.path()))?.flatten();
+        let Some(made) = all.find(|e| e.metadata().is_ok_and(|m| m.len() > 0)) else { return Ok(()) };
+        let name = made.file_name().to_string_lossy().into_owned();
+        let own = route::join(&nest.path(), &route::free(&name, false, |n| is_there(&route::join(to, n))));
+        fs::rename(made.path(), route::long(&own))?;
+        self.folder(to).map_or(Ok(()), |folder| self.adopt(&folder, own))
+    }
+
+    /// Lleva a su sitio lo que se ha hecho en una carpeta de paso. Si ya hay uno con ese nombre, con otro.
+    fn adopt(&mut self, folder: &IShellItem, own: String) -> Result<()> {
         let mut b = Batch { copies: true, ..Batch::new(SENDS | FOF_RENAMEONCOLLISION)? };
         self.add(&mut b, own.clone(), |op, item| unsafe { op.CopyItem(item, folder, None, None) });
         self.perform(b)?;

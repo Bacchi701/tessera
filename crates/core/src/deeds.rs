@@ -45,6 +45,8 @@ pub enum Job {
         moves: bool,
         clip: Option<u32>,
     },
+    /// Un acceso directo en esa carpeta. A dónde lleva y cómo se llama se dice en el asistente de Windows.
+    Link(String),
 }
 
 /// Con qué empieza lo que se crea.
@@ -213,7 +215,7 @@ impl Job {
                 outermost(paths);
             }
             Job::Bin(paths) | Job::Erase(paths) => outermost(paths),
-            Job::Copy { .. } | Job::Put(_) | Job::Make { .. } | Job::Take { .. } => {}
+            Job::Copy { .. } | Job::Put(_) | Job::Make { .. } | Job::Take { .. } | Job::Link(_) => {}
         }
         (self.many() > 0).then_some(self)
     }
@@ -222,7 +224,7 @@ impl Job {
         match self {
             Job::Copy { paths, .. } | Job::Move { paths, .. } | Job::Bin(paths) | Job::Erase(paths) => paths.len(),
             Job::Put(all) => all.len(),
-            Job::Make { .. } | Job::Take { .. } => 1,
+            Job::Make { .. } | Job::Take { .. } | Job::Link(_) => 1,
         }
     }
 
@@ -232,7 +234,7 @@ impl Job {
         let to_bin = match self {
             Job::Erase(_) | Job::Take { .. } => return None,
             // Aunque se acabe de copiar o de crear, puede que ya lleve algo más.
-            Job::Copy { .. } | Job::Make { .. } => true,
+            Job::Copy { .. } | Job::Make { .. } | Job::Link(_) => true,
             // Lo que había salido de la Papelera vuelve a ella, y no se mete en su carpeta a mano, que no se vería.
             Job::Put(_) | Job::Move { .. } => steps.iter().any(|(from, _)| is_binned(from)),
             Job::Bin(_) => false,
@@ -254,7 +256,7 @@ impl Job {
                 paths.retain(|p| left.contains(p));
             }
             Job::Put(all) => all.retain(|(from, _)| left.contains(from)),
-            Job::Make { .. } | Job::Take { .. } => {}
+            Job::Make { .. } | Job::Take { .. } | Job::Link(_) => {}
         }
         self
     }
@@ -264,7 +266,7 @@ impl Job {
         let left = match self {
             Job::Copy { paths, .. } | Job::Move { paths, .. } | Job::Bin(paths) | Job::Erase(paths) => paths.clone(),
             Job::Put(all) => all.iter().map(|(from, _)| from.clone()).collect(),
-            Job::Make { .. } | Job::Take { .. } => vec![],
+            Job::Make { .. } | Job::Take { .. } | Job::Link(_) => vec![],
         };
         Outcome { left, ..Outcome::default() }
     }
@@ -293,6 +295,7 @@ impl Job {
             Job::Copy { paths, to } | Job::Move { paths, to } => (paths, to.as_str()),
             Job::Bin(paths) | Job::Erase(paths) => (paths, ""),
             Job::Put(_) => return out.steps.first().map(|(from, _)| (moved(&out.steps), from)),
+            Job::Link(_) => return out.steps.first().map(|(_, to)| (1, to)),
             Job::Make { .. } | Job::Take { .. } => return None,
         };
         let asked: HashSet<_> = paths.iter().map(|p| route::key(p)).collect();
@@ -320,7 +323,7 @@ impl Job {
             Job::Put(all) => all.first().map(|(from, _)| from),
             Job::Make { path, .. } => Some(path),
             // Lo pone [`Deeds::meet`], cuando ya se sabe qué es.
-            Job::Take { .. } => return String::new(),
+            Job::Take { .. } | Job::Link(_) => return String::new(),
         };
         let many = if let Job::Put(all) = self { moved(all) } else { self.many() };
         self.named(many, first, spanish)
@@ -333,7 +336,7 @@ impl Job {
             Job::Move { .. } | Job::Take { moves: true, .. } => ("mover", "move"),
             Job::Put(_) => ("cambiar el nombre de", "rename"),
             Job::Bin(_) | Job::Erase(_) => ("borrar", "delete"),
-            Job::Make { .. } => ("crear", "create"),
+            Job::Make { .. } | Job::Link(_) => ("crear", "create"),
         };
         format!("{} {}", if spanish { es } else { en }, these(first, many, spanish))
     }
@@ -973,6 +976,31 @@ mod tests {
         assert_eq!(d.end(id, &out).unwrap().deed, Deed { name: "x".into(), job: copy });
     }
 
+    /// De un acceso directo no se sabe cómo se llama hasta que acaba el asistente. Si se cancela, no ha pasado nada.
+    #[test]
+    fn un_acceso_directo() {
+        let end = |spanish, out: &Outcome| {
+            let mut d = Deeds::default();
+            let job = Job::Link(r"C:\a".into());
+            assert_eq!((job.clone().tidy(), job.new_name()), (Some(job.clone()), None));
+            assert_eq!(job.nothing(), Outcome::default());
+            let id = d.start(job.name(spanish), job, 0.0);
+            d.meet(id, out, spanish);
+            let deed = d.end(id, out).unwrap().deed;
+            let name = d.name(false).unwrap_or("-").to_string();
+            d.ask(false);
+            (deed.told(None, out, spanish).unwrap_or_default(), name, d.next(0.0).map(|(_, job)| job))
+        };
+        let path = r"C:\a\Bloc de notas.lnk";
+        let (out, bin) = (Outcome { steps: pairs(&[("", path)]), ..Outcome::default() }, Job::Bin(all(&[path])));
+        // Ya se ve.
+        assert_eq!(end(true, &out), (String::new(), "crear «Bloc de notas.lnk»".into(), Some(bin.clone())));
+        assert_eq!(end(false, &out), (String::new(), "create “Bloc de notas.lnk”".into(), Some(bin)));
+        assert_eq!(end(true, &Outcome::default()), (String::new(), "-".into(), None));
+        let gone = Outcome { gone: all(&[r"C:\a"]), ..Outcome::default() };
+        assert_eq!(end(true, &gone), ("«a» ya no está donde estaba".into(), "-".into(), None));
+    }
+
     #[test]
     fn no_se_pide_lo_que_no_hace_falta() {
         let shift = |paths: &[&str], to: &str| Job::Move { paths: all(paths), to: to.into() }.tidy();
@@ -1505,7 +1533,7 @@ mod tests {
                     self.all.insert(path.clone(), (*seed != Seed::Folder).then_some(7));
                     return Outcome { steps: vec![(String::new(), path.clone())], ..Outcome::default() };
                 }
-                Job::Take { .. } => unreachable!(),
+                Job::Take { .. } | Job::Link(_) => unreachable!(),
             };
             let (mut gone, mut news, mut ends) = (vec![], vec![], vec![]);
             for (_, folder) in asked.extract_if(.., |a| a.0.is_empty()) {

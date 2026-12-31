@@ -1266,7 +1266,7 @@ impl Window {
                         let on = if let Does::Switch(on, _) = i.does { Some(on) } else { None };
                         items.push(serde_json::json!({
                             "text": i.text, "level": level, "active": i.active(), "on": on,
-                            "picked": l.selected == Some(n), "image": i.image.is_some(),
+                            "picked": l.selected == Some(n), "image": i.image.is_some(), "keys": i.keys,
                             "rect": l.surface.place_of(&Command::Pick(n)),
                         }));
                     }

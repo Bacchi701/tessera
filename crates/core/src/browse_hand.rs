@@ -1,6 +1,6 @@
 //! Lo que hace el ratón en el explorador de archivos.
 
-use crate::browse::{Ask, Browse, Focus, Kit, SLIDE};
+use crate::browse::{Ask, BIN, Browse, Focus, Kit, SLIDE};
 use crate::browse_menu::{Act, Field, Menu};
 use crate::browse_peek_view;
 use crate::browse_prefs::WIDE;
@@ -408,6 +408,7 @@ impl Browse {
             }
             Act::Tab(id) | Act::Close(Some(id)) => Menu::Tab(*id),
             Act::To(place) => Menu::Place(place.clone()),
+            Act::Windows(what) if what == BIN => Menu::Bin,
             Act::Blank => Menu::Place(self.tab().place.clone()),
             Act::Sort(_) | Act::Edge(_) => Menu::Columns,
             Act::Back | Act::Forth => Menu::Past(*on == Act::Forth),
@@ -422,6 +423,7 @@ impl Browse {
             // Puede que se haya ido una unidad, y que ya no haya tantos.
             Focus::Side(at) => match self.spots().into_iter().nth(at)?.act {
                 Act::To(place) => Some(Menu::Place(place)),
+                Act::Windows(what) if what == BIN => Some(Menu::Bin),
                 _ => None,
             },
             // Con la vista rápida, lo de la lista está debajo.
@@ -1357,7 +1359,9 @@ mod tests {
         assert_eq!(aim(&mut d, Act::Blank), Some(Menu::Place(at(r"C:\uno"))));
         assert_eq!(aim(&mut d, Act::Sort(By::Name)), Some(Menu::Columns));
         assert_eq!(aim(&mut d, Act::Edge(By::Size)), Some(Menu::Columns));
-        for on in [Act::New, Act::Up, Act::Strip, Act::Menu(Menu::More)] {
+        assert_eq!(aim(&mut d, Act::Windows("shell:RecycleBinFolder".into())), Some(Menu::Bin));
+        let net = Act::Windows("shell:NetworkPlacesFolder".into());
+        for on in [Act::New, Act::Up, Act::Strip, Act::Menu(Menu::More), net] {
             assert_eq!(aim(&mut d, on), None);
         }
         d.go(r"D:\");
