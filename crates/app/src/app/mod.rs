@@ -2,6 +2,7 @@
 
 mod apps;
 mod bars;
+mod carry;
 mod dials;
 mod menu;
 mod news;
@@ -385,6 +386,10 @@ struct App {
     /// Las ventanas de un programa, sobre su botón, y el programa bajo el puntero.
     preview: Option<preview::Preview>,
     hovered: Option<usize>,
+    /// El de la barra que se tiene cogido con el ratón.
+    carried: Option<carry::Carried>,
+    /// La pulsación de la barra que aún no se ha soltado ya no vale como clic.
+    spent: bool,
     /// Todas las ventanas a la vista.
     overview: Option<overview::Overview>,
     clock: Option<animator::Clock>,
@@ -517,6 +522,8 @@ impl App {
                 menu: None,
                 preview: None,
                 hovered: None,
+                carried: None,
+                spent: false,
                 overview: None,
                 clock: None,
                 stale: false,
@@ -758,6 +765,12 @@ impl App {
             }
             Event::Message(h, msg, wp, lp) if h == self.main => self.on_main(msg, wp, lp),
             Event::Message(h, WM_CAPTURECHANGED, ..) if win::has_mouse(h) => {}
+            Event::Message(h, WM_CAPTURECHANGED, ..) if self.placed.iter().any(|p| p.surface.hwnd == h) => {
+                self.cancel_carry();
+            }
+            // Con uno en la mano, los demás botones no hacen nada.
+            Event::Message(_, WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP, ..)
+                if self.carrying().is_some() => {}
             Event::Message(h, WM_MOUSEMOVE | WM_LBUTTONDOWN, ..) if self.touch_edge(h) => {}
             Event::Message(h, msg @ (WM_MOUSEMOVE | WM_MOUSELEAVE), wp, lp) => {
                 let at = (msg == WM_MOUSEMOVE).then_some((lp as i16 as i32, (lp >> 16) as i16 as i32));
@@ -779,17 +792,21 @@ impl App {
             Event::Message(h, msg, wp, lp) if self.menu.as_ref().is_some_and(|m| m.level(h).is_some()) => {
                 self.on_menu(h, msg, wp, lp);
             }
-            Event::Message(h, msg @ (WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN), ..) => {
+            Event::Message(h, msg @ (WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN), _, lp) => {
                 // Pulsar en la barra no activa nada: el menú abierto se cierra aquí.
                 self.close_menu(true);
                 self.drop_preview();
                 if msg == WM_LBUTTONDOWN {
                     self.on_press(h, true);
+                    self.grab_app(h, (lp as i16 as i32, (lp >> 16) as i16 as i32));
                 }
             }
             Event::Message(h, msg @ (WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP), _, lp) => {
                 let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
                 self.on_press(h, false);
+                if msg == WM_LBUTTONUP && self.drop_app(h, (x, y)) {
+                    return;
+                }
                 let from = self.placed.iter().find(|p| p.surface.hwnd == h);
                 match (msg, from.and_then(|p| p.surface.hit(x, y)).map(|h| h.command.clone())) {
                     // En el escritorio en el que ya se está, todas sus ventanas.
@@ -1961,6 +1978,9 @@ impl App {
                 self.pointer_in = self.pointer_in.filter(|p| *p != id(h));
                 self.tuck_soon(PATIENCE);
             }
+        }
+        if at.map_or(self.carrying().is_some(), |(x, _)| self.carry_app(h, x)) {
+            return;
         }
         let now = self.now();
         if let Some(s) = self.surface(h) {

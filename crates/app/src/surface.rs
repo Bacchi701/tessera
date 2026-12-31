@@ -211,6 +211,8 @@ pub struct Surface {
     /// La lista se está moviendo: hasta que pare no se enciende nada.
     sliding: bool,
     lit: Option<(Command, usize)>,
+    /// Lo que se lleva con el ratón: sigue encendido aunque el puntero se salga de él.
+    pub grip: Option<Command>,
     touched: Vec<Touched>,
     /// Queda algo por dibujar.
     stale: bool,
@@ -339,6 +341,7 @@ impl Surface {
             pointer: None,
             sliding: false,
             lit: None,
+            grip: None,
             touched: vec![],
             stale: false,
             drawn: vec![],
@@ -408,7 +411,10 @@ impl Surface {
 
     /// Enciende lo que hay bajo el puntero y va apagando lo demás.
     fn aim(&mut self, now: f64) {
-        let on = self.pointer.filter(|_| !self.sliding).and_then(|(x, y)| self.over(x, y));
+        let on = match &self.grip {
+            Some(c) => self.scene.hits.iter().position(|h| h.command == *c),
+            None => self.pointer.filter(|_| !self.sliding).and_then(|(x, y)| self.over(x, y)),
+        };
         let lit = on.map(|i| self.key(i));
         if lit == self.lit {
             return;
@@ -429,6 +435,12 @@ impl Surface {
                 t.press.go(0.0, now, slow);
             }
         }
+    }
+
+    /// Lo que se enseña va a dar otras órdenes: cada cosa sigue respondiendo como iba.
+    pub fn rename(&mut self, name: impl Fn(&mut Command)) {
+        let touched = self.touched.iter_mut().map(|t| &mut t.key.0);
+        touched.chain(self.lit.iter_mut().map(|l| &mut l.0)).chain(&mut self.grip).for_each(name);
     }
 
     /// Sigue al puntero, en píxeles de la ventana. `None` cuando sale.
