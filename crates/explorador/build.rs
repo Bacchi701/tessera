@@ -3,7 +3,7 @@
 /// Las que se cargan la primera vez que se usan y no al arrancar. Con una ventana abierta, abrir otra carpeta arranca
 /// un proceso que solo se lo dice a ella, y así trabaja casi la mitad. También los que buscan iconos, copian o le piden
 /// algo a Windows. Que salgan de System32 lo dice `win::system_libraries_only`, que tiene que ir antes que nada.
-const LATER: [&str; 18] = [
+const LATER: [&str; 19] = [
     "advapi32",
     "api-ms-win-core-winrt-l1-1-0",
     "api-ms-win-shcore-scaling-l1-1-1",
@@ -18,6 +18,7 @@ const LATER: [&str; 18] = [
     "imm32",
     "ole32",
     "oleaut32",
+    "sechost",
     "shell32",
     "shlwapi",
     "user32",

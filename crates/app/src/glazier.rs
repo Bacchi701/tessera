@@ -1,11 +1,13 @@
 //! Pone y quita el vidrio de un programa según lo que se pide y lo que Windows permite, y lo
-//! vuelve a poner cuando el compositor se reinicia.
+//! vuelve a poner cuando el compositor se reinicia o alguien empieza a capturar la pantalla.
 
+use crate::captures::Watch;
 use crate::glass::{self, Glass, Style};
 use crate::{log, paths, tweaks};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tessera_core::config::GlassStyle;
+use windows::Win32::Foundation::HWND;
 use windows::core::Result;
 
 /// Por qué no hay vidrio aunque esté pedido.
@@ -70,21 +72,47 @@ pub struct Glazier {
     since: Option<Instant>,
     /// Reinicios seguidos al poco de ponerlo.
     falls: u32,
+    /// A quién se avisa, y con qué mensaje, de que alguien empieza o deja de capturar la pantalla. Al recibirlo hay que
+    /// volver a pedir el vidrio.
+    tell: (HWND, u32),
+    /// Solo mientras hay vidrio.
+    captures: Option<Watch>,
 }
 
 impl Glazier {
-    pub fn new(note: &str) -> Self {
+    pub fn new(note: &str, window: HWND, message: u32) -> Self {
         let kept = paths::load::<(String, u32)>(note);
         let tries = kept.filter(|(v, _)| v == env!("CARGO_PKG_VERSION")).map_or(0, |(_, n)| n);
         if tries >= 2 {
             log::line("el vidrio líquido no llegó a ponerse las últimas veces: se usa el esmerilado");
         }
         let note = note.into();
-        Self { glass: None, gone: None, restart: None, note, tries, broken: tries >= 2, since: None, falls: 0 }
+        Self {
+            glass: None,
+            gone: None,
+            restart: None,
+            note,
+            tries,
+            broken: tries >= 2,
+            since: None,
+            falls: 0,
+            tell: (window, message),
+            captures: None,
+        }
     }
 
-    /// Deja puesto el que se pide, o ninguno. Si no puede ser el líquido, el esmerilado.
-    pub fn set(&mut self, want: Option<Style>) {
+    /// Deja puesto el que se pide, o ninguno. Si no puede ser el líquido, el esmerilado. Devuelve si hay que
+    /// dibujar otra vez lo que lo lleva, porque es otro.
+    pub fn set(&mut self, want: Option<Style>) -> bool {
+        let old = self.glass.clone();
+        self.change(want);
+        match (&old, &self.glass) {
+            (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
+            (a, b) => a.is_some() != b.is_some(),
+        }
+    }
+
+    fn change(&mut self, want: Option<Style>) {
         if self.glass.as_ref().is_some_and(|g| g.refresh().is_err()) {
             self.fell();
         }
@@ -92,26 +120,29 @@ impl Glazier {
             if self.glass.take().is_some() {
                 self.gone = Some(Instant::now());
             }
+            self.captures = None;
             return;
         };
+        let (window, message) = self.tell;
+        let shared = self.captures.get_or_insert_with(|| Watch::new(window, message)).is_on();
         if self.broken {
             style.kind = GlassStyle::Frosted;
         }
-        if self.glass.as_ref().is_none_or(|g| g.style != style) {
+        if self.glass.as_ref().is_none_or(|g| (g.style, g.shared) != (style, shared)) {
             // Windows avisa al empezar a reiniciarlo y al acabar: ponerlo en medio sería perderlo.
             let calm = is_past(self.restart, 1500);
-            self.glass = if calm { self.make(style) } else { None };
+            self.glass = if calm { self.make(style, shared) } else { None };
         }
     }
 
-    fn make(&mut self, style: Style) -> Option<Rc<Glass>> {
+    fn make(&mut self, style: Style, shared: bool) -> Option<Rc<Glass>> {
         let liquid = style.kind == GlassStyle::Liquid;
         self.since = liquid.then(Instant::now);
         if liquid {
             self.tries += 1;
             self.save();
         }
-        match Glass::new(style) {
+        match Glass::new(style, shared) {
             Ok(g) => return Some(Rc::new(g)),
             Err(e) => log::line(&format!("sin vidrio {:?}: {}", style.kind, e.message())),
         }
@@ -121,7 +152,12 @@ impl Glazier {
             return None;
         }
         self.broken = true;
-        self.make(Style { kind: GlassStyle::Frosted, ..style })
+        self.make(Style { kind: GlassStyle::Frosted, ..style }, shared)
+    }
+
+    /// Alguien captura la pantalla, y el vidrio no sale ahí.
+    pub fn is_shared(&self) -> bool {
+        self.glass.as_ref().is_some_and(|g| g.shared)
     }
 
     /// Conviene pedirlo otra vez dentro de un rato: mientras el compositor se reinicia, Windows
