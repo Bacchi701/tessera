@@ -98,6 +98,10 @@ uno dormido, de menos de 1 MB.
     cualquier aviso, y por eso todo se junta antes de desenfocar: una imagen usada a varios
     tamaños se calcula entera para cada uno. Quieto lo de detrás, no trabaja nadie; lo
     comprueba `tests/vidrio.rs`.
+  - Una ventana que solo está al lado del vidrio, sin llegar a quedar detrás, no entra en él,
+    aunque el canto doble lo que hay hasta 30 puntos más allá: ahí se ve el escritorio. Si no, con
+    las ventanas repartidas por la pantalla, un vídeo o una llamada en la de al lado lo rehacía
+    entero en cada cuadro, y componer la pantalla costaba veinte veces más.
   - Mientras se arrastra o se estira una ventana, los vidrios que toca, y el suyo si es de un
     programa propio, dejan las imágenes vivas y enseñan el desenfoque de Windows con la misma
     luz: parte de lo que el compositor ya tiene en la pantalla y cuesta lo mismo haya lo que
@@ -111,12 +115,11 @@ uno dormido, de menos de 1 MB.
     ratón para que rehaga todo el vidrio. Con una ventana propia delante le costaba de dos a tres
     veces y media lo que sin vidrio. Por eso, mientras dura, el vidrio se queda en la pantalla y fuera de
     la captura (`WDA_EXCLUDEFROMCAPTURE`), y ahí sale en su lugar una ventana lisa que lleva
-    justo debajo: quien mira ve los programas de Tessera como si no hubiera vidrio. Quien comparte
-    lo sigue viendo, pero el líquido pasa a ser el desenfoque de Windows con la misma luz: con algo
-    en marcha detrás o al lado, como la vista previa de la llamada, el líquido se rehace en cada
-    cuadro, y componer la pantalla costaba más de tres veces lo que sin vidrio. Que alguien captura se sabe porque arranca el servicio de Windows que
-    lo atiende, `CaptureService` (`captures.rs`); avisa Windows, y no se sabe quién ni qué. Lo
-    comprueba `tests/captura.rs`.
+    justo debajo: quien mira ve los programas de Tessera como si no hubiera vidrio, y quien
+    comparte no nota nada. Que alguien captura se sabe porque arranca el servicio de Windows que
+    lo atiende, `CaptureService` (`captures.rs`); avisa Windows, y no se sabe quién ni qué. Sigue
+    en marcha mientras un programa se guarde lo que usó para capturar, aunque ya no capture, así
+    que de él no depende nada de lo que se ve en la pantalla. Lo comprueba `tests/captura.rs`.
   - Un panel o un menú que se abre se desliza hasta su sitio, y desde el primer cuadro su vidrio
     enseña lo que tendrá detrás al quedarse quieto. Si siguiera al panel, el compositor
     tendría que calcular la lente entera en cada cuadro, justo cuando más trabajo hay.

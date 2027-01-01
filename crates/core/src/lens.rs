@@ -64,25 +64,32 @@ pub fn room(at: f32, n: f32, (from, to): (f32, f32), most: f32) -> [f32; 2] {
 /// de lo más alto a lo más bajo.
 #[derive(Default)]
 pub struct Through {
-    panes: Vec<Rect>,
+    /// Cada vidrio, y hasta dónde puede moverse sin volver a mirar.
+    panes: Vec<(Rect, Rect)>,
     solid: Vec<Rect>,
+    /// Las que solo están al lado de alguno. Si se pone encima de una de ellas, hay que volver a mirar.
+    pub beside: Vec<Rect>,
     /// Alguna no se ve solo porque la tapa otra: si esa se mueve, hay que volver a mirar.
     pub covered: bool,
 }
 
 impl Through {
-    /// Un vidrio y hasta dónde puede llegar a enseñar.
-    pub fn pane(&mut self, area: Rect) {
-        self.panes.push(area);
+    /// Un vidrio, lo que ocupa y hasta dónde puede moverse.
+    pub fn pane(&mut self, at: Rect, area: Rect) {
+        self.panes.push((at, area));
     }
 
     /// Una ventana y la parte de ella que tapa del todo lo de debajo. Devuelve si se ve a través
-    /// de algún vidrio de los que tiene encima.
+    /// de algún vidrio de los que tiene encima. La que solo está al lado, no, aunque el vidrio doble lo que hay un
+    /// poco más allá de su borde: con cualquier cosa que se moviera en ella habría que calcularlo entero.
     pub fn window(&mut self, at: Rect, solid: Option<Rect>) -> bool {
-        let mut parts = self.panes.iter().filter_map(|p| p.overlap(&at)).peekable();
-        if parts.peek().is_none() {
+        let near = self.panes.iter().filter_map(|(pane, area)| Some((pane, area.overlap(&at)?)));
+        let (behind, beside): (Vec<_>, Vec<_>) = near.partition(|(pane, _)| pane.overlap(&at).is_some());
+        if behind.is_empty() {
+            self.beside.extend(beside.first().map(|_| at));
             return false;
         }
+        let mut parts = behind.into_iter().map(|(_, part)| part);
         let seen = parts.any(|p| !self.solid.iter().any(|s| s.covers(&p)));
         if seen {
             self.solid.extend(solid);
@@ -163,16 +170,35 @@ mod tests {
         let mut t = Through::default();
         // Lo que está por encima del vidrio no se ve a través de él.
         assert!(!t.window(Rect::new(0, 900, 500, 180), None));
-        t.pane(BAR);
+        t.pane(BAR, BAR);
         assert!(!t.window(Rect::new(0, 0, 1920, 1040), None), "llega justo hasta la barra");
         assert!(t.window(Rect::new(100, 800, 500, 260), None));
         assert!(!t.covered);
     }
 
     #[test]
+    fn lo_que_solo_esta_al_lado_no_se_ve() {
+        let mut t = Through::default();
+        let notes = Rect::new(600, 100, 600, 800);
+        t.pane(notes, notes.grow(48));
+        // Dos ventanas repartidas, con su hueco, y una lejos.
+        let call = Rect::new(8, 100, 584, 800);
+        assert!(!t.window(call, Some(call)));
+        assert!(!t.window(Rect::new(1300, 100, 600, 800), None));
+        assert_eq!(t.beside, [call]);
+        assert!(!t.covered);
+        // La que asoma por debajo sí, aunque sea un píxel, y se cuenta con que el vidrio puede moverse un poco.
+        let low = Rect::new(8, 899, 1900, 100);
+        assert!(t.window(low, None));
+        assert!(t.window(notes, Some(notes)));
+        assert!(t.window(Rect::new(560, 90, 700, 850), None), "asoma por los lados si el vidrio se mueve");
+        assert_eq!(t.beside, [call]);
+    }
+
+    #[test]
     fn lo_que_tapa_otra_no_se_ve() {
         let mut t = Through::default();
-        t.pane(BAR);
+        t.pane(BAR, BAR);
         let whole = Rect::new(0, 0, 1920, 1080);
         let above = Rect::new(100, 800, 500, 280);
         assert!(t.window(above, Some(above.inset(8))));
@@ -184,7 +210,7 @@ mod tests {
         assert!(!t.window(whole, Some(whole)));
         // La que no toca ningún vidrio no cuenta como tapada.
         let mut t = Through::default();
-        t.pane(BAR);
+        t.pane(BAR, BAR);
         assert!(!t.window(Rect::new(0, 0, 100, 100), None));
         assert!(!t.covered);
     }
@@ -193,8 +219,8 @@ mod tests {
     fn con_dos_vidrios_basta_con_que_se_vea_por_uno() {
         let menu = Rect::new(700, 200, 300, 400);
         let mut t = Through::default();
-        t.pane(menu);
-        t.pane(BAR);
+        t.pane(menu, menu);
+        t.pane(BAR, BAR);
         let front = Rect::new(600, 100, 600, 600);
         assert!(t.window(front, Some(front)));
         // Detrás del menú la tapa la de delante, pero llega hasta la barra.

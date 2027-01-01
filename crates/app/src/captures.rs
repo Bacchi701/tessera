@@ -2,6 +2,9 @@
 //! la sesión de cada usuario tiene un servicio para eso, `CaptureService_…`, que arranca con la primera captura y se
 //! para al acabar la última. De él solo se mira si está en marcha, y avisa Windows: no se pregunta cada rato.
 //! Quién captura, qué y para qué no se sabe ni hace falta.
+//!
+//! No sirve para decidir nada que se vea en la pantalla: basta con que un programa se guarde lo que usó para capturar
+//! para que el servicio siga en marcha, aunque ya no capture nadie.
 
 use crate::log;
 use std::ffi::c_void;
@@ -69,7 +72,7 @@ impl Watch {
         if self.services.is_empty() { Err(ERROR_SERVICE_DOES_NOT_EXIST.into()) } else { Ok(()) }
     }
 
-    /// Alguien captura ahora la pantalla, o alguna ventana.
+    /// Puede que alguien capture ahora la pantalla, o alguna ventana. Si no, seguro que nadie.
     pub fn is_on(&self) -> bool {
         let mut now = SERVICE_STATUS::default();
         let mut is_up = |s: &Owned<SC_HANDLE>| {
