@@ -53,6 +53,8 @@ const WM_OTHER: u32 = WM_APP + 3;
 const WM_HANDED: u32 = WM_APP + 4;
 /// Toca otro cuadro de lo que se mueve: [`Beats`].
 const WM_BEAT: u32 = WM_APP + 5;
+/// Alguien empieza o deja de capturar la pantalla.
+const WM_CAPTURES: u32 = WM_APP + 6;
 
 /// `DWMWA_REDIRECTIONBITMAP_ALPHA`, desde Windows 11 24H2.
 const SEE_THROUGH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(39);
@@ -952,7 +954,7 @@ impl Window {
         let clear = || bare || unsafe { DwmSetWindowAttribute(h, SEE_THROUGH, (&raw const on).cast(), 4) }.is_ok();
         let can = g.enabled && !self.is_full() && NoGlass::now(sample::battery_saver()).is_none() && clear();
         let style = Style { kind: g.style, tone: self.settings.look.background, saturation: g.saturation };
-        self.glazier.set(can.then_some(style));
+        self.stale |= self.glazier.set(can.then_some(style));
         let glass = self.glazier.glass.clone();
         let solid = &self.settings.look;
         let look = match &glass {
@@ -1106,7 +1108,7 @@ impl Window {
             }
             WM_TIMER if wp == T_BOARD => self.raise_board(),
             WM_TIMER if wp == T_MENU => self.menu_waited(),
-            WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE => self.glaze(),
+            WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE | WM_CAPTURES => self.glaze(),
             WM_DEVICECHANGE if matches!(wp as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {
                 p.on(Input::Drives, self)
             }
@@ -1273,6 +1275,7 @@ impl Window {
                 let mut v = p.describe(self);
                 v["window"] = (self.surface.hwnd.0 as isize).into();
                 v["glass"] = self.glazier.glass.as_ref().map(|g| format!("{:?}", g.style.kind)).into();
+                v["shared"] = self.glazier.is_shared().into();
                 v["paints"] = self.paints.into();
                 v["glances"] = self.glances.into();
                 let (calm, asked) = self.glazier.glass.as_ref().map(|g| g.state()).unwrap_or_default();
@@ -1899,7 +1902,7 @@ pub fn run_at(o: Options, spot: Option<Spot>, make: impl FnOnce(Waker, Value) ->
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let mut window = Window {
             look: settings.look.clone(),
-            glazier: Glazier::new(&format!("vidrio-{}", o.memory)),
+            glazier: Glazier::new(&format!("vidrio-{}", o.memory), hwnd, WM_CAPTURES),
             desk,
             lively: false,
             full: None,

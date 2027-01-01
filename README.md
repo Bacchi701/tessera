@@ -54,7 +54,8 @@ El **botón derecho** da acciones rápidas en cada cosa:
   borde.
   Si pides vidrio y Windows no lo permite, ahí pone por qué y se activa con un clic. El
   líquido se esmerila donde pasa una ventana que arrastras, para que vaya fluida, y se aclara al
-  soltarla.
+  soltarla. Mientras compartes o grabas la pantalla tú lo ves esmerilado, y en lo que se graba sale un
+  fondo liso, para que el equipo no vaya más lento.
 - En un programa: sus ventanas, abrirlo como administrador, abrir su carpeta, llevarlo a
   otro escritorio, sacarlo del mosaico, cerrarlo o terminarlo.
 - En el inicio, las herramientas de Windows, como `Windows` + `X`. En el volumen y en la hora,
