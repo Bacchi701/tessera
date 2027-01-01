@@ -172,7 +172,8 @@ fn compartir_la_pantalla_no_paga_el_vidrio() {
     // Si se mueve, su fondo va con ella.
     put(notes.hwnd, 360, 190, 560, 400);
     wait(500);
-    assert!(red((380, 560)).abs() < 30, "el fondo no la ha seguido");
+    // Hasta aquí no llegaba. Windows cuenta como de la ventana siete píxeles de más por cada lado.
+    assert!(red((420, 560)).abs() < 30, "el fondo no la ha seguido");
 
     drop(shared);
     notes.when("sabe que ya no se comparte", |v| v["shared"] == false);
