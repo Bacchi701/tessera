@@ -227,9 +227,6 @@ impl View {
             }
             (None, Some(shows)) => {
                 panes.push(Pane { window, shows, area: shows.grow(ROOM), sides: sides.clone(), is_calm: false });
-                if std::env::var_os("SONDA_CALMA").is_some() {
-                    panes.last_mut().unwrap().show(true)?;
-                }
             }
             (Some(i), None) => panes.swap_remove(i).show(false)?,
             (None, None) => return Ok(()),

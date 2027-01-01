@@ -720,7 +720,7 @@ impl Surface {
 
     /// La más baja de sus ventanas: la del vidrio, si lo tiene.
     pub fn lowest(&self) -> HWND {
-        self.pane.as_ref().map_or(self.hwnd, Pane::window)
+        self.pane.as_ref().map_or(self.hwnd, Pane::lowest)
     }
 
     pub fn stack(&self, after: HWND) {
