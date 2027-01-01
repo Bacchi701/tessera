@@ -115,9 +115,9 @@ fn mouse() -> Loop {
     )
 }
 
-/// Lo roja que se ve una zona: lo que tiene de rojo más que de azul.
+/// Lo roja que se ve una zona, en cuatro puntos alrededor de este: lo que tiene de rojo más que de azul.
 fn red(at: (i32, i32)) -> i32 {
-    let around = [(-20, 0), (0, 0), (20, 0), (0, 12), (0, -12)].map(|(x, y)| (at.0 + x, at.1 + y));
+    let around = [(-14, -16), (14, -16), (-14, 16), (14, 16)].map(|(x, y)| (at.0 + x, at.1 + y));
     let all = pixels(&around);
     all.iter().map(|c| (c >> 16 & 0xFF) as i32 - (c & 0xFF) as i32).sum::<i32>() / all.len() as i32
 }
@@ -183,8 +183,8 @@ fn compartir_la_pantalla_no_paga_el_vidrio() {
     // La barra y sus paneles, sin más permisos que los de un programa corriente.
     put(below, 300, 300, 640, 468);
     let t = Tessera::start_limited(DEFAULT);
-    let bar = || win::screens()[0].full.bottom() - 20;
-    let on_bar = || red((330, bar()));
+    // Alrededor de la flecha, que es lo primero de la derecha de la barra y queda encima de lo rojo.
+    let on_bar = || t.button("Panel(Tray)").map_or(0, |b| red(b.center()));
     until("la barra deja ver lo de detrás", || on_bar() > 40);
     let shared = share();
     until("la barra sabe que se comparte", || t.ask("query stats")["shared"] == true);
