@@ -72,6 +72,9 @@ uno dormido, de menos de 1 MB.
   trozo hasta que su programa vuelve a pintar; por debajo lleva otra imagen suya, estirada,
   para que por ahí no se vea el escritorio. Si el sistema no permite nada de esto, se anima
   solo la posición.
+- **Programas de la barra.** Se llevan de un sitio a otro con el ratón (`carry.rs`,
+  `core/rank.rs`). Se dibuja solo cuando el ratón se mueve o alguno se está apartando, y el
+  orden se guarda una vez, al soltar.
 - **Vista general.** Usa el mismo escenario: las ventanas de verdad no se mueven ni cambian
   de tamaño, lo que encoge son sus imágenes. Abierta y quieta no gasta nada.
 - **Vidrio.** Detrás de la barra y de los paneles va una ventana que solo enseña lo que hay

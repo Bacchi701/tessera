@@ -103,7 +103,19 @@ windows = { version = "0.101.0", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-windows = { version = "0.101.0", features = ["Data_Xml_Dom", "Media", "Win32_System_WindowsProgramming"] }
+windows = { version = "0.101.0", features = [
+  "Data_Xml_Dom",
+  "Graphics_Capture",
+  "Graphics_DirectX",
+  "Graphics_DirectX_Direct3D11",
+  "Media",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture",
+  "Win32_System_WindowsProgramming",
+] }
 
 [build-dependencies]
 winresource = "0.1"

@@ -351,6 +351,9 @@ pub(crate) fn window(more: WINDOW_EX_STYLE) -> Result<HWND> {
         SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA).inspect_err(|_| {
             let _ = DestroyWindow(hwnd);
         })?;
+        if std::env::var_os("SONDA_FUERA").is_some() {
+            log::line(&format!("fuera de las capturas: {:?}", SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)));
+        }
         Ok(hwnd)
     }
 }
