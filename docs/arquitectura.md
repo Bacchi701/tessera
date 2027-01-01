@@ -108,8 +108,8 @@ uno dormido, de menos de 1 MB.
     comprueba `tests/vidrio_al_arrastrar.rs`.
   - Mientras alguien captura la pantalla entera, como al compartirla en una llamada, Windows la
     dibuja otra vez para él en cada cuadro, sin aprovechar nada del anterior: basta con mover el
-    ratón para que rehaga todo el vidrio. Con una ventana propia delante le costaba tres veces y
-    media lo que sin vidrio. Por eso, mientras dura, el vidrio se queda en la pantalla y fuera de
+    ratón para que rehaga todo el vidrio. Con una ventana propia delante le costaba de dos a tres
+    veces y media lo que sin vidrio. Por eso, mientras dura, el vidrio se queda en la pantalla y fuera de
     la captura (`WDA_EXCLUDEFROMCAPTURE`), y ahí sale en su lugar una ventana lisa que lleva
     justo debajo: quien mira ve los programas de Tessera como si no hubiera vidrio, y quien
     comparte no nota nada. Que alguien captura se sabe porque arranca el servicio de Windows que

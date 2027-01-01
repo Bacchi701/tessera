@@ -167,7 +167,7 @@ fn compartir_la_pantalla_no_paga_el_vidrio() {
     capture("compartiendo");
     let glass = composing("con vidrio");
     assert!(shared.n.load(Ordering::Relaxed) > 50, "no se ha capturado nada");
-    // Cuando también se dibujaba el vidrio, de tres a cuatro veces más.
+    // Cuando también se dibujaba el vidrio, más del doble.
     assert!(glass < 1.6 * plain, "con vidrio {glass:.1} %, sin él {plain:.1} %");
     // Si se mueve, su fondo va con ella.
     put(notes.hwnd, 360, 190, 560, 400);
