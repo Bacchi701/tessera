@@ -202,7 +202,8 @@ pub struct Piece {
 /// Lo que comparten todos los vidrios.
 pub struct Glass {
     pub style: Style,
-    /// Alguien captura la pantalla: lo suyo no lleva vidrio.
+    /// Alguien captura la pantalla. Lo suyo no lleva vidrio, y en la pantalla el líquido se cambia por el desenfoque
+    /// de Windows: con algo que se mueva cerca, como la vista previa de una llamada, se rehacía en cada cuadro.
     pub shared: bool,
     compositor: Compositor,
     maker: Maker,
@@ -244,7 +245,8 @@ fn prepare() -> Result<()> {
 impl Glass {
     pub fn new(style: Style, shared: bool) -> Result<Glass> {
         prepare()?;
-        if style.kind == GlassStyle::Liquid {
+        let liquid = style.kind == GlassStyle::Liquid;
+        if liquid && !shared {
             let (compositor, view) = View::new()?;
             // Si no puede ser, mejor saberlo aquí que con un panel ya abierto y sin fondo.
             compositor.CreateEffectFactory(&style.liquid(1.0)?)?;
@@ -252,7 +254,8 @@ impl Glass {
         }
         let controller = CompositorController::new()?;
         let compositor = controller.Compositor()?;
-        let brush = compositor.CreateEffectFactory(&style.frosted()?)?.CreateBrush()?;
+        let look = if liquid { style.calm()? } else { style.frosted()? };
+        let brush = compositor.CreateEffectFactory(&look)?.CreateBrush()?;
         brush.SetSourceParameter(h!("detras"), &compositor.CreateHostBackdropBrush()?)?;
         let maker = Maker::Frosted { controller, brush: brush.cast()? };
         Ok(Glass { style, shared, compositor, maker, aims: Cell::new(0) })
