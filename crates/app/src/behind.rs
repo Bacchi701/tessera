@@ -95,8 +95,8 @@ pub struct Sides {
 /// Un vidrio que se ve.
 struct Pane {
     window: isize,
-    at: Rect,
-    /// Hasta dónde se ha mirado: algo más, para que pueda moverse un poco.
+    /// Hasta dónde puede llegar a enseñar, y hasta dónde se ha mirado: algo más, para que pueda moverse un poco.
+    shows: Rect,
     area: Rect,
     sides: Sides,
     /// Algo se mueve por ahí con el ratón y enseña el desenfoque de Windows. Las imágenes vivas habría que
@@ -162,8 +162,6 @@ pub struct View {
     panes: RefCell<Vec<Pane>>,
     /// Alguna ventana no tiene imagen solo porque la tapa otra.
     covered: Cell<bool>,
-    /// Las que están al lado de algún vidrio y no detrás.
-    beside: RefCell<Vec<Rect>>,
     scene: RefCell<Option<Scene>>,
     /// La ventana que se está moviendo con el ratón.
     dragged: Cell<isize>,
@@ -192,7 +190,6 @@ impl View {
                 shots: RefCell::default(),
                 panes: RefCell::default(),
                 covered: Cell::new(false),
-                beside: RefCell::default(),
                 scene: RefCell::default(),
                 dragged: Cell::new(0),
                 asked: Cell::new(0),
@@ -214,23 +211,22 @@ impl View {
         !self.panes.borrow().is_empty()
     }
 
-    /// Un vidrio ocupa esa parte de la pantalla, o ha dejado de verse.
-    pub fn watch(&self, pane: HWND, at: Option<Rect>, sides: &Sides) -> Result<()> {
+    /// Un vidrio puede enseñar esa parte de la pantalla, o ha dejado de verse.
+    pub fn watch(&self, pane: HWND, shows: Option<Rect>, sides: &Sides) -> Result<()> {
         let (window, mut panes) = (win::id(pane), self.panes.borrow_mut());
         let known = panes.iter().position(|p| p.window == window);
-        match (known, at) {
-            (Some(i), Some(at)) => {
+        match (known, shows) {
+            (Some(i), Some(shows)) => {
                 let p = &mut panes[i];
-                p.at = at;
-                let is_known = p.area.covers(&at) && !self.beside.borrow().iter().any(|b| b.overlap(&at).is_some());
+                p.shows = shows;
                 // Lo que haya se mira cuando pare.
-                if p.is_calm || is_known {
+                if p.is_calm || p.area.covers(&shows) {
                     return Ok(());
                 }
-                p.area = at.grow(ROOM);
+                p.area = shows.grow(ROOM);
             }
-            (None, Some(at)) => {
-                panes.push(Pane { window, at, area: at.grow(ROOM), sides: sides.clone(), is_calm: false });
+            (None, Some(shows)) => {
+                panes.push(Pane { window, shows, area: shows.grow(ROOM), sides: sides.clone(), is_calm: false });
             }
             (Some(i), None) => panes.swap_remove(i).show(false)?,
             (None, None) => return Ok(()),
@@ -311,7 +307,7 @@ impl View {
         if !self.is_calm() {
             return Ok(());
         }
-        self.panes.borrow_mut().iter_mut().filter(|p| p.is_calm).for_each(|p| p.area = p.at.grow(ROOM));
+        self.panes.borrow_mut().iter_mut().filter(|p| p.is_calm).for_each(|p| p.area = p.shows.grow(ROOM));
         // Primero se mira: al aclararse, lo de detrás tiene que estar ya en su sitio.
         self.refresh()?;
         self.panes.borrow_mut().iter_mut().filter(|p| p.is_calm).try_for_each(|p| p.show(false))?;
@@ -321,7 +317,7 @@ impl View {
     /// La que se mueve pasa por ahí: los vidrios que toca dejan las imágenes vivas hasta que se suelte.
     fn touch(&self, h: HWND) -> Result<()> {
         let at = win::window_rect(h);
-        let is_near = |p: &Pane| p.window == win::id(h) || at.is_some_and(|at| at.overlap(&p.at).is_some());
+        let is_near = |p: &Pane| p.window == win::id(h) || at.is_some_and(|at| at.overlap(&p.shows).is_some());
         let mut changed = false;
         for p in self.panes.borrow_mut().iter_mut().filter(|p| !p.is_calm && is_near(p)) {
             p.show(true)?;
@@ -359,7 +355,7 @@ impl View {
     /// Una ventana se ve ahora en otro sitio. Mientras se arrastra pasa en cada cuadro: si se
     /// puede, solo se mira esa.
     fn follow(&self, window: isize, at: Rect) -> Result<()> {
-        let near = self.panes.borrow().iter().any(|p| p.at.overlap(&at).is_some());
+        let near = self.panes.borrow().iter().any(|p| p.area.overlap(&at).is_some());
         let mut shots = self.shots.borrow_mut();
         match shots.iter_mut().find(|s| s.of.window == window) {
             Some(s) if s.of.at == at => return Ok(()),
@@ -387,7 +383,7 @@ impl View {
         let mut hidden = None;
         for h in win::top_level() {
             if let Some(p) = panes.iter().find(|p| p.window == win::id(h)) {
-                through.pane(p.at, p.area);
+                through.pane(p.area);
             } else if !unsafe { IsWindowVisible(h) }.as_bool() {
                 // Hay cientos, y esto se mira a cada rato: ni una pregunta más.
             } else if let Some(s) = scene.as_ref().filter(|s| s.stage == win::id(h)) {
@@ -404,7 +400,6 @@ impl View {
             }
         }
         self.covered.set(through.covered);
-        self.beside.replace(through.beside);
         // El escritorio, siempre: alguna de las de encima puede no ser opaca del todo.
         out.extend(win::window_rect(desktop).map(|at| Sight { window: win::id(desktop), at, alpha: 255 }));
         out
