@@ -91,6 +91,8 @@ const WM_REPLACED: u32 = WM_APP + 13;
 const WM_FILES: u32 = WM_APP + 14;
 /// Ya se sabe si queda algún aviso sin ver.
 const WM_NEWS: u32 = WM_APP + 15;
+/// Alguien empieza o deja de capturar la pantalla.
+const WM_CAPTURES: u32 = WM_APP + 16;
 
 pub(crate) const CLASS_MAIN: PCWSTR = w!("TesseraMain");
 
@@ -457,7 +459,7 @@ impl App {
                 sampler,
                 past: Past::new(0, 1000..=120_000),
                 renderer,
-                glazier: Glazier::new("vidrio.json"),
+                glazier: Glazier::new("vidrio.json", main, WM_CAPTURES),
                 glass_due: false,
                 no_glass: None,
                 look: settings.look.clone(),
@@ -899,6 +901,7 @@ impl App {
                 self.glazier.fell();
                 self.timer(T_SCREENS, 200);
             }
+            WM_CAPTURES => self.refresh_glass(),
             WM_WTSSESSION_CHANGE => {
                 match wp as u32 {
                     WTS_SESSION_LOCK => self.activity.locked = true,
@@ -1757,7 +1760,7 @@ impl App {
             log::line(&format!("vidrio: {}", why.map_or("nada lo impide", NoGlass::reason)));
         }
         let style = Style { kind: g.style, tone: self.settings.look.background, saturation: g.saturation };
-        self.glazier.set((g.enabled && why.is_none()).then_some(style));
+        let other = self.glazier.set((g.enabled && why.is_none()).then_some(style));
         if self.overview.is_some() {
             self.show_through();
         }
@@ -1778,11 +1781,11 @@ impl App {
         for s in self.panel.iter_mut().map(|p| &mut p.surface).chain(self.overview.iter_mut().map(|o| &mut o.surface)) {
             (s.glass, s.hover) = (self.glazier.glass.clone(), self.look.hover());
         }
-        if old != self.look {
+        if old != self.look || other {
             self.paint();
             self.refresh_panel();
         }
-        if old != self.look || changed {
+        if old != self.look || other || changed {
             self.refresh_menu();
         }
     }
@@ -2284,6 +2287,7 @@ impl App {
             "activity": self.activity,
             "glass": self.glazier.glass.is_some(),
             "glass_style": self.glazier.glass.as_ref().map(|g| format!("{:?}", g.style.kind).to_lowercase()),
+            "shared": self.glazier.is_shared(),
             "glass_aims": self.glazier.glass.as_ref().map(|g| g.aims()),
             "no_glass": self.no_glass.map(NoGlass::reason),
         })
