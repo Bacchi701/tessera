@@ -623,7 +623,7 @@ impl Plain {
             let (target, root) = (glass.target(hwnd)?, c.CreateContainerVisual()?);
             target.SetRoot(&root)?;
             let brush = c.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: tone.r, G: tone.g, B: tone.b })?;
-            let _ = (pane, WDA_EXCLUDEFROMCAPTURE);
+            unsafe { SetWindowDisplayAffinity(pane, WDA_EXCLUDEFROMCAPTURE)? };
             Ok(Plain { hwnd, _target: target, root, brush, cuts: vec![] })
         };
         build().inspect_err(|_| {
