@@ -1,5 +1,6 @@
 //! Mientras alguien captura la pantalla, como al compartirla, Windows la dibuja otra vez entera para él en cuanto se
-//! mueve el ratón. El vidrio se queda fuera de esa copia, que es lo que costaba, y vuelve al acabar.
+//! mueve el ratón. El vidrio se queda fuera de esa copia, que es lo que costaba, y en la pantalla pasa a ser el
+//! desenfoque de Windows, que no se rehace con lo que se mueve al lado. Al acabar vuelve el de siempre.
 //! Sin tarjeta gráfica solo hay vidrio con `--nocapture`: ver `force_effects`.
 #![cfg(windows)]
 
@@ -136,12 +137,32 @@ fn composing(what: &str) -> f64 {
     all[1]
 }
 
+/// Una ventana que se pinta 30 veces por segundo, como la vista previa de una llamada.
+fn lively(h: isize) -> Loop {
+    Loop::new(
+        || Ok(Instant::now()),
+        move |t| unsafe {
+            let (w, n) = (win::hwnd(h), t.elapsed().as_millis() as u32 / 33);
+            let (dc, brush) = (GetDC(Some(w)), CreateSolidBrush(COLORREF(0x202020 + n * 37 % 200 * 0x010101)));
+            FillRect(dc, &RECT { left: 0, top: 0, right: 400, bottom: 400 }, brush);
+            let _ = DeleteObject(brush.into());
+            ReleaseDC(Some(w), dc);
+            wait(33);
+            true
+        },
+    )
+}
+
 #[test]
 fn compartir_la_pantalla_no_paga_el_vidrio() {
     force_effects();
     let back = backdrop();
     let below = open("detrás", Shape { style: WS_POPUP, color: 0x1010E0, ..NORMAL });
     put(below, 300, 120, 640, 480);
+    // Pegada a la ventana propia, sin llegar a quedar detrás: el vidrio líquido recoge también lo que tiene al lado.
+    let beside = open("al lado", Shape { style: WS_POPUP, color: 0x404040, ..NORMAL });
+    put(beside, 20, 200, 320, 300);
+    let moving = lively(beside);
     let off = DEFAULT.replace("[glass]\nenabled = true", "[glass]\nenabled = false");
     assert!(off != DEFAULT);
 
@@ -175,10 +196,12 @@ fn compartir_la_pantalla_no_paga_el_vidrio() {
     // Hasta aquí no llegaba. Windows cuenta como de la ventana siete píxeles de más por cada lado.
     assert!(red((420, 560)).abs() < 30, "el fondo no la ha seguido");
 
+    drop(moving);
     drop(shared);
     notes.when("sabe que ya no se comparte", |v| v["shared"] == false);
     until("vuelve a salir el vidrio", || red(inside) > 60);
     drop(notes);
+    close(beside);
 
     // La barra y sus paneles, sin más permisos que los de un programa corriente.
     put(below, 300, 300, 640, 468);
