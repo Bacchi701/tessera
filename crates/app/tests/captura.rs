@@ -1,6 +1,6 @@
 //! Mientras alguien captura la pantalla, como al compartirla, Windows la dibuja otra vez entera para él en cuanto se
-//! mueve el ratón. El vidrio se queda fuera de esa copia, que es lo que costaba, y en la pantalla pasa a ser el
-//! desenfoque de Windows, que no se rehace con lo que se mueve al lado. Al acabar vuelve el de siempre.
+//! mueve el ratón. El vidrio se queda fuera de esa copia, que es lo que costaba, y en la pantalla sigue siendo el de
+//! siempre. Lo que se mueve al lado, como la vista previa de la llamada, no obliga a rehacerlo.
 //! Sin tarjeta gráfica solo hay vidrio con `--nocapture`: ver `force_effects`.
 #![cfg(windows)]
 
@@ -127,13 +127,13 @@ fn put(h: isize, x: i32, y: i32, w: i32, high: i32) {
     unsafe { SetWindowPos(win::hwnd(h), None, x, y, w, high, SWP_NOACTIVATE | SWP_NOZORDER) }.unwrap();
 }
 
-/// Por ciento de un núcleo que se lleva Windows al componer la pantalla, mientras se comparte y se mueve el ratón.
+/// Por ciento de un núcleo que se lleva Windows al componer la pantalla mientras se mueve el ratón.
 fn composing(what: &str) -> f64 {
     let _mouse = mouse();
     wait(300);
     let mut all: Vec<f64> = (0..3).map(|_| cost(&[], || wait(2000)).dwm).collect();
     all.sort_by(f64::total_cmp);
-    println!("compartiendo, {what}: {all:.1?} % de un núcleo");
+    println!("{what}: {all:.1?} % de un núcleo");
     all[1]
 }
 
@@ -171,25 +171,33 @@ fn compartir_la_pantalla_no_paga_el_vidrio() {
         let notes = Aparte::notas(&off, None);
         put(notes.hwnd, 340, 160, 560, 400);
         wait(1500);
+        let alone = composing("sin vidrio");
         let _shared = share();
         wait(2000);
-        composing("sin vidrio")
+        (alone, composing("compartiendo, sin vidrio"))
     };
     let notes = Aparte::notas(DEFAULT, None);
     put(notes.hwnd, 340, 160, 560, 400);
     let inside = (620, 400);
     until("el vidrio deja ver lo de detrás", || red(inside) > 60);
-    assert_eq!(notes.view()["shared"], false);
+    // El líquido, y no el desenfoque de Windows, que también deja ver el rojo.
+    let is_liquid = || notes.view()["glass"] == "Liquid" && notes.view()["calm"] == false;
+    assert!(is_liquid() && notes.view()["shared"] == false);
+    wait(1500);
+    let alone = composing("con vidrio");
+    // Cuando también enseñaba lo de al lado, más de veinte veces más.
+    assert!(alone < 3.0 * plain.0 + 3.0, "con vidrio {alone:.1} %, sin él {:.1} %", plain.0);
 
     let shared = share();
     notes.when("sabe que se comparte", |v| v["shared"] == true);
     until("no sale en la captura, y en su lugar hay un fondo liso", || red(inside).abs() < 30);
     wait(1000);
     capture("compartiendo");
-    let glass = composing("con vidrio");
+    let glass = composing("compartiendo, con vidrio");
     assert!(shared.n.load(Ordering::Relaxed) > 50, "no se ha capturado nada");
     // Cuando también se dibujaba el vidrio, más del doble.
-    assert!(glass < 1.6 * plain, "con vidrio {glass:.1} %, sin él {plain:.1} %");
+    assert!(glass < 1.6 * plain.1, "compartiendo, con vidrio {glass:.1} %, sin él {:.1} %", plain.1);
+    assert!(is_liquid(), "al que comparte se le ha cambiado el vidrio");
     // Si se mueve, su fondo va con ella.
     put(notes.hwnd, 360, 190, 560, 400);
     wait(500);
@@ -200,6 +208,7 @@ fn compartir_la_pantalla_no_paga_el_vidrio() {
     drop(shared);
     notes.when("sabe que ya no se comparte", |v| v["shared"] == false);
     until("vuelve a salir el vidrio", || red(inside) > 60);
+    assert!(is_liquid(), "no ha vuelto el de siempre");
     drop(notes);
     close(beside);
 

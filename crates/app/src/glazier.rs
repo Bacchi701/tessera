@@ -136,8 +136,7 @@ impl Glazier {
     }
 
     fn make(&mut self, style: Style, shared: bool) -> Option<Rc<Glass>> {
-        // Mientras se captura la pantalla no se usa nada sin documentar.
-        let liquid = style.kind == GlassStyle::Liquid && !shared;
+        let liquid = style.kind == GlassStyle::Liquid;
         self.since = liquid.then(Instant::now);
         if liquid {
             self.tries += 1;
