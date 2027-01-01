@@ -111,8 +111,10 @@ uno dormido, de menos de 1 MB.
     ratón para que rehaga todo el vidrio. Con una ventana propia delante le costaba de dos a tres
     veces y media lo que sin vidrio. Por eso, mientras dura, el vidrio se queda en la pantalla y fuera de
     la captura (`WDA_EXCLUDEFROMCAPTURE`), y ahí sale en su lugar una ventana lisa que lleva
-    justo debajo: quien mira ve los programas de Tessera como si no hubiera vidrio, y quien
-    comparte no nota nada. Que alguien captura se sabe porque arranca el servicio de Windows que
+    justo debajo: quien mira ve los programas de Tessera como si no hubiera vidrio. Quien comparte
+    lo sigue viendo, pero el líquido pasa a ser el desenfoque de Windows con la misma luz: con algo
+    en marcha detrás o al lado, como la vista previa de la llamada, el líquido se rehace en cada
+    cuadro, y componer la pantalla costaba más de tres veces lo que sin vidrio. Que alguien captura se sabe porque arranca el servicio de Windows que
     lo atiende, `CaptureService` (`captures.rs`); avisa Windows, y no se sabe quién ni qué. Lo
     comprueba `tests/captura.rs`.
   - Un panel o un menú que se abre se desliza hasta su sitio, y desde el primer cuadro su vidrio

@@ -872,11 +872,10 @@ impl Pane {
         self.windows().for_each(|h| win::set_visible(h, on));
     }
 
-    /// Lo que se ve a través y hasta dónde, o que ya no se ve nada.
+    /// Dónde está para el que mira lo que tiene detrás, o que ya no se ve.
     fn watch(&self) {
         let Maker::Liquid(view) = &self.glass.maker else { return };
-        let area = self.rest.get().filter(|_| self.on.get()).map(|r| r.grow((BEND * self.scale).ceil() as i32));
-        if let Err(e) = view.watch(self.hwnd, area, &self.sides) {
+        if let Err(e) = view.watch(self.hwnd, self.rest.get().filter(|_| self.on.get()), &self.sides) {
             log::line(&format!("vidrio: {}", e.message()));
         }
     }
