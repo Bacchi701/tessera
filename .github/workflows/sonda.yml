@@ -13,7 +13,7 @@ env:
 jobs:
   sonda:
     runs-on: windows-2025
-    timeout-minutes: 50
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -24,4 +24,4 @@ jobs:
           persist-credentials: false
       - run: |
           export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; cargo build --locked --release
-          set +e; export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; echo '== pruebas'; for p in vidrio consumo bibliotecas menus vidrio_al_arrastrar; do echo "== $p"; cargo test --locked --release -p tessera --test $p -- --nocapture > $p.txt 2>&1; cat $p.txt; done; echo '== fin'
+          set +e; export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; echo '== pruebas'; cargo test --locked --release -p tessera --test captura -- --nocapture 2>&1; echo '== fin'
